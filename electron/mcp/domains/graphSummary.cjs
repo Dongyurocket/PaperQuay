@@ -1,5 +1,6 @@
 'use strict';
 
+const { blockedSince } = require('../../backend/rag/sourceBarrier.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const {
   buildAuthorAliasMap,
@@ -7,7 +8,7 @@ const {
   resolveAuthorIdentity,
 } = require('../../../src/shared/authorIdentity.cjs');
 const { detectGraphCommunities } = require('../../../src/shared/graphCommunities.cjs');
-const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+const { boundedInt, cleanString, getTableColumns, sourceSnapshot } = require('./shared.cjs');
 const { filterLiveMcpRelations, normalizeGraphNodeId } = require('./graphRelations.cjs');
 
 /** @returns {any} */
@@ -264,7 +265,18 @@ function getLibraryGraphSummary(service, {
       const ragIndexCols = getTableColumns(ragDb, 'rag_indexes');
       if (ragIndexCols.size > 0) {
         semanticAvailable = true;
-        const activeCandidates = [...new Set(ragEnabledPapers.flatMap((p) => paperIdCandidates(p.id)))];
+        const beforeSnapshot = sourceSnapshot(service, ragDb);
+        /** @type {Set<string>} */
+        const preBlocked = new Set(beforeSnapshot.blocked);
+        for (const excludedKey of service.getExcludedPaperIds?.() ?? []) {
+          const cid = canonicalPaperId(excludedKey);
+          if (cid) preBlocked.add(cid);
+        }
+        const activeCandidates = [...new Set(
+          ragEnabledPapers
+            .filter((p) => !preBlocked.has(p.id))
+            .flatMap((p) => paperIdCandidates(p.id)),
+        )];
         if (activeCandidates.length > 0) {
           const rows = ragDb.prepare(`
             SELECT DISTINCT document_key AS docKey
@@ -272,10 +284,18 @@ function getLibraryGraphSummary(service, {
             WHERE status = 'ready' AND source_type != 'note'
               AND document_key IN (SELECT value FROM json_each(?))
           `).all(JSON.stringify(activeCandidates));
+          const postBlocked = new Set([
+            ...preBlocked,
+            ...blockedSince(beforeSnapshot, sourceSnapshot(service, ragDb)),
+          ]);
+          for (const excludedKey of service.getExcludedPaperIds?.() ?? []) {
+            const cid = canonicalPaperId(excludedKey);
+            if (cid) postBlocked.add(cid);
+          }
           const indexedPapers = new Set();
           for (const row of rows) {
             const cid = canonicalPaperId(row.docKey);
-            if (cid && paperById.has(cid) && paperById.get(cid).ragEnabled !== false) {
+            if (cid && !postBlocked.has(cid) && paperById.has(cid) && paperById.get(cid).ragEnabled !== false) {
               indexedPapers.add(cid);
             }
           }

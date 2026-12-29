@@ -1,3 +1,4 @@
+import { canUseOriginal } from './readerAttachments';
 import {
   useCallback,
   useEffect,
@@ -505,7 +506,7 @@ export function useDocumentTranslation({
   ]);
 
   useEffect(() => {
-    if (!flatBlocks.length || !settings.mineruCacheDir.trim()) {
+    if (!canUseOriginal(currentDocument) || !flatBlocks.length || !settings.mineruCacheDir.trim()) {
       return;
     }
 

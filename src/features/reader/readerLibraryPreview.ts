@@ -91,7 +91,7 @@ export function resolvePreviewJsonCandidatePaths(
     }
   }
 
-  if (item.localPdfPath && options.autoLoadSiblingJson) {
+  if (!item.sourceRevision && item.localPdfPath && options.autoLoadSiblingJson) {
     for (const candidatePath of guessSiblingJsonPaths(item.localPdfPath)) {
       candidates.add(candidatePath);
     }
@@ -115,7 +115,7 @@ function resolvePreviewMarkdownCandidatePaths(
     }
   }
 
-  if (item.localPdfPath && options.autoLoadSiblingJson) {
+  if (!item.sourceRevision && item.localPdfPath && options.autoLoadSiblingJson) {
     candidates.add(guessSiblingMarkdownPath(item.localPdfPath));
   }
 
@@ -307,7 +307,7 @@ export async function loadReaderLibraryPreviewBlocks({
     }
   }
 
-  if (item.localPdfPath && settings.autoLoadSiblingJson) {
+  if (!item.sourceRevision && item.localPdfPath && settings.autoLoadSiblingJson) {
     for (const siblingJsonPath of guessSiblingJsonPaths(item.localPdfPath)) {
       try {
         const jsonText = await readLocalTextFileIfExists(siblingJsonPath);
@@ -463,7 +463,7 @@ export async function buildLibraryPreviewSummaryRequest({
     }
   }
 
-  if (item.localPdfPath && settings.autoLoadSiblingJson) {
+  if (!item.sourceRevision && item.localPdfPath && settings.autoLoadSiblingJson) {
     candidateMarkdownPaths.add(guessSiblingMarkdownPath(item.localPdfPath));
   }
 

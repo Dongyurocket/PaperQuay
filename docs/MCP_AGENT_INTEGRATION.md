@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.11.0。更新日期：2026-12-27。
+> 适用版本：v0.12.0。更新日期：2026-12-29。
 
 PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`），支持 `2025-06-18`、`2025-03-26` 与 `2024-11-05` 协议协商及标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。协商到 `2025-03-26` 或 `2025-06-18` 时，工具成功响应（普通 JSON 对象；`read_paper_figure` 附带图片时为其元数据对象）和失败响应（结构化错误信封）都会额外提供 `structuredContent`；旧客户端继续使用 `content[0].text` 中的 JSON 文本。Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可以检索文献库、知识库正文、图表、侧边栏问答记录和笔记。写入操作受独立护栏与进程内写串行队列约束。
 
@@ -15,7 +15,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 
 ## 工具一览
 
-共 49 个工具：30 个只读，19 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。服务同时提供 4 个 MCP Resources/模板（见[MCP Resources](#mcp-resources)）与 7 个内置 MCP Prompts（见[MCP Prompts](#mcp-prompts)）。图表目录中的 `kind: "chart"` 与普通 `kind: "image"` 分开统计；传 `kinds: ["image"]` 时不会把图表混入普通图片结果。
+共 65 个工具：32 个只读，33 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。服务同时提供 4 个 MCP Resources/模板（见[MCP Resources](#mcp-resources)）与 7 个内置 MCP Prompts（见[MCP Prompts](#mcp-prompts)）。图表目录中的 `kind: "chart"` 与普通 `kind: "image"` 分开统计；传 `kinds: ["image"]` 时不会把图表混入普通图片结果。
 
 ### 只读：文献、知识库与笔记检索
 
@@ -47,6 +47,8 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `list_note_tags` | 列出笔记标签与使用次数 | `paperId`（可选） | `tag`、`count` |
 | `list_note_folders` | 读取笔记文件夹树与版本 | 无 | `id`、`name`、`parentId`、`sortOrder`、`updatedAt`（写入前传给 `expectedUpdatedAt` / `expectedFolderVersions`） |
 | `preview_delete_papers` | 删除前预览（只读） | `paperIds`（必填）、`deleteFiles`、`deleteFilePaperIds` | 每篇 `updatedAt`、附件状态、将删除文件、共享文件、非受管路径；返回 `previewVersion` 供 `delete_papers` 使用 |
+| `preview_attachment_change` | 只读预览附件变更 | paperId、action 及下表同一操作参数 | before、after、affectedFiles、affectedLocators、affectedJobs、warnings、blockedReasons、previewVersion、expectedUpdatedAt |
+| `inspect_pdf_identity` | 本地只读检查 PDF 身份（与桌面端 B9 等价，流式按范围采样，零写入/零下载/零外网） | `paperId` 或 `paperIds`（二选一，1–500 篇）、`depth`（`quick` 抽读前 2 页 / `deep` 增读中末页，默认 `quick`）、`cursor`、`limit`（1–50） | `items`（含 `status`: `consistent`/`translation`/`mismatch`/`page-anomaly`/`duplicate`/`insufficient`、`reason`、`pageCount`、`contentHash` 与逐字段 `evidence`：`doi`/`title`/`author`/`year`/`volume`/`issue`/`article-number`/`pages`）、`total`、`nextCursor` |
 | `preview_pdf_filename_normalization` | 预览 PDF（含译版）文件名规范化与正则清洗计划（只读） | `paperIds`、`attachmentIds`、`roles`（`original`/`translated`）、`overrideConfig`、`detectSiblingJson`、`limit`（1–500，默认 100） | `planHash`、当前配置、分类汇总与逐条预览（自动标记外链/缺失/共享等跳过原因） |
 
 已移出本地知识库（`ragEnabled: false`）的文献不会出现在 `search_knowledge_base` 结果中，`get_document_overview` 返回 `ragPaused: true` 且不泄露持久化导览/节点摘要，`get_paper_outline` 跳过 `rag_nodes`/`rag_chunks` 仅保留本地 MinerU 缓存大纲，`read_paper_content` 不泄露 RAG 分块（传 `nodeId`/`sectionId` 且存在本地 MinerU 缓存时仅回退文件块）；其已有索引会被保留，重新启用 `ragEnabled: true` 后立即恢复检索。
@@ -73,8 +75,22 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `manage_graph_relation` | 创建、批量创建、更新或删除自定义图谱边 | `action`（`create`/`batch_create`/`update`/`delete`，必填）、`source`/`target`/`label`/`description`/`weight`、`relations`（1–100）、`relationId`、`expectedUpdatedAt` | 校验两端 `paper:<id>`/`note:<id>` 真实存在（否则 `NODE_NOT_FOUND`）；`update`/`delete` 校验乐观锁（`GRAPH_RELATION_CONFLICT`）；原子写入 `paperquay-library.sqlite` 的 `graph_custom_relations` 表并触发桌面端 `graph` 外部写热刷新 |
 | `manage_author_alias` | 创建/更新（`upsert`）或删除（`delete`）作者别名归并规则 | `action`（`upsert`/`delete`，必填）、`aliasKey`（必填）、`canonicalKey`、`canonicalName`、`canonicalOrcid`、`expectedUpdatedAt` | 受 ADR-0006 写护栏约束，更新/删除已有规则时在并行写场景校验 `expectedUpdatedAt`（冲突返回 `PAPER_CONFLICT`）；写入 `author_aliases` 并触发桌面端 `library` 外部写热刷新，同时统一合著与机构视角 |
 | `delete_papers` | 批量删除文献（需先调用只读 `preview_delete_papers`） | `paperIds`（必填）、`deleteFiles`（默认 `false`）、`deleteFilePaperIds`、`previewVersion`（应用运行时必填） | `deleted`、`deletedFileCount`、`fileErrors`、`partialFailure`；同事务级联清理目标文献的单篇 QA 会话（`qa_sessions` / `qa_messages` / `qa_search_fts`），提交后清理 RAG 索引并删除受管且未被共用的文件 |
-| `attach_translated_pdf` | 附加翻译版 PDF | `paperId`、`sourcePath`（均必填）、`language`（可选 BCP 47 标签）、`variant`（可选 `default`/`sbs`，后者用于双栏对照版命名变体）、`expectedUpdatedAt`（应用运行时必填） | 复制到翻译版 PDF 目录并追加为一条 `translated-pdf` 附件（支持多语种/多版本共存，传 `variant: "sbs"` 时沿用桌面端 `_sbs` 命名变体；重复内容哈希返回 `duplicate: true`）；返回 `attachmentId`、`language`、`storedPath`、`relativePath`、`attached`、`duplicate`、`replaced: false`。页数与原版不同时返回 `pageCountMismatch`，不拒绝附加 |
-| `remove_translated_pdf` | 移除翻译版 PDF | `paperId`（必填）、`attachmentId`（可选，默认最新译版）、`deleteFile`（默认 `true`）、`expectedUpdatedAt`（应用运行时必填） | 先提交数据库再删除库内受管且未被共用的副本，并如实返回 `deletedFile`；没有对应翻译版时报错 |
+| `attach_translated_pdf` | 追加翻译版 PDF（`attach-translation`，强制预览确认） | `paperId`、`sourcePath`（均必填）、`previewVersion`、`expectedUpdatedAt`、`requestId`（提交必填，缺 `previewVersion` 返回 `PREVIEW_REQUIRED`）、`importMode`（默认 `copy`）、`language`（BCP 47）、`variant`（`standard` 兼容 `default` / `sbs`）、`rebuild`（默认 `false`） | 走统一附件生命周期事务并追加 `translated-pdf`（支持多语种/多版本共存）；返回净化后的附件变更回执（含 `operationId`、`sourceRevision`、`indexStatus`、`rebuild`、`attachments`） |
+| `attach_original_pdf` | 添加原文（`attach-original`） | `paperId`、`sourcePath`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`importMode`、`rebuild` | 附件变更回执 |
+| `replace_original_pdf` | 更换原文（`replace`） | `paperId`、`attachmentId`、`sourcePath`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`importMode`、`oldDisposition`（`detach`/`translated`/`delete`/`version`，默认 `detach`）、`language`、`variant`、`label`、`versionDate`、`source`、`rebuild` | 附件变更回执 |
+| `remove_original_pdf` | 移除原文（`remove`） | `paperId`、`attachmentId`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`deleteFile`（默认 `false`）、`rebuild` | 附件变更回执 |
+| `relocate_attachment` | 重新定位同内容文件（`relocate`） | `paperId`、`attachmentId`、`newPath`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`rebuild` | 附件变更回执 |
+| `swap_pdf_roles` | 提升译版并将已有原文转为译版（`swap`） | `paperId`、`attachmentId`（译版）、`originalAttachmentId`（无主原文传 `null`）、`previewVersion`、`expectedUpdatedAt`、`requestId`、`language`、`variant`、`rebuild` | 附件变更回执 |
+| `demote_original_pdf` | 将主原文转为译版（`demote`） | `paperId`、`attachmentId`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`language`、`variant`、`rebuild` | 附件变更回执 |
+| `set_primary_pdf` | 设为主原文并保留旧版 / 核定多原文歧义（`set-primary`） | `paperId`、`attachmentId`、`originalAttachmentId`（无主原文或歧义核定传 `null`）、`previewVersion`、`expectedUpdatedAt`、`requestId`、`rebuild` | 附件变更回执；歧义态下将其余 `pdf` 无损降级为 `version-pdf` 并使 `sourceRevision + 1` |
+| `attach_version_pdf` | 添加其他版本（`attach-version`） | `paperId`、`sourcePath`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`importMode`、`label`、`source`、`versionDate`、`rebuild` | 附件变更回执 |
+| `update_version_pdf` | 编辑版本或补充材料信息（`update-version`） | `paperId`、`attachmentId`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`label`、`source`、`versionDate`、`rebuild` | 附件变更回执 |
+| `remove_version_pdf` | 移除其他版本（`remove`） | `paperId`、`attachmentId`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`deleteFile`（默认 `false`）、`rebuild` | 附件变更回执 |
+| `attach_supplementary_pdf` | 添加补充材料（`attach-supplementary`） | `paperId`、`sourcePath`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`importMode`、`label`、`source`、`versionDate`、`rebuild` | 附件变更回执 |
+| `remove_supplementary_pdf` | 移除补充材料（`remove`） | `paperId`、`attachmentId`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`deleteFile`（默认 `false`）、`rebuild` | 附件变更回执 |
+| `update_translated_pdf` | 修改译版信息（`update-translation`） | `paperId`、`attachmentId`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`language`、`variant`、`rebuild` | 附件变更回执 |
+| `replace_translated_pdf` | 更换译版（`replace-translation`） | `paperId`、`attachmentId`、`sourcePath`、`previewVersion`、`expectedUpdatedAt`、`requestId`、`importMode`、`language`、`variant`、`rebuild` | 附件变更回执 |
+| `remove_translated_pdf` | 移除指定翻译版 PDF（`remove`，强制预览确认） | `paperId`、`attachmentId`、`previewVersion`、`expectedUpdatedAt`、`requestId`（提交必填，缺 `previewVersion` 返回 `PREVIEW_REQUIRED`）、`deleteFile`（默认 `false`）、`rebuild`（默认 `false`） | 先提交数据库再按预览绑定的独占受管副本决定是否删文件，返回净化后的附件变更回执与真实 `deletedFile` |
 | `normalize_pdf_filenames` | 执行或撤销 PDF（含译版）文件名规范化 | `planHash`（执行必填）或 `rollbackOperationId`（撤销必填）、`attachmentIds`、`paperIds`、`roles`、`overrideConfig`、`expectedPaperVersions`（应用运行时必填） | 仅改名受管路径文件，支持两阶段防环与 Windows 大小写改名、单条原子写库、记录路径别名并返回 `operationId`/`pathMap`/`items` |
 
 `update_paper` / `batch_update_papers.items[].patch` 可更新字段：`title`、`titleZh`、`authors`、`authorDetails`、`year`、`publication`、`doi`、`url`、`abstractText`、`itemType`、`publisher`、`institution`、`reportNumber`、`volume`、`issue`、`pages`、`isbn`、`issn`、`language`、`citationKey`、`tier`（`T1`/`T2`/`T3`/`ref`/`archive` 或 `null`）、`keywords`、`tags`、`userNote`、`aiSummary`、`citation`、`isFavorite`、`ragEnabled`。`import_pdfs` 的 `metadata` 支持其中的书目字段（不含 `userNote`、`aiSummary`、`citation`、`isFavorite`、`ragEnabled`）。
@@ -123,7 +139,77 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 6. 环境变量 `PAPERQUAY_MCP_WRITE=off` 禁用全部写入工具，优先级高于 `allowWhileAppRunning`。
 7. 存在待应用的备份恢复（`<数据目录的上级目录>/PaperQuay-restore/pending.json`）时，写入工具返回 `BACKUP_RESTORE_PENDING`，`allowWhileAppRunning` 不能覆盖，直到应用启动完成恢复。
 
-写入冲突的处理顺序：读取最新版本 → 合并本地改动 → 用最新版本重试；删除必须先 `preview_delete_papers`、经用户确认，再按预览版本删除。
+写入冲突的处理顺序：读取最新版本 → 合并本地改动 → 用最新版本重试；删除整篇文献必须先 `preview_delete_papers`、经用户确认，再按预览版本删除。
+
+### 附件变更与重建契约（预览 → 提交 → 回读）
+
+所有附件写工具（含旧入口 `attach_translated_pdf` 与 `remove_translated_pdf`）均严格执行**先预览、再确认提交、后回读验证**契约，不允许绕过预览直接写库或删文件：
+
+- **默认安全边界**：导入默认 `importMode: "copy"`（外链需显式传 `"keep"`）；更换默认 `oldDisposition: "detach"`；移除（含 `remove_translated_pdf`）默认 `deleteFile: false`；重建默认 `rebuild: false`。物理删除仅适用于预览中绑定到具体附件的受管、独占、经内容哈希核验的文件。
+- **旧译版入口强预览约束**：直接调用 `attach_translated_pdf` 或 `remove_translated_pdf` 且缺少 `previewVersion` 时，一律返回可重试错误 `PREVIEW_REQUIRED`（`details` 附带 `previewTool: "preview_attachment_change"`、`action: "attach-translation" | "remove"` 与 `requiredParameters: ["previewVersion", "expectedUpdatedAt", "requestId"]`）。
+- **统一 `rebuild` 与 `indexStatus` 语义**：回执统一返回结构化 `rebuild: { requested, status, taskId, reason }`（`status` 为 `not-requested` / `queued` / `running` / `succeeded` / `failed` / `not-started`）与 `indexStatus`（`unchanged` / `excluded` / `paused` / `waiting-attachment` / `rebuild-queued` / `rebuild-running` / `rebuild-succeeded` / `rebuild-failed` / `rebuild-not-started`）。**无头 MCP 模式**下若未挂接重建执行器且调用方传入 `rebuild: true`，服务绝不虚报 `rebuild-requested`，而是确定返回 `rebuild: { requested: true, status: "not-started", taskId: null, reason: "REBUILD_RUNNER_UNAVAILABLE" }`、`indexStatus: "rebuild-not-started"`，并保持 `paper_pdf_sources.source_paused = 1`。
+- **回读增强字段**：`get_paper_details`、`get_paper_brief` 与 `get_papers_brief` 同步返回 `sourceStatus`（`single` / `missing` / `ambiguous`）、`primaryAttachmentId`、`sourceRevision`、`sourcePaused`，以及每个附件的 `role`、`available`、页数、所有权与版本字段；`sourcePaused` 为 `true` 或 `sourceStatus === "ambiguous"` 时保留原 `ragEnabled` 但阻断当前检索、大纲与正文读取。
+
+#### 示例 1：更换主原文并将旧文件保留为译版（预览 → 提交 → 回读）
+
+```jsonc
+// 1) 读取当前文献状态，确认 primaryAttachmentId 与 updatedAt
+get_paper_details({ "paperId": "p1" })
+
+// 2) 只读预览（action = "replace"，省略确认令牌），核对 blockedReasons / affectedFiles / affectedLocators / affectedJobs
+preview_attachment_change({
+  "paperId": "p1",
+  "action": "replace",
+  "attachmentId": "att_old_29p",
+  "sourcePath": "C:/approved/adkins-1994-7p.pdf",
+  "oldDisposition": "translated",
+  "language": "zh-CN",
+  "variant": "standard",
+  "rebuild": false
+})
+
+// 3) 仅当 blockedReasons 为空且用户确认后提交；previewVersion 有效期 10 分钟（timestamp.digest）
+replace_original_pdf({
+  "paperId": "p1",
+  "attachmentId": "att_old_29p",
+  "sourcePath": "C:/approved/adkins-1994-7p.pdf",
+  "oldDisposition": "translated",
+  "language": "zh-CN",
+  "variant": "standard",
+  "rebuild": false,
+  "previewVersion": "<preview.previewVersion>",
+  "expectedUpdatedAt": 1735000000000,
+  "requestId": "replace-p1-001"
+})
+
+// 4) 回读核验 operationId、sourceRevision、primaryAttachmentId、indexStatus 与 rebuild 状态
+get_paper_details({ "paperId": "p1" })
+```
+
+#### 示例 2：附加/移除译版与核定多原文歧义
+
+- **附加或移除译版**：先调 `preview_attachment_change({ paperId, action: "attach-translation", sourcePath, language: "zh-CN", variant: "sbs" })`（或 `action: "remove", attachmentId, deleteFile: false`），确认后携带原参数与 `previewVersion`、`expectedUpdatedAt`、`requestId` 调用 `attach_translated_pdf` / `remove_translated_pdf`。
+- **核定多原文旧库歧义（`MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW`）**：先调 `get_paper_details` 查看全部 `kind: "pdf"` 候选，再调 `preview_attachment_change({ paperId, action: "set-primary", attachmentId: "<chosenId>", originalAttachmentId: null })` → `set_primary_pdf` 提交，同级多余原文自动无损降级为 `version-pdf`。
+- **本地 PDF 身份只读排查**：调用 `inspect_pdf_identity({ paperIds: ["p1", "p2"], depth: "deep", limit: 20 })` 获取与桌面端等价的 6 态分类及逐字段冲突依据（`doi`/`title`/`author`/`year`/`volume`/`issue`/`article-number`/`pages`），全程零写入、零外部网络调用。
+
+> 选项或源文件变化、文献版本变化或 10 分钟令牌过期均须重新预览；相同请求的幂等重试沿用原 `requestId`，新操作必须使用新的 `requestId`。
+
+### 附件生命周期规范化错误码
+
+| 错误码 | 触发场景与归一化来源 | `retryable` | 推荐处理 |
+| :--- | :--- | :--- | :--- |
+| `PREVIEW_REQUIRED` | 缺失 `previewVersion`（含旧译版入口）或 `relocate` 检测到文件内容已变 | `true` | 按 `details.action` 调用 `preview_attachment_change` 后携带确认参数重试 |
+| `PREVIEW_EXPIRED` / `PREVIEW_CONFLICT` | 预览令牌超时（>10 分钟）或预览后参数/文献状态发生变化 | `true` | 重新预览并请用户再次确认 |
+| `MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW` | 存在多份 `kind="pdf"` 原文或持久化 `source_status="ambiguous"` | `false` | 读取 `get_paper_details`，通过 `set_primary_pdf`（`originalAttachmentId: null`）核定主原文 |
+| `REBUILD_NOT_STARTED` | 请求 `rebuild: true` 但重建执行器不可用或拒绝受理 | `false` | 检查 `rebuild.reason`（如 `REBUILD_RUNNER_UNAVAILABLE`），在桌面端触发重建 |
+| `BACKUP_RESTORE_PENDING` | 存在待应用的 `.pqbackup` 启动恢复（`allowWhileAppRunning` 不可绕过） | `true` | 等待桌面应用完成恢复后再重试 |
+| `PAPER_CONFLICT` / `VERSION_CONFLICT` | `expectedUpdatedAt` 缺失或过期（含 `STALE_VERSION` 归一化） | `true` | 重读 `get_paper_details` 刷新版本后重新预览 |
+| `STALE_SOURCE` / `SOURCE_PAUSED` | `sourceRevision` 过期（含 `SOURCE_REVISION_CONFLICT`）或来源处于暂停态 | `false` | 重读当前主附件与代次，必要时在桌面端恢复处理 |
+| `NO_PRIMARY_PDF` | 无主原文（含 `NO_PRIMARY_ATTACHMENT`/`PRIMARY_PDF_MISSING` 归一化） | `false` | 先附加或设为主原文后再执行依赖主原文的操作 |
+| `FILE_CHANGED` / `FILE_LOCKED` | 预览后目标文件变更，或被其他进程占用（含 `EBUSY`/`ETXTBSY` 归一化） | `false` | 核对文件或关闭占用程序后重新预览 |
+| `FILE_PERMISSION_DENIED` | 路径未授权或无读写权限（由 `PATH_NOT_AUTHORIZED`/`EACCES`/`EPERM` 归一化） | `false` | 在桌面端重新选择并授权目录或修复权限 |
+| `SHARED_FILE_CANNOT_BE_DELETED` | 尝试物理删除被共享/外链/硬链接引用的文件 | `false` | 改传 `deleteFile: false` 仅解除关联 |
+| `LAYOUT_CONFLICT` / `TRANSLATION_CONFLICT` / `ATTACHMENT_ROLE_CONFLICT` | 版式/定位冲突、译版语言/版式冲突或附件角色已变化 | `false` | 回读 `get_paper_details` 调整参数后重新预览 |
 
 ## 仓库 Skills
 
@@ -154,7 +240,7 @@ PaperQuay MCP 与 RetainPDF v5.2.0 原生 MCP v2（`retainpdf`）职责正交：
 
 1. **定位原 PDF**：调用 PaperQuay `get_paper_details` 获取原文附件 `storedPath`（应用运行时一并记录文献 `updatedAt`）。
 2. **执行翻译与重渲染**：调用 `retainpdf` MCP 完成术语表准备、全文翻译、页级预览、原地重渲染与 PDF / 双栏对照 PDF 下载。
-3. **挂回 PaperQuay 文库**：调用 PaperQuay `attach_translated_pdf` 将生成文件挂回对应文献，按需传入 `language`（如 `zh-CN`）；若为双栏对照 PDF，传入 `variant: "sbs"` 以沿用桌面端 `_sbs` 文件命名约定。桌面应用运行时遵循统一写入护栏（仅在用户明确授权时传 `allowWhileAppRunning: true` 并带齐 `expectedUpdatedAt`）。
+3. **挂回 PaperQuay 文库**：先调用 PaperQuay `preview_attachment_change({ paperId, action: "attach-translation", sourcePath, language: "zh-CN", variant })`（双栏对照 PDF 传 `variant: "sbs"` 以沿用桌面端 `_sbs` 命名约定），核对预览无阻断后再携带 `previewVersion`、`expectedUpdatedAt`、`requestId` 调用 `attach_translated_pdf` 提交。桌面应用运行时遵循统一写入护栏（仅在用户明确授权时传 `allowWhileAppRunning: true` 并带齐 `expectedUpdatedAt`）。
 
 ## 客户端配置
 
@@ -243,8 +329,8 @@ Agent 调用 `search_knowledge_base({ query: "multi-head attention" })`，根据
 
 ## 检索、参数校验与错误边界
 
-- **严格参数校验**：全部 49 个工具在进入 handler 前都经 `validateToolArguments` 严格校验：拒绝非对象参数、未声明参数、缺失必填字段，以及类型、`enum`、`minimum`/`maximum` 和数组元素校验失败。调用失败返回 `INVALID_ARGUMENTS`，`details` 包含 `tool`、`unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离为每个未知参数提供最多 3 个拼写建议）与 `issues`。服务不再静默忽略未声明参数。
-- **结构化错误信封与 `structuredContent`**：所有工具执行错误（含 `INVALID_ARGUMENTS`、`UNKNOWN_TOOL`、`PAPER_CONFLICT`、`NOTE_CONFLICT`、`GRAPH_RELATION_CONFLICT`、`NODE_NOT_FOUND`、`INVALID_ANCHOR_BLOCK`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED`、`MCP_WRITE_DISABLED`、`NOTE_ANCHOR_MISSING`、`TOOL_EXECUTION_ERROR`）均返回统一结构化信封 `{ ok: false, errorCode, tool, message, retryable, details, recoveryHint }`；其中 `NOTE_CONFLICT`、`PAPER_CONFLICT`、`GRAPH_RELATION_CONFLICT`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED` 的 `retryable` 为 `true`。该信封同时附于 `content[0].text` 末尾，并在协商协议为 `2025-03-26` 或 `2025-06-18` 时作为 `structuredContent` 返回。
+- **严格参数校验**：全部 65 个工具在进入 handler 前都经 `validateToolArguments` 严格校验：拒绝非对象参数、未声明参数、缺失必填字段，以及类型、`enum`、`minimum`/`maximum` 和数组元素校验失败。调用失败返回 `INVALID_ARGUMENTS`，`details` 包含 `tool`、`unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离为每个未知参数提供最多 3 个拼写建议）与 `issues`。服务不再静默忽略未声明参数。
+- **结构化错误信封与 `structuredContent`**：所有工具执行错误（含 `INVALID_ARGUMENTS`、`UNKNOWN_TOOL`、`PAPER_CONFLICT`、`NOTE_CONFLICT`、`GRAPH_RELATION_CONFLICT`、`NODE_NOT_FOUND`、`INVALID_ANCHOR_BLOCK`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED`、`MCP_WRITE_DISABLED`、`NOTE_ANCHOR_MISSING`、`PREVIEW_REQUIRED`、`PREVIEW_EXPIRED`、`PREVIEW_CONFLICT`、`MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW`、`REBUILD_NOT_STARTED`、`FILE_PERMISSION_DENIED`、`FILE_LOCKED`、`SHARED_FILE_CANNOT_BE_DELETED`、`LAYOUT_CONFLICT`、`NO_PRIMARY_PDF`、`STALE_SOURCE`、`TOOL_EXECUTION_ERROR`）均返回统一结构化信封 `{ ok: false, errorCode, tool, message, retryable, details, recoveryHint }`；其中 `NOTE_CONFLICT`、`PAPER_CONFLICT`、`GRAPH_RELATION_CONFLICT`、`PREVIEW_REQUIRED`、`PREVIEW_EXPIRED`、`PREVIEW_CONFLICT`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED` 的 `retryable` 为 `true`。该信封同时附于 `content[0].text` 末尾，并在协商协议为 `2025-03-26` 或 `2025-06-18` 时作为 `structuredContent` 返回。
 - **`locatorState` 定位强度语义**：由共享模块 `src/shared/locatorState.cjs` 确定性计算，共三级——`page-grounded`（具备合法 `paperId` 与页码且非回退文本）、`structure-grounded`（缺少可靠页码，但具备 `blockId`/`chunkId`/`sectionTitle` 结构锚点）、`source-limited`（来源或解析信息不足以定位原文）。`locatorState` 仅描述位置锚定强度，不代表原文在语义上证实某项主张，引用时须逐条保留、不得升级。
 - **`search_knowledge_base` 范围过滤与 `paperIds` 边界**：`paperId` 与 `paperIds` 互斥；`paperIds` 接受 1–30 篇有效文献 ID，内部规范化去重并保序，多篇检索响应附带 `scopePaperIds`，并支持 `maxChunksPerPaper`（1–20）控制单篇多样性上限。可选范围参数 `pageStart`/`pageEnd`（1-based，自动转换为 0-based `page_index`）、`sectionIds`、`sectionPathPrefix` 与 `nodeId`（自动沿 `rag_nodes` 展开后代节点）透传至向量、FTS5、精确信号与 LIKE 四通道，并兼容缺少新列的旧版 SQLite 库。
 - **`read_paper_content` 边界**：`auto` 按页优先 `mineru-markdown`，缺页回退 `pdf-text`。页范围 `pageStart`/`pageEnd` 为闭区间且单次最多 20 页；`blockId`/`chunkId`、`nodeId`/`sectionId` 与页过滤参数三组之间互斥，锚点模式读取同源前后各 `around`（0–10，默认 2）个邻接切片并标记 `isAnchor: true`，章节模式沿 `rag_nodes` 后代或 `section_id`/MinerU 标题跨度按序返回 `nodeId`/`sectionTitle`/`pageRange`。`maxChars`（500–80000，默认 24000）限制返回总字符数，响应同时给出每块与顶层的 `locatorState` 以及 `truncated`、`returnedChars`、`maxChars`。单页仅含标题时查看 `pageNotice`，用 `offset` 和 `nextOffset` 续读。

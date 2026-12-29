@@ -98,6 +98,7 @@ async function loadLibraryView() {
           LibraryConfirmDialog: 'export default function LibraryConfirmDialog() { return null; }',
           LibraryTextInputDialog: 'export default function LibraryTextInputDialog() { return null; }',
           LiteratureCategorySidebar: 'export default function LiteratureCategorySidebar() { return null; }',
+          useAttachmentRebuild: 'export const useAttachmentRebuild = () => ({ states: {} });',
           LiteraturePaperDetails: 'export default function LiteraturePaperDetails() { return null; }',
           TranslatedPdfLanguageBatchDialog: 'export default function TranslatedPdfLanguageBatchDialog() { return null; }',
           TranslatedPdfLanguageConfirmDialog: 'export default function TranslatedPdfLanguageConfirmDialog() { return null; }',

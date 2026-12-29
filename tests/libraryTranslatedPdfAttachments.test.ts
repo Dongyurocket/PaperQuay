@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const require = createRequire(import.meta.url);
+const { PDFDocument } = require('pdf-lib');
 const { createLibraryCommands } = require('../electron/backend/libraryCommands.cjs');
 const { createLibraryStore } = require('../electron/backend/libraryStore.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
@@ -122,12 +123,10 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
     });
     assert.equal(duplicateUpdate.attachments.filter((item: AttachmentResult) => item.kind === 'translated-pdf').length, 1);
     assert.equal(duplicateUpdate.attachments.find((item: AttachmentResult) => item.kind === 'translated-pdf')?.id, firstAttachment.id);
-    await assert.rejects(
-      commands.library_remove_attachment({
-        request: { attachmentId: 'att-primary', deleteFile: true },
-      }),
-      /Only translated-pdf attachments can be removed/,
-    );
+    await assert.rejects(commands.library_remove_attachment({
+      request: { attachmentId: 'att-primary', deleteFile: true },
+    }), /Only translated-pdf attachments can be removed/);
+    assert.equal(store.getPaper('paper-translated').attachments.some((item: AttachmentResult) => item.id === 'att-primary'), true);
     assert.equal(existsSync(primaryPdfPath), true);
 
     const secondUpdate = await commands.library_add_attachment({
@@ -161,6 +160,154 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
     assert.equal(existsSync(firstAttachment.storedPath), false);
     assert.equal(existsSync(firstSourcePath), true);
     assert.equal(existsSync(secondSourcePath), true);
+  } finally {
+    store?.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});
+
+async function changePdf(commands: ReturnType<typeof createLibraryCommands>, request: Record<string, unknown>) {
+  const preview = await commands.library_preview_attachment_change({ request });
+  assert.deepEqual(preview.blockedReasons, []);
+  return commands.library_commit_attachment_change({
+    request: { ...request, previewVersion: preview.previewVersion, expectedUpdatedAt: preview.expectedUpdatedAt, requestId: crypto.randomUUID() },
+  });
+}
+
+async function samplePdf(pages: number) {
+  const { PDFDocument } = await import('pdf-lib');
+  const pdf = await PDFDocument.create();
+  for (let page = 0; page < pages; page++) pdf.addPage();
+  return pdf.save();
+}
+
+test('replacing the original PDF preserves paper identity and demotes the old attachment to translated', async () => {
+  const appPaths = createAppPaths();
+  let store: ReturnType<typeof createLibraryStore> | null = null;
+  try {
+    const storageDir = path.join(appPaths.dataDir, 'papers');
+    const sourceDir = path.join(appPaths.dataDir, 'incoming');
+    const oldPath = path.join(storageDir, 'old-original.pdf');
+    const nextPath = path.join(sourceDir, 'new-original.pdf');
+    await mkdir(storageDir, { recursive: true });
+    await mkdir(sourceDir, { recursive: true });
+    const oldBytes = Buffer.from(await samplePdf(29));
+    writeFileSync(oldPath, oldBytes);
+    writeFileSync(nextPath, await samplePdf(7));
+    store = createLibraryStore(appPaths);
+    const library = store.load();
+    library.settings.storageDir = storageDir;
+    library.papers.push({
+      id: 'paper-original-lifecycle',
+      title: 'Lifecycle paper',
+      titleZh: null,
+      year: '1994',
+      publication: 'AIAA',
+      doi: '10.2514/3.23779',
+      url: null,
+      abstractText: null,
+      keywords: ['keep-me'],
+      importedAt: 1,
+      updatedAt: 1,
+      lastReadAt: null,
+      readingProgress: 0,
+      isFavorite: true,
+      userNote: 'preserve this paper record',
+      aiSummary: null,
+      citation: null,
+      source: 'local',
+      sortOrder: 0,
+      authors: [],
+      tags: [{ id: 'tag-1', name: 'keep-me', color: null }],
+      categoryIds: ['cat-1'],
+      attachments: [{
+        id: 'att-old-original',
+        paperId: 'paper-original-lifecycle',
+        kind: 'pdf',
+        originalPath: oldPath,
+        storedPath: oldPath,
+        relativePath: 'old-original.pdf',
+        fileName: 'old-original.pdf',
+        mimeType: 'application/pdf',
+        fileSize: readFileSync(oldPath).length,
+        contentHash: null,
+        createdAt: 1,
+        missing: false,
+      }],
+    });
+    await store.save(library);
+    const commands = createLibraryCommands({ appPaths, store });
+
+    const result = await changePdf(commands, {
+      paperId: 'paper-original-lifecycle', action: 'replace', sourcePath: nextPath,
+      attachmentId: 'att-old-original', oldDisposition: 'translated', language: 'zh-CN', variant: 'standard',
+    });
+
+    const saved = store.getPaper('paper-original-lifecycle');
+    assert.equal(saved.id, 'paper-original-lifecycle');
+    assert.equal(saved.doi, '10.2514/3.23779');
+    assert.deepEqual(saved.categoryIds, ['cat-1']);
+    assert.deepEqual(saved.keywords, ['keep-me']);
+    assert.equal(saved.attachments.filter((item: any) => item.kind === 'pdf').length, 1);
+    const oldAttachment = saved.attachments.find((item: any) => item.id === 'att-old-original');
+    const newAttachment = saved.attachments.find((item: any) => item.kind === 'pdf');
+    assert.equal(oldAttachment?.kind, 'translated-pdf');
+    assert.equal(oldAttachment?.language, 'zh-CN');
+    assert.equal(newAttachment?.id === 'att-old-original', false);
+    assert.equal(newAttachment?.contentHash === oldAttachment?.contentHash, false);
+    assert.deepEqual(readFileSync(oldPath), oldBytes);
+    assert.equal(newAttachment.pageCount, 7);
+    assert.equal(oldAttachment.pageCount, 29);
+    assert.equal(existsSync(newAttachment!.storedPath), true);
+    assert.equal(result.paperId, 'paper-original-lifecycle');
+  } finally {
+    store?.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('original and translated PDF roles can be swapped without changing attachment ids or files', async () => {
+  const appPaths = createAppPaths();
+  let store: ReturnType<typeof createLibraryStore> | null = null;
+  try {
+    const storageDir = path.join(appPaths.dataDir, 'papers');
+    const translatedDir = path.join(storageDir, 'translated-pdfs');
+    const originalPath = path.join(storageDir, 'original.pdf');
+    const translatedPath = path.join(translatedDir, 'translated.pdf');
+    await mkdir(translatedDir, { recursive: true });
+    const originalBytes = Buffer.from(await samplePdf(7));
+    writeFileSync(originalPath, originalBytes);
+    const translatedBytes = Buffer.from(await samplePdf(29));
+    writeFileSync(translatedPath, translatedBytes);
+    store = createLibraryStore(appPaths);
+    const library = store.load();
+    library.settings.storageDir = storageDir;
+    library.papers.push({
+      id: 'paper-swap', title: 'Swap', titleZh: null, year: null, publication: null, doi: null, url: null,
+      abstractText: null, keywords: [], importedAt: 1, updatedAt: 1, lastReadAt: null, readingProgress: 0,
+      isFavorite: false, userNote: null, aiSummary: null, citation: null, source: 'local', sortOrder: 0,
+      authors: [], tags: [], categoryIds: [], attachments: [
+        { id: 'att-original', paperId: 'paper-swap', kind: 'pdf', originalPath: originalPath, storedPath: originalPath, relativePath: 'original.pdf', fileName: 'original.pdf', mimeType: 'application/pdf', fileSize: 1, contentHash: null, createdAt: 1, missing: false },
+        { id: 'att-translated', paperId: 'paper-swap', kind: 'translated-pdf', originalPath: translatedPath, storedPath: translatedPath, relativePath: 'translated-pdfs/translated.pdf', fileName: 'translated.pdf', mimeType: 'application/pdf', fileSize: 1, contentHash: null, createdAt: 2, language: 'zh-CN', variant: 'standard', missing: false },
+      ],
+    });
+    await store.save(library);
+    const commands = createLibraryCommands({ appPaths, store });
+    const swapped = await changePdf(commands, {
+      action: 'swap', paperId: 'paper-swap', originalAttachmentId: 'att-original',
+      attachmentId: 'att-translated', language: 'en', variant: 'standard',
+    });
+    assert.equal(swapped.paperId, 'paper-swap');
+    const saved = store.getPaper('paper-swap');
+    assert.equal(saved.attachments.find((item: any) => item.id === 'att-original')?.kind, 'translated-pdf');
+    assert.equal(saved.attachments.find((item: any) => item.id === 'att-translated')?.kind, 'pdf');
+    assert.equal(saved.attachments.find((item: any) => item.id === 'att-original')?.language, 'en');
+    assert.equal(saved.attachments.find((item: any) => item.id === 'att-translated')?.language, null);
+    assert.deepEqual(readFileSync(originalPath), originalBytes);
+    assert.deepEqual(readFileSync(translatedPath), translatedBytes);
+    await changePdf(commands, { paperId: 'paper-swap', action: 'remove', attachmentId: 'att-translated', deleteFile: false });
+    assert.equal(store.getPaper('paper-swap').attachments.some((item: any) => item.id === 'att-translated'), false);
+    assert.equal(existsSync(translatedPath), true);
   } finally {
     store?.close();
     rmSync(appPaths.dataDir, { recursive: true, force: true });
@@ -385,7 +532,7 @@ test('translated PDF removal never deletes shared or library-external files', as
         {
           id: 'att-shared',
           paperId: 'paper-shared',
-          kind: 'pdf',
+          kind: 'version-pdf',
           originalPath: sharedPdfPath,
           storedPath: sharedPdfPath,
           relativePath: null,
@@ -531,7 +678,7 @@ test('MCP attach_translated_pdf supports optional variant (default/sbs) and reje
   try {
     const tool = TOOLS.find((item: { name: string }) => item.name === 'attach_translated_pdf');
     assert.ok(tool);
-    assert.deepEqual(tool.inputSchema.properties.variant.enum, ['default', 'sbs']);
+    assert.deepEqual(tool.inputSchema.properties.variant.enum, ['default', 'standard', 'sbs']);
     assert.equal(tool.inputSchema.required.includes('variant'), false);
 
     const storageDir = path.join(appPaths.dataDir, 'papers');
@@ -543,14 +690,19 @@ test('MCP attach_translated_pdf supports optional variant (default/sbs) and reje
     const emptyVariantJaPath = path.join(sourceDir, 'empty-variant-ja.pdf');
     const invalidVariantPath = path.join(sourceDir, 'invalid-variant.pdf');
 
+    const writeValidPdf = async (filePath: string, width: number) => {
+      const doc = await PDFDocument.create();
+      doc.addPage([width, 792]);
+      writeFileSync(filePath, await doc.save());
+    };
     await mkdir(storageDir, { recursive: true });
     await mkdir(sourceDir, { recursive: true });
-    writeFileSync(primaryPdfPath, '%PDF-1.7\nprimary\n');
-    writeFileSync(standardZhPath, '%PDF-1.7\nstandard-zh\n');
-    writeFileSync(sbsZhPath, '%PDF-1.7\nsbs-zh\n');
-    writeFileSync(defaultEnPath, '%PDF-1.7\ndefault-en\n');
-    writeFileSync(emptyVariantJaPath, '%PDF-1.7\nempty-variant-ja\n');
-    writeFileSync(invalidVariantPath, '%PDF-1.7\ninvalid-variant\n');
+    await writeValidPdf(primaryPdfPath, 600);
+    await writeValidPdf(standardZhPath, 610);
+    await writeValidPdf(sbsZhPath, 620);
+    await writeValidPdf(defaultEnPath, 630);
+    await writeValidPdf(emptyVariantJaPath, 640);
+    await writeValidPdf(invalidVariantPath, 650);
 
     store = createLibraryStore(appPaths);
     const library = store.load();
@@ -602,53 +754,88 @@ test('MCP attach_translated_pdf supports optional variant (default/sbs) and reje
       isAppRunning: () => false,
     });
 
-    // Omitted variant keeps standard backward-compatible naming.
-    const standard = await handleToolCall(service, 'attach_translated_pdf', {
+    const previewAndAttachViaMcp = async (args: Record<string, any>, requestId: string) => {
+      const preview = await handleToolCall(service, 'preview_attachment_change', {
+        ...args,
+        action: 'attach-translation',
+      });
+      assert.deepEqual(preview.blockedReasons, []);
+      const result = await handleToolCall(service, 'attach_translated_pdf', {
+        ...args,
+        previewVersion: preview.previewVersion,
+        expectedUpdatedAt: preview.expectedUpdatedAt,
+        requestId,
+      });
+      const addedSummary = result.affectedAttachments.find((item: any) => item.disposition === 'added');
+      assert.ok(addedSummary);
+      const added = result.attachments.find((item: any) => item.id === addedSummary.attachmentId);
+      assert.ok(added);
+      return { result, added };
+    };
+
+    // Omitted variant normalizes to standard edition.
+    const { added: standard } = await previewAndAttachViaMcp({
       paperId: 'paper-mcp-variant',
       sourcePath: standardZhPath,
       language: 'zh-CN',
-    });
-    assert.equal(standard.attached, true);
-    assert.equal(standard.duplicate, false);
-    assert.match(standard.fileName, /_zh-CN\.pdf$/);
-    assert.doesNotMatch(standard.fileName, /_sbs\.pdf$/);
+    }, 'mcp-variant-standard');
+    assert.equal(standard.kind, 'translated-pdf');
+    assert.equal(standard.language, 'zh-CN');
+    assert.equal(standard.variant, 'standard');
     assert.equal(existsSync(standard.storedPath), true);
 
-    // Side-by-side variant uses desktop-consistent _sbs naming alongside standard edition.
-    const sbs = await handleToolCall(service, 'attach_translated_pdf', {
+    // Side-by-side variant coexists alongside standard edition for the same language.
+    const { added: sbs } = await previewAndAttachViaMcp({
       paperId: 'paper-mcp-variant',
       sourcePath: sbsZhPath,
       language: 'zh-CN',
       variant: 'sbs',
-    });
-    assert.equal(sbs.attached, true);
-    assert.equal(sbs.duplicate, false);
-    assert.match(sbs.fileName, /_zh-CN_sbs\.pdf$/);
+    }, 'mcp-variant-sbs');
+    assert.equal(sbs.kind, 'translated-pdf');
+    assert.equal(sbs.language, 'zh-CN');
+    assert.equal(sbs.variant, 'sbs');
     assert.notEqual(sbs.storedPath, standard.storedPath);
     assert.equal(existsSync(sbs.storedPath), true);
 
     // Explicit variant: 'default' behaves identically to omitting variant.
-    const explicitDefault = await handleToolCall(service, 'attach_translated_pdf', {
+    const { added: explicitDefault } = await previewAndAttachViaMcp({
       paperId: 'paper-mcp-variant',
       sourcePath: defaultEnPath,
       language: 'en',
       variant: 'default',
-    });
-    assert.equal(explicitDefault.attached, true);
-    assert.match(explicitDefault.fileName, /_en\.pdf$/);
-    assert.doesNotMatch(explicitDefault.fileName, /_sbs\.pdf$/);
+    }, 'mcp-variant-default');
+    assert.equal(explicitDefault.kind, 'translated-pdf');
+    assert.equal(explicitDefault.language, 'en');
+    assert.equal(explicitDefault.variant, 'standard');
+    assert.equal(existsSync(explicitDefault.storedPath), true);
 
-    // Direct service call treats empty string variant as omitted.
-    const emptyVariant = await service.attachTranslatedPdf({
+    // Direct service preview-to-commit supports explicit variant: 'standard'.
+    const explicitStandardPreview = await service.previewAttachmentChange({
+      paperId: 'paper-mcp-variant',
+      action: 'attach-translation',
+      sourcePath: emptyVariantJaPath,
+      language: 'ja',
+      variant: 'standard',
+    });
+    assert.deepEqual(explicitStandardPreview.blockedReasons, []);
+    const explicitStandardResult = await service.attachTranslatedPdf({
       paperId: 'paper-mcp-variant',
       sourcePath: emptyVariantJaPath,
       language: 'ja',
-      variant: '',
+      variant: 'standard',
+      previewVersion: explicitStandardPreview.previewVersion,
+      expectedUpdatedAt: explicitStandardPreview.expectedUpdatedAt,
+      requestId: 'mcp-variant-standard-explicit',
     });
-    assert.equal(emptyVariant.attached, true);
-    assert.match(emptyVariant.fileName, /_ja\.pdf$/);
+    const explicitStandardSummary = explicitStandardResult.affectedAttachments.find((item: any) => item.disposition === 'added');
+    assert.ok(explicitStandardSummary);
+    const explicitStandard = explicitStandardResult.attachments.find((item: any) => item.id === explicitStandardSummary.attachmentId);
+    assert.ok(explicitStandard);
+    assert.equal(explicitStandard.language, 'ja');
+    assert.equal(explicitStandard.variant, 'standard');
+    assert.equal(existsSync(explicitStandard.storedPath), true);
 
-    // Invalid variant is rejected by MCP schema validation and direct service validation.
+    // Invalid or blank variants are rejected by MCP schema and direct preview validation.
     await assert.rejects(
       () => handleToolCall(service, 'attach_translated_pdf', {
         paperId: 'paper-mcp-variant',
@@ -661,22 +848,55 @@ test('MCP attach_translated_pdf supports optional variant (default/sbs) and reje
         && error.details.issues.some((issue: any) => issue.path === 'variant' && issue.keyword === 'enum'),
     );
     await assert.rejects(
-      () => service.attachTranslatedPdf({
+      () => handleToolCall(service, 'preview_attachment_change', {
         paperId: 'paper-mcp-variant',
+        action: 'attach-translation',
         sourcePath: invalidVariantPath,
         language: 'zh-CN',
         variant: 'bilingual',
       }),
-      /Invalid translated PDF variant/,
+      (error: any) => error?.code === 'INVALID_ARGUMENTS'
+        && Array.isArray(error?.details?.issues)
+        && error.details.issues.some((issue: any) => issue.path === 'variant' && issue.keyword === 'enum'),
+    );
+    await assert.rejects(
+      async () => service.previewAttachmentChange({
+        paperId: 'paper-mcp-variant',
+        action: 'attach-translation',
+        sourcePath: invalidVariantPath,
+        language: 'zh-CN',
+        variant: '',
+      }),
+      (error: any) => error?.code === 'INVALID_ARGUMENTS',
+    );
+    await assert.rejects(
+      async () => service.previewAttachmentChange({
+        paperId: 'paper-mcp-variant',
+        action: 'attach-translation',
+        sourcePath: invalidVariantPath,
+        language: 'zh-CN',
+        variant: 'bilingual',
+      }),
+      (error: any) => error?.code === 'INVALID_ARGUMENTS',
+    );
+    await assert.rejects(
+      async () => service.previewAttachmentChange({
+        paperId: 'paper-mcp-variant',
+        action: 'attach-translation',
+        sourcePath: invalidVariantPath,
+        language: 'zh-CN',
+        variant: 123 as never,
+      }),
+      (error: any) => error?.code === 'INVALID_ARGUMENTS',
     );
     await assert.rejects(
       () => service.attachTranslatedPdf({
         paperId: 'paper-mcp-variant',
         sourcePath: invalidVariantPath,
         language: 'zh-CN',
-        variant: 123 as never,
+        variant: 'standard',
       }),
-      /Invalid translated PDF variant/,
+      (error: any) => error?.code === 'PREVIEW_REQUIRED',
     );
 
     const details = service.getPaperDetails({ paperId: 'paper-mcp-variant' });

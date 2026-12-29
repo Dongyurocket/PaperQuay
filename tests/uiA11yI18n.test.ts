@@ -190,6 +190,12 @@ const NOTES_I18N_GUARDED_FILES = [
   'src/features/notes/noteDistill.ts',
   'src/features/literature/components/TranslatedPdfLanguageBatchDialog.tsx',
   'src/features/literature/components/TranslatedPdfLanguageConfirmDialog.tsx',
+  'src/features/literature/components/PaperAttachments.tsx',
+  'src/features/literature/components/AttachmentChangeDialog.tsx',
+  'src/features/literature/components/AttachmentImpact.tsx',
+  'src/features/literature/components/AttachmentPreview.tsx',
+  'src/features/literature/components/PdfLocatorPanel.tsx',
+  'src/features/literature/components/PdfQualityPanel.tsx',
 ];
 
 /**

@@ -3,12 +3,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { canonicalPaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
+const { readSources } = require('../backend/pdfAttachmentStore.cjs');
 const { embedTexts } = require('../backend/utils.cjs');
 const { desktopRunMarkerState } = require('../backend/desktopRunMarker.cjs');
 const { recordExternalWrite } = require('../backend/externalWriteMarker.cjs');
 const {
   detectDesktopAppRunning,
   getTableColumns,
+  isPdfSourceUnavailable,
   openReadOnlyDb,
   resolveAppPaths,
   resolveDefaultDataDir,
@@ -147,15 +149,80 @@ class PaperQuayKnowledgeService {
     }
   }
 
+  /** @param {string} paperId */
+  isSourceAmbiguous(paperId) {
+    const db = this.getLibraryDb();
+    if (!db) return false;
+    try {
+      const id = canonicalPaperId(paperId);
+      if (!id) return false;
+      const sourceCols = getTableColumns(db, 'paper_pdf_sources');
+      if (sourceCols.has('source_status')) {
+        const row = db.prepare('SELECT source_status AS sourceStatus FROM paper_pdf_sources WHERE paper_id = ?').get(id);
+        if (row?.sourceStatus === 'ambiguous') return true;
+      }
+      if (getTableColumns(db, 'attachments').size > 0) {
+        const countRow = db.prepare(
+          "SELECT COUNT(*) AS count FROM attachments WHERE paper_id = ? AND (kind = 'pdf' OR kind IS NULL OR trim(kind) = '')",
+        ).get(id);
+        if ((Number(countRow?.count) || 0) > 1) return true;
+      }
+      return false;
+    } finally {
+      db.close();
+    }
+  }
+
+  /** @param {string} paperId */
+  isSourcePaused(paperId) {
+    const db = this.getLibraryDb();
+    if (!db) return false;
+    try {
+      const id = canonicalPaperId(paperId);
+      if (!id) return false;
+      if (isPdfSourceUnavailable(readSources(db, [id]).get(id) ?? {})) return true;
+      const sourceCols = getTableColumns(db, 'paper_pdf_sources');
+      if (sourceCols.has('source_status')) {
+        const row = db.prepare('SELECT source_status AS sourceStatus FROM paper_pdf_sources WHERE paper_id = ?').get(id);
+        if (row?.sourceStatus === 'ambiguous') return true;
+      }
+      if (getTableColumns(db, 'attachments').size > 0) {
+        const countRow = db.prepare(
+          "SELECT COUNT(*) AS count FROM attachments WHERE paper_id = ? AND (kind = 'pdf' OR kind IS NULL OR trim(kind) = '')",
+        ).get(id);
+        if ((Number(countRow?.count) || 0) > 1) return true;
+      }
+      return false;
+    } finally {
+      db.close();
+    }
+  }
+
   /** @returns {Set<string>} */
   getExcludedPaperIds() {
     const db = this.getLibraryDb();
     if (!db) return new Set();
     try {
-      if (!getTableColumns(db, 'papers').has('rag_enabled')) return new Set();
+      const columns = getTableColumns(db, 'papers');
+      const conditions = [];
+      if (columns.has('rag_enabled')) conditions.push('rag_enabled = 0');
+      const sourceCols = getTableColumns(db, 'paper_pdf_sources');
+      if (sourceCols.size) {
+        const ambiguousClause = sourceCols.has('source_status')
+          ? " OR source_status = 'ambiguous'"
+          : '';
+        conditions.push(`id IN (SELECT paper_id FROM paper_pdf_sources
+          WHERE source_paused = 1 OR (source_revision > 0 AND primary_attachment_id IS NULL)${ambiguousClause})`);
+      }
+      if (getTableColumns(db, 'attachments').size) {
+        conditions.push(`id IN (SELECT paper_id FROM attachments
+          WHERE kind = 'pdf' OR kind IS NULL OR trim(kind) = ''
+          GROUP BY paper_id HAVING COUNT(*) > 1)`);
+      }
+      if (!conditions.length) return new Set();
       /** @type {Set<string>} */
       const excluded = new Set();
-      for (const row of db.prepare('SELECT id FROM papers WHERE rag_enabled = 0').all()) {
+      for (const row of db.prepare('SELECT id FROM papers WHERE ' + conditions.join(' OR ')).all()) {
         for (const candidate of paperIdCandidates(row.id)) {
           excluded.add(candidate);
         }
@@ -308,13 +375,28 @@ const domains = {
   zotero: zoteroDomain,
   papersWrite: papersWriteDomain,
   translatedPdfs: translatedPdfsDomain,
+  pdfAttachments: require('./domains/pdfAttachments.cjs'),
   pdfNaming: pdfNamingDomain,
 };
 const { TOOL_DESCRIPTORS, bindToolImplementation } = require('./mcpTools.cjs');
 for (const descriptor of TOOL_DESCRIPTORS) {
   const { method, domain } = descriptor;
-  const execute = domains[domain][method];
-  if (typeof execute !== 'function') throw new Error('Missing MCP implementation: ' + method);
+  const implementation = domains[domain][method];
+  const execute = domain === 'mineru' || method === 'readPaperContent'
+    ? function readCurrentSource(/** @type {any} */ service, /** @type {any} */ args) {
+        if (args.paperId && typeof service.isSourceAmbiguous === 'function' && service.isSourceAmbiguous(args.paperId)) {
+          throw Object.assign(
+            new Error('Multiple original PDF attachments require explicit primary resolution before reading.'),
+            { code: 'MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW' },
+          );
+        }
+        if (args.paperId && service.isSourcePaused(args.paperId)) {
+          throw Object.assign(new Error('PDF source processing is paused.'), { code: 'SOURCE_PAUSED' });
+        }
+        return implementation(service, args);
+      }
+    : implementation;
+  if (typeof implementation !== 'function') throw new Error('Missing MCP implementation: ' + method);
   Object.defineProperty(PaperQuayKnowledgeService.prototype, method, {
     configurable: true,
     writable: true,

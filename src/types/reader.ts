@@ -808,6 +808,9 @@ export interface PaperSummary {
 }
 
 export interface PaperAnnotation {
+  attachmentId?: string;
+  sourceRevision?: number;
+  contentHash?: string | null;
   id: string;
   blockId: string;
   blockType: string;
@@ -915,6 +918,9 @@ export interface DocumentChatQaContext {
 export type DocumentChatEvidenceKind = "text" | "image" | "table" | "equation";
 
 export interface DocumentChatCitation {
+  attachmentId?: string;
+  sourceRevision?: number;
+  contentHash?: string | null;
   id: string;
   label: string;
   sourceType: RagDocumentSourceType | 'note' | 'annotation';
@@ -1148,7 +1154,7 @@ export interface StructuredExcerptBlock {
 }
 
 export interface TextSelectionPayload {
-  image?: import('../features/notes/editor/figureDrag').NoteFigure;
+  image?: import('./noteFigure').NoteFigure;
   text: string;
   blockId?: string;
   blockIds?: string[];
@@ -1172,7 +1178,7 @@ export interface TextSelectionPayload {
 }
 
 export interface SelectedExcerpt {
-  image?: import('../features/notes/editor/figureDrag').NoteFigure;
+  image?: import('./noteFigure').NoteFigure;
   text: string;
   source: TextSelectionSource;
   origin?: SelectedExcerptOrigin;
@@ -1341,7 +1347,19 @@ export interface WorkspaceItem extends ZoteroLibraryItem {
   workspaceId: string;
   groupKey: string;
   /** PDF files explicitly registered on the native library paper. */
-  pdfVariants?: Array<{ path: string; name: string; role: string }>;
+  primaryAttachmentId?: string | null;
+  activeAttachmentId?: string;
+  sourceRevision?: number;
+  sourcePaused?: boolean;
+  pdfVariants?: Array<{
+    path: string;
+    name: string;
+    role: string;
+    attachmentId?: string;
+    contentHash?: string | null;
+    pageCount?: number | null;
+    label?: string | null;
+  }>;
   /** 文献级 RAG 成员。false 表示已移出本地知识库；缺省按可能加入处理。 */
   ragEnabled?: boolean;
 }

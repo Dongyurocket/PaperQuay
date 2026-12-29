@@ -1,3 +1,4 @@
+const { blockedSince, readSourceBarrier } = require('./rag/sourceBarrier.cjs');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
@@ -618,7 +619,12 @@ function createQaRetrievalToolbox(deps = {}) {
   async function loadMineruDocumentAsync(paper) {
     const canonicalId = canonicalPaperId(paper.paperId || paper.documentKey);
     if (!canonicalId) return null;
-    const cached = mineruDocCache.get(canonicalId);
+    const sourceRevision = turnSources?.revisions.get(canonicalId)
+      ?? knownPapers.get(canonicalId)?.sourceRevision
+      ?? paper.sourceRevision
+      ?? store?.getPaper?.(canonicalId)?.sourceRevision;
+    const cacheKey = `${canonicalId}@${sourceRevision ?? ''}`;
+    const cached = mineruDocCache.get(cacheKey);
     if (cached) return cached;
 
     const task = (async () => {
@@ -628,8 +634,8 @@ function createQaRetrievalToolbox(deps = {}) {
       const candidateCaches = [];
       const seenDirectories = new Set();
       for (const item of [
-        { workspaceId: `native-library:${canonicalId}`, itemKey: canonicalId, title: paperTitle },
-        { workspaceId: canonicalId, itemKey: canonicalId, title: paperTitle },
+        { workspaceId: `native-library:${canonicalId}`, itemKey: canonicalId, title: paperTitle, sourceRevision },
+        { workspaceId: canonicalId, itemKey: canonicalId, title: paperTitle, sourceRevision },
       ]) {
         for (const cachePaths of buildMineruCachePathCandidates(cacheRoot, item)) {
           if (seenDirectories.has(cachePaths.directory)) continue;
@@ -682,9 +688,9 @@ function createQaRetrievalToolbox(deps = {}) {
       return null;
     })();
 
-    mineruDocCache.set(canonicalId, task);
+    mineruDocCache.set(cacheKey, task);
     task.catch(() => {
-      if (mineruDocCache.get(canonicalId) === task) mineruDocCache.delete(canonicalId);
+      if (mineruDocCache.get(cacheKey) === task) mineruDocCache.delete(cacheKey);
     });
     return task;
   }
@@ -858,13 +864,36 @@ function createQaRetrievalToolbox(deps = {}) {
     // for reads, since older indexes used bare IDs.
     return [...new Set([paper.documentKey, ...aliases(paper.documentKey)])];
   }
+  function sourceSnapshot() {
+    return readDb('library', (library) => {
+      if (!hasTable(library, 'paper_pdf_sources') && !hasTable(library, 'attachments')) {
+        return readSourceBarrier(null, null);
+      }
+      return readDb('rag', (rag) => readSourceBarrier(library, rag), null)
+        ?? readSourceBarrier(library, null);
+    }, readSourceBarrier(null, null));
+  }
+
+  // Snapshot-backed fallbacks and registered citations belong to this QA turn.
+  let turnSources;
   async function guarded(operation, signal) {
+    const before = sourceSnapshot();
+    turnSources ??= before;
     const excluded = await exclusions(signal);
+    for (const id of blockedSince(turnSources, before)) excluded.add(id);
+    for (const [id, paper] of knownPapers) {
+      if (paper.sourcePaused || paper.primaryAttachmentId === null
+          || paper.sourceStatus === 'ambiguous' || paper.state === 'ambiguous'
+          || (paper.sourceRevision != null && before.revisions.has(id) && before.revisions.get(id) !== paper.sourceRevision)) {
+        excluded.add(id);
+      }
+    }
     let response;
     // aiCommands-style bounded recheck: exclusions accumulate across retries.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       response = await withSignal(() => operation(excluded), signal);
       const current = await exclusions(signal);
+      for (const id of blockedSince(before, sourceSnapshot())) current.add(id);
       const changed = [...current].some((key) => !excluded.has(key));
       for (const key of current) excluded.add(key);
       if (!changed) break;
@@ -872,6 +901,7 @@ function createQaRetrievalToolbox(deps = {}) {
     // Third checkpoint even on the stable path; never publish from a stale
     // permission snapshot. A final change is filtered without another fetch.
     for (const key of await exclusions(signal)) excluded.add(key);
+    for (const id of blockedSince(before, sourceSnapshot())) excluded.add(id);
     if (signal?.aborted) throw abortError();
     return { response, excluded };
   }
@@ -2326,11 +2356,14 @@ function createQaRetrievalToolbox(deps = {}) {
 
     const semanticNeighbors = [];
     if (options.includeSemantic) {
-      const activeKeys = [...new Set(
+      const beforeSim = sourceSnapshot();
+      const preBlocked = new Set([...blocked, ...beforeSim.blocked]);
+      const buildActiveKeys = (blockedIds) => [...new Set(
         [...libraryData.paperById.values()]
-          .filter((item) => item.ragEnabled !== false && !blocked.has(item.paperId))
+          .filter((item) => item.ragEnabled !== false && !blockedIds.has(item.paperId))
           .flatMap((item) => aliases(item.paperId)),
       )];
+      const activeKeys = buildActiveKeys(preBlocked);
       if (activeKeys.length >= 2) {
         const modelKey = readDb('rag', (ragDb) => {
           if (!hasTable(ragDb, 'rag_document_vectors')) return '';
@@ -2345,24 +2378,36 @@ function createQaRetrievalToolbox(deps = {}) {
           return text(modelRow?.modelKey);
         }, '');
         if (modelKey) {
-          const similarityRequest = {
-            documentKeys: activeKeys,
-            embeddingModelKey: modelKey,
-            strategy: 'mutual-knn',
-            k: Math.min(20, Math.max(8, limit)),
-            minCenteredCosine: 0.15,
-            bridge: true,
-          };
-          let edges = [];
-          if (ragStore && ragStore.available !== false && typeof ragStore.listDocumentSimilarities === 'function') {
-            // 优先通过 ragWorkerHost 在 worker 线程异步计算互近邻，避免阻塞 Electron 主线程事件循环。
-            edges = (await withSignal(() => ragStore.listDocumentSimilarities(similarityRequest), signal)) ?? [];
-          } else {
-            edges = readDb('rag', (ragDb) => {
+          const computeEdges = async (docKeys, blockedIds) => {
+            if (docKeys.length < 2) return [];
+            const similarityRequest = {
+              documentKeys: docKeys,
+              excludedDocumentKeys: [...blockedIds].flatMap((pid) => aliases(pid)),
+              embeddingModelKey: modelKey,
+              strategy: 'mutual-knn',
+              k: Math.min(20, Math.max(8, limit)),
+              minCenteredCosine: 0.15,
+              bridge: true,
+            };
+            if (ragStore && ragStore.available !== false && typeof ragStore.listDocumentSimilarities === 'function') {
+              // 优先通过 ragWorkerHost 在 worker 线程异步计算互近邻，避免阻塞 Electron 主线程事件循环。
+              return (await withSignal(() => ragStore.listDocumentSimilarities(similarityRequest), signal)) ?? [];
+            }
+            return readDb('rag', (ragDb) => {
               if (!hasTable(ragDb, 'rag_document_vectors')) return [];
               const { listDocumentSimilarities } = require('./rag/retrieval.cjs');
               return listDocumentSimilarities(ragDb, similarityRequest);
             }, []);
+          };
+          let edges = await computeEdges(activeKeys, preBlocked);
+          const postBlocked = new Set([...preBlocked, ...blockedSince(beforeSim, sourceSnapshot())]);
+          if (postBlocked.size > preBlocked.size) {
+            edges = await computeEdges(buildActiveKeys(postBlocked), postBlocked);
+            const finalBlocked = new Set([...postBlocked, ...blockedSince(beforeSim, sourceSnapshot())]);
+            edges = edges.filter((edge) =>
+              !finalBlocked.has(canonicalDocumentKey(edge.sourceDocumentKey))
+              && !finalBlocked.has(canonicalDocumentKey(edge.targetDocumentKey)),
+            );
           }
           const targetKeys = new Set(aliases(paper.paperId));
           for (const edge of [...edges].sort((a, b) => (Number(b.similarity) || 0) - (Number(a.similarity) || 0))) {

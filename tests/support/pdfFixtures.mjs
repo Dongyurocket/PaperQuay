@@ -92,6 +92,22 @@ export async function buildSimplePdfBuffer() {
   return Buffer.from(await doc.save());
 }
 
+export function buildEncryptedPdfBuffer() {
+  return buildPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>',
+    '<< /Filter /Standard /V 2 /R 3 /Length 128 /P -4 /O <00> /U <00> >>',
+  ]).toString('latin1').replace(
+    '/Root 1 0 R >>',
+    '/Root 1 0 R /Encrypt 4 0 R >>',
+  );
+}
+
+export function buildCorruptPdfBuffer() {
+  return Buffer.from('%PDF-bad\n1 0 obj\n<< /Type /Catalog\n%%truncated', 'latin1');
+}
+
 export async function writePdfFixtures(directory) {
   await fs.mkdir(directory, { recursive: true });
   const simplePath = path.join(directory, 'audit-simple.pdf');

@@ -1,9 +1,10 @@
 'use strict';
 
+const { blockedSince } = require('../../backend/rag/sourceBarrier.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { buildEmbeddingModelKey } = require('../../../src/shared/embeddingConfig.cjs');
 const { resolveAuthorIdentity } = require('../../../src/shared/authorIdentity.cjs');
-const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+const { boundedInt, cleanString, getTableColumns, sourceSnapshot } = require('./shared.cjs');
 const {
   filterLiveMcpRelations,
   listGraphRelations,
@@ -439,11 +440,19 @@ function getPaperGraphNeighbors(service, {
         if (getTableColumns(ragDb, 'rag_document_vectors').size === 0) {
           warnings.push('RAG document vectors table not found; semanticNeighbors degraded to empty.');
         } else {
-          const activeDocumentKeys = [...new Set(
+          const beforeSnapshot = sourceSnapshot(service, ragDb);
+          /** @type {Set<string>} */
+          const preBlocked = new Set(beforeSnapshot.blocked);
+          for (const excludedKey of service.getExcludedPaperIds?.() ?? []) {
+            const cid = canonicalPaperId(excludedKey);
+            if (cid) preBlocked.add(cid);
+          }
+          const buildActiveDocumentKeys = (/** @type {Set<string>} */ blockedIds) => [...new Set(
             [...paperById.values()]
-              .filter((paper) => paper.ragEnabled !== false)
+              .filter((paper) => paper.ragEnabled !== false && !blockedIds.has(paper.id))
               .flatMap((paper) => paperIdCandidates(paper.id)),
           )];
+          const activeDocumentKeys = buildActiveDocumentKeys(preBlocked);
           const activeKeysJson = JSON.stringify(activeDocumentKeys);
           const embeddingConfig = service.resolveEmbeddingConfig();
           const preferredKey = embeddingConfig ? buildEmbeddingModelKey(embeddingConfig) : '';
@@ -472,16 +481,42 @@ function getPaperGraphNeighbors(service, {
           if (!embeddingModelKey) {
             warnings.push('No document vectors indexed yet; semanticNeighbors degraded to empty.');
           } else {
-            const edges = activeDocumentKeys.length >= 2
-              ? listDocumentSimilarities(ragDb, {
-                  documentKeys: activeDocumentKeys,
-                  embeddingModelKey,
-                  strategy: 'mutual-knn',
-                  k: safeK,
-                  minCenteredCosine: safeMinCosine,
-                  bridge: Boolean(bridge),
-                })
-              : [];
+            const computeEdges = (/** @type {string[]} */ docKeys, /** @type {Set<string>} */ blockedIds) => (
+              docKeys.length >= 2
+                ? listDocumentSimilarities(ragDb, {
+                    documentKeys: docKeys,
+                    excludedDocumentKeys: [...blockedIds].flatMap((pid) => paperIdCandidates(pid)),
+                    embeddingModelKey,
+                    strategy: 'mutual-knn',
+                    k: safeK,
+                    minCenteredCosine: safeMinCosine,
+                    bridge: Boolean(bridge),
+                  })
+                : []
+            );
+            let edges = computeEdges(activeDocumentKeys, preBlocked);
+            const afterSnapshot = sourceSnapshot(service, ragDb);
+            /** @type {Set<string>} */
+            const postBlocked = new Set([
+              ...preBlocked,
+              ...blockedSince(beforeSnapshot, afterSnapshot),
+            ]);
+            for (const excludedKey of service.getExcludedPaperIds?.() ?? []) {
+              const cid = canonicalPaperId(excludedKey);
+              if (cid) postBlocked.add(cid);
+            }
+            if (postBlocked.size > preBlocked.size) {
+              const retryKeys = buildActiveDocumentKeys(postBlocked);
+              edges = computeEdges(retryKeys, postBlocked);
+              const finalBlocked = new Set([
+                ...postBlocked,
+                ...blockedSince(beforeSnapshot, sourceSnapshot(service, ragDb)),
+              ]);
+              edges = edges.filter((/** @type {any} */ edge) =>
+                !finalBlocked.has(resolvePaperId(edge.sourceDocumentKey))
+                && !finalBlocked.has(resolvePaperId(edge.targetDocumentKey)),
+              );
+            }
             const targetKeys = new Set(paperIdCandidates(id));
             const incident = edges
               .filter((/** @type {any} */ edge) => targetKeys.has(edge.sourceDocumentKey) || targetKeys.has(edge.targetDocumentKey))

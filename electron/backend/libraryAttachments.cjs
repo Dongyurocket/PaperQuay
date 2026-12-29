@@ -1,13 +1,9 @@
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
-const {
-  cleanString,
-  ensureFile,
-  fileNameFromPath,
-  hashFile,
-  isPdf,
-  now,
-} = require('./utils.cjs');
+const { cleanString, isPdf } = require('./utils.cjs');
+const { safeRealpathSync } = require('../shared/pathUtils.cjs');
+const { hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
 const {
   addTranslatedPdfAttachment,
   removeTranslatedPdfAttachment,
@@ -23,14 +19,74 @@ const {
   rollbackPdfAssetOperation,
 } = require('./pdfAssetRenameExecutor.cjs');
 const { invalidateAttachmentAvailability } = require('./libraryAttachmentAvailability.cjs');
+const { previewAttachmentChange, commitAttachmentChange, relocateLegacy } = require('./pdfAttachmentLifecycle.cjs');
+const { resolvePrimaryPdfState } = require('./originalPdfAttachments.cjs');
+const { ambiguousOriginalsError } = require('./pdfAttachmentStore.cjs');
+const {
+  createPdfAttachmentHistoryCommands,
+  listAttachmentHistory,
+  reopenHistoricalAttachment,
+} = require('./pdfAttachmentHistory.cjs');
 
-function isSubPath(root, candidate) {
-  const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative);
-}
-
-function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiveRetainPdfPaperIds }) {
+function createLibraryAttachmentCommands(context) {
+  const { appPaths, pathPolicy, store, getActiveRetainPdfPaperIds } = context;
   return {
+    ...require('./pdfLocators.cjs').createPdfLocatorCommands(context),
+    async library_export_pdf_copy({ request }) {
+      const { paperId, attachmentId, destination } = request || {};
+      const item = store.getPaper(paperId)?.attachments.find(entry => entry.id === attachmentId);
+      if (
+        !item
+        || !isPdf(item.storedPath)
+        || !path.isAbsolute(item.storedPath)
+        || !isPdf(destination)
+        || !path.isAbsolute(destination)
+        || isUncPath(item.storedPath)
+        || hasUnsafePathSyntax(item.storedPath)
+        || isUncPath(destination)
+        || hasUnsafePathSyntax(destination)
+      ) {
+        throw Object.assign(new Error('INVALID_PDF_EXPORT'), { code: 'INVALID_PDF_EXPORT' });
+      }
+      if (!pathPolicy?.isReadAllowed(item.storedPath) || !pathPolicy.isWriteAllowed(destination)) {
+        throw Object.assign(new Error('PATH_NOT_AUTHORIZED'), { code: 'PATH_NOT_AUTHORIZED' });
+      }
+      let realSource;
+      try {
+        realSource = safeRealpathSync(item.storedPath);
+      } catch {
+        throw Object.assign(new Error('INVALID_PDF_EXPORT'), { code: 'INVALID_PDF_EXPORT' });
+      }
+      if (!isPdf(realSource) || isUncPath(realSource) || hasUnsafePathSyntax(realSource) || !pathPolicy.isReadAllowed(realSource)) {
+        throw Object.assign(new Error('PATH_NOT_AUTHORIZED'), { code: 'PATH_NOT_AUTHORIZED' });
+      }
+      if (!fs.statSync(realSource).isFile()) {
+        throw Object.assign(new Error('INVALID_PDF_EXPORT'), { code: 'INVALID_PDF_EXPORT' });
+      }
+      const existingDest = fs.lstatSync(destination, { throwIfNoEntry: false });
+      if (existingDest) {
+        throw Object.assign(new Error('EEXIST: file already exists'), { code: 'EEXIST' });
+      }
+      let realDestDir;
+      try {
+        realDestDir = safeRealpathSync(path.dirname(destination));
+      } catch {
+        throw Object.assign(new Error('INVALID_PDF_EXPORT'), { code: 'INVALID_PDF_EXPORT' });
+      }
+      if (!fs.statSync(realDestDir).isDirectory()) {
+        throw Object.assign(new Error('INVALID_PDF_EXPORT'), { code: 'INVALID_PDF_EXPORT' });
+      }
+      const realDestination = path.join(realDestDir, path.basename(destination));
+      if (!isPdf(realDestination) || isUncPath(realDestination) || hasUnsafePathSyntax(realDestination) || !pathPolicy.isWriteAllowed(realDestination)) {
+        throw Object.assign(new Error('PATH_NOT_AUTHORIZED'), { code: 'PATH_NOT_AUTHORIZED' });
+      }
+      await fsp.copyFile(realSource, realDestination, fs.constants.COPYFILE_EXCL);
+      return true;
+    },
+    library_preview_attachment_change: ({ request }) => previewAttachmentChange(context, request),
+    library_commit_attachment_change: ({ request }) => commitAttachmentChange(context, request),
+    library_inspect_pdf_identity: ({ request }) => require('./pdfQuality.cjs').inspectPdfIdentity(context, request),
+    library_find_pdf_candidates: ({ request }) => require('./pdfQuality.cjs').findPdfCandidates(context, request),
     async library_inspect_pdf_assets() {
       if (typeof store.reconcilePdfAssets === 'function') {
         store.reconcilePdfAssets();
@@ -104,42 +160,32 @@ function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiv
       });
     },
 
-    async library_relocate_attachment({ request }) {
-      const paperId = store.getPaperIdByAttachment(request.attachmentId);
-      const paper = paperId ? store.getPaper(paperId) : null;
-      if (!paper) throw new Error('Attachment does not exist');
-
-      const newPath = path.resolve(cleanString(request.newPath));
-      // 附件表是读/写权限的信任锚：只能指向用户已授权的 PDF，
-      // 否则一次 relocate 就能把任意文件变成可读附件。
-      if (!isPdf(newPath)) throw new Error('Only PDF attachments can be relocated');
-      if (pathPolicy && !pathPolicy.isReadAllowed(newPath)) {
-        throw new Error(`Relocating to this path is not allowed: ${newPath}`);
-      }
-      await ensureFile(newPath);
-
-      const attachment = paper.attachments.find((item) => item.id === request.attachmentId);
-      if (!attachment) throw new Error('Attachment does not exist');
-      const stat = await fsp.stat(newPath);
-      attachment.storedPath = newPath;
-      const storageDir = cleanString(store.loadSettings().storageDir);
-      attachment.relativePath = storageDir && isSubPath(storageDir, newPath)
-        ? path.relative(storageDir, newPath).replace(/\\/g, '/')
-        : null;
-      attachment.fileName = fileNameFromPath(newPath);
-      attachment.fileSize = stat.size;
-      attachment.contentHash = await hashFile(newPath);
-      attachment.missing = false;
-      paper.updatedAt = now();
-
-      store.savePaper(paper);
-      invalidateAttachmentAvailability([newPath]);
-      return attachment;
-    },
+    library_relocate_attachment: ({ request }) => relocateLegacy(context, request),
 
     async library_add_attachment({ request }) {
       const paper = store.getPaper(request.paperId);
       if (!paper) throw new Error('Paper does not exist');
+      const before = resolvePrimaryPdfState(paper);
+      if (before.sourceStatus === 'ambiguous') {
+        throw ambiguousOriginalsError(paper.id, before.candidateAttachmentIds);
+      }
+
+      const requestedKind = cleanString(request.kind) || 'translated-pdf';
+      if (requestedKind !== 'translated-pdf') {
+        /** @type {Error & { code?: string }} */
+        const error = new Error('Only translated-pdf attachments are supported by library_add_attachment; use attachment lifecycle preview/commit for original, version, or supplementary PDFs');
+        error.code = 'USE_ATTACHMENT_LIFECYCLE';
+        throw error;
+      }
+      if (cleanString(request.replaceAttachmentId)) {
+        const replaceTarget = (paper.attachments || []).find((item) => item.id === cleanString(request.replaceAttachmentId));
+        if (replaceTarget && replaceTarget.kind !== 'translated-pdf') {
+          /** @type {Error & { code?: string }} */
+          const error = new Error('Only translated-pdf attachments can be replaced');
+          error.code = 'USE_ATTACHMENT_LIFECYCLE';
+          throw error;
+        }
+      }
 
       const sourcePath = path.resolve(cleanString(request.sourcePath));
       if (!isPdf(sourcePath)) throw new Error('Only PDF attachments can be added');
@@ -151,7 +197,7 @@ function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiv
       await addTranslatedPdfAttachment({
         paper,
         sourcePath,
-        kind: request.kind,
+        kind: requestedKind,
         language: request.language,
         variant: request.variant,
         replaceExisting: request.replaceExisting,
@@ -161,6 +207,18 @@ function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiv
         appPaths,
         pathPolicy,
         persist: async () => {
+          const fresh = store.getPaper(paper.id);
+          if (!fresh) throw new Error('Paper does not exist');
+          const freshState = resolvePrimaryPdfState(fresh);
+          if (freshState.sourceStatus === 'ambiguous') {
+            throw ambiguousOriginalsError(paper.id, freshState.candidateAttachmentIds);
+          }
+          if (freshState.sourceRevision !== before.sourceRevision || freshState.primaryAttachmentId !== before.primaryAttachmentId) {
+            /** @type {Error & { code?: string }} */
+            const error = new Error('PDF_SOURCE_CHANGED');
+            error.code = 'PDF_SOURCE_CHANGED';
+            throw error;
+          }
           store.savePaper(paper);
         },
         listAttachmentsByStoredPath: (storedPath) => store.findAttachmentsByStoredPath(storedPath),
@@ -207,6 +265,18 @@ function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiv
       const paperId = store.getPaperIdByAttachment(request.attachmentId);
       const paper = paperId ? store.getPaper(paperId) : null;
       if (!paper) throw new Error('Attachment does not exist');
+      const before = resolvePrimaryPdfState(paper);
+      if (before.sourceStatus === 'ambiguous') {
+        throw ambiguousOriginalsError(paper.id, before.candidateAttachmentIds);
+      }
+      const target = (paper.attachments || []).find((item) => item.id === request.attachmentId);
+      if (!target) throw new Error('Attachment does not exist');
+      if (target.kind !== 'translated-pdf') {
+        /** @type {Error & { code?: string }} */
+        const error = new Error('Only translated-pdf attachments can be removed via library_remove_attachment; use attachment lifecycle preview/commit for original, version, or supplementary PDFs');
+        error.code = 'USE_ATTACHMENT_LIFECYCLE';
+        throw error;
+      }
 
       await removeTranslatedPdfAttachment({
         paper,
@@ -215,6 +285,12 @@ function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiv
         settings,
         appPaths,
         persist: async () => {
+          const fresh = store.getPaper(paper.id);
+          if (!fresh) throw new Error('Paper does not exist');
+          const freshState = resolvePrimaryPdfState(fresh);
+          if (freshState.sourceStatus === 'ambiguous') {
+            throw ambiguousOriginalsError(paper.id, freshState.candidateAttachmentIds);
+          }
           store.savePaper(paper);
         },
         listAttachmentsByStoredPath: (storedPath) => store.findAttachmentsByStoredPath(storedPath),
@@ -222,7 +298,13 @@ function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiv
       invalidateAttachmentAvailability();
       return paper;
     },
+
   };
 }
 
-module.exports = { createLibraryAttachmentCommands };
+module.exports = {
+  createLibraryAttachmentCommands,
+  createPdfAttachmentHistoryCommands,
+  listAttachmentHistory,
+  reopenHistoricalAttachment,
+};

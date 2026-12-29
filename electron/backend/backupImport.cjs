@@ -7,13 +7,19 @@ const path = require('node:path');
 const { openSqliteWithTimeout } = require('./nodeSqlite.cjs');
 const defaultContainer = require('./backupContainer.cjs');
 const { canonicalPath, remapRendererStorage } = require('../../src/shared/rendererStorageRemap.cjs');
-const { isMineruImage, pathInside, safeRelativePath, safeSegment } = require('./backupSources.cjs');
+const {
+  isMineruImage,
+  pathInside,
+  safeRelativePath,
+  safeSegment,
+  scrubPdfChangeOperationsInDb,
+} = require('./backupSources.cjs');
 const { remapQaSessionPathsInDb } = require('./qaSessionStore.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
 const { safeRealpathSync } = require('../shared/pathUtils.cjs');
 const { AES_SECRET_PREFIX, SAFE_STORAGE_SECRET_PREFIX, encryptSecretValue } = require('./secretStorage.cjs');
 const PACKAGE_VERSION = require('../../package.json').version;
-const SUPPORTED_SCHEMA = { library: 1, notes: 1, rag: 1 };
+const SUPPORTED_SCHEMA = { library: 3, notes: 1, rag: 1 };
 const RESTORE_ROOT_NAME = 'PaperQuay-restore';
 const PENDING_NAME = 'pending.json';
 const VAULT_MANIFEST = '.paperquay-vault.json';
@@ -640,9 +646,6 @@ function deriveEntryMaps(manifest, targets, warnings) {
       if (typeof entry.sourceAbsolutePath === 'string' && (path.isAbsolute(entry.sourceAbsolutePath) || isWindowsAbsolutePath(entry.sourceAbsolutePath))) {
         pathMap[entry.sourceAbsolutePath] = newPath;
       }
-      if (typeof entry.originalSourcePath === 'string' && (path.isAbsolute(entry.originalSourcePath) || isWindowsAbsolutePath(entry.originalSourcePath))) {
-        pathMap[entry.originalSourcePath] = newPath;
-      }
     }
   }
   if (!targets.notesVaultDir && manifest.entries.some((entry) => entry.kind === 'notes-vault')) {
@@ -653,7 +656,7 @@ function deriveEntryMaps(manifest, targets, warnings) {
 
 // 按 attachmentId 记录每个附件在目标机上的安装位置，改绑不依赖 stored_path 文本。
 function deriveAttachmentMap(manifest, targets) {
-  const attachmentMap = {};
+  const attachmentMap = Object.create(null);
   for (const entry of manifest.entries) {
     if (!['library-pdf', 'translated-pdf'].includes(entry.kind) || !entry.attachmentId) continue;
     const directory = entry.kind === 'library-pdf' ? targets.libraryStorageDir : targets.translatedPdfDir;
@@ -774,6 +777,55 @@ function dbTransaction(db, callback) {
   try { callback(); db.exec('COMMIT'); } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
 }
 
+function pendingBackupPath(appPaths) {
+  if (!appPaths || typeof appPaths.dataDir !== 'string' || !path.isAbsolute(appPaths.dataDir)) return null;
+  const dataDir = path.resolve(appPaths.dataDir);
+  const userDataDir = path.resolve(appPaths.userDataDir || path.dirname(dataDir));
+  return path.join(userDataDir, RESTORE_ROOT_NAME, PENDING_NAME);
+}
+
+function hasPendingBackupRestore(appPaths) {
+  const pendingPath = pendingBackupPath(appPaths);
+  return Boolean(pendingPath && fs.existsSync(pendingPath));
+}
+
+// A restored snapshot has a different filesystem history, even at the same database path.
+// Retain the journal for audit without exposing old cleanup work to startup or request retries,
+// and scrub all machine-local absolute paths from both live and archived operation rows.
+function archivePendingPdfChanges(db) {
+  scrubPdfChangeOperationsInDb(db);
+  if (!tableExists(db, 'pdf_change_operations') ||
+      !db.prepare("SELECT 1 FROM pdf_change_operations WHERE status IN ('preparing','committed') LIMIT 1").get()) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pdf_change_operations_archive AS
+      SELECT * FROM pdf_change_operations WHERE 0;
+  `);
+  const sourceCols = db.prepare('PRAGMA table_info(pdf_change_operations)').all().map((/** @type {any} */ c) => c.name);
+  const archiveCols = new Set(db.prepare('PRAGMA table_info(pdf_change_operations_archive)').all().map((/** @type {any} */ c) => c.name));
+  for (const col of sourceCols) {
+    if (!archiveCols.has(col)) {
+      const def = col === 'lease_expires_at' || col === 'created_at' ? 'INTEGER' : 'TEXT';
+      db.exec(`ALTER TABLE pdf_change_operations_archive ADD COLUMN ${col} ${def}`);
+      archiveCols.add(col);
+    }
+  }
+  const sharedCols = sourceCols.filter((col) => archiveCols.has(col));
+  const colList = sharedCols.join(', ');
+  db.exec(`
+    INSERT INTO pdf_change_operations_archive (${colList})
+      SELECT ${colList} FROM pdf_change_operations WHERE status IN ('preparing', 'committed');
+    DELETE FROM pdf_change_operations WHERE status IN ('preparing', 'committed');
+  `);
+  scrubPdfChangeOperationsInDb(db);
+}
+
+// Older exporters deduplicated bytes by export directory and stored path. Never infer
+// a shared file from a historical import path, a renderer alias or a matching basename.
+function sharedPdfKey(attachment) {
+  const folder = attachment.kind === 'translated-pdf' ? 'translated' : 'library';
+  return folder + ':' + canonicalKey(attachment.stored_path);
+}
+
 function updateLibraryPaths(databasePath, { targets, pathMap, attachmentMap = {}, verifiedPdfs = {}, warnings }) {
   const db = openDatabase(databasePath);
   const lookup = createCanonicalLookup(pathMap);
@@ -793,20 +845,47 @@ function updateLibraryPaths(databasePath, { targets, pathMap, attachmentMap = {}
       const writeSetting = db.prepare('INSERT INTO library_settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json');
       for (const [key, value] of Object.entries(settings)) writeSetting.run(key, JSON.stringify(value));
 
-      const attachments = db.prepare('SELECT id, paper_id, kind, stored_path, original_path, content_hash FROM attachments').all();
+      archivePendingPdfChanges(db);
+      const versioned = tableExists(db, 'paper_pdf_sources');
+      const attachments = db.prepare('SELECT id, paper_id, kind, stored_path, original_path, content_hash, file_size, missing FROM attachments').all();
+      const packaged = new Map();
+      for (const item of attachments) {
+        if (item.stored_path && !item.missing && Object.hasOwn(attachmentMap, String(item.id))) {
+          packaged.set(sharedPdfKey(item), item.id);
+        }
+      }
+      const fillSourceHash = versioned ? db.prepare(`UPDATE paper_pdf_sources SET content_hash=?
+        WHERE paper_id=? AND primary_attachment_id=? AND COALESCE(content_hash, '')=''`) : null;
+      const markMissing = db.prepare('UPDATE attachments SET missing=1 WHERE id=?');
       const update = db.prepare('UPDATE attachments SET stored_path=?, relative_path=?, file_size=?, missing=?, original_path=?, content_hash=? WHERE id=?');
       for (const attachment of attachments) {
         const storedPath = String(attachment.stored_path || '');
-        const fromEntry = attachmentMap[String(attachment.id)] || null;
-        const fromPath = lookup(storedPath);
-        const fromRename = renamedAttachmentPath(attachment, targets);
-        const fromRoot = mapByRoot(storedPath, targets.rootMap);
+        const entryId = Object.hasOwn(attachmentMap, String(attachment.id)) ? String(attachment.id)
+          : !attachment.missing && packaged.get(sharedPdfKey(attachment));
+        const fromEntry = entryId ? attachmentMap[entryId] : null;
+        const fromPath = versioned ? null : lookup(storedPath);
+        const fromRename = versioned ? null : renamedAttachmentPath(attachment, targets);
+        const fromRoot = versioned ? null : mapByRoot(storedPath, targets.rootMap);
         // 依次尝试：包内条目 → 规范化路径映射 → 导出端改名规则 → 按根映射；取第一个实际存在的文件。
         // 0.4.19 写下的 pending.pathMap 可能已被阅读历史污染，改名规则兜底可绕过。
         const candidates = [fromEntry, fromPath, fromRename, fromRoot].filter(Boolean);
         const resolvedPath = candidates.find(isRegularFile) || null;
         const mappedPath = resolvedPath || fromEntry || fromPath || fromRoot || storedPath;
         const stat = resolvedPath ? fs.statSync(resolvedPath) : null;
+        const verified = entryId && verifiedPdfs[entryId];
+        const unchanged = stat && resolvedPath === fromEntry && verified?.sha256
+          && verified.size === stat.size && verified.mtimeMs === stat.mtimeMs && verified.ino === stat.ino;
+        const mappedHash = unchanged ? verified.sha256 : stat ? hashFile(mappedPath) : null;
+        const contentHash = String(attachment.content_hash || mappedHash || '');
+        if (mappedHash && contentHash.toLowerCase() !== mappedHash) {
+          warnings.push({ code: 'CONTENT_HASH_MISMATCH', kind: 'attachment', detail: String(attachment.id) });
+          if (versioned && /^[a-f0-9]{64}$/i.test(contentHash)) {
+            // Keep the original evidence and the extracted file, but never activate unrelated bytes.
+            counts.attachmentsUnresolved += 1;
+            markMissing.run(attachment.id);
+            continue;
+          }
+        }
         if (stat) counts.attachmentsRestored += 1;
         else if (!fromEntry && !fromPath) {
           counts.attachmentsNotInPackage += 1;
@@ -820,17 +899,12 @@ function updateLibraryPaths(databasePath, { targets, pathMap, attachmentMap = {}
             if (previous && previous !== resolvedPath) rebound[previous] = resolvedPath;
           }
         }
-        const originalPath = attachment.original_path && (lookup(attachment.original_path) || mapByRoot(attachment.original_path, targets.rootMap)) || attachment.original_path;
-        const verified = verifiedPdfs[String(attachment.id)];
-        const unchanged = stat && resolvedPath === fromEntry && verified?.sha256
-          && verified.size === stat.size && verified.mtimeMs === stat.mtimeMs && verified.ino === stat.ino;
-        const mappedHash = unchanged ? verified.sha256 : stat ? hashFile(mappedPath) : null;
-        let contentHash = attachment.content_hash;
-        if (!contentHash && mappedHash) contentHash = mappedHash;
-        else if (contentHash && mappedHash && contentHash !== mappedHash) warnings.push({ code: 'CONTENT_HASH_MISMATCH', kind: 'attachment', detail: String(attachment.id) });
+        const originalPath = versioned ? attachment.original_path
+          : lookup(attachment.original_path) || mapByRoot(attachment.original_path, targets.rootMap) || attachment.original_path;
         const relative = stat && pathInside(targets.libraryStorageDir, mappedPath) ? path.relative(targets.libraryStorageDir, mappedPath).split(path.sep).join('/') : null;
         // file_name 保留原值：包内改名只是为了避免冲突，不应改变界面显示的文件名。
-        update.run(mappedPath, relative, stat?.size || 0, stat ? 0 : 1, originalPath || null, contentHash || null, attachment.id);
+        update.run(mappedPath, relative, stat?.size ?? attachment.file_size ?? 0, stat ? 0 : 1, originalPath || null, contentHash || null, attachment.id);
+        if (contentHash) fillSourceHash?.run(contentHash, attachment.paper_id, attachment.id);
       }
 
       // 同步重映射 qa_sessions / qa_messages 中的本机路径引用（standalone:<path>、附件 filePath、引用 documentKey），
@@ -1640,8 +1714,14 @@ async function applyPendingBackupRestore(
         await persistStep(base, pending, 'swapping');
       }
       await reencryptRestoredConfigSecrets(base.dataDir);
-      if (pending.mode === 'rollback') await installRollbackAssets(base, pending, moveDir);
-      else {
+      if (pending.mode === 'rollback') {
+        await installRollbackAssets(base, pending, moveDir);
+        const libraryPath = path.join(base.dataDir, 'paperquay-library.sqlite');
+        if (await exists(libraryPath)) {
+          const db = openDatabase(libraryPath);
+          try { dbTransaction(db, () => archivePendingPdfChanges(db)); } finally { db.close(); }
+        }
+      } else {
         pending.warnings = Array.isArray(pending.warnings) ? pending.warnings : [];
         await installAssets(base, pending, moveDir);
         const libraryDbPath = path.join(base.dataDir, 'paperquay-library.sqlite');
@@ -2407,10 +2487,12 @@ module.exports = {
   getBackupStatus,
   getRendererRestorePayload,
   handleRendererRestoreAck,
+  hasPendingBackupRestore,
   inspectBackupPackage,
   isWindowsAbsolutePath,
   mapByRoot,
   moveDirectory,
+  pendingBackupPath,
   pendingChecksum,
   prepareRollback,
   reencryptRestoredConfigSecrets,

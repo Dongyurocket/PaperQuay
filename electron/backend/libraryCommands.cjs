@@ -173,7 +173,7 @@ async function migrateTranslatedPdfDirectory(library, previousDir, nextDir, stor
 }
 
 function createLibraryCommands(context) {
-  const { appPaths, appSettings, graphSnapshotCache, getActiveRetainPdfPaperIds, pathPolicy, qaSessionStore, ragStore, store } = context;
+  const { appPaths, appSettings, graphSnapshotCache, pathPolicy, qaSessionStore, ragStore, store } = context;
   const withPaperRagLock = typeof context.withPaperRagLock === 'function'
     ? context.withPaperRagLock
     : createPaperRagLock().withPaperRagLock;
@@ -305,7 +305,7 @@ function createLibraryCommands(context) {
 
   const commands = {
     ...createLibraryMetadataCommands({ store: metadataStore, httpLimits, graphSnapshotCache }),
-    ...createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiveRetainPdfPaperIds }),
+    ...createLibraryAttachmentCommands(context),
     ...createLibraryCategoryCommands({ store }),
 
     async library_init() {
@@ -518,7 +518,7 @@ function createLibraryCommands(context) {
               const pathKey = comparablePath(attachment.storedPath);
               if (seenManagedPaths.has(pathKey)) continue;
               const sharedWithSurviving = store.findAttachmentsByStoredPath(attachment.storedPath).some((entry) => !batchPaperIdSet.has(entry.paperId));
-              if (!sharedWithSurviving && await isRealManagedFilePath(attachment.storedPath, settings, appPaths)) {
+              if (attachment.ownership !== 'external' && !sharedWithSurviving && await isRealManagedFilePath(attachment.storedPath, settings, appPaths)) {
                 seenManagedPaths.add(pathKey);
                 managedFiles.push(attachment.storedPath);
               }
@@ -629,6 +629,7 @@ function createLibraryCommands(context) {
             sortOrder: Math.min(0, ...library.papers.map((item) => item.sortOrder ?? 0)) - 1,
             categoryIds: request.targetCategoryId ? [request.targetCategoryId] : [],
             attachment: {
+              ownership: importMode === 'keep' ? 'external' : 'managed',
               originalPath: normalizedSourcePath, originalFileName, storedPath, relativePath,
               fileName: importMode !== 'keep' ? path.basename(storedPath) : originalFileName,
               fileSize: stat.size, contentHash,
@@ -711,30 +712,24 @@ function createLibraryCommands(context) {
       return results;
     },
 
-    async library_record_reading({ request }) {
-      const paperId = cleanString(request?.paperId);
-      const timestamp = request?.lastReadAt;
-      const progress = request?.readingProgress;
-      if (!paperId || !Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp > now() + 60_000) {
-        throw new Error('Invalid reading timestamp or paper ID');
-      }
-      if (progress != null && (typeof progress !== 'number' || !Number.isFinite(progress) || progress < 0 || progress > 1)) {
-        throw new Error('Invalid reading progress');
-      }
-      return store.recordPaperReading(paperId, timestamp, progress ?? 0);
-    },
-
     async library_update_paper({ request }) {
       // 与 MCP update_paper 共用同一套字段白名单/规范化；language: '' 与 null 均清空。
       const updatePaperFields = (paper) => applyPaperMetadataPatch(paper, request);
 
-      // 详情表单携带读取时的版本：外部（MCP/其他窗口）已更新则拒绝，由界面提示重载或覆盖。
+      // 详情表单携带读取时的版本，aiSummary 写回还可携带 sourceRevision 防止换版后迟到摘要覆盖。
       const expectedUpdatedAt = request.expectedUpdatedAt;
-      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== null) {
+      const hasExpectedUpdatedAt = expectedUpdatedAt !== undefined && expectedUpdatedAt !== null;
+      const rawExpectedSourceRevision = request.expectedSourceRevision !== undefined && request.expectedSourceRevision !== null
+        ? request.expectedSourceRevision
+        : request.sourceRevision;
+      const hasExpectedSourceRevision = rawExpectedSourceRevision !== undefined && rawExpectedSourceRevision !== null;
+      const isAiSummaryUpdate = Object.prototype.hasOwnProperty.call(request, 'aiSummary') && request.aiSummary !== undefined;
+
+      if (hasExpectedUpdatedAt || hasExpectedSourceRevision || isAiSummaryUpdate) {
         return store.applyPaperChange({
           paperId: request.paperId,
-          expectedUpdatedAt,
-          requireVersion: true,
+          ...(hasExpectedUpdatedAt ? { expectedUpdatedAt, requireVersion: true } : {}),
+          ...(hasExpectedSourceRevision ? { expectedSourceRevision: rawExpectedSourceRevision } : {}),
           change(paper) {
             updatePaperFields(paper);
           },
@@ -763,7 +758,7 @@ function createLibraryCommands(context) {
             const key = comparablePath(attachment.storedPath);
             if (seen.has(key)) continue;
             const shared = store.findAttachmentsByStoredPath(attachment.storedPath).some((e) => e.paperId !== paper.id);
-            if (!shared && await isRealManagedFilePath(attachment.storedPath, settings, appPaths)) {
+            if (attachment.ownership !== 'external' && !shared && await isRealManagedFilePath(attachment.storedPath, settings, appPaths)) {
               seen.add(key);
               managedFilesToDelete.push(attachment.storedPath);
             }

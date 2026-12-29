@@ -40,6 +40,7 @@ const GRAPH_INVALIDATING_COMMANDS = new Set([
   'library_record_reading',
   'library_relocate_attachment',
   'library_remove_attachment',
+  'library_commit_attachment_change',
   'library_reorder_papers',
   'library_rollback_pdf_asset_operation',
   'library_set_category_rag_membership',

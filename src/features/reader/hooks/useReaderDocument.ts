@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
+import { attachmentHistory, attachmentSource, canUseOriginal, matchesAttachment } from '../readerAttachments';
 import { useLibraryReadingTracking } from '../useLibraryReadingTracking';
 import {
   downloadRemoteFileToPath,
@@ -239,11 +240,12 @@ export function useReaderDocument(state: ReaderTabState) {
     await writeMineruRepairPatch(directory, generated).catch(() => undefined);
   }, [setFlatBlocks, setMineruOutlineIndex, setMineruPages]);
   useEffect(() => () => {
+    documentOpenGenerationRef.current.begin();
     repairAbortRef.current?.abort();
     cancelDeferredStartupWorkRef.current?.();
     cancelDeferredStartupWorkRef.current = null;
     mineruRestoreGenerationRef.current += 1;
-  }, []);
+  }, [documentOpenGenerationRef]);
 
   const hotSyncStateRef = useRef({
     currentDocument,
@@ -312,6 +314,10 @@ export function useReaderDocument(state: ReaderTabState) {
 
       setError('');
       try {
+        if (!currentDocument.primaryAttachmentId && currentDocument.activeAttachmentId) {
+          setStatusMessage(l('请先添加原文 PDF', 'Add the original PDF first'));
+          return;
+        }
         await startRetainPdfTranslationOnce(currentDocument.itemKey);
         const message = l(
           `已提交 RetainPDF 翻译：${currentDocument.title}`,
@@ -484,6 +490,7 @@ export function useReaderDocument(state: ReaderTabState) {
       ? effectiveScrollPositions[pdfScrollSourceKey] ?? null
       : null;
   useEffect(() => {
+    if (!canUseOriginal(currentDocument)) return;
     const documentKey = buildReaderRagDocumentKey(currentDocument);
     const currentActiveBlock = activeBlockId
       ? flatBlocks.find((block) => block.blockId === activeBlockId) ?? null
@@ -510,6 +517,9 @@ export function useReaderDocument(state: ReaderTabState) {
   const pdfReadingHeatmap = pdfScrollSourceKey
       ? effectiveReadingHeatmaps[pdfScrollSourceKey] ?? null
       : null;
+  const sessionClosed = useRef(false);
+  const hiddenAnnotations = useRef<typeof annotations>([]);
+  const restoredAnnotations = useRef(false);
   const saveCurrentPaperHistory = useCallback(
       (
         nextPdfScrollPositions = pdfScrollPositionsRef.current,
@@ -517,7 +527,9 @@ export function useReaderDocument(state: ReaderTabState) {
         force = false,
       ) => {
         if (
+          sessionClosed.current ||
           (!isActive && !force) ||
+          (currentDocument.activeAttachmentId && !restoredAnnotations.current) ||
           !currentDocument.workspaceId ||
           !pdfSource ||
           qaHistoryReadyWorkspaceRef.current !== currentDocument.workspaceId
@@ -545,7 +557,7 @@ export function useReaderDocument(state: ReaderTabState) {
           paperSummary,
           paperSummarySourceKey,
           workspaceNoteMarkdown: '',
-          annotations,
+          annotations: [...hiddenAnnotations.current, ...annotations],
           qaSessions: stripEmptyAssistantMessages(qaSessionsRef.current),
         }, {
           persistQaSessions: !isQaSessionsMigratedToSqlite(),
@@ -580,6 +592,7 @@ export function useReaderDocument(state: ReaderTabState) {
       );
     };
   const handlePdfScrollPositionChange = useCallback((position: PdfScrollPosition) => {
+      if (sessionClosed.current) return;
       recordLibraryReadingPosition(position);
       const next = upsertRecentPdfScrollPosition(pdfScrollPositionsRef.current, position);
 
@@ -591,6 +604,7 @@ export function useReaderDocument(state: ReaderTabState) {
       saveCurrentPaperHistory(next, pdfReadingHeatmapsRef.current);
     }, [pdfReadingHeatmapsRef, pdfScrollPositionsRef, recordLibraryReadingPosition, saveCurrentPaperHistory]);
   const handlePdfReadingHeatmapChange = useCallback((heatmap: PdfReadingHeatmap) => {
+      if (sessionClosed.current) return;
       const next = upsertRecentPdfReadingHeatmap(pdfReadingHeatmapsRef.current, heatmap);
 
       if (!next) {
@@ -654,7 +668,7 @@ export function useReaderDocument(state: ReaderTabState) {
     if (document.source === 'native-library') {
       const registeredFiles: LocalDirectoryFileEntry[] = (document.pdfVariants ?? []).map((variant) => ({
         path: variant.path,
-        name: variant.name,
+        name: [variant.label, variant.name].filter(Boolean).join(' · '),
         role: variant.role,
         size: 0,
         modifiedAtMs: 0,
@@ -1042,12 +1056,14 @@ export function useReaderDocument(state: ReaderTabState) {
       (workspaceId: string, source: Exclude<PdfSource, null>, fallback: string) => {
         const history = loadPaperHistory(workspaceId);
         const sourceKey = getPdfSourceSignature(source, fallback || workspaceId);
-        const nextHistory = restorePdfSourceHistory(history, sourceKey);
+        const nextHistory = document.activeAttachmentId
+          ? attachmentHistory(history, document)
+          : restorePdfSourceHistory(history, sourceKey);
 
         pdfScrollPositionsRef.current = nextHistory.pdfScrollPositions;
         pdfReadingHeatmapsRef.current = nextHistory.pdfReadingHeatmaps;
       },
-      [pdfReadingHeatmapsRef, pdfScrollPositionsRef],
+      [document, pdfReadingHeatmapsRef, pdfScrollPositionsRef],
     );
   const openWorkspaceDocument = useCallback(
       async (
@@ -1138,7 +1154,7 @@ export function useReaderDocument(state: ReaderTabState) {
           setCurrentDocument(nextResolvedItem);
           activeWorkspaceIdRef.current = nextResolvedItem.workspaceId;
           setWorkspaceStage(nextStage);
-          onDocumentResolved(nextResolvedItem);
+          if (!nextResolvedItem.activeAttachmentId) onDocumentResolved(nextResolvedItem);
           perfMeasure('reader:open-source-resolved', 'reader:open-start');
 
           cancelPendingDeferredStartupWork();
@@ -1171,7 +1187,7 @@ export function useReaderDocument(state: ReaderTabState) {
                 return;
               }
 
-              if (resolvedSource.kind !== 'local-path') {
+              if (!canUseOriginal(nextResolvedItem) || resolvedSource.kind !== 'local-path') {
                 return;
               }
 
@@ -1210,7 +1226,7 @@ export function useReaderDocument(state: ReaderTabState) {
                 return;
               }
 
-              if (!settings.autoLoadSiblingJson) {
+              if (nextResolvedItem.sourceRevision || !settings.autoLoadSiblingJson) {
                 return;
               }
 
@@ -1360,7 +1376,7 @@ export function useReaderDocument(state: ReaderTabState) {
       const token = generation.begin();
       setPdfOpenFailed(false);
       const history = loadPaperHistory(document.workspaceId);
-      const cachedPdfPath = await tryResolveSavedPdfPath(document);
+      const cachedPdfPath = document.activeAttachmentId ? null : await tryResolveSavedPdfPath(document);
 
       // 解析保存路径期间用户可能已切换文档或 PDF 来源。
       if (!generation.isCurrent(token)) {
@@ -1368,7 +1384,7 @@ export function useReaderDocument(state: ReaderTabState) {
       }
 
       const candidateLocalPaths = buildReaderLocalPdfPathCandidates({
-        historyLastPdfPath: history?.lastPdfPath,
+        historyLastPdfPath: document.activeAttachmentId ? null : history?.lastPdfPath,
         documentLocalPdfPath: document.localPdfPath,
         remotePdfDownloadPath:
           document.attachmentKey && settings.remotePdfDownloadDir.trim()
@@ -1660,7 +1676,7 @@ export function useReaderDocument(state: ReaderTabState) {
           anchorClientY: context.anchorClientY,
           anchorClientRect: context.anchorClientRect,
           placement: context.placement ?? 'bottom',
-          pdfLocation: context.pdfLocation,
+          pdfLocation: context.pdfLocation && { ...context.pdfLocation, ...attachmentSource(currentDocument) },
         });
         applySelectedExcerptTranslation(translatedText);
         setStatusMessage(
@@ -1677,6 +1693,7 @@ export function useReaderDocument(state: ReaderTabState) {
         applySelectedExcerptTranslation,
         autoTranslatedSelectionKeyRef,
         blockTranslations,
+        currentDocument,
         createHighlightTarget,
         lRef,
         lastCapturedSelectionRef,
@@ -1709,6 +1726,10 @@ export function useReaderDocument(state: ReaderTabState) {
     force: boolean;
     overrides?: MineruParseOverrides;
   }) => {
+      if (currentDocument.activeAttachmentId && currentDocument.activeAttachmentId !== currentDocument.primaryAttachmentId) {
+        setStatusMessage(lRef.current('请先添加或切换至原文 PDF', 'Add or switch to the original PDF first'));
+        return;
+      }
       if (isPaperTaskRunning(libraryOperation, 'mineru')) {
         return;
       }
@@ -2072,6 +2093,10 @@ export function useReaderDocument(state: ReaderTabState) {
     );
   const handlePdfAnnotationSaveSuccess = useCallback(
       (path: string) => {
+        if (currentDocument.activeAttachmentId) {
+          setStatusMessage(lRef.current(`批注版已保存：${path}`, `Annotated PDF saved: ${path}`));
+          return;
+        }
         void switchCurrentPdfFile(
           path,
           lRef.current(
@@ -2080,7 +2105,7 @@ export function useReaderDocument(state: ReaderTabState) {
           ),
         );
       },
-      [lRef, switchCurrentPdfFile],
+      [currentDocument.activeAttachmentId, lRef, setStatusMessage, switchCurrentPdfFile],
     );
   const handleOpenOriginalPdf = useCallback(() => {
       if (!originalPdfPath) {
@@ -2129,10 +2154,24 @@ export function useReaderDocument(state: ReaderTabState) {
     const history = loadPaperHistory(currentDocument.workspaceId);
 
     paperOpenedAtRef.current = history?.lastOpenedAt ?? Date.now();
-    pendingHistoryActiveBlockIdRef.current = history?.lastActiveBlockId ?? null;
-
-    if (!history) {
-      setReadingViewMode('dual-pane');
+    const sameSource = canUseOriginal(currentDocument) &&
+      (!currentDocument.activeAttachmentId ||
+        ((history?.document?.sourceRevision ?? 0) === (currentDocument.sourceRevision ?? 0) &&
+         (!history?.document?.activeAttachmentId || history.document.activeAttachmentId === currentDocument.activeAttachmentId)));
+    pendingHistoryActiveBlockIdRef.current = sameSource ? history?.lastActiveBlockId ?? null : null;
+    const saved = (history?.annotations ?? []).map(annotation => {
+      if (annotation.attachmentId || !currentDocument.activeAttachmentId) return annotation;
+      const source = history?.document?.activeAttachmentId ? history.document : currentDocument;
+      if (!matchesAttachment(source, annotation)) return annotation;
+      return { ...annotation, ...attachmentSource(source) };
+    });
+    hiddenAnnotations.current = saved.filter(annotation => !matchesAttachment(currentDocument, annotation));
+    setAnnotations(saved.filter(annotation => matchesAttachment(currentDocument, annotation)));
+    if (hiddenAnnotations.current.length) {
+      setStatusMessage(lRef.current('其他版本的批注已保留，请切换至来源文件查看', 'Switch to the source PDF to view annotations from other versions'));
+    }
+    if (!sameSource || !history) {
+      setReadingViewMode(currentDocument.activeAttachmentId && !sameSource ? 'pdf-only' : 'dual-pane');
       return;
     }
 
@@ -2140,13 +2179,12 @@ export function useReaderDocument(state: ReaderTabState) {
     setReadingViewMode(history.readingViewMode);
     setPaperSummary(history.paperSummary);
     setPaperSummarySourceKey(history.paperSummarySourceKey);
-    setAnnotations(history.annotations);
 
     if (history.paperSummary || history.annotations.length > 0) {
       setStatusMessage(lRef.current('已恢复上次阅读记录', 'Restored the last reading history'));
     }
   }, [
-    currentDocument.workspaceId,
+    currentDocument,
     lRef,
     paperOpenedAtRef,
     pdfSource,
@@ -2178,7 +2216,8 @@ export function useReaderDocument(state: ReaderTabState) {
   }, [flatBlocks, pendingHistoryActiveBlockIdRef, setActiveBlockId, setBlockScrollSignal]);
   useEffect(() => {
     saveCurrentPaperHistory();
-  }, [saveCurrentPaperHistory]);
+    if (pdfSource) restoredAnnotations.current = true;
+  }, [pdfSource, saveCurrentPaperHistory]);
   useEffect(() => {
     if (
       qaHistoryReadyWorkspaceRef.current !== currentDocument.workspaceId
@@ -2205,11 +2244,13 @@ export function useReaderDocument(state: ReaderTabState) {
   useEffect(() => {
     void currentDocument.workspaceId;
     // Flush active and background reader tabs on unload or workspace switch.
+    sessionClosed.current = false;
     const handleBeforeUnload = () => forceSaveCurrentPaperHistoryRef.current();
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       forceSaveCurrentPaperHistoryRef.current();
+      sessionClosed.current = true;
     };
   }, [currentDocument.workspaceId, forceSaveCurrentPaperHistoryRef]);
   const handleSplitResizeStart = useCallback(

@@ -9,6 +9,8 @@ const {
   addTranslatedPdfAttachment,
   inferTranslatedPdfVariant,
 } = require('./translatedPdfAttachments.cjs');
+const { resolvePrimaryPdfState } = require('./originalPdfAttachments.cjs');
+const { ambiguousOriginalsError } = require('./pdfAttachmentStore.cjs');
 const { cleanString } = require('./utils.cjs');
 const { isPlainObject } = require('../../src/shared/appSettingsContract.cjs');
 
@@ -1034,7 +1036,7 @@ function isStaleActiveRecord(record, at = Date.now()) {
 
 function findPaperPdfPath(paper) {
   const attachment = (paper?.attachments ?? []).find((item) => (
-    item?.kind === 'pdf'
+    item?.kind === 'pdf' && (paper.primaryAttachmentId === undefined || item.id === paper.primaryAttachmentId)
     && cleanString(item.storedPath)
     && item.missing !== true
   ));
@@ -1361,6 +1363,10 @@ function createRetainPdfIntegration(context) {
     if (!paper) {
       throw new Error('文献不存在或已被删除');
     }
+    const sourceState = resolvePrimaryPdfState(paper);
+    if (sourceState.sourceStatus === 'ambiguous') {
+      throw ambiguousOriginalsError(paper.id, sourceState.candidateAttachmentIds);
+    }
     const sourcePath = findPaperPdfPath(paper);
     if (!sourcePath) {
       throw new Error('这篇文献没有可翻译的原始 PDF');
@@ -1372,7 +1378,57 @@ function createRetainPdfIntegration(context) {
     return { paper, sourcePath };
   }
 
+  function assertTranslationSource(record, paperOverride = null) {
+    const current = paperOverride ?? store.getPaper(record.paperId);
+    if (!current) {
+      /** @type {Error & { code?: string; sourceChanged?: boolean }} */
+      const error = new Error('PDF_SOURCE_CHANGED: 原文已更换或文献已删除，已保留既有译版附件，请重新发起翻译');
+      error.code = 'PDF_SOURCE_CHANGED';
+      error.sourceChanged = true;
+      throw error;
+    }
+    const sourceState = resolvePrimaryPdfState(current);
+    if (sourceState.sourceStatus === 'ambiguous') {
+      throw ambiguousOriginalsError(current.id, sourceState.candidateAttachmentIds);
+    }
+    if (
+      sourceState.sourceStatus !== 'single'
+      || (current.sourceRevision ?? 0) !== (record.sourceRevision ?? 0)
+      || (record.sourceAttachmentId && record.sourceAttachmentId !== sourceState.primaryAttachmentId)
+    ) {
+      /** @type {Error & { code?: string; sourceChanged?: boolean }} */
+      const error = new Error('PDF_SOURCE_CHANGED: 原文已更换，已保留既有译版附件，请重新发起翻译');
+      error.code = 'PDF_SOURCE_CHANGED';
+      error.sourceChanged = true;
+      throw error;
+    }
+  }
+
+  async function persistTranslationWithFence(record, mutatedPaper, priorAttachmentIds) {
+    if (typeof store.applyPaperChange === 'function') {
+      const nextAttachments = Array.isArray(mutatedPaper.attachments) ? mutatedPaper.attachments : [];
+      const nextIds = new Set(nextAttachments.map((item) => item.id));
+      const removedIds = new Set(priorAttachmentIds.filter((id) => !nextIds.has(id)));
+      const nextTranslated = nextAttachments.filter((item) => item.kind === 'translated-pdf');
+      store.applyPaperChange({
+        paperId: record.paperId,
+        change(current) {
+          assertTranslationSource(record, current);
+          const nonTranslated = (current.attachments || []).filter((item) => item.kind !== 'translated-pdf');
+          const preservedTranslated = (current.attachments || []).filter((item) => (
+            item.kind === 'translated-pdf' && !removedIds.has(item.id) && !nextIds.has(item.id)
+          ));
+          current.attachments = [...nonTranslated, ...preservedTranslated, ...nextTranslated];
+        },
+      });
+      return;
+    }
+    assertTranslationSource(record);
+    store.savePaper(mutatedPaper);
+  }
+
   async function attachDownloadedPdf(record) {
+    assertTranslationSource(record);
     const paper = store.getPaper(record.paperId);
     if (!paper) {
       throw new Error('文献不存在或已被删除，无法附加译版 PDF');
@@ -1392,6 +1448,7 @@ function createRetainPdfIntegration(context) {
     touch(record);
 
     const settings = store.loadSettings();
+    const priorAttachmentIds = (paper.attachments || []).map((item) => item.id);
     const existingPrimary = cleanString(record.attachmentId)
       ? (paper.attachments || []).find((item) => (
         item.id === record.attachmentId
@@ -1409,7 +1466,7 @@ function createRetainPdfIntegration(context) {
       settings,
       appPaths,
       persist: async () => {
-        store.savePaper(paper);
+        await persistTranslationWithFence(record, paper, priorAttachmentIds);
       },
       listAttachmentsByStoredPath: (storedPath) => store.findAttachmentsByStoredPath(storedPath),
     });
@@ -1461,6 +1518,8 @@ function createRetainPdfIntegration(context) {
     try {
       const paper = store.getPaper(record.paperId);
       if (!paper) throw new Error('文献不存在或已被删除，无法附加双栏对照 PDF');
+      assertTranslationSource(record, paper);
+      const priorAttachmentIds = (paper.attachments || []).map((item) => item.id);
       const existingSbs = cleanString(record.sideBySideAttachmentId)
         ? (paper.attachments || []).find((item) => (
           item.id === record.sideBySideAttachmentId && item.kind === 'translated-pdf'
@@ -1475,7 +1534,9 @@ function createRetainPdfIntegration(context) {
         ...(existingSbs ? { replaceAttachmentId: existingSbs.id } : {}),
         settings: store.loadSettings(),
         appPaths,
-        persist: async () => store.savePaper(paper),
+        persist: async () => {
+          await persistTranslationWithFence(record, paper, priorAttachmentIds);
+        },
         listAttachmentsByStoredPath: (storedPath) => store.findAttachmentsByStoredPath(storedPath),
       });
       // 保留主译版 attachmentId 与任务状态（ready/attached），仅独立记录双栏对照附件 ID 并广播文献刷新。
@@ -1588,6 +1649,7 @@ function createRetainPdfIntegration(context) {
       record.configPath = configPath;
       touch(record);
 
+      assertTranslationSource(record);
       const upload = await uploadRetainPdf(apiBase, sourcePath);
       const uploadId = cleanString(upload?.upload_id);
       if (!uploadId) {
@@ -1733,9 +1795,12 @@ function createRetainPdfIntegration(context) {
         throw new Error(`RetainPDF 配置不完整：${config.missing.join('、')}。请先在 RetainPDF 设置中完成配置`);
       }
 
+      const sourceState = resolvePrimaryPdfState(paper);
       const now = Date.now();
       const record = {
         paperId: targetPaperId,
+        sourceRevision: paper.sourceRevision ?? 0,
+        sourceAttachmentId: sourceState.primaryAttachmentId ?? null,
         paperTitle: cleanString(paper.title) || path.basename(findPaperPdfPath(paper) || ''),
         jobId: '',
         status: 'starting',

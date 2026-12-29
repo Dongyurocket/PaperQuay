@@ -11,6 +11,7 @@ const { parseReference } = require('./mineruReferenceExtractor.cjs');
 const { withTransaction } = require('./nodeSqlite.cjs');
 const { withPaperRagLocks } = require('./mineruCacheCommands.cjs');
 const { invalidateAttachmentAvailability } = require('./libraryAttachmentAvailability.cjs');
+const pdfStore = require('./pdfAttachmentStore.cjs');
 
 function identities(row) {
   const doi = normalizeDoi(row.doi);
@@ -282,12 +283,37 @@ function movePaper(db, primary, duplicate) {
       ON CONFLICT(paper_id) DO UPDATE SET mineru_status='parsed', mineru_cache_dir=excluded.mineru_cache_dir,
       updated_at=excluded.updated_at WHERE paper_processing_status.mineru_status<>'parsed'`).run(primary, duplicate);
   }
+  const primaryOriginals = db.prepare(
+    "SELECT id FROM attachments WHERE paper_id=? AND kind='pdf' ORDER BY created_at, id",
+  ).all(primary);
+  const duplicateOriginals = db.prepare(
+    "SELECT id FROM attachments WHERE paper_id=? AND kind='pdf' ORDER BY created_at, id",
+  ).all(duplicate);
+  if (primaryOriginals.length > 0 && duplicateOriginals.length > 0) {
+    // Demote incoming duplicate original PDFs to version-pdf so merging never creates an unguarded multi-PDF state.
+    db.prepare("UPDATE attachments SET kind='version-pdf' WHERE paper_id=? AND kind='pdf'").run(duplicate);
+    db.prepare(`UPDATE pdf_attachment_bindings SET role='version'
+      WHERE paper_id=? AND role IN ('original','pdf')
+        AND attachment_id IN (SELECT id FROM attachments WHERE paper_id=? AND kind='version-pdf')`).run(duplicate, duplicate);
+  } else if (primaryOriginals.length === 0 && duplicateOriginals.length > 1) {
+    db.prepare(`INSERT INTO paper_pdf_sources
+      (paper_id, primary_attachment_id, source_revision, source_paused, content_hash, source_status)
+      VALUES (?, NULL, 0, 1, NULL, 'ambiguous')
+      ON CONFLICT(paper_id) DO UPDATE SET
+        primary_attachment_id=NULL, source_revision=0, source_paused=1, content_hash=NULL, source_status='ambiguous'`).run(primary);
+  }
   for (const table of ['pdf_attachment_bindings', 'pdf_bookmarks', 'paper_references']) {
     db.prepare(`UPDATE ${table} SET paper_id=? WHERE paper_id=?`).run(primary, duplicate);
   }
   migrateMatrixRows(db, primary, duplicate);
   const result = db.prepare('UPDATE attachments SET paper_id=? WHERE paper_id=?').run(primary, duplicate);
   db.prepare('DELETE FROM papers WHERE id=?').run(duplicate);
+  if (primaryOriginals.length === 0 && duplicateOriginals.length === 1) {
+    const currentAttachments = db.prepare(
+      'SELECT id, kind, content_hash AS contentHash, stored_path AS storedPath, missing FROM attachments WHERE paper_id=? ORDER BY created_at, id',
+    ).all(primary);
+    pdfStore.createSourceWriter(db)({ id: primary, attachments: currentAttachments });
+  }
   return Number(result.changes);
 }
 
@@ -298,7 +324,13 @@ async function redundantCopies(store, appPaths, primary, duplicates) {
   const candidates = [];
   for (const id of duplicates) {
     for (const file of store.getPaper(id)?.attachments ?? []) {
-      const keep = originals.find(item => item.kind === 'pdf' && !item.missing && item.contentHash === file.contentHash);
+      const keep = originals.find(item =>
+        item.kind === 'pdf'
+        && !item.missing
+        && item.contentHash
+        && file.contentHash
+        && item.contentHash.toLowerCase() === file.contentHash.toLowerCase(),
+      );
       if (file.kind !== 'pdf' || !keep || !file.contentHash || samePath(file.storedPath, keep.storedPath)) continue;
       const paths = [file.storedPath, keep.storedPath];
       if (!paths.every(p => /\.pdf$/i.test(p) && isManagedPath(p, settings, appPaths) && isRealManagedFilePathSync(p, settings, appPaths))) continue;
@@ -306,7 +338,7 @@ async function redundantCopies(store, appPaths, primary, duplicates) {
         const [old, retained] = paths.map(p => fs.lstatSync(p));
         if (!old.isFile() || !retained.isFile() || old.size !== retained.size) continue;
         const hashes = await Promise.all(paths.map(hashFile));
-        if (hashes.every(hash => hash === file.contentHash)) candidates.push({ file, keep, old, retained });
+        if (hashes.every(hash => hash.toLowerCase() === file.contentHash.toLowerCase())) candidates.push({ file, keep, old, retained });
       } catch { /* Unverifiable files stay at their original locations. */ }
     }
   }
@@ -355,7 +387,9 @@ function createLibraryMergeAndMissingRefs(context) {
       try {
         const { result, cleanup } = withTransaction(db, () => {
           for (const id of ids) {
-            if (!store.getPaper(id)) throw new Error(`Paper does not exist: ${id}`);
+            const existingPaper = store.getPaper(id);
+            if (!existingPaper) throw new Error(`Paper does not exist: ${id}`);
+            pdfStore.assertNotAmbiguous(db, id, existingPaper);
           }
           const counts = migrateLinks(db, primaryPaperId, duplicates);
           let preservedAttachments = 0;

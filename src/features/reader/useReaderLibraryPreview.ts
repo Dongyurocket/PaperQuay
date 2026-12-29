@@ -1,3 +1,4 @@
+import { canUseOriginal } from './readerAttachments';
 import {
   useCallback,
   useEffect,
@@ -147,6 +148,20 @@ export function useReaderLibraryPreview({
   summaryModelPreset,
 }: UseReaderLibraryPreviewOptions): UseReaderLibraryPreviewResult {
   const libraryPreviewRequestIdRef = useRef<Record<string, number>>({});
+  const liveItems = useRef(allKnownItems);
+  useEffect(() => {
+    const previous = liveItems.current;
+    liveItems.current = allKnownItems;
+    const byId = new Map(allKnownItems.map(item => [item.workspaceId, item]));
+    for (const item of previous) {
+      const next = byId.get(item.workspaceId);
+      if (item.sourceRevision !== next?.sourceRevision || item.primaryAttachmentId !== next?.primaryAttachmentId ||
+          item.sourcePaused !== next?.sourcePaused) {
+        const requests = libraryPreviewRequestIdRef.current;
+        requests[item.workspaceId] = (requests[item.workspaceId] ?? 0) + 1;
+      }
+    }
+  }, [allKnownItems]);
   const savedNativeSummaryKeysRef = useRef<Set<string>>(new Set());
 
   const [libraryPreviewStates, setLibraryPreviewStates] = useState<
@@ -193,17 +208,44 @@ export function useReaderLibraryPreview({
         return;
       }
 
-      const saveKey = `${item.itemKey}::${sourceKey || 'overview'}::${textSignature(summaryText)}`;
+      const liveItem = liveItems.current.find((entry) => entry.workspaceId === item.workspaceId);
+      if (
+        liveItem &&
+        (liveItem.sourceRevision !== item.sourceRevision ||
+          liveItem.primaryAttachmentId !== item.primaryAttachmentId ||
+          !canUseOriginal(liveItem))
+      ) {
+        return;
+      }
+
+      const revisionTag = Number.isSafeInteger(item.sourceRevision) ? String(item.sourceRevision) : 'none';
+      const saveKey = `${item.itemKey}::${revisionTag}::${sourceKey || 'overview'}::${textSignature(summaryText)}`;
 
       if (savedNativeSummaryKeysRef.current.has(saveKey)) {
         return;
       }
 
+      const itemUpdatedAt = (item as WorkspaceItem & { updatedAt?: number }).updatedAt;
       savedNativeSummaryKeysRef.current.add(saveKey);
-      const updatedPaper = await updateLibraryPaper({
-        paperId: item.itemKey,
-        aiSummary: summaryText,
-      });
+      let updatedPaper;
+      try {
+        updatedPaper = await updateLibraryPaper({
+          paperId: item.itemKey,
+          aiSummary: summaryText,
+          ...(Number.isSafeInteger(item.sourceRevision)
+            ? {
+                sourceRevision: item.sourceRevision,
+                expectedSourceRevision: item.sourceRevision,
+              }
+            : {}),
+          ...(typeof itemUpdatedAt === 'number' && Number.isFinite(itemUpdatedAt)
+            ? { expectedUpdatedAt: itemUpdatedAt }
+            : {}),
+        });
+      } catch (error) {
+        savedNativeSummaryKeysRef.current.delete(saveKey);
+        throw error;
+      }
 
       window.dispatchEvent(
         new CustomEvent('paperquay:native-summary-updated', {
@@ -218,6 +260,9 @@ export function useReaderLibraryPreview({
   );
 
   const handleLibraryPreviewSync = useCallback((payload: LibraryPreviewSyncPayload) => {
+    if (payload.item.activeAttachmentId && !liveItems.current.some(item =>
+      item.workspaceId === payload.item.workspaceId && item.sourceRevision === payload.item.sourceRevision &&
+      item.primaryAttachmentId === payload.item.activeAttachmentId && canUseOriginal(item))) return;
     if (payload.summary) {
       void persistNativeLibraryOverview(
         payload.item,
@@ -288,7 +333,7 @@ export function useReaderLibraryPreview({
       const nextEntries = await Promise.all(
         allKnownItems.map(async (item) => [
           item.workspaceId,
-          await hasExistingMineruOutput(item, {
+          canUseOriginal(item) && await hasExistingMineruOutput(item, {
             autoLoadSiblingJson: settings.autoLoadSiblingJson,
             mineruCacheDir: settings.mineruCacheDir,
           }),
@@ -328,6 +373,7 @@ export function useReaderLibraryPreview({
       const restoredEntries = (
         await Promise.all(
           allKnownItems.map(async (item) => {
+            if (!canUseOriginal(item)) return null;
             const cachedTranslation = await readTranslationCache({
               item,
               mineruCacheDir: settings.mineruCacheDir,
@@ -601,6 +647,7 @@ export function useReaderLibraryPreview({
         allowGenerate?: boolean;
       },
     ): Promise<LibraryPreviewOutcome> => {
+      if (!canUseOriginal(item)) return 'skipped';
       const allowGenerate = options?.allowGenerate ?? true;
       const cachedState = libraryPreviewStates[item.workspaceId];
 
@@ -672,7 +719,7 @@ export function useReaderLibraryPreview({
           errorMessage,
         } = summaryRequest;
         const historySummary =
-          loadPaperHistory(item.workspaceId)?.paperSummarySourceKey === sourceKey
+          !item.sourceRevision && loadPaperHistory(item.workspaceId)?.paperSummarySourceKey === sourceKey
             ? loadPaperHistory(item.workspaceId)?.paperSummary ?? null
             : null;
         const cachedSummaryResult = force
@@ -970,7 +1017,7 @@ export function useReaderLibraryPreview({
   }, [generateLibraryPreview]);
 
   useEffect(() => {
-    if (activeTabId !== HOME_TAB_ID || !selectedLibraryItem) {
+    if (activeTabId !== HOME_TAB_ID || !selectedLibraryItem || !canUseOriginal(selectedLibraryItem)) {
       return;
     }
 

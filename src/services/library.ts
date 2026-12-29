@@ -3,6 +3,8 @@ import { emitRagIndexStatusUpdated } from './ragIndexStatus.ts';
 import { listen } from '../platform/electron/event';
 import type {
   AddAttachmentRequest,
+  AttachmentChangePreview,
+  AttachmentChangePreviewRequest,
   AuthorAlias,
   AuthorVariantCandidateGroup,
   BackfillAuthorAffiliationsResult,
@@ -41,6 +43,8 @@ import type {
   PdfNamingValidationResult,
   MoveCategoryRequest,
   RelocateAttachmentRequest,
+  AttachmentChangeCommitRequest,
+  AttachmentChangeResult,
   RemoveAttachmentRequest,
   ReorderPapersRequest,
   SavedLibraryView,
@@ -406,8 +410,13 @@ export async function setLibraryPaperCategories(
   }
 }
 
+export type UpdateLibraryPaperRequest = UpdatePaperRequest & {
+  sourceRevision?: number;
+  expectedSourceRevision?: number;
+};
+
 export async function updateLibraryPaper(
-  request: UpdatePaperRequest,
+  request: UpdateLibraryPaperRequest,
 ): Promise<LiteraturePaper> {
   try {
     return await invoke<LiteraturePaper>('library_update_paper', { request });
@@ -517,6 +526,16 @@ export async function relocateLibraryAttachment(
   }
 }
 
+export async function previewLibraryAttachmentChange(
+  request: AttachmentChangePreviewRequest,
+): Promise<AttachmentChangePreview> {
+  try {
+    return await invoke<AttachmentChangePreview>('library_preview_attachment_change', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '预览 PDF 附件操作失败'));
+  }
+}
+
 export async function addLibraryAttachment(
   request: AddAttachmentRequest,
 ): Promise<LiteraturePaper> {
@@ -546,6 +565,77 @@ export async function removeLibraryAttachment(
     return await invoke<LiteraturePaper>('library_remove_attachment', { request });
   } catch (error) {
     throw new Error(toErrorMessage(error, '移除附件失败'));
+  }
+}
+
+export async function commitLibraryAttachmentChange(
+  request: AttachmentChangeCommitRequest,
+): Promise<AttachmentChangeResult> {
+  try {
+    return await invoke<AttachmentChangeResult>('library_commit_attachment_change', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '提交 PDF 附件操作失败'));
+  }
+}
+
+export type HistoricalAttachmentStatus = 'available' | 'unlocatable' | 'hash-mismatch';
+
+export interface AttachmentHistoryEntry {
+  paperId: string;
+  attachmentId: string;
+  operationId: string;
+  sourceRevision: number;
+  kind: string;
+  fileName: string | null;
+  pageCount: number | null;
+  contentHash: string | null;
+  assetId: string | null;
+  createdAt: number;
+  detached: boolean;
+  status: HistoricalAttachmentStatus;
+  reason: string | null;
+  storedPath: string | null;
+  ownership: string | null;
+  pendingReviewCount: number;
+  excerpts: string[];
+}
+
+export interface ReopenHistoricalAttachmentResult {
+  status: HistoricalAttachmentStatus;
+  reason: string | null;
+  paperId: string;
+  attachmentId: string;
+  operationId: string | null;
+  fileName: string | null;
+  pageCount: number | null;
+  contentHash: string | null;
+  actualHash: string | null;
+  assetId: string | null;
+  storedPath: string | null;
+  ownership: string | null;
+  detached: boolean;
+  pendingReviewCount: number;
+  excerpts: string[];
+  suggestedActions: Array<'relocate' | 'reattach'>;
+}
+
+export async function listAttachmentHistory(
+  request: { paperId: string; detachedOnly?: boolean },
+): Promise<AttachmentHistoryEntry[]> {
+  try {
+    return await invoke<AttachmentHistoryEntry[]>('library_list_attachment_history', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '读取解绑历史附件失败'));
+  }
+}
+
+export async function reopenHistoricalAttachment(
+  request: { paperId: string; attachmentId: string; operationId?: string },
+): Promise<ReopenHistoricalAttachmentResult> {
+  try {
+    return await invoke<ReopenHistoricalAttachmentResult>('library_reopen_historical_attachment', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '重新打开历史附件失败'));
   }
 }
 

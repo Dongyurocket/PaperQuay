@@ -1204,6 +1204,9 @@ test('LIB-07/3: LiteraturePaperDetails renders 1-click Tier selector in header a
       paperDetailsSections: 'export const loadPaperDetailsSections = () => ({ information: false, abstract: false, overview: false, keywords: false, notes: false, readingTime: true }); export const persistPaperDetailsSections = () => {};',
       paperOverviewPresentation: 'export const parsePaperOverviewForDisplay = () => [];',
       PaperEditForm: 'export default function PaperEditForm() { return null; }',
+      PaperAttachments: 'export default function PaperAttachments() { return null; }',
+      PdfQualityPanel: 'export function PdfQualityPanel() { return null; }',
+      PdfLocatorPanel: 'export function PdfLocatorPanel() { return null; }',
       PaperDetailsStatusBar: 'export default function PaperDetailsStatusBar() { return null; }',
       PaperRagPanel: 'export default function PaperRagPanel() { return null; }',
       MetadataRecognitionDialog: 'export default function MetadataRecognitionDialog() { return null; }',
@@ -1346,6 +1349,7 @@ test('LIB-07/4: LiteratureLibraryView restores Smart View category/search, clear
           return null;
         }
       `,
+      useAttachmentRebuild: 'export const useAttachmentRebuild = () => ({ states: {} });',
       LiteraturePaperDetails: 'export default function LiteraturePaperDetails() { return null; }',
       TranslatedPdfLanguageBatchDialog: 'export default function TranslatedPdfLanguageBatchDialog() { return null; }',
       TranslatedPdfLanguageConfirmDialog: 'export default function TranslatedPdfLanguageConfirmDialog() { return null; }',

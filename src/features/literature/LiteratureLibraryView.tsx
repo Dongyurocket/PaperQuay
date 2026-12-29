@@ -33,6 +33,9 @@ import CitationImportModal, { OPEN_CITATION_IMPORT_MODAL_EVENT } from './compone
 import LibraryConfirmDialog from './components/LibraryConfirmDialog';
 import LibraryTextInputDialog from './components/LibraryTextInputDialog';
 import LiteratureCategorySidebar from './components/LiteratureCategorySidebar';
+import { useAttachmentRebuild } from './hooks/useAttachmentRebuild';
+import { primaryPdf } from './attachmentChange';
+import type { AttachmentIntent } from './components/PaperAttachments';
 import LiteraturePaperDetails from './components/LiteraturePaperDetails';
 import TranslatedPdfLanguageBatchDialog from './components/TranslatedPdfLanguageBatchDialog';
 import TranslatedPdfLanguageConfirmDialog from './components/TranslatedPdfLanguageConfirmDialog';
@@ -184,6 +187,7 @@ function LiteratureLibraryView({
     y: number;
     anchor: HTMLButtonElement;
   } | null>(null);
+  const [attachmentIntent, setAttachmentIntent] = useState<AttachmentIntent>();
   const [paperContextMenu, setPaperContextMenu] = useState<PaperContextMenuState | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<LibraryConfirmDialogState | null>(null);
   const [titleDisplayMode, setTitleDisplayMode] = useState<PaperTitleDisplayMode>(
@@ -332,6 +336,7 @@ function LiteratureLibraryView({
     setSelectedPaperId,
   } = catalog;
 
+  const attachmentRebuild = useAttachmentRebuild(libraryStorageDir);
   const selectedPaperRagEntries = useMemo(() => {
     if (!selectedPaper || !ragStatusEntriesByDocumentKey) {
       return EMPTY_RAG_STATUS_ENTRIES;
@@ -644,56 +649,14 @@ function LiteratureLibraryView({
     });
   };
 
-  const handleOpenTagDialogFromContextMenu = () => {
+  const runPaperMenuAction = (action: (paper: LiteraturePaper) => void) => {
+    const paper = paperContextMenu?.paper;
+    setPaperContextMenu(null);
     if (demoMode) {
       showDemoLockedMessage();
-      setPaperContextMenu(null);
       return;
     }
-
-    const paper = paperContextMenu?.paper;
-
-    setPaperContextMenu(null);
-
-    if (paper) {
-      metadataJobs.setTagDialogPaper(paper);
-    }
-  };
-
-  const handleOpenMetadataDialogFromContextMenu = () => {
-    if (demoMode) {
-      showDemoLockedMessage();
-      setPaperContextMenu(null);
-      return;
-    }
-
-    const paper = paperContextMenu?.paper;
-
-    setPaperContextMenu(null);
-
-    if (paper) {
-      metadataJobs.setMetadataDialog({
-        paper,
-        title: paper.title,
-        doi: paper.doi ?? '',
-      });
-    }
-  };
-
-  const handleIndexPaperRagFromContextMenu = () => {
-    if (demoMode) {
-      showDemoLockedMessage();
-      setPaperContextMenu(null);
-      return;
-    }
-
-    const paper = paperContextMenu?.paper;
-
-    setPaperContextMenu(null);
-
-    if (paper) {
-      onIndexPaperRag?.(paper.id);
-    }
+    if (paper) action(paper);
   };
 
   const clearPaperRagIndexAfterConfirm = async (paper: LiteraturePaper) => {
@@ -862,7 +825,22 @@ function LiteratureLibraryView({
     }
 
     const paper = paperContextMenu.paper;
+    const original = primaryPdf(paper);
     const entries: MenuEntry[] = [
+      ...(selectedCount < 2 ? [{
+        id: 'manage-attachments',
+        label: !original ? l('添加原文 PDF', 'Add original PDF')
+          : original.missing ? l('重新定位原文 PDF', 'Relocate original PDF') : l('管理附件', 'Manage attachments'),
+        disabled: demoMode || paperSaving,
+        onSelect: () => {
+          handleSelectPaperRow(paper.id);
+          setAttachmentIntent({
+            paperId: paper.id,
+            action: !original ? 'attach-original' : original.missing ? 'relocate' : undefined,
+            attachmentId: original?.id,
+          });
+        },
+      }] : []),
       {
         id: 'toggle-favorite',
         label: paper.isFavorite
@@ -882,7 +860,7 @@ function LiteratureLibraryView({
         id: 'add-tag',
         label: l('添加自定义标签', 'Add Custom Tag'),
         icon: <Tag className="h-4 w-4 text-[var(--pq-info)]" strokeWidth={1.9} />,
-        onSelect: handleOpenTagDialogFromContextMenu,
+        onSelect: () => runPaperMenuAction(metadataJobs.setTagDialogPaper),
       },
       { type: 'separator', id: 'paper-tier-separator' },
       ...getPaperTierOptions(l).map(({ tier, label }): MenuEntry => ({
@@ -910,9 +888,9 @@ function LiteratureLibraryView({
         id: 'parse-metadata',
         label: l('解析元数据', 'Parse Metadata'),
         icon: <Sparkles className="h-4 w-4 text-[var(--pq-accent)]" strokeWidth={1.9} />,
-        onSelect: () => {
-          handleOpenMetadataDialogFromContextMenu();
-        },
+        onSelect: () => runPaperMenuAction(item => {
+          metadataJobs.setMetadataDialog({ paper: item, title: item.title, doi: item.doi ?? '' });
+        }),
       },
       {
         id: 'open-in-graph',
@@ -957,7 +935,7 @@ function LiteratureLibraryView({
                 : l('重建 RAG 索引', 'Rebuild RAG index'),
         disabled: ragIndexingDocumentKey === paper.id || paper.ragEnabled === false,
         icon: <Database className="h-4 w-4 text-[var(--pq-accent)]" strokeWidth={1.9} />,
-        onSelect: handleIndexPaperRagFromContextMenu,
+        onSelect: () => runPaperMenuAction(item => onIndexPaperRag?.(item.id)),
       });
     }
 
@@ -1112,9 +1090,11 @@ function LiteratureLibraryView({
       onTranslatePaper={onTranslatePaper}
       onTranslatePaperTitle={onTranslatePaperTitle}
       onGenerateTranslatedPdf={(paper) => void metadataJobs.handleGenerateTranslatedPdf(paper)}
-      onAttachTranslatedPdf={(paper) => void metadataJobs.handleAttachTranslatedPdf(paper)}
-      onRemoveTranslatedPdf={metadataJobs.handleRemoveTranslatedPdf}
-      onUpdateTranslatedPdfLanguage={metadataJobs.handleUpdateTranslatedPdfLanguage}
+      attachmentRebuild={attachmentRebuild}
+      attachmentIntent={attachmentIntent}
+      onAttachmentIntent={setAttachmentIntent}
+      onAttachmentRefresh={refreshAll}
+      demoMode={demoMode}
       onRetainPdfChanged={() => void refreshAll()}
       onGenerateSummary={onGenerateSummary}
       ragStatus={

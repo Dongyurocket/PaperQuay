@@ -23,7 +23,7 @@ import type {
 } from '../../types/reader';
 import type { LiteraturePaper, LiteraturePaperTaskState } from '../../types/library';
 import type { MineruParseQualitySummary } from './parseQuality';
-import { resolvePaperPdfAttachment, resolvePaperTranslatedPdfAttachment } from '../../utils/libraryPaper.ts';
+import { resolveAttachmentPdfPath, resolvePaperPdfAttachment, resolvePaperTranslatedPdfAttachment } from '../../utils/libraryPaper.ts';
 import { getFileNameFromPath } from '../../utils/text.ts';
 import { validateCustomResearchSkillsList } from '../../shared/qaResearchSkills.cjs';
 
@@ -1388,14 +1388,34 @@ export function createNativeLibraryWorkspaceItem(
   paper: LiteraturePaper,
   storageDir?: string | null,
 ): WorkspaceItem | null {
-  const resolvedAttachment = resolvePaperPdfAttachment(paper, { storageDir });
+  const primary = resolvePaperPdfAttachment(paper, { storageDir });
+  const pdfVariants = paper.attachments
+    .filter(item => !item.missing && (!item.paperId || item.paperId === paper.id) &&
+      (!item.availability || item.availability === 'available') &&
+      ['pdf', 'translated-pdf', 'version-pdf', 'supplementary-pdf', 'annotated-pdf'].includes(item.kind))
+    .map((item) => ({
+      attachmentId: item.id,
+      path: resolveAttachmentPdfPath(item, { storageDir }),
+      contentHash: item.contentHash,
+      pageCount: item.pageCount,
+      name: item.fileName,
+      label: [item.label, item.versionDate, item.kind === 'translated-pdf' && item.variant === 'sbs' ? 'SBS' : null]
+        .filter(Boolean).join(' · '),
+      role: item.kind === 'translated-pdf'
+        ? `Translated${item.language ? ` · ${item.language}` : ''}`
+        : item.kind === 'supplementary-pdf' ? 'Supplementary'
+        : item.kind === 'annotated-pdf' ? 'Annotated'
+        : item.id === primary?.attachment.id ? 'Original' : 'Version',
+    }))
+    .filter((item) => item.path);
+  const original = pdfVariants.find(item => item.role === 'Original');
+  const active = original ?? pdfVariants[0];
+  if (!active) return null;
 
-  if (!resolvedAttachment) {
-    return null;
-  }
-
-  const { attachment, path } = resolvedAttachment;
-  const translatedPdfPath = resolvePaperTranslatedPdfAttachment(paper, { storageDir })?.path;
+  const translatedPdfPath = resolvePaperTranslatedPdfAttachment({
+    ...paper,
+    attachments: paper.attachments.filter(item => pdfVariants.some(variant => variant.attachmentId === item.id)),
+  }, { storageDir })?.path;
   const workspaceId = `native-library:${paper.id}`;
 
   return {
@@ -1406,25 +1426,14 @@ export function createNativeLibraryWorkspaceItem(
       : 'Unknown Authors',
     year: paper.year ?? '',
     itemType: 'pdf',
-    attachmentFilename: attachment.fileName,
-    localPdfPath: path,
-    translatedPdfPath: translatedPdfPath ?? undefined,
-    pdfVariants: paper.attachments
-      .filter((item) => item.kind.toLowerCase().includes('pdf') && !item.missing)
-      .map((item) => ({
-        path: item.relativePath && storageDir
-          ? `${storageDir.replace(/[\\/]+$/, '')}${storageDir.includes('\\') ? '\\' : '/'}${item.relativePath.replace(/^[\\/]+/, '')}`
-          : item.storedPath || item.originalPath || '',
-        name: item.fileName,
-        role: item.kind === 'translated-pdf'
-          ? `Translated${item.language ? ` · ${item.language}` : ''}`
-          : item.kind === 'annotated-pdf'
-            ? 'Annotated'
-            : item.kind === 'pdf'
-              ? 'Original'
-              : 'Other',
-      }))
-      .filter((item) => item.path),
+    attachmentFilename: active.name,
+    localPdfPath: active.path,
+    translatedPdfPath,
+    primaryAttachmentId: paper.primaryAttachmentId ?? primary?.attachment.id ?? null,
+    activeAttachmentId: active.attachmentId,
+    sourceRevision: paper.sourceRevision,
+    sourcePaused: paper.sourcePaused,
+    pdfVariants,
     source: 'native-library',
     workspaceId,
     groupKey: workspaceId,

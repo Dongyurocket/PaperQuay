@@ -1,3 +1,4 @@
+import { canUseOriginal } from './readerAttachments';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { flattenMineruPages, parseMineruPages } from '../../services/mineru';
@@ -239,11 +240,18 @@ export function useReaderRagIndexActions({
   const indexOneItem = useCallback(
     async (
       entry: (typeof indexableItems)[number],
-      { force = true, signal }: { force?: boolean; signal?: AbortSignal } = {},
+      { force = true, rebuild = false, signal }: { force?: boolean; rebuild?: boolean; signal?: AbortSignal } = {},
     ) => {
-      const existingParse = await findExistingMineruJson(entry.item);
+      const { item } = entry;
+      if (item.ragEnabled === false) return { outcome: 'excluded' as const };
+      const resume = rebuild && item.sourceRevision != null;
+      if (!canUseOriginal(resume ? { ...item, sourcePaused: false } : item)) {
+        return { outcome: 'skipped' as const };
+      }
+      const existingParse = await findExistingMineruJson(item);
 
-      if (!existingParse) {
+      const allowPdfFallback = rebuild && item.localPdfPath && settings.ragSourceMode !== 'mineru-markdown';
+      if (!existingParse && !allowPdfFallback) {
         return { outcome: 'skipped' as const };
       }
 
@@ -251,8 +259,9 @@ export function useReaderRagIndexActions({
         item: entry.item,
         settings,
         embeddingApiKey,
-        contentJsonText: existingParse.jsonText,
-        mineruPath: existingParse.path,
+        contentJsonText: existingParse?.jsonText,
+        mineruPath: existingParse?.path,
+        rebuild: resume,
         force,
         signal,
         l,
@@ -303,6 +312,8 @@ export function useReaderRagIndexActions({
     const selection = selectRagBatchTargets(entries.map((entry) => ({
       paperId: entry.documentKey,
       ragEnabled: entry.ragEnabled,
+      sourcePaused: entry.item.sourcePaused,
+      primaryAttachmentId: entry.item.primaryAttachmentId,
       mineruParsed: mergedParseStatusMap[entry.workspaceId] === true,
       status: aggregateRagIndexStatus(ragStatusByDocumentKey[entry.documentKey], aggregateOptions),
     })), mode);
@@ -413,7 +424,10 @@ export function useReaderRagIndexActions({
         autoRetryAttemptsRef.current.clear();
         lastAutoRetryAtRef.current = 0;
       }
-      const batchEntries = await resolveBatchEntries(options.paperIds);
+      const resolvedEntries = await resolveBatchEntries(options.paperIds);
+      const batchEntries = options.reason === 'auto'
+        ? resolvedEntries.filter(entry => canUseOriginal(entry.item))
+        : resolvedEntries;
       const { selection, entries: candidates } = mode === 'parse-updated'
         ? await inspectParseUpdatedSelection(batchEntries)
         : buildBatchSelection(batchEntries, mode);
@@ -506,6 +520,7 @@ export function useReaderRagIndexActions({
           try {
             const result = await indexOneItem(entry, {
               force,
+              rebuild: mode === 'rebuild' && options.reason !== 'auto',
               signal: itemController.signal,
             });
 
@@ -736,7 +751,7 @@ export function useReaderRagIndexActions({
       autoRetryAttemptsRef.current.delete(documentKey);
 
       try {
-        const result = await indexOneItem(entry, { signal: singleController.signal });
+        const result = await indexOneItem(entry, { rebuild: true, signal: singleController.signal });
 
         if (result.outcome === 'failed') {
           setStatusMessage(

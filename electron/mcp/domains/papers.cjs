@@ -1,7 +1,8 @@
 'use strict';
 
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
-const { boundedInt, cleanString, getTableColumns, measureSqliteFileBytes } = require('./shared.cjs');
+const { boundedInt, cleanString, getTableColumns, measureSqliteFileBytes, isPdfSourceUnavailable, isRagSourceBlocked } = require('./shared.cjs');
+const { readSources, sourceFields, readOwnership } = require('../../backend/pdfAttachmentStore.cjs');
 const { searchPapers } = require('./papersSearch.cjs');
 
 /** @returns {any} */
@@ -366,11 +367,13 @@ function getPaperBrief(service, {
   let index = details.ragEnabled === false
     ? { available: false, indexed: false, status: 'excluded', preservedIndex: false }
     : { available: false, indexed: false };
-  const ragDb = service.getRagDb();
+  const unavailable = isPdfSourceUnavailable(details);
+  const ragDb = unavailable ? null : service.getRagDb();
   if (ragDb) {
     try {
       const ragIndexColumns = getTableColumns(ragDb, 'rag_indexes');
-      if (ragIndexColumns.size > 0) {
+      const stale = details.sourceRevision > 0 && isRagSourceBlocked(service, ragDb, id, details);
+      if (ragIndexColumns.size > 0 && !stale) {
         const docCandidates = paperIdCandidates(id);
         const docPlaceholders = docCandidates.map(() => '?').join(', ');
         const totalChunksExpression = ragIndexColumns.has('total_chunk_count')
@@ -433,7 +436,7 @@ function getPaperBrief(service, {
     ? service.listAnnotations({ paperId: id, limit: boundedInt(annotationLimit, 5, 1, 20) })
     : null;
   const safeOutlineLimit = boundedInt(outlineLimit, 30, 1, 200);
-  const outline = includeOutline
+  const outline = includeOutline && !unavailable
     ? service.getPaperOutline({ paperId: id, maxDepth: boundedInt(outlineMaxDepth, 2, 1, 6) })
     : null;
 
@@ -452,6 +455,9 @@ function getPaperBrief(service, {
       tags: details.tags,
       categoryIds: details.categoryIds,
       ragEnabled: details.ragEnabled,
+      primaryAttachmentId: details.primaryAttachmentId,
+      sourceRevision: details.sourceRevision,
+      sourcePaused: details.sourcePaused,
       aiSummary: includeAiSummary ? details.aiSummary : null,
       userNote: details.userNote,
       updatedAt: details.updatedAt,
@@ -520,17 +526,26 @@ function getPaperDetails(service, { paperId } = {}) {
       SELECT category_id FROM paper_categories WHERE paper_id = ? ORDER BY sort_order
     `).all(id).map((/** @type {any} */ r) => r.category_id);
 
-    const attCols = getTableColumns(db, 'attachments');
-    const attLanguageSelect = attCols.has('language') ? 'language,' : 'NULL AS language,';
-    const attachments = db.prepare(`
-      SELECT id, kind, ${attLanguageSelect} stored_path AS storedPath, relative_path AS relativePath,
-        file_name AS fileName, file_size AS fileSize, missing
-      FROM attachments WHERE paper_id = ? ORDER BY created_at
-    `).all(id).map((/** @type {any} */ att) => ({
-      ...att,
-      language: att.language ?? null,
-      missing: Boolean(att.missing),
-    }));
+    const attachments = db.prepare('SELECT * FROM attachments WHERE paper_id = ? ORDER BY created_at')
+      .all(id).map((/** @type {any} */ att) => ({
+        id: att.id,
+        kind: att.kind,
+        language: att.language ?? null,
+        variant: att.variant ?? null,
+        label: att.label ?? null,
+        versionDate: att.version_date ?? null,
+        source: att.source ?? null,
+        pageCount: att.page_count ?? null,
+        ownership: readOwnership(att.ownership) ?? null,
+        contentHash: att.content_hash ?? null,
+        storedPath: att.stored_path,
+        relativePath: att.relative_path,
+        fileName: att.file_name,
+        fileSize: att.file_size,
+        missing: Boolean(att.missing),
+        available: Boolean(att.stored_path && !att.missing),
+      }));
+    const source = sourceFields(readSources(db, [id]).get(id), attachments);
 
     return {
       id: paper.id,
@@ -559,10 +574,11 @@ function getPaperDetails(service, { paperId } = {}) {
       categoryIds,
       tags: tags.map((/** @type {any} */ t) => t.name),
       userNote: paper.user_note || null,
-      aiSummary: paper.ai_summary || null,
+      aiSummary: isPdfSourceUnavailable(source) ? null : paper.ai_summary || null,
       citation: paper.citation || null,
       isFavorite: Boolean(paper.is_favorite),
       ragEnabled: paper.rag_enabled == null ? true : paper.rag_enabled !== 0,
+      ...source,
       updatedAt: Number(paper.updated_at) || 0,
       attachments,
     };

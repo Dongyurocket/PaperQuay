@@ -17,11 +17,12 @@ const ASSET_DIR = process.env.PAPERQUAY_AXE_OUT_DIR
       ? path.resolve('docs/assets/audit-2026-11-24')
       : path.resolve('.tmp-audit', 'axe-assets');
 const REPORT_PATH = path.join(ASSET_DIR, 'axe-report.json');
+const SETTLE_MS = 750;
 
 /**
- * E4/E1：真实 Electron 渲染下的 axe 扫描与浅/深主题截图。
+ * E4/E1/B5：真实 Electron 渲染下的 axe 扫描与浅/深主题、中/英双语、窄屏与高缩放截图。
  *
- * 默认跳过（启动 Electron + 双主题扫描约 1 分钟），发布前用
+ * 默认跳过（启动 Electron + 矩阵扫描约 1-2 分钟），发布前用
  *   PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs
  * 运行；默认结果写入 .tmp-audit/axe-assets/（传 PAPERQUAY_AXE_OUT_DIR 或
  * PAPERQUAY_AUDIT_ROOT 可自定义输出目录；显式传 PAPERQUAY_UPDATE_AUDIT_BASELINE=1
@@ -50,21 +51,119 @@ async function resolveElectronVersion() {
   return 'unknown';
 }
 
-async function clickAria(app, label) {
+async function clickAria(app, labels) {
+  const candidates = Array.isArray(labels) ? labels : [labels];
   const clicked = await app.evaluate(`(() => {
+    const wanted = ${JSON.stringify(candidates)};
     const el = [...document.querySelectorAll('button,[role="button"]')]
-      .find((node) => node.getAttribute('aria-label') === ${JSON.stringify(label)});
+      .find((node) => wanted.includes(node.getAttribute('aria-label')));
     if (!el) return false;
     el.click();
     return true;
   })()`);
-  assert.equal(clicked, true, `missing control with aria-label ${label}`);
+  assert.equal(clicked, true, `missing control with aria-label ${candidates.join(' / ')}`);
 }
 
 async function openLibrary(app) {
-  await clickAria(app, '文库');
-  await app.waitFor(`Boolean(document.querySelector('[data-paper-row-id]')) || document.body.innerText.includes('导入')`);
+  await clickAria(app, ['文库', 'Library']);
+  await app.waitFor(`Boolean(document.querySelector('[data-paper-row-id]')) || document.body.innerText.includes('导入') || document.body.innerText.includes('Import')`);
   await app.waitFor(`document.body.innerText.includes('Audited Root Category')`, { timeoutMs: 30_000 });
+}
+
+async function selectPaperRow(app, paperId) {
+  await openLibrary(app);
+  const selector = paperId ? `[data-paper-row-id=${JSON.stringify(paperId)}]` : '[data-paper-row-id]';
+  const clicked = await app.evaluate(`(() => {
+    const row = document.querySelector(${JSON.stringify(selector)});
+    if (!row) return false;
+    row.click();
+    return true;
+  })()`);
+  assert.equal(clicked, true, `missing paper row ${paperId ?? '(first)'}`);
+  await app.waitFor(
+    `Boolean(document.querySelector('section[aria-label="附件"], section[aria-label="Attachments"]'))`,
+    { timeoutMs: 30_000 },
+  );
+}
+
+async function closeAnyDialogOrMenu(app) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const hasOpen = await app.evaluate(`Boolean(document.querySelector('[role="dialog"], [role="menu"]'))`);
+    if (!hasOpen) return;
+    await app.evaluate(`(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      return true;
+    })()`);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+async function openAttachmentMenu(app, paperId) {
+  await selectPaperRow(app, paperId);
+  await closeAnyDialogOrMenu(app);
+  const opened = await app.evaluate(`(() => {
+    const section = document.querySelector('section[aria-label="附件"], section[aria-label="Attachments"]');
+    if (!section) return false;
+    section.scrollIntoView({ block: 'center' });
+    const trigger = section.querySelector('button[aria-haspopup="menu"]');
+    if (!trigger) return false;
+    trigger.click();
+    return true;
+  })()`);
+  assert.equal(opened, true, 'failed to open attachment menu');
+  await app.waitFor(`Boolean(document.querySelector('[role="menu"]'))`, { timeoutMs: 15_000 });
+}
+
+async function openAttachmentChangeDialog(app, paperId) {
+  await openAttachmentMenu(app, paperId);
+  const clicked = await app.evaluate(`(() => {
+    const menu = document.querySelector('[role="menu"]');
+    if (!menu) return false;
+    const item = menu.querySelector('[role="menuitem"]:not([disabled])');
+    if (!item) return false;
+    item.click();
+    return true;
+  })()`);
+  assert.equal(clicked, true, 'failed to select attachment action from menu');
+  await app.waitFor(`Boolean(document.querySelector('#attachment-action'))`, { timeoutMs: 15_000 });
+}
+
+async function openPdfLocatorPanel(app, paperId) {
+  await selectPaperRow(app, paperId);
+  await closeAnyDialogOrMenu(app);
+  const opened = await app.evaluate(`(() => {
+    const btn = [...document.querySelectorAll('button')].find((node) => {
+      const text = (node.textContent || '').trim();
+      return text === '复核摘录定位' || text === 'Review excerpt locations';
+    });
+    if (!btn) return false;
+    btn.scrollIntoView({ block: 'center' });
+    btn.click();
+    return true;
+  })()`);
+  assert.equal(opened, true, 'missing PdfLocatorPanel trigger button');
+  await app.waitFor(`Boolean(document.querySelector('[role="dialog"]'))`, { timeoutMs: 15_000 });
+}
+
+async function openPdfQualityPanel(app, paperId) {
+  await selectPaperRow(app, paperId);
+  await closeAnyDialogOrMenu(app);
+  const ready = await app.evaluate(`(() => {
+    const section = document.querySelector('section[aria-label="PDF 检查与补齐"], section[aria-label="PDF quality"]');
+    if (!section) return false;
+    section.scrollIntoView({ block: 'center' });
+    const checkBtn = [...section.querySelectorAll('button')].find((node) => {
+      const text = (node.textContent || '').trim();
+      return text === '检查 PDF 与题录' || text === 'Check PDF against metadata';
+    });
+    if (checkBtn && !checkBtn.disabled) checkBtn.click();
+    return true;
+  })()`);
+  assert.equal(ready, true, 'missing PdfQualityPanel section');
+  await app.waitFor(
+    `Boolean(document.querySelector('section[aria-label="PDF 检查与补齐"] article, section[aria-label="PDF quality"] article, section[aria-label="PDF 检查与补齐"] [role="status"], section[aria-label="PDF quality"] [role="status"]'))`,
+    { timeoutMs: 30_000 },
+  );
 }
 
 async function openReader(app) {
@@ -83,10 +182,9 @@ async function openReader(app) {
 }
 
 async function openNotes(app, seededNoteTitle) {
-  await clickAria(app, '笔记');
-  await app.waitFor(`Boolean(document.querySelector('[aria-label="新建笔记"]'))`, { timeoutMs: 30_000 });
+  await clickAria(app, ['笔记', 'Notes']);
+  await app.waitFor(`Boolean(document.querySelector('[aria-label="新建笔记"], [aria-label="New note"]'))`, { timeoutMs: 30_000 });
   if (seededNoteTitle) {
-    // Expand "未分类" tree node if it starts collapsed so seeded uncategorized notes appear in the tree.
     await app.waitFor(
       `document.body.innerText.includes(${JSON.stringify(seededNoteTitle)}) || Boolean(document.querySelector('button[aria-label="展开未分类"]:not([disabled])'))`,
       { timeoutMs: 30_000 },
@@ -107,8 +205,7 @@ async function openNotes(app, seededNoteTitle) {
     })()`);
     assert.equal(clicked, true, `missing seeded note ${seededNoteTitle}`);
   } else {
-    // 扫描列表 + 已打开的编辑器，而不是只扫空态。
-    await clickAria(app, '新建笔记');
+    await clickAria(app, ['新建笔记', 'New note']);
   }
   await app.waitFor(`Boolean(document.querySelector('.ProseMirror,[contenteditable="true"]'))`, { timeoutMs: 30_000 });
   if (seededNoteTitle) {
@@ -117,12 +214,12 @@ async function openNotes(app, seededNoteTitle) {
 }
 
 async function openGraph(app) {
-  await clickAria(app, '图谱');
-  await app.waitFor(`Boolean(document.querySelector('[aria-label="放大"]'))`, { timeoutMs: 30_000 });
+  await clickAria(app, ['图谱', 'Graph']);
+  await app.waitFor(`Boolean(document.querySelector('[aria-label="放大"], [aria-label="Zoom in"]'))`, { timeoutMs: 30_000 });
 }
 
 async function openSettings(app) {
-  await clickAria(app, '设置');
+  await clickAria(app, ['设置', 'Settings']);
   await app.waitFor(`Boolean(document.querySelector('#pq-preferences-title'))`, { timeoutMs: 30_000 });
 }
 
@@ -153,6 +250,39 @@ async function openModelsSettingsWithParams(app) {
     if (paramsBtn) paramsBtn.click();
     return Boolean(paramsBtn);
   })()`);
+}
+
+async function setUiLanguage(app, language) {
+  await app.evaluate(`(async () => {
+    try {
+      await window.paperquay.invoke('app_settings_patch', { patch: { uiLanguage: ${JSON.stringify(language)} } });
+    } catch {}
+    try {
+      const raw = localStorage.getItem('paper-reader-settings-v3');
+      const parsed = raw ? JSON.parse(raw) : {};
+      parsed.uiLanguage = ${JSON.stringify(language)};
+      localStorage.setItem('paper-reader-settings-v3', JSON.stringify(parsed));
+    } catch {}
+    return true;
+  })()`);
+  await app.reload();
+  await app.waitFor(`document.documentElement.lang === ${JSON.stringify(language)}`, { timeoutMs: 30_000 });
+  await app.injectAxe();
+}
+
+async function setDeviceMetrics(app, { width, height, deviceScaleFactor = 1 }) {
+  await app.cdp.send('Emulation.setDeviceMetricsOverride', {
+    width,
+    height,
+    deviceScaleFactor,
+    mobile: false,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+}
+
+async function clearDeviceMetrics(app) {
+  await app.cdp.send('Emulation.clearDeviceMetricsOverride');
+  await new Promise((resolve) => setTimeout(resolve, 200));
 }
 
 async function verifyDarkContrastInDom(app, theme) {
@@ -293,7 +423,6 @@ function serious(violations) {
  */
 async function redactPersonalPaths(app) {
   await app.evaluate(`(() => {
-    // 整个盘符绝对路径都替换掉：只去用户名仍会暴露仓库/夹具目录。
     const pattern = /[A-Za-z]:\\\\+[^\\s"'<>]+/g;
     const replacement = 'C:\\\\PaperQuayAudit';
     const replace = (text) => String(text ?? '').replace(pattern, replacement);
@@ -304,7 +433,6 @@ async function redactPersonalPaths(app) {
       if (next !== node.nodeValue) node.nodeValue = next;
       node = walker.nextNode();
     }
-    // textarea/input 的值是属性而不是文本节点；MCP 配置片段里含 JSON 转义路径。
     for (const field of document.querySelectorAll('textarea,input')) {
       const proto = field instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
@@ -328,7 +456,6 @@ function sanitizeReportValue(value) {
   if (typeof value === 'string') {
     return value
       .split(process.cwd()).join('<repo>')
-      // JSON 里的路径可能是双反斜杠转义；匹配一到多个反斜杠后的整段路径。
       .replace(/[A-Za-z]:\\+[^\s"'<>]*/g, '<path>')
       .replace(/C:\\Users\\[^\\\s"']+/gi, '<user>');
   }
@@ -341,18 +468,15 @@ function sanitizeReportValue(value) {
   return value;
 }
 
-test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !ENABLED && 'set PAPERQUAY_AXE=1 to run' }, async () => {
+test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, locales, 960x720 and 1.5x DPI', { skip: !ENABLED && 'set PAPERQUAY_AXE=1 to run' }, async () => {
   await fs.mkdir(ASSET_DIR, { recursive: true });
   const userDataDir = await makeUserDataDir('pq-axe-');
   const fixtureDir = path.join(userDataDir, 'PaperQuay');
-  const { simplePath } = await writePdfFixtures(fixtureDir);
+  const { simplePath, chinesePath } = await writePdfFixtures(fixtureDir);
   const app = await launchPaperQuay({
     userDataDir,
     port: 9444,
-    // 本机以管理员/远程会话运行时 Chromium OS 沙箱在 app ready 前崩溃
-    // (0x80000003)；渲染器仍由 webPreferences.sandbox 限制 preload 的
-    // Node 访问。同时禁用 Windows 窗口遮挡节流，避免后台窗体导致 rAF / PDF.js
-    // 渲染与 Page.captureScreenshot 假死超时。
+    // 传递 Windows 抗遮挡与沙箱参数，避免后台窗口暂停 rAF/PDF.js 渲染与截图超时。
     extraArgs: [
       '--no-sandbox',
       '--disable-backgrounding-occluded-windows',
@@ -372,6 +496,33 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
     assert.ok(Array.isArray(imported) && imported.some((item) => item.status === 'imported'), 'fixture import failed');
     const importedPaperId = imported.find((item) => item.status === 'imported')?.paper?.id ?? 'paper-axe-fixture';
 
+    // Attach a second PDF (translation) via lifecycle preview+commit so PaperAttachments,
+    // AttachmentChangeDialog, PdfLocatorPanel, and PdfQualityPanel are all rendered & active.
+    const translationPreview = await app.evaluate(`window.paperquay.invoke('library_preview_attachment_change', {
+      request: {
+        paperId: ${JSON.stringify(importedPaperId)},
+        action: 'attach-translation',
+        sourcePath: ${JSON.stringify(chinesePath)},
+        importMode: 'copy',
+        language: 'zh-CN',
+        variant: 'standard',
+      },
+    })`);
+    assert.ok(translationPreview?.previewVersion, `expected translation previewVersion: ${JSON.stringify(translationPreview)}`);
+    await app.evaluate(`window.paperquay.invoke('library_commit_attachment_change', {
+      request: {
+        paperId: ${JSON.stringify(importedPaperId)},
+        action: 'attach-translation',
+        sourcePath: ${JSON.stringify(chinesePath)},
+        importMode: 'copy',
+        language: 'zh-CN',
+        variant: 'standard',
+        expectedUpdatedAt: ${JSON.stringify(translationPreview.expectedUpdatedAt)},
+        previewVersion: ${JSON.stringify(translationPreview.previewVersion)},
+        requestId: 'axe-seed-translation-1',
+      },
+    })`);
+
     // Seed nested categories so LiteratureCategorySidebar renders real parent/child treeitems.
     const rootCategory = await app.evaluate(`window.paperquay.invoke('library_create_category', {
       request: { name: 'Audited Root Category' },
@@ -382,8 +533,7 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
     })`);
     assert.ok(childCategory?.id, 'failed to seed child category');
 
-    // Seed a tagged note with all 6 TipTap highlight marks so axe verifies both
-    // label-content-name-mismatch on the tag badge button and light/dark <mark> contrast.
+    // Seed a tagged note with all 6 TipTap highlight marks plus an excerpt anchor for PdfLocatorPanel.
     const seededNoteTitle = 'Axe Contrast & Tag Audit Note';
     const seededNote = await app.evaluate(`window.paperquay.invoke('notes_create', {
       request: {
@@ -404,6 +554,17 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
                 { type: 'text', text: 'Purple ', marks: [{ type: 'highlight', attrs: { color: '#e9d5ff' } }] },
                 { type: 'text', text: 'Gray', marks: [{ type: 'highlight', attrs: { color: '#f3f4f6' } }] },
               ],
+            },
+            {
+              type: 'noteAnchorBlock',
+              attrs: {
+                anchorId: 'axe-locator-anchor-1',
+                paperId: ${JSON.stringify(importedPaperId)},
+                label: 'Page 1 excerpt',
+                excerpt: 'PaperQuay Audit Fixture 1',
+                sourceLabel: 'Excerpt',
+                pageIndex: 0,
+              },
             },
           ],
         },
@@ -439,83 +600,106 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
       },
     })`);
 
+    const runScan = async (bucket, view, fileSuffix, open, afterScan) => {
+      await open(app);
+      // 等入场动画（如 pq-msg-in）结束（>=700ms），避免透明度过渡导致 color-contrast 误报。
+      await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
+      const result = await app.runAxe('body');
+      report.views[bucket][view] = { ...result };
+      console.log(`[axe] ${bucket}/${view}: ${result.violations.length} violations`);
+      for (const violation of result.violations) {
+        console.log(`  - ${violation.impact} ${violation.id} (${violation.nodes} nodes)`);
+        for (const detail of violation.details ?? []) {
+          console.log(`      ${detail.target}`);
+          if (detail.summary) console.log(`      ${detail.summary.replace(/\n/g, ' | ').slice(0, 400)}`);
+        }
+      }
+      for (const item of result.incomplete ?? []) {
+        console.log(`  [incomplete] ${item.impact} ${item.id} (${item.nodes} nodes)`);
+        for (const detail of item.details ?? []) {
+          console.log(`      ${detail.target} :: ${(detail.html ?? '').slice(0, 160)}`);
+        }
+      }
+      if (afterScan) {
+        await afterScan(app);
+      }
+      await redactPersonalPaths(app);
+      const screenshot = path.join(ASSET_DIR, `${view}-${bucket}${fileSuffix}.png`);
+      await app.screenshot(screenshot);
+      report.views[bucket][view].screenshot = path.relative(process.cwd(), screenshot);
+
+      const blocking = serious(result.violations);
+      assert.deepEqual(blocking, [], `serious/critical axe violations in ${bucket}/${view}`);
+      const unresolvedNames = (result.incomplete ?? [])
+        .filter((item) => item.id === 'label-content-name-mismatch')
+        .filter((item) => item.impact === 'serious' || item.impact === 'critical');
+      assert.deepEqual(unresolvedNames, [], `unresolved label-content-name-mismatch in ${bucket}/${view}`);
+
+      const unexpectedIncomplete = (result.incomplete ?? [])
+        .filter((item) => item.impact === 'serious' || item.impact === 'critical')
+        .filter((item) => item.id !== 'color-contrast');
+      assert.deepEqual(unexpectedIncomplete, [], `unexpected serious/critical incomplete in ${bucket}/${view}`);
+    };
+
     for (const theme of ['light', 'dark']) {
       await app.setTheme(theme);
-      // setTheme 会 reload，window.axe 需要在每次导航后重新注入。
       await app.injectAxe();
       report.views[theme] = {};
 
-      const scan = async (view, fileSuffix, open, afterScan) => {
-        await open(app);
-        // 等入场动画（如 pq-msg-in）结束：动画中间态的 opacity 会压低对比度，
-        // axe 会把过渡帧误报为 serious color-contrast。
-        await new Promise((resolve) => setTimeout(resolve, 700));
-        const result = await app.runAxe('body');
-        report.views[theme][view] = { ...result };
-        console.log(`[axe] ${theme}/${view}: ${result.violations.length} violations`);
-        for (const violation of result.violations) {
-          console.log(`  - ${violation.impact} ${violation.id} (${violation.nodes} nodes)`);
-          for (const detail of violation.details ?? []) {
-            console.log(`      ${detail.target}`);
-            if (detail.summary) console.log(`      ${detail.summary.replace(/\n/g, ' | ').slice(0, 400)}`);
-          }
-        }
-        for (const item of result.incomplete ?? []) {
-          console.log(`  [incomplete] ${item.impact} ${item.id} (${item.nodes} nodes)`);
-          for (const detail of item.details ?? []) {
-            console.log(`      ${detail.target} :: ${(detail.html ?? '').slice(0, 160)}`);
-          }
-        }
-        if (afterScan) {
-          await afterScan(app);
-        }
-        await redactPersonalPaths(app);
-        const screenshot = path.join(ASSET_DIR, `${view}-${theme}${fileSuffix}.png`);
-        await app.screenshot(screenshot);
-        report.views[theme][view].screenshot = path.relative(process.cwd(), screenshot);
-
-        const blocking = serious(result.violations);
-        assert.deepEqual(blocking, [], `serious/critical axe violations in ${theme}/${view}`);
-        // 未决的「可见文字与可访问名称不一致」同样按 serious 处理：修复前已复现两处。
-        const unresolvedNames = (result.incomplete ?? [])
-          .filter((item) => item.id === 'label-content-name-mismatch')
-          .filter((item) => item.impact === 'serious' || item.impact === 'critical');
-        assert.deepEqual(unresolvedNames, [], `unresolved label-content-name-mismatch in ${theme}/${view}`);
-
-        // 允许的 serious incomplete 只有 axe 对 canvas/合成背景的 color-contrast 未决项；
-        // 新增其它 serious/critical incomplete 必须在这里失败并复核。
-        const unexpectedIncomplete = (result.incomplete ?? [])
-          .filter((item) => item.impact === 'serious' || item.impact === 'critical')
-          .filter((item) => item.id !== 'color-contrast');
-        assert.deepEqual(unexpectedIncomplete, [], `unexpected serious/critical incomplete in ${theme}/${view}`);
-      };
-
-      await scan('library', '', openLibrary);
-      await scan(
+      await runScan(theme, 'library', '', openLibrary);
+      await runScan(
+        theme,
+        'attachment-menu',
+        '',
+        (instance) => openAttachmentMenu(instance, importedPaperId),
+        (instance) => closeAnyDialogOrMenu(instance),
+      );
+      await runScan(
+        theme,
+        'attachment-change-dialog',
+        '',
+        (instance) => openAttachmentChangeDialog(instance, importedPaperId),
+        (instance) => closeAnyDialogOrMenu(instance),
+      );
+      await runScan(
+        theme,
+        'pdf-locator-panel',
+        '',
+        (instance) => openPdfLocatorPanel(instance, importedPaperId),
+        (instance) => closeAnyDialogOrMenu(instance),
+      );
+      await runScan(
+        theme,
+        'pdf-quality-panel',
+        '',
+        (instance) => openPdfQualityPanel(instance, importedPaperId),
+      );
+      await runScan(
+        theme,
         'notes',
         '',
         (instance) => openNotes(instance, seededNoteTitle),
         (instance) => verifyDarkContrastInDom(instance, theme),
       );
-      await scan('graph', '', openGraph);
-      await scan('settings', '', openSettings);
-      await scan('settings-library', '', (instance) => openSettingsSection(instance, '文库与 Zotero', '默认文献存储文件夹'));
-      await scan('settings-reading', '', (instance) => openSettingsSection(instance, '阅读显示', '阅读正文字体'));
-      await scan('settings-models', '', openModelsSettingsWithParams);
-      await scan('settings-mineru', '', (instance) => openSettingsSection(instance, '文档解析', 'MinerU API Token'));
-      await scan('settings-translation', '', (instance) => openSettingsSection(instance, '翻译', '全文与标题翻译引擎'));
-      await scan('settings-summary-qa', '', (instance) => openSettingsSection(instance, '概览与问答', '侧边会话快捷模板'));
-      await scan('settings-storage', '', (instance) => openSettingsSection(instance, '存储治理', '存储总览与健康状态'));
-      await scan('settings-backup', '', (instance) => openSettingsSection(instance, '备份与迁移', '加密备份包'));
-      await scan('settings-mcp', '', (instance) => openSettingsSection(instance, 'MCP 服务', '复制配置'));
-      await scan('settings-updates', '', (instance) => openSettingsSection(instance, '软件更新', '检查更新'));
+      await runScan(theme, 'graph', '', openGraph);
+      await runScan(theme, 'settings', '', openSettings);
+      await runScan(theme, 'settings-library', '', (instance) => openSettingsSection(instance, '文库与 Zotero', '默认文献存储文件夹'));
+      await runScan(theme, 'settings-reading', '', (instance) => openSettingsSection(instance, '阅读显示', '阅读正文字体'));
+      await runScan(theme, 'settings-models', '', openModelsSettingsWithParams);
+      await runScan(theme, 'settings-mineru', '', (instance) => openSettingsSection(instance, '文档解析', 'MinerU API Token'));
+      await runScan(theme, 'settings-translation', '', (instance) => openSettingsSection(instance, '翻译', '全文与标题翻译引擎'));
+      await runScan(theme, 'settings-summary-qa', '', (instance) => openSettingsSection(instance, '概览与问答', '侧边会话快捷模板'));
+      await runScan(theme, 'settings-storage', '', (instance) => openSettingsSection(instance, '存储治理', '存储总览与健康状态'));
+      await runScan(theme, 'settings-backup', '', (instance) => openSettingsSection(instance, '备份与迁移', '加密备份包'));
+      await runScan(theme, 'settings-mcp', '', (instance) => openSettingsSection(instance, 'MCP 服务', '复制配置'));
+      await runScan(theme, 'settings-updates', '', (instance) => openSettingsSection(instance, '软件更新', '检查更新'));
       await closeSettings(app);
-      await scan(
+      await runScan(
+        theme,
         'reader',
         '',
         async (instance) => {
           await openReader(instance);
-          // Ensure QA chat panel is open, then switch to our seeded HTML answer session.
           const hasFrame = await instance.evaluate(`Boolean(document.querySelector('iframe[title="HTML answer preview"]'))`);
           if (!hasFrame) {
             const hasHistoryBtn = await instance.evaluate(`Boolean(document.querySelector('button[aria-label="历史记录"]'))`);
@@ -563,6 +747,73 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
           await verifyHtmlAnswerFrameContrast(instance, theme);
         },
       );
+    }
+
+    // Matrix 1: en-US locale check (light theme, attachment dialog + panels)
+    await app.setTheme('light');
+    await setUiLanguage(app, 'en-US');
+    report.views['en-US'] = {};
+    await runScan(
+      'en-US',
+      'library-attachments',
+      '',
+      (instance) => selectPaperRow(instance, importedPaperId),
+    );
+    await runScan(
+      'en-US',
+      'attachment-change-dialog',
+      '',
+      (instance) => openAttachmentChangeDialog(instance, importedPaperId),
+      (instance) => closeAnyDialogOrMenu(instance),
+    );
+    await runScan(
+      'en-US',
+      'pdf-locator-panel',
+      '',
+      (instance) => openPdfLocatorPanel(instance, importedPaperId),
+      (instance) => closeAnyDialogOrMenu(instance),
+    );
+    await setUiLanguage(app, 'zh-CN');
+
+    // Matrix 2: Narrow 960x720 viewport via CDP Emulation.setDeviceMetricsOverride
+    report.views['narrow-960x720'] = {};
+    await setDeviceMetrics(app, { width: 960, height: 720, deviceScaleFactor: 1 });
+    try {
+      await runScan(
+        'narrow-960x720',
+        'library-attachments',
+        '',
+        (instance) => selectPaperRow(instance, importedPaperId),
+      );
+      await runScan(
+        'narrow-960x720',
+        'attachment-change-dialog',
+        '',
+        (instance) => openAttachmentChangeDialog(instance, importedPaperId),
+        (instance) => closeAnyDialogOrMenu(instance),
+      );
+    } finally {
+      await clearDeviceMetrics(app);
+    }
+
+    // Matrix 3: High-DPI 1.5x scale factor via CDP Emulation.setDeviceMetricsOverride
+    report.views['scale-1.5x'] = {};
+    await setDeviceMetrics(app, { width: 1280, height: 800, deviceScaleFactor: 1.5 });
+    try {
+      await runScan(
+        'scale-1.5x',
+        'library-attachments',
+        '',
+        (instance) => selectPaperRow(instance, importedPaperId),
+      );
+      await runScan(
+        'scale-1.5x',
+        'pdf-quality-panel',
+        '',
+        (instance) => openPdfQualityPanel(instance, importedPaperId),
+      );
+    } finally {
+      await clearDeviceMetrics(app);
     }
 
     const all = Object.values(report.views).flatMap((views) => Object.values(views));

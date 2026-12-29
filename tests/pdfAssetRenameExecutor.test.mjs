@@ -1301,3 +1301,23 @@ test('IPC allowlist and schema validation cover PDF naming commands', () => {
     /IPC_INVALID_RESULT/,
   );
 });
+test('rollback refuses a PDF replaced in place after rename', async () => {
+  const fixture = createLibraryFixture({ config: titleOnlyConfig() });
+  const { appPaths, storageDir, store, library } = fixture;
+  try {
+    addPaper(fixture, { id: 'p', title: 'Target', authors: [], year: null,
+      files: [{ attachmentId: 'a', fileName: 'old.pdf' }] });
+    store.save(library);
+    const plan = buildPdfAssetNamePlan(store.load(), { appPaths });
+    const applied = await applyPdfAssetNamePlan({ store, appPaths, planHash: plan.planHash, attachmentIds: ['a'] });
+    const destination = path.join(storageDir, 'Target.pdf');
+    writeFileSync(destination, 'replacement');
+    const result = await rollbackPdfAssetOperation({ store, appPaths, operationId: applied.operationId });
+    assert.equal(result.conflictCount, 1);
+    assert.equal(readFileSync(destination, 'utf8'), 'replacement');
+    assert.equal(existsSync(path.join(storageDir, 'old.pdf')), false);
+  } finally {
+    store.close();
+    cleanupDir(appPaths.dataDir);
+  }
+});

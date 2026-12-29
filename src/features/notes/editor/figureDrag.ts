@@ -1,17 +1,6 @@
-import type { BBox } from '../../../types/reader';
+import type { NoteFigure } from '../../../types/noteFigure';
+export type { NoteFigure } from '../../../types/noteFigure';
 export const PAPERQUAY_FIGURE_DRAG_MIME = 'application/x-paperquay-figure';
-
-export interface NoteFigure {
-  src: string;
-  alt?: string;
-  title?: string;
-  caption?: string;
-  paperId?: string;
-  workspaceId?: string;
-  pageIndex?: number;
-  blockId?: string;
-  bbox?: BBox;
-}
 
 function validSrc(src: unknown): src is string {
   return typeof src === 'string' && /^(?:https?:\/\/|blob:|data:image\/[\w.+-]+[;,])/i.test(src);

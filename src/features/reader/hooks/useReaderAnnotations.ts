@@ -1,3 +1,4 @@
+import { attachmentSource, canUseOriginal } from '../readerAttachments';
 import { useCallback, useEffect } from 'react';
 import {
   extractTextFromMineruBlock,
@@ -23,7 +24,7 @@ import type { ReaderDocumentApi } from './useReaderDocument';
 import type { ReaderNotesApi } from './useReaderNotes';
 
 export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderDocumentApi, notesApi: ReaderNotesApi) {
-  const { annotations, assistantDetached, autoTranslatedSelectionKeyRef, bumpChatFocusSignal, flatBlocks, isActive, lRef, lastCapturedSelectionRef, notes, selectedExcerpt, selectionTranslationConfigured, setActivePdfHighlight, setAnnotations, setAssistantActivePanel, setQaInput, setSelectedAnnotationId, setSelectedExcerpt, setStatusMessage, settings } = state;
+  const { currentDocument, annotations, assistantDetached, autoTranslatedSelectionKeyRef, bumpChatFocusSignal, flatBlocks, isActive, lRef, lastCapturedSelectionRef, notes, selectedExcerpt, selectionTranslationConfigured, setActivePdfHighlight, setAnnotations, setAssistantActivePanel, setQaInput, setSelectedAnnotationId, setSelectedExcerpt, setStatusMessage, settings } = state;
   const { activateBlock, activeBlock, blockById, clearSelection, createSelectionHighlightTarget, handleTranslateSelectedExcerpt, resetSelectedExcerptTranslationState, selectedExcerptTranslation } = documentApi;
   const { handleJumpToNote, handleJumpToNoteAnchor } = notesApi;
 
@@ -95,7 +96,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
           : fallbackAnchorClientY,
         anchorClientRect,
         placement: selection.placement,
-        pdfLocation: selection.pdfLocation,
+        pdfLocation: selection.pdfLocation && { ...selection.pdfLocation, ...attachmentSource(currentDocument) },
       });
       resetSelectedExcerptTranslationState();
       setStatusMessage(
@@ -104,6 +105,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
           : lRef.current('已选中结构块文本', 'Selected text from the structured block'),
       );
     }, [
+      currentDocument,
       lRef,
       lastCapturedSelectionRef,
       resetSelectedExcerptTranslationState,
@@ -249,6 +251,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
 
         const now = Date.now();
         const nextAnnotation: PaperAnnotation = {
+          ...attachmentSource(currentDocument),
           id: `annotation-${now}-${Math.random().toString(16).slice(2, 8)}`,
           blockId: activeBlock.blockId,
           blockType: activeBlock.type,
@@ -271,7 +274,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
           ),
         );
       },
-      [activeBlock, lRef, selectedExcerpt, setAnnotations, setSelectedAnnotationId, setStatusMessage],
+      [activeBlock, currentDocument, lRef, selectedExcerpt, setAnnotations, setSelectedAnnotationId, setStatusMessage],
     );
   const handleDeleteAnnotation = useCallback((annotationId: string) => {
       setAnnotations((current) => current.filter((annotation) => annotation.id !== annotationId));
@@ -347,6 +350,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
       selectedExcerpt.origin === 'pdf-block' ||
       !selectionTranslationConfigured ||
       !settings.enableSelectionTranslation ||
+      !canUseOriginal(currentDocument) ||
       !settings.autoTranslateSelection
     ) {
       return;
@@ -370,6 +374,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
     handleTranslateSelectedExcerpt,
     selectedExcerpt,
     selectionTranslationConfigured,
+    currentDocument,
     settings.autoTranslateSelection,
     settings.enableSelectionTranslation,
   ]);

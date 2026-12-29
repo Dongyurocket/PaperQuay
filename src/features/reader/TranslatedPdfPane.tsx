@@ -1,10 +1,12 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useAttachmentZoom } from './hooks/useAttachmentZoom';
+import { useCallback, useMemo, useState } from 'react';
 import { BookCopy, FilePlus2, Link2, Maximize2, Minus, Plus, Sparkles, Unlink2 } from 'lucide-react';
-import PdfViewer, { type PdfViewerZoomController } from '../pdf/PdfViewer';
+import PdfViewer from '../pdf/PdfViewer';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { resolveTranslatedPanePageState } from './readerPdfPathSync.ts';
 import type {
   PaperAnnotation,
+  PdfScrollPosition,
   PdfSource,
   PositionedMineruBlock,
 } from '../../types/reader';
@@ -12,9 +14,12 @@ import type {
 interface TranslatedPdfPaneProps {
   /** 当前论文工作区标识：同文献译版改名时保持阅读页码不复位 */
   workspaceKey?: string;
+  attachmentId?: string;
   /** 翻译版 PDF 本地路径；为空时渲染附加引导空状态 */
   translatedPdfPath: string;
   fileName?: string;
+  scrollPosition?: PdfScrollPosition;
+  onScrollPositionChange?: (position: PdfScrollPosition) => void;
   translatedPdfVariants?: Array<{ path: string; label: string }>;
   onTranslatedPdfVariantChange?: (path: string) => void;
   /** 来自原版 PDF 栏的页码同步信号 */
@@ -40,12 +45,15 @@ const EMPTY_ANNOTATIONS: PaperAnnotation[] = [];
 
 /**
  * 翻译版 PDF 对照栏：以精简模式复用 PdfViewer 渲染 retainpdf 翻译的 PDF，
- * 页码与原版一一对应，通过 pageSyncSignal / onPageChange 与左侧原版栏双向联动。
+ * 用户开启同步后，通过 pageSyncSignal / onPageChange 与左侧原版栏双向联动。
  */
 export default function TranslatedPdfPane({
   workspaceKey = '',
+  attachmentId,
   translatedPdfPath,
   fileName = '',
+  scrollPosition,
+  onScrollPositionChange,
   translatedPdfVariants = [],
   onTranslatedPdfVariantChange,
   pageSyncSignal = null,
@@ -69,7 +77,7 @@ export default function TranslatedPdfPane({
   const [pageCountSnapshot, setPageCountSnapshot] = useState({ workspaceKey: '', path: '', count: 0 });
   const [pageSnapshot, setPageSnapshot] = useState({ workspaceKey: '', path: '', page: 1 });
   const [zoomLabel, setZoomLabel] = useState(() => l('适合宽度', 'Fit width'));
-  const zoomControllerRef = useRef<PdfViewerZoomController | null>(null);
+  const { controller: zoomControllerRef, setPane, onZoomLabelChange } = useAttachmentZoom(workspaceKey, attachmentId, setZoomLabel);
   const pageCount = resolveTranslatedPanePageState({
     workspaceKey,
     translatedPdfPath,
@@ -95,13 +103,13 @@ export default function TranslatedPdfPane({
   }, [onPageChange, translatedPdfPath, workspaceKey]);
   const handleZoomOut = useCallback(() => {
     zoomControllerRef.current?.zoomOut();
-  }, []);
+  }, [zoomControllerRef]);
   const handleZoomIn = useCallback(() => {
     zoomControllerRef.current?.zoomIn();
-  }, []);
+  }, [zoomControllerRef]);
   const handleFitPage = useCallback(() => {
     zoomControllerRef.current?.setZoomPreset('page-fit');
-  }, []);
+  }, [zoomControllerRef]);
 
   if (!translatedPdfPath) {
     return (
@@ -236,13 +244,15 @@ export default function TranslatedPdfPane({
         </div>
       </div> : null}
 
-      <div className="min-h-0 flex-1">
+      <div ref={setPane} className="min-h-0 flex-1">
         <PdfViewer
           pane="compare-translated"
           onPageCountChange={handlePageCountChange}
           zoomControllerRef={zoomControllerRef}
-          onZoomLabelChange={setZoomLabel}
+          onZoomLabelChange={onZoomLabelChange}
           source={source}
+          scrollPosition={scrollPosition}
+          onScrollPositionChange={onScrollPositionChange}
           pdfData={null}
           pageSyncSignal={syncEnabled ? pageSyncSignal : null}
           onPageSyncApplied={onPageSyncApplied}

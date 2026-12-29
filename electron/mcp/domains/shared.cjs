@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
+const { readSourceBarrier } = require('../../backend/rag/sourceBarrier.cjs');
 const { DatabaseSync } = require('../../backend/nodeSqlite.cjs');
 const { loadSqliteVec } = require('../../shared/sqliteVec.cjs');
 const {
@@ -200,6 +201,8 @@ function openReadOnlyDb(databasePath, { allowExtension = false } = {}) {
   try {
     const db = new DatabaseSync(databasePath, { readOnly: true, timeout: 5000, allowExtension });
 
+    // Node 22 lacks DatabaseSync.isReadOnly, used by legacy schema readers.
+    if (!('isReadOnly' in db)) Object.defineProperty(db, 'isReadOnly', { value: true });
     if (allowExtension) {
       try {
         // sqlite-vec 扩展加载是连接级操作，只读连接上同样可以执行 vec0 查询。
@@ -406,6 +409,51 @@ function measureSqliteFileBytes(dbPath) {
   return total;
 }
 
+function sourceSnapshot(service, ragDb, request = null) {
+  const library = service.getLibraryDb?.();
+  try {
+    return readSourceBarrier(library, ragDb, request);
+  } finally {
+    library?.close();
+  }
+}
+
+/**
+ * @param {{
+ *   sourcePaused?: boolean;
+ *   sourceRevision?: number;
+ *   primaryAttachmentId?: string | null;
+ *   sourceStatus?: string | null;
+ *   state?: string | null;
+ *   attachments?: Array<{ kind?: string | null }>;
+ * } | null | undefined} details
+ */
+function isPdfSourceUnavailable(details) {
+  if (!details || typeof details !== 'object') return false;
+  if (details.sourceStatus === 'ambiguous' || details.state === 'ambiguous') return true;
+  if (Array.isArray(details.attachments)) {
+    const pdfCount = details.attachments.filter((item) => !item?.kind || item.kind === 'pdf').length;
+    if (pdfCount > 1) return true;
+  }
+  return details.sourcePaused === true || ((details.sourceRevision ?? 0) > 0 && details.primaryAttachmentId === null);
+}
+
+/**
+ * @param {any} service
+ * @param {any} ragDb
+ * @param {string} documentKey
+ * @param {Record<string, any> | null | undefined} details
+ */
+function isRagSourceBlocked(service, ragDb, documentKey, details) {
+  if (isPdfSourceUnavailable(details)) return true;
+  const id = canonicalPaperId(documentKey) || documentKey;
+  const snapshot = sourceSnapshot(service, ragDb, {
+    documentKey: id,
+    ...(details?.sourceRevision !== undefined ? { sourceRevision: details.sourceRevision } : {}),
+  });
+  return snapshot.blocked.has(id) || snapshot.blocked.has(documentKey);
+}
+
 /**
  * RAG 知识库统计（过滤暂停与孤儿索引，并上报 orphanIndexes / dualSourcePapers / databaseBytes）。
  * @param {any} service
@@ -416,9 +464,9 @@ function getKnowledgeBaseStats(service) {
   try {
     const indexCols = getTableColumns(ragDb, 'rag_indexes');
     if (indexCols.size === 0) return { knowledgeBase: { available: false } };
-    const excludedList = expandExcludedDocumentKeys(
-      typeof service.getExcludedPaperIds === 'function' ? service.getExcludedPaperIds() : null,
-    );
+    const excluded = sourceSnapshot(service, ragDb).blocked;
+    for (const id of service.getExcludedPaperIds?.() ?? []) excluded.add(id);
+    const excludedList = expandExcludedDocumentKeys(excluded);
     const activeKeys = loadActivePaperKeys(service);
     const allowedList = activeKeys ? [...activeKeys.allowedDocKeys] : null;
     const excludeClause = excludedList.length > 0
@@ -500,6 +548,97 @@ function getKnowledgeBaseStats(service) {
   }
 }
 
+/**
+ * Re-validate FTS candidate rows against live `rag_chunks` rows and hydrate
+ * optional structural columns (`sectionId`, `sectionPath`, `nodeId`).
+ * @param {any} ragDb
+ * @param {Array<Record<string, any>>} ftsRows
+ * @param {Set<string>} chunkCols
+ * @param {(row: any) => string} ragResultKey
+ * @returns {Array<Record<string, any>>}
+ */
+function validateCurrentFtsChunks(ragDb, ftsRows, chunkCols, ragResultKey) {
+  if (!Array.isArray(ftsRows) || ftsRows.length === 0) return [];
+  /** @type {string[]} */
+  const chunkConditions = [];
+  /** @type {any[]} */
+  const chunkParams = [];
+  for (const row of ftsRows) {
+    chunkConditions.push('(document_key = ? AND source_type = ? AND chunk_id = ?)');
+    chunkParams.push(row.documentKey, row.sourceType, row.chunkId);
+  }
+  const selectSectionId = chunkCols.has('section_id') ? ', section_id AS sectionId' : '';
+  const selectSectionPath = chunkCols.has('section_path') ? ', section_path AS sectionPath' : '';
+  const selectNodeId = chunkCols.has('node_id') ? ', node_id AS nodeId' : '';
+  const currentRows = ragDb.prepare(`
+    -- mcp:validate-chunks
+    SELECT document_key AS documentKey, source_type AS sourceType, chunk_id AS chunkId,
+           text, page_index AS pageIndex, block_id AS blockId${selectSectionId}${selectSectionPath}${selectNodeId}
+    FROM rag_chunks
+    WHERE ${chunkConditions.join(' OR ')}
+  `).all(...chunkParams);
+  const currentByKey = new Map(currentRows.map((/** @type {any} */ row) => [ragResultKey(row), row]));
+  return ftsRows.filter((row) => {
+    const current = currentByKey.get(ragResultKey(row));
+    if (!current || current.text !== row.text
+      || current.pageIndex !== row.pageIndex || current.blockId !== row.blockId) {
+      return false;
+    }
+    if (current.sectionId !== undefined && row.sectionId === undefined) row.sectionId = current.sectionId;
+    if (current.sectionPath !== undefined && row.sectionPath === undefined) row.sectionPath = current.sectionPath;
+    if (current.nodeId !== undefined && row.nodeId === undefined) row.nodeId = current.nodeId;
+    return true;
+  });
+}
+
+/**
+ * Filter lexical and vector RAG candidates against live `rag_indexes` readiness.
+ * @param {any} ragDb
+ * @param {Array<Record<string, any>>} ftsRows
+ * @param {Array<Record<string, any>>} vectorRows
+ * @param {{ hasIndexStatus: boolean; hasLexicalReadyAt: boolean }} options
+ * @returns {{ ftsRows: Array<Record<string, any>>; vectorRows: Array<Record<string, any>> }}
+ */
+function filterReadyRagRows(ragDb, ftsRows, vectorRows, { hasIndexStatus, hasLexicalReadyAt }) {
+  if (!hasIndexStatus || (ftsRows.length === 0 && vectorRows.length === 0)) {
+    return { ftsRows, vectorRows };
+  }
+  /** @type {string[]} */
+  const readyConditions = [];
+  /** @type {any[]} */
+  const readyParams = [];
+  for (const row of [...ftsRows, ...vectorRows]) {
+    readyConditions.push('(document_key = ? AND source_type = ?)');
+    readyParams.push(row.documentKey, row.sourceType);
+  }
+  const lexicalSelect = hasLexicalReadyAt ? ', lexical_ready_at AS lexicalReadyAt' : '';
+  const lexicalWhere = hasLexicalReadyAt
+    ? "(status = 'ready' OR lexical_ready_at IS NOT NULL)"
+    : "status = 'ready'";
+  const readyRows = ragDb.prepare(`
+    -- mcp:ready-check
+    SELECT DISTINCT document_key AS documentKey, source_type AS sourceType, status${lexicalSelect}
+    FROM rag_indexes
+    WHERE ${lexicalWhere} AND (${readyConditions.join(' OR ')})
+  `).all(...readyParams);
+  const lexicalReadyKeys = new Set(
+    readyRows.map((/** @type {any} */ row) => JSON.stringify([row.documentKey, row.sourceType])),
+  );
+  const vectorReadyKeys = new Set(
+    readyRows
+      .filter((/** @type {any} */ row) => row.status === 'ready')
+      .map((/** @type {any} */ row) => JSON.stringify([row.documentKey, row.sourceType])),
+  );
+  /** @param {any} row */
+  const isLexicalReady = (row) => lexicalReadyKeys.has(JSON.stringify([row.documentKey, row.sourceType]));
+  /** @param {any} row */
+  const isVectorReady = (row) => vectorReadyKeys.has(JSON.stringify([row.documentKey, row.sourceType]));
+  return {
+    ftsRows: ftsRows.filter(isLexicalReady),
+    vectorRows: vectorRows.filter(isVectorReady),
+  };
+}
+
 /** @param {any} service */
 function resolveEmbeddingConfig(service) {
   try {
@@ -522,6 +661,9 @@ function resolveEmbeddingConfig(service) {
 }
 
 module.exports = {
+  sourceSnapshot,
+  isPdfSourceUnavailable,
+  isRagSourceBlocked,
   assertRecordVersion,
   boundedInt,
   citationKeyFromZoteroExtra,
@@ -529,6 +671,7 @@ module.exports = {
   collectOrphanDocumentKeys,
   detectDesktopAppRunning,
   expandExcludedDocumentKeys,
+  filterReadyRagRows,
   getKnowledgeBaseStats,
   getTableColumns,
   isRealManagedFilePathSync,
@@ -542,6 +685,7 @@ module.exports = {
   resolveDefaultDataDir,
   resolveEmbeddingConfig,
   slimNote,
+  validateCurrentFtsChunks,
   versionConflictCode,
   versionKindLabel,
 };

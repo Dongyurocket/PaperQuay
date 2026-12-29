@@ -4,7 +4,8 @@ import type {
   ReaderSettings,
   WorkspaceItem,
 } from '../../types/reader';
-import type { RagEmbeddingOptions } from '../../services/rag';
+import { checkRagIndexSource, type RagEmbeddingOptions } from '../../services/rag';
+import { ragIndexTaskKey } from '../../services/ragSource';
 import {
   readLocalBinaryFile,
   readLocalTextFileIfExists,
@@ -101,7 +102,17 @@ export function resolveLibraryRagEmbeddingOptions(
   };
 }
 
+function indexSource(
+  item: WorkspaceItem,
+  documentKey: string,
+  sourceType: 'pdf-text' | 'mineru-markdown',
+  rebuild?: boolean,
+) {
+  return { documentKey, sourceType, sourceRevision: item.sourceRevision, rebuild: rebuild === true };
+}
+
 async function indexLibraryPaperPdfTextSource(input: {
+  rebuild?: boolean;
   item: WorkspaceItem;
   settings: Pick<ReaderSettings, 'ragSourceMode' | 'embeddingBatchSize'> & {
     ragEmbeddingConcurrency?: number;
@@ -166,17 +177,18 @@ async function indexLibraryPaperPdfTextSource(input: {
     };
   }
 
+  const source = indexSource(input.item, preparedDocument.documentKey, 'pdf-text', input.rebuild);
   const result = await ensurePreparedSourceIndexed({
-    documentKey: preparedDocument.documentKey,
+    documentKey: ragIndexTaskKey(source.documentKey, source),
     title: preparedDocument.title,
     sourceType: pdfSource.sourceType,
     sourceSignature: pdfSource.sourceSignature,
     extractorVersion: pdfSource.extractorVersion,
     chunks: pdfSource.chunks,
-    embedding: input.embedding,
+    embedding: source.sourceRevision == null ? input.embedding : { ...input.embedding, indexSource: source },
     batchSize: Math.max(1, input.settings.embeddingBatchSize || 24),
     concurrency: input.settings.ragEmbeddingConcurrency,
-    force: input.force,
+    force: input.rebuild === true || input.force,
     signal: input.signal,
   });
 
@@ -550,6 +562,8 @@ export async function inspectLibraryPaperMineruRagRefresh(input: {
 
 export async function indexLibraryPaperMineruSource(input: {
   item: WorkspaceItem;
+  /** Explicit consent to resume this PDF revision. Force only bypasses failure cooldown. */
+  rebuild?: boolean;
   settings: Pick<
     ReaderSettings,
     | 'localRagEnabled'
@@ -583,12 +597,23 @@ export async function indexLibraryPaperMineruSource(input: {
     return { outcome: 'excluded' };
   }
 
+  const { item, rebuild } = input;
+  if (item.primaryAttachmentId === null
+      || (item.activeAttachmentId && item.activeAttachmentId !== item.primaryAttachmentId)
+      || (rebuild && item.sourceRevision == null)
+      || (item.sourcePaused && !rebuild)) {
+    return { outcome: 'skipped' };
+  }
+
   const embedding = resolveLibraryRagEmbeddingOptions(input.settings, input.embeddingApiKey);
 
   if (!embedding) {
     return { outcome: 'skipped' };
   }
 
+  if (item.source === 'native-library' && item.sourceRevision != null) {
+    await checkRagIndexSource(indexSource(item, item.itemKey, 'pdf-text', rebuild));
+  }
   const prepared = await prepareLibraryPaperMineruSource({
     item: input.item,
     settings: input.settings,
@@ -605,7 +630,7 @@ export async function indexLibraryPaperMineruSource(input: {
   const results: LibraryRagIndexResult[] = [];
   const mineruSource = prepared.mineruSource;
   const includePdfText =
-    wantsForcedPdfTextIndex(input.settings.ragSourceMode, input.force)
+    wantsForcedPdfTextIndex(input.settings.ragSourceMode, input.force || rebuild)
     || (input.settings.ragSourceMode === 'mineru-preferred' && !mineruSource);
 
   if (!mineruSource && !includePdfText) {
@@ -615,17 +640,18 @@ export async function indexLibraryPaperMineruSource(input: {
   if (mineruSource) {
     // embedding 与索引写入失败已在内部记录状态并冷却，返回 failed；
     // 状态查询等前置 IPC 异常仍可能抛出，由调用方兜底展示。
+    const source = indexSource(item, prepared.documentKey, 'mineru-markdown', rebuild);
     const result = await ensurePreparedSourceIndexed({
-      documentKey: prepared.documentKey,
+      documentKey: ragIndexTaskKey(source.documentKey, source),
       title: prepared.title,
       sourceType: mineruSource.sourceType,
       sourceSignature: mineruSource.sourceSignature,
       extractorVersion: mineruSource.extractorVersion,
       chunks: mineruSource.chunks,
-      embedding,
+      embedding: source.sourceRevision == null ? embedding : { ...embedding, indexSource: source },
       batchSize: Math.max(1, input.settings.embeddingBatchSize || 24),
       concurrency: input.settings.ragEmbeddingConcurrency,
-      force: input.force,
+      force: input.rebuild === true || input.force,
       skipIfSignatureMismatch: input.skipIfSignatureMismatch,
       signal: input.signal,
     });
@@ -642,7 +668,8 @@ export async function indexLibraryPaperMineruSource(input: {
       item: input.item,
       settings: input.settings,
       embedding,
-      force: input.force,
+      rebuild,
+      force: input.rebuild === true || input.force,
       signal: input.signal,
       l: input.l,
     }));

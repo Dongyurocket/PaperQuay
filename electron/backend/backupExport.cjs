@@ -211,7 +211,11 @@ function createManifest(context, sources) {
       platform: process.platform,
       arch: process.arch,
     },
-    schema: { library: 1, notes: 1, rag: sources.flags.includesRag ? 1 : 0 },
+    schema: {
+      library: sources.entries.find(entry => entry.databaseKind === 'library')?.schemaVersion || 1,
+      notes: 1,
+      rag: sources.flags.includesRag ? 1 : 0,
+    },
     sourceRoots: sources.sourceRoots,
     resolvedRoots: sources.resolvedRoots,
     counts: sources.counts,

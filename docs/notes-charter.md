@@ -60,3 +60,31 @@
 - `id` 是同步锚，不要在 Obsidian 侧修改；没有 `id` 的新文件在导入时按新笔记处理。
 - 富文本在 Markdown 中的表示：锚点芯片为 `paperquay://anchor/<id>` 链接；文献引用为 `[n]` 加文末 GB/T 7714 参考文献列表；行内公式与块级公式为 `$...$` / `$$...$$`；图片往返保留 `src`、`alt`、`title` 并拒绝危险 URI 协议；表格、`[[双链]]` 与 `#标签` 原样保留。
 - 回导、MCP 笔记写入和编辑器缺失 `content_json` 时，由共享解析器 `src/shared/markdownToTiptap.cjs` 重建标题、列表、基础内联格式、代码块、引用块、表格、图片、公式、双链和标签。只有 frontmatter 或本地文库已知的锚点 ID 与 paperId 才恢复为专用节点，未知值保留为普通文本。
+
+## 6. PDF 版本、解绑历史与定位复核（ADR-0002 只读锚点保证）
+
+摘录沿用文献 ID（`paperId`）与锚点 ID（`anchorId`）；具备来源信息的 PDF 定位保存附件 ID、内容指纹（小写 SHA-256）和来源代次（`sourceRevision`）。内部页索引（`pageIndex`）从 0 开始，界面与对外页码（`pageNumber`）从 1 开始，仅在边界层转换。来源不明确的历史摘录与无法可靠自动匹配的项一律由用户复核，严禁按总页数比例推算目标页。
+
+### 6.1 严格只读锚点保真（ADR-0002）
+
+- 定位迁移中的全部操作（接受匹配、人工选页、跳过、撤销）**只向文库库中的 `pdf_locator_mappings` 表追加独立映射记录**，**绝不修改或覆写** `paperquay-notes.sqlite` 中既有笔记的 `paperquay://anchor/<id>`、`noteAnchorBlock`、`anchors[]`、原始页码/坐标（`pdfLocation`）或原文摘录快照（`excerpt`）。
+- 只有目标 PDF 与源附件内容哈希一致、页码一致且页面几何（尺寸、旋转角、裁剪框）未失配时，才可沿用原始几何 bbox 信息；跨页、重复文本、公式、短摘录、扫描无文本、双语重排或几何不匹配均降级为候选/人工复核。
+
+### 6.2 `pdf_locator_mappings` 证据列契约
+
+`pdf_locator_mappings` 在 `migratePdfSources`（`ensurePdfLifecycleSchema`）中统一建表并幂等补列，除映射主键与目标页信息（`id`、`paper_id`、`attachment_id`、`note_id`、`anchor_id`、`content_hash`、`page_number`、`exact`、`action`、`created_at`）外，持久化 8 项 P1 核查证据列：
+
+| 列名 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `excerpt` | `TEXT` | 迁移核查时留存的原始摘录片段 |
+| `candidate_context` | `TEXT` | 目标 PDF 候选命中位置的前后文片段 |
+| `page_label` | `TEXT` | 目标页 PDF `/PageLabels` 页标签（如罗马数字或印刷页码） |
+| `match_type` | `TEXT` | 匹配分类：`exact` / `unique` / `candidate` / `unresolved` |
+| `geometry_json` | `TEXT` | 页面几何比对详情 JSON（`anchorPageSize`/`targetPageSize`、`rotation`、`cropBox`/`mediaBox` 及偏差标记） |
+| `original_attachment_id` | `TEXT` | 源定位所属原始附件 ID |
+| `original_page` | `INTEGER` | 源定位 1-based 页码 |
+| `original_content_hash` | `TEXT` | 源附件小写 SHA-256 指纹 |
+
+### 6.3 解绑历史回查（`pdf_attachment_history.asset_id`）
+
+当旧附件已解绑但笔记锚点仍指向该历史附件时，定位复核与历史回看模块（`electron/backend/pdfAttachmentHistory.cjs`）通过 `pdf_attachment_history.asset_id` 联查 `pdf_asset_locations`（或按 `pdf_assets.sha256` 匹配），并经 `pathPolicy` 与 SHA-256 核验文件状态（`available` / `unlocatable` / `hash-mismatch`），**绝不从 `pdf_change_operations.result_json` 读取本机路径**。文件不可定位或内容变化时，界面继续展示原始摘录与待复核计数，并引导用户重新定位或重新附加，不破坏既有笔记锚点。

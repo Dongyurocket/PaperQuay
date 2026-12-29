@@ -3,7 +3,7 @@ import type {
   LiteraturePaper,
 } from '../types/library';
 
-/** 翻译版 PDF 附件的 kind 值（retainpdf 输出，页码与原版一一对应） */
+/** 翻译版 PDF 附件的 kind 值 */
 export const ATTACHMENT_KIND_TRANSLATED_PDF = 'translated-pdf';
 
 export interface ResolvedPaperPdfAttachment {
@@ -32,7 +32,7 @@ export function isSideBySideTranslatedAttachment(
   if (attachment.variant === 'sbs') {
     return true;
   }
-  if (attachment.variant === 'standard') {
+  if (attachment.variant === 'standard' || attachment.variant === 'default') {
     return false;
   }
   const target = [attachment.fileName, attachment.storedPath, attachment.originalPath]
@@ -73,7 +73,10 @@ export function resolvePaperPdfAttachment(
   paper: LiteraturePaper,
   options: ResolvePaperPdfAttachmentOptions = {},
 ): ResolvedPaperPdfAttachment | null {
-  const pdfAttachments = paper.attachments.filter((attachment) => attachment.kind === 'pdf');
+  const pdfAttachments = paper.attachments.filter((attachment) =>
+    attachment.kind === 'pdf' &&
+    (paper.primaryAttachmentId === undefined || attachment.id === paper.primaryAttachmentId),
+  );
 
   for (const attachment of pdfAttachments) {
     if (attachment.missing) {

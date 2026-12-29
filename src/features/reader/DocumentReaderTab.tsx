@@ -1,3 +1,6 @@
+import { useReaderAnnotationGuard } from './hooks/useReaderAnnotationGuard';
+import { useReaderAttachment } from './hooks/useReaderAttachment';
+import { attachmentSource, canUseOriginal } from './readerAttachments';
 import { useCallback, useEffect } from 'react';
 import ReaderWorkspace from './ReaderWorkspace';
 import {
@@ -19,6 +22,7 @@ import type {
   SelectedExcerpt,
   TranslationDisplayMode,
   WorkspaceItem,
+  WorkspaceStage,
 } from '../../types/reader';
 import {
   LibraryPreviewSyncPayload,
@@ -54,6 +58,10 @@ interface DocumentReaderTabCallbacks {
 
 interface DocumentReaderTabProps {
   tabId: string;
+  pinnedEditor?: WorkspaceItem;
+  removed: boolean;
+  onPinEditor: (tabId: string, view?: WorkspaceItem) => void;
+  attachmentRequest?: { attachmentId?: string };
   document: WorkspaceItem;
   isActive: boolean;
   settings: ReaderSettings;
@@ -78,6 +86,40 @@ interface DocumentReaderTabProps {
 const NOOP_TOGGLE_LEFT_SIDEBAR = () => undefined;
 
 function DocumentReaderTab(props: DocumentReaderTabProps) {
+  const { view: requested, selectPath } = useReaderAttachment(props.document, props.pendingNoteAnchorJump, props.attachmentRequest);
+  const view = props.pinnedEditor ?? requested;
+  const { root, release } = useReaderAnnotationGuard(props.tabId, view, props.onPinEditor);
+  const changeAttachment = useCallback(async (path: string) => {
+    if (path !== view.localPdfPath && await release()) selectPath(path);
+  }, [release, selectPath, view.localPdfPath]);
+  const deferred = props.removed || requested.activeAttachmentId !== view.activeAttachmentId ||
+    requested.sourceRevision !== view.sourceRevision || requested.localPdfPath !== view.localPdfPath;
+  const allowWork = canUseOriginal(view);
+  const key = view.activeAttachmentId
+    ? JSON.stringify([view.workspaceId, view.sourceRevision, view.activeAttachmentId, view.sourcePaused, view.localPdfPath])
+    : view.workspaceId;
+  return (
+    <div className="h-full min-h-0" ref={root}>
+      <ReaderDocumentSession
+        {...props}
+        pendingNoteAnchorJump={deferred ? null : props.pendingNoteAnchorJump}
+        deferred={deferred}
+        release={release}
+        key={key}
+        document={view}
+        onSelectAttachment={view.activeAttachmentId ? changeAttachment : undefined}
+        libraryPreviewSummary={allowWork && !deferred ? props.libraryPreviewSummary : null}
+        translationSnapshot={allowWork && !deferred ? props.translationSnapshot : null}
+      />
+    </div>
+  );
+}
+
+function ReaderDocumentSession(props: DocumentReaderTabProps & {
+  onSelectAttachment?: (path: string) => void;
+  deferred: boolean;
+  release: () => Promise<boolean>;
+}) {
   const state = useReaderTabState(props);
   const { activeBlockId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, hoveredBlockId, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onOpenPreferences, onOpenStandalonePdf, onReaderFontFamilyChange, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, pdfData, pdfHighlightSignal, pdfSource, qaAnswerRenderMode, qaAttachments, qaError, qaGlobalSessions, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRetrievalMode, retrievalCitations, retrievalMaxRounds, retrievalRound, retrievalSteps, retrievalTrace, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRetrievalMode, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, translationTargetLanguageLabel, workspaceStage } = state;
 
@@ -96,6 +138,15 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
   const { activeExcerptCard, canReidentifyDistillPreview, reidentifiableDistillBlockIds, commitDistillPreview, distillCommitting, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleDistillSelectionToNote, handleGenerateDistillPreview, handlePatchDistillPreview, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote } = notesApi;
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt, handleSelectAnnotation, handleTextSelect } = annotationsApi;
   const { activeNoteTitle, chatFocusSignal, handleAddQaAttachments, handleAskAiAboutBlock, handleAssistantAddSelectionToNote, handleAssistantCancelCaptureScreenshot, handleAssistantCaptureScreenshot, handleAssistantSelectFileAttachments, handleAssistantSelectImageAttachments, handleAssistantTranslateSelectedExcerpt, handleAttachAssistant, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handlePreviewQaCitationContext, handleQaPresetChange, handleRefreshQaSessions, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSearchQaSessions, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolvePaperTitleByWorkspaceId, selectedQaSessionLoading, setRagContextCitation, updateQaScope } = qaApi;
+
+  const { onSelectAttachment, release } = props;
+  const changeStage = useCallback(async (stage: WorkspaceStage) => {
+    if (stage === 'reading' || await release()) setWorkspaceStage(stage);
+  }, [release, setWorkspaceStage]);
+  const selectOriginal = useCallback(() => {
+    if (onSelectAttachment) onSelectAttachment(originalPdfPath);
+    else handleOpenOriginalPdf();
+  }, [onSelectAttachment, originalPdfPath, handleOpenOriginalPdf]);
 
   void handleSelectQaAttachments;
 
@@ -225,6 +276,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           bbox: capture.bbox,
         },
         pdfLocation: {
+          ...attachmentSource(currentDocument),
           pageNumber: capture.pageNumber,
           bbox: capture.bbox,
           bboxCoordinateSystem: 'normalized-1000',
@@ -232,11 +284,19 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
       };
       void handleAddSelectionToNote(excerpt);
     },
-    [currentDocument.itemKey, currentDocument.workspaceId, handleAddSelectionToNote, l],
+    [currentDocument, handleAddSelectionToNote, l],
   );
 
   return (
       <div className="relative h-full min-h-0" hidden={!isActive}>
+        {props.deferred && (
+          <div role="status" className="absolute inset-x-0 bottom-0 z-40 flex items-center justify-center gap-3 bg-[var(--pq-surface-1)] p-2 text-sm text-[var(--pq-text)]">
+            {l('附件已变更，请先导出当前批注。', 'The attachment changed. Export your annotations first.')}
+            <button className="pq-button" type="button" onClick={release}>
+              {l('继续切换', 'Continue switching')}
+            </button>
+          </div>
+        )}
         <ReaderWorkspace
           onPdfPageCountChange={handlePdfPageCountChange}
           onPdfDocumentErrorChange={handlePdfDocumentErrorChange}
@@ -263,7 +323,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           translationProgressCompleted={translationProgressCompleted}
           translationProgressTotal={translationProgressTotal}
           workspaceStage={workspaceStage}
-          onStageChange={setWorkspaceStage}
+          onStageChange={changeStage}
           readingViewMode={readingViewMode}
           onReadingViewModeChange={setReadingViewMode}
           loading={loading}
@@ -274,15 +334,16 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           activeBlockSummary={activeBlockSummary}
           currentPdfVariantLabel={currentPdfVariantLabel}
           canOpenOriginalPdf={canOpenOriginalPdf}
-          onOpenOriginalPdf={handleOpenOriginalPdf}
+          onOpenOriginalPdf={selectOriginal}
           currentPdfPath={currentLocalPdfPath || availablePdfOptions[0]?.path || ''}
           availablePdfOptions={availablePdfOptions}
-          onCurrentPdfPathChange={handleSelectProjectPdf}
+          onCurrentPdfPathChange={props.onSelectAttachment ?? handleSelectProjectPdf}
           pdfAnnotationSaveDirectory={annotationSaveDirectory}
           originalPdfPath={originalPdfPath}
           pdfSource={pdfSource}
           pdfData={pdfData}
           pdfScrollPosition={pdfScrollPosition}
+          pdfScrollPositions={state.pdfScrollPositionsRef.current}
           pdfReadingHeatmap={pdfReadingHeatmap}
           onPdfScrollPositionChange={handlePdfScrollPositionChange}
           onPdfReadingHeatmapChange={handlePdfReadingHeatmapChange}

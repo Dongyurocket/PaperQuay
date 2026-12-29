@@ -1,5 +1,6 @@
 'use strict';
 
+const { blockedSince } = require('../../backend/rag/sourceBarrier.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const {
   applyPerPaperDiversityQuota,
@@ -12,11 +13,14 @@ const {
   cleanString,
   collectOrphanDocumentKeys,
   expandExcludedDocumentKeys,
+  filterReadyRagRows,
   getKnowledgeBaseStats,
   getTableColumns,
   loadActivePaperKeys,
+  sourceSnapshot,
   normalizeRetrievalMode,
   resolveEmbeddingConfig,
+  validateCurrentFtsChunks,
 } = require('./shared.cjs');
 
 const {
@@ -303,12 +307,16 @@ async function searchKnowledgeBase(service, {
       : targetPaperIds.flatMap((id) => paperIdCandidates(id));
     const scopedPaperIds = targetPaperId ? [targetPaperId] : targetPaperIds;
 
+    const before = sourceSnapshot(service, ragDb);
     const refreshEffectiveExclusions = (recheckActive = false) => {
       if (recheckActive && activeDocumentKeys !== null) {
         const refreshed = loadActivePaperKeys(service);
         if (refreshed) activeDocumentKeys = refreshed.allowedDocKeys;
       }
       const next = new Set(service.getExcludedPaperIds());
+      for (const id of blockedSince(before, sourceSnapshot(service, ragDb))) {
+        for (const key of paperIdCandidates(id)) next.add(key);
+      }
       for (const orphanKey of collectOrphanDocumentKeys(ragDb, activeDocumentKeys)) {
         next.add(orphanKey);
       }
@@ -322,7 +330,8 @@ async function searchKnowledgeBase(service, {
 
     let excludedPaperIds = refreshEffectiveExclusions(false);
     // ADR-0003 Checkpoint 1: immediately short-circuit if the sole targeted paper is RAG-excluded.
-    if (targetPaperId && targetPaperCandidates.some((key) => excludedPaperIds.has(key))) {
+    if (scopedPaperIds.length && scopedPaperIds.every((id) =>
+      paperIdCandidates(id).some((key) => excludedPaperIds.has(key)))) {
       return {
         query: cleanQuery,
         retrievalMode: 'keyword',
@@ -429,71 +438,11 @@ async function searchKnowledgeBase(service, {
     ftsRows = ftsRows.filter((row) => isAllowedActiveDocument(row.documentKey));
     vectorRows = vectorRows.filter((row) => isAllowedActiveDocument(row.documentKey));
 
-    if (ftsRows.length > 0) {
-      /** @type {string[]} */
-      const chunkConditions = [];
-      /** @type {any[]} */
-      const chunkParams = [];
-      for (const row of ftsRows) {
-        chunkConditions.push('(document_key = ? AND source_type = ? AND chunk_id = ?)');
-        chunkParams.push(row.documentKey, row.sourceType, row.chunkId);
-      }
-      const selectSectionId = chunkCols.has('section_id') ? ', section_id AS sectionId' : '';
-      const selectSectionPath = chunkCols.has('section_path') ? ', section_path AS sectionPath' : '';
-      const selectNodeId = chunkCols.has('node_id') ? ', node_id AS nodeId' : '';
-      const currentRows = ragDb.prepare(`
-        -- mcp:validate-chunks
-        SELECT document_key AS documentKey, source_type AS sourceType, chunk_id AS chunkId,
-               text, page_index AS pageIndex, block_id AS blockId${selectSectionId}${selectSectionPath}${selectNodeId}
-        FROM rag_chunks
-        WHERE ${chunkConditions.join(' OR ')}
-      `).all(...chunkParams);
-      const currentByKey = new Map(currentRows.map((/** @type {any} */ row) => [ragResultKey(row), row]));
-      ftsRows = ftsRows.filter((row) => {
-        const current = currentByKey.get(ragResultKey(row));
-        if (!current || current.text !== row.text
-          || current.pageIndex !== row.pageIndex || current.blockId !== row.blockId) {
-          return false;
-        }
-        if (current.sectionId !== undefined && row.sectionId === undefined) row.sectionId = current.sectionId;
-        if (current.sectionPath !== undefined && row.sectionPath === undefined) row.sectionPath = current.sectionPath;
-        if (current.nodeId !== undefined && row.nodeId === undefined) row.nodeId = current.nodeId;
-        return true;
-      });
-    }
-
-    if (hasIndexStatus && (ftsRows.length > 0 || vectorRows.length > 0)) {
-      /** @type {string[]} */
-      const readyConditions = [];
-      /** @type {any[]} */
-      const readyParams = [];
-      for (const row of [...ftsRows, ...vectorRows]) {
-        readyConditions.push('(document_key = ? AND source_type = ?)');
-        readyParams.push(row.documentKey, row.sourceType);
-      }
-      const lexicalSelect = hasLexicalReadyAt ? ', lexical_ready_at AS lexicalReadyAt' : '';
-      const lexicalWhere = hasLexicalReadyAt
-        ? "(status = 'ready' OR lexical_ready_at IS NOT NULL)"
-        : "status = 'ready'";
-      const readyRows = ragDb.prepare(`
-        -- mcp:ready-check
-        SELECT DISTINCT document_key AS documentKey, source_type AS sourceType, status${lexicalSelect}
-        FROM rag_indexes
-        WHERE ${lexicalWhere} AND (${readyConditions.join(' OR ')})
-      `).all(...readyParams);
-      const lexicalReadyKeys = new Set(readyRows.map((/** @type {any} */ row) => JSON.stringify([row.documentKey, row.sourceType])));
-      const vectorReadyKeys = new Set(
-        readyRows
-          .filter((/** @type {any} */ row) => row.status === 'ready')
-          .map((/** @type {any} */ row) => JSON.stringify([row.documentKey, row.sourceType])),
-      );
-      /** @param {any} row */
-      const isLexicalReady = (row) => lexicalReadyKeys.has(JSON.stringify([row.documentKey, row.sourceType]));
-      /** @param {any} row */
-      const isVectorReady = (row) => vectorReadyKeys.has(JSON.stringify([row.documentKey, row.sourceType]));
-      ftsRows = ftsRows.filter(isLexicalReady);
-      vectorRows = vectorRows.filter(isVectorReady);
-    }
+    ftsRows = validateCurrentFtsChunks(ragDb, ftsRows, chunkCols, ragResultKey);
+    ({ ftsRows, vectorRows } = filterReadyRagRows(ragDb, ftsRows, vectorRows, {
+      hasIndexStatus,
+      hasLexicalReadyAt,
+    }));
 
     /**
      * @param {any} row
@@ -549,6 +498,8 @@ async function searchKnowledgeBase(service, {
     }
 
     const snippets = assembleNeighborSnippets(ragDb, results);
+    excludedPaperIds = refreshEffectiveExclusions(true);
+    results = results.filter((row) => isAllowedActiveDocument(row.documentKey));
     const mappedResults = results.map((row) => {
       const paperIdValue = canonicalPaperId(row.documentKey) || row.documentKey;
       const pageIndexValue = row.pageIndex ?? null;
@@ -630,6 +581,27 @@ function readPaperContent(service, options = {}) {
     return { paperId: id, chunks: [], total: 0, ...emptyPaging, locatorState: 'source-limited' };
   }
 
+  const canonicalId = canonicalPaperId(id);
+  const emptySourceLimited = () => ({
+    paperId: id,
+    ...(hasSectionMode ? {
+      nodeId: cleanNodeId || null,
+      sectionId: cleanSectionId || null,
+      sectionTitle: null,
+      pageStart: null,
+      pageEnd: null,
+      pageRange: null,
+    } : {}),
+    chunks: [],
+    total: 0,
+    ...emptyPaging,
+    locatorState: 'source-limited',
+  });
+
+  if (typeof service.isSourcePaused === 'function' && service.isSourcePaused(canonicalId)) {
+    return emptySourceLimited();
+  }
+
   // ADR-0003 Checkpoint 1: inspect rag_enabled=0 exclusion list before touching RAG DB.
   const excludedIds = service.getExcludedPaperIds();
   const isRagExcluded = docCandidates.some((key) => excludedIds.has(key));
@@ -680,6 +652,10 @@ function readPaperContent(service, options = {}) {
   }
 
   try {
+    const beforeSnapshot = sourceSnapshot(service, ragDb, { documentKey: canonicalId });
+    if (beforeSnapshot.blocked.has(canonicalId)) {
+      return emptySourceLimited();
+    }
     const indexColumns = getTableColumns(ragDb, 'rag_indexes');
     const chunkColumns = getTableColumns(ragDb, 'rag_chunks');
     const ready = indexColumns.has('status');
@@ -715,51 +691,62 @@ function readPaperContent(service, options = {}) {
     const availableSources = [...keyBySource.keys()].sort();
 
     // Section / Node reading mode (`nodeId` or `sectionId`).
-    if (hasSectionMode) {
-      return readRagSectionContent({
-        service,
-        ragDb,
-        paperId: id,
-        docCandidates,
-        sourceType,
-        keyBySource,
-        availableSources,
-        chunkColumns,
-        readyClause,
-        cleanNodeId,
-        cleanSectionId,
-        offset,
-        safeLimit,
-        maxChars,
-        emptyPaging,
-      });
-    }
+    const result = hasSectionMode
+      ? readRagSectionContent({
+          service,
+          ragDb,
+          paperId: id,
+          docCandidates,
+          sourceType,
+          keyBySource,
+          availableSources,
+          chunkColumns,
+          readyClause,
+          cleanNodeId,
+          cleanSectionId,
+          offset,
+          safeLimit,
+          maxChars,
+          emptyPaging,
+        })
+      : readStandardPaperChunks({
+          ragDb,
+          id,
+          docCandidates,
+          docPlaceholders,
+          sourceType,
+          keyBySource,
+          availableSources,
+          readyClause,
+          hasPageIndex,
+          hasPageNumber,
+          hasRange,
+          rangeStart,
+          rangeEnd,
+          wantedPage,
+          hasBlockAnchor,
+          hasChunkAnchor,
+          cleanBlockId,
+          cleanChunkId,
+          around,
+          offset,
+          safeLimit,
+          maxChars,
+          emptyPaging,
+        });
 
-    return readStandardPaperChunks({
-      ragDb,
-      id,
-      docCandidates,
-      docPlaceholders,
-      sourceType,
-      keyBySource,
-      availableSources,
-      readyClause,
-      hasPageIndex,
-      hasPageNumber,
-      hasRange,
-      rangeStart,
-      rangeEnd,
-      wantedPage,
-      hasBlockAnchor,
-      hasChunkAnchor,
-      cleanBlockId,
-      cleanChunkId,
-      around,
-      offset,
-      safeLimit,
-      maxChars,
-      emptyPaging,
-    });
+    const afterSnapshot = sourceSnapshot(service, ragDb, { documentKey: canonicalId });
+    const postBlocked = blockedSince(beforeSnapshot, afterSnapshot);
+    const postExcluded = service.getExcludedPaperIds();
+    const postUnavailable = typeof service.isSourcePaused === 'function' && service.isSourcePaused(canonicalId);
+    if (
+      postBlocked.has(canonicalId)
+      || docCandidates.some((key) => postExcluded.has(key))
+      || postUnavailable
+    ) {
+      return emptySourceLimited();
+    }
+    return result;
   } finally {
     ragDb.close();
   }

@@ -19,6 +19,78 @@ function tableExists(db, name) {
   return Boolean(row);
 }
 
+const FORBIDDEN_OPERATION_PATH_KEYS = new Set([
+  'storedPath', 'originalPath', 'stored_path', 'original_path',
+  'real', 'library', 'temp', 'destination', 'quarantine',
+  'sourcePath', 'newPath', 'absolutePath', 'filePath', 'directory', 'root',
+]);
+
+/** @param {unknown} value */
+function looksLikeAbsolutePath(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed)) return true;
+  if (/^\\\\[^\\]+\\[^\\]+/.test(trimmed)) return true;
+  if (/^\/\/[^/]+\/[^/]+/.test(trimmed)) return true;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && /^\/(?:[^/\0]+\/?)+$/.test(trimmed)) return true;
+  return false;
+}
+
+/**
+ * @param {unknown} value
+ * @param {boolean} [isResultRoot]
+ * @returns {any}
+ */
+function scrubOperationValue(value, isResultRoot = false) {
+  if (typeof value === 'string') return looksLikeAbsolutePath(value) ? null : value;
+  if (Array.isArray(value)) return value.map((item) => scrubOperationValue(item, false));
+  if (!value || typeof value !== 'object') return value;
+  /** @type {Record<string, any>} */
+  const output = {};
+  for (const [key, entry] of Object.entries(/** @type {Record<string, any>} */ (value))) {
+    if (isResultRoot && key === 'attachments') continue;
+    if (FORBIDDEN_OPERATION_PATH_KEYS.has(key)) continue;
+    if (key === 'fileName' && typeof entry === 'string' && looksLikeAbsolutePath(entry)) {
+      output[key] = path.win32.basename(entry);
+      continue;
+    }
+    if (typeof entry === 'string' && looksLikeAbsolutePath(entry)) continue;
+    output[key] = scrubOperationValue(entry, false);
+  }
+  return output;
+}
+
+/** @param {any} db */
+function scrubLibrarySnapshotOperations(db) {
+  for (const table of ['pdf_change_operations', 'pdf_change_operations_archive']) {
+    if (!tableExists(db, table)) continue;
+    const cols = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((/** @type {any} */ col) => col.name));
+    const setClauses = ['result_json = ?', 'recovery_json = ?'];
+    if (cols.has('lease_owner')) setClauses.push('lease_owner = NULL');
+    if (cols.has('lease_expires_at')) setClauses.push('lease_expires_at = NULL');
+    const update = db.prepare(`UPDATE ${table} SET ${setClauses.join(', ')} WHERE rowid = ?`);
+    const rows = db.prepare(`SELECT rowid AS _rowid, status, result_json, recovery_json FROM ${table}`).all();
+    for (const row of rows) {
+      let nextResult = row.result_json ?? null;
+      if (nextResult != null && nextResult !== '') {
+        try { nextResult = JSON.stringify(scrubOperationValue(JSON.parse(String(nextResult)), true)); }
+        catch { nextResult = '{}'; }
+      }
+      let nextRecovery = '{}';
+      if (row.status !== 'completed' && row.recovery_json != null && row.recovery_json !== '') {
+        try {
+          const scrubbed = scrubOperationValue(JSON.parse(String(row.recovery_json)), false);
+          nextRecovery = JSON.stringify(scrubbed && typeof scrubbed === 'object' ? scrubbed : {});
+        } catch {
+          nextRecovery = '{}';
+        }
+      }
+      update.run(nextResult, nextRecovery, row._rowid);
+    }
+  }
+}
+
 function countRows(db, kind) {
   if (kind === 'library') {
     const counts = {
@@ -69,6 +141,9 @@ function runSnapshot() {
 
   const snapshot = openDatabase(targetPath, { rag: kind === 'rag' });
   try {
+    if (kind === 'library') {
+      scrubLibrarySnapshotOperations(snapshot);
+    }
     const preservedVersion = Number.isSafeInteger(sourceUserVersion) && sourceUserVersion > 0
       ? sourceUserVersion
       : 1;

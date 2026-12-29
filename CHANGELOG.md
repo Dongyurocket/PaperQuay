@@ -4,6 +4,32 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.12.0] - 2026-12-29
+
+本版本完整交付 PDF 附件全生命周期治理与版本管理方案（B1–B10）：在不改变文献 `paperId` 及既有分类、标签、收藏、引用、笔记锚点（ADR-0002）与 QA 会话的前提下，打通原文/译版/历史版本/补充件四角色共存、只读预览确认与原子恢复、跨进程互斥、全通道 RAG/MCP 来源屏障、解绑历史安全回看、页面几何感知定位迁移、本地 PDF 身份质量检查与结构化候选来源补齐，并将 MCP 服务升级至 65 工具（32 只读 / 33 写入）。
+
+### 附件来源治理、只读预览确认与跨进程原子恢复（B1–B3）
+
+- **旧库多原文歧义持久化与合法核定**：`electron/backend/pdfAttachmentStore.cjs` 与 `electron/backend/libraryDatabaseStore.cjs` 落地无条件启动自愈与 `paper_pdf_sources.source_status`（`'missing' | 'single' | 'ambiguous'`）；多原文旧库持久化为 `ambiguous`（`primary_attachment_id = NULL`、`source_paused = 1`），全写入口（通用保存、批量保存、文献合并、旧桌面附件 IPC、RetainPDF 与 MCP）统一返回 `MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW`；扩展 `set-primary` / `resolve-primary` 在单事务内安全核定主原文并将同文献其余原文降为 `version-pdf`。
+- **只读预览影响集与安全默认值**：`electron/backend/pdfAttachmentLifecycle.cjs` 与 `electron/backend/originalPdfAttachments.cjs` 强化大小写无关 SHA-256 去重、`previewVersion` 纳入 `sourcePaused` 与持久化歧义状态、未知影响项保持 `null` 不转 `0`；严格坚守导入默认复制、移除默认仅解除关联（`deleteFile=false`）、角色互换绝不隐式改名、8 页含额外首页仅警告绝不自动裁页、未保存批注拦截与待恢复备份优先于日志恢复。
+- **零本机路径回执与跨进程故障恢复**：`pdf_change_operations.result_json` 与 `recovery_json` v2 及 `.pqbackup` 归档彻底剥离本机绝对路径（实时与幂等回放均从当前库重装配附件）；暂存文件以 `fsp.open(temp, 'wx')` 预占位记录 `stagingIno`/`stagingDev` 防止中途崩溃残留孤儿 `.part`；新增无硬链接降级复制/隔离与 Windows 占用 `CLEANUP_PENDING` 重试、junction/符号链接/硬链接/大小写别名只解绑不物理删除守卫，以及 SQLite `BEGIN IMMEDIATE` 跨进程租约锁（`lease_owner`/`lease_expires_at`）消除 TOCTOU 与改名/换版竞态。
+
+### 全通道 RAG / 异步写回隔离与 MCP 65 工具对齐（B4–B6）
+
+- **双快照来源屏障与异步写回护栏**：`electron/backend/rag/sourceBarrier.cjs`、`electron/backend/rag/indexing.cjs`、`electron/backend/ragStore.cjs`、`electron/backend/qaRetrievalToolbox.cjs` 及 MCP `rag`/`graph`/`graphSummary`/`knowledgeMcpService` 统一拦截 `source_status = 'ambiguous'` 与多 `kind='pdf'` 状态，补齐 `expandPostRerankContext`、`listDocumentSimilarities`、`getDocumentOutlineTree` 与 `readPaperContent` 查询后双快照复核，并为 `aiSummary`、MinerU 处理状态、RetainPDF 与 `parse-edits` 补齐 `sourceRevision` 写回围栏。
+- **MCP 65 工具与统一重建分发契约**：新增 `electron/backend/pdfRebuildDispatcher.cjs` 统一桌面端与 MCP 重建语义（无头无执行器时诚实返回 `rebuild-not-started` 且保持 `source_paused = 1`）；封堵 `attach_translated_pdf` / `remove_translated_pdf` 无预览旁路（强制返回 `PREVIEW_REQUIRED` 且 `remove_translated_pdf.deleteFile` 默认改为 `false`）；新增完整附件生命周期工具、只读 `inspect_pdf_identity` 与 8 类结构化拒绝码，全量同步 `electron/mcp/mcpTools.cjs`、`packaging/mcp/` 与 5 份活文档。
+- **桌面 UI、Reader 角色徽章与无障碍**：`electron/backend/libraryAttachmentAvailability.cjs` 支持 6 种可用性状态（`missing`/`denied`/`cloud-only`/`encrypted`/`corrupt`/`checking`）；`readerWorkspaceHeader.tsx` 与 `documentReaderPdfOptions.ts` 在单选项时亦展示角色徽章并保留主附件版本元数据；新增 6 个附件/定位/质量 UI 组件全量纳入 `tests/uiA11yI18n.test.ts` 双语守卫与 `axeAudit.test.mjs`（45 视图 0 违规）。
+
+### 多版本管理、几何感知定位迁移与质量检查/候选补齐（B7–B10）
+
+- **多版本与解绑历史回看（B7）**：支持原文/历史版本/标准译版/双栏译版/补充件共存、5 种预置版本标签（`preprint`/`accepted`/`published`/`revised`/`unknown`）、替换降级编辑与移除主原文内联提升；新增 `electron/backend/pdfAttachmentHistory.cjs` 与 `library_list_attachment_history`/`library_reopen_historical_attachment` IPC（仅经 `pdf_attachment_history.asset_id` 联查 `pdf_asset_locations` 并校验 `pathPolicy`/`safeRealpathSync`/SHA-256，绝不从 `result_json` 读路径）；加固 `library_export_pdf_copy` 实机导出与多版本阅读进度加密备份恢复。
+- **页面几何感知定位迁移（B8）**：`extractTextPages` 新增可选 `includeGeometry` 提取 `width`/`height`/`rotation`/`mediaBox`/`cropBox`/`pageLabel`；修复 `matchLocator` 提前返回漏候选缺陷，输出 4 类匹配态与 8 类结构化 `reasons[]`，并将完整证据落盘至 `pdf_locator_mappings` 扩展列，经真实 `noteStore.cjs` 联调验证 `paperquay://anchor/<id>` 与 `noteAnchorBlock` 原样无损。
+- **本地 PDF 身份检查与结构化候选来源（B9–B10）**：`electron/backend/pdfQuality.cjs` 升级至流式范围读取与 `RULE_VERSION = 2`（修复作者/年/卷/期/电子文章号冲突判定与 `quick` 第 2 页封面检测，14 样本固定矩阵 14/14 命中、`FP=0`/`FN=0`）；新增 `electron/backend/pdfCandidateSources.cjs` 与 `library_query_external_pdf_candidates` IPC（仅在用户显式勾选 `DOI`/`Crossref`/`CORE` 后查询且仅传公开标识，零自动下载/换版），并在 `PdfQualityCheckpoint.ts` 持久化逐文献批处理台账与 `directoryFingerprint` 断点复核。
+
+### 验证
+
+- 新增并扩充全链路测试与共享夹具库（`tests/support/lifecycleFixtures.mjs`、`tests/pdfAttachmentMultiprocessRecovery.test.mjs`、`tests/pdfAttachmentExportAndHistory.test.ts`、`tests/pdfLocatorPanel.test.ts`、`tests/pdfCandidateSources.test.ts`、`tests/lifecycleCdpSmoke.test.mjs` 等）；`npm run version:check`、`npm run lint`（0 warning）、`npm run build`（7/7 `tsconfig` 0 诊断，`checkJs` 191/191 = 100%，`tests/*.mjs` 89/89 = 100%）、`npm test`（3,022 通过 / 0 失败）、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（9 pass / 0 warn / 0 fail）、`tests/skillsContract.test.mjs`、`tests/paperquaySkills.test.ts`、`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`（45 视图 0 违规）、Windows x64 隔离打包版 `installerSmoke.mjs`（13/13）与开发版/打包版 `lifecycleCdpSmoke.test.mjs` 双实机验证全部通过。
+
 ## [0.11.0] - 2026-12-27
 
 本版本完成长文档 RAG 优化方案收官交付（Phase 3 & Phase 4）：落地确定性大纲节点树与派生结构表、按需可恢复两层章节总览引擎与带锚点笔记导出、长文档自适应 Agentic 问答升级（11 工具 + 32K 动态预算防 Context Rot）、单篇按章 Map-Reduce、阅读器长文档交互闭环（`@chapter` / 章节范围胶囊 / 前缀缓存精读去重）以及 MCP 49 工具只读对齐与 500 页长文档端到端基准固化。

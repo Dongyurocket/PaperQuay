@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import path from 'node:path';
 import { flattenMineruPages, parseMineruPages } from '../src/services/mineru.ts';
 
 const require = createRequire(import.meta.url);
+const { PDFDocument } = require('pdf-lib');
 const {
   PaperQuayKnowledgeService,
   detectDesktopAppRunning,
@@ -50,6 +52,19 @@ function writeMinimalPdf(filePath: string, body = 'sample') {
   mkdirSync(path.dirname(filePath), { recursive: true });
   writeFileSync(filePath, `%PDF-1.7\n% ${body}\n%%EOF\n`, 'utf8');
   return filePath;
+}
+
+async function writeRealPdf(filePath: string, width = 612) {
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  const doc = await PDFDocument.create();
+  doc.addPage([width, 792]);
+  const bytes = Buffer.from(await doc.save());
+  writeFileSync(filePath, bytes);
+  return {
+    filePath,
+    fileSize: bytes.length,
+    contentHash: createHash('sha256').update(bytes).digest('hex'),
+  };
 }
 
 test('C4: MinerU v1 content_list.json (with pdfjs sidecar, table_body, chart) and middle.json align blockIds and text between Desktop and MCP', () => {
@@ -376,7 +391,8 @@ test('C6 & C7: unmanaged translated PDF remove reports deletedFile=false, concur
   try {
     const appPaths = createTestAppPaths(dir);
     const store = createLibraryStore(appPaths);
-    const unmanagedPdf = writeMinimalPdf(path.join(externalDir, 'unmanaged-zh.pdf'), 'unmanaged');
+    const unmanagedPdfInfo = await writeRealPdf(path.join(externalDir, 'unmanaged-zh.pdf'), 620);
+    const unmanagedPdf = unmanagedPdfInfo.filePath;
     store.savePaper({
       id: 'p-c6',
       title: 'Original Title',
@@ -396,7 +412,9 @@ test('C6 & C7: unmanaged translated PDF remove reports deletedFile=false, concur
         relativePath: null,
         fileName: 'unmanaged-zh.pdf',
         mimeType: 'application/pdf',
-        fileSize: 28,
+        fileSize: unmanagedPdfInfo.fileSize,
+        contentHash: unmanagedPdfInfo.contentHash,
+        ownership: 'external',
         createdAt: 10,
         missing: false,
       }],
@@ -419,14 +437,58 @@ test('C6 & C7: unmanaged translated PDF remove reports deletedFile=false, concur
     const details = service.getPaperDetails({ paperId: 'p-c6' });
     assert.equal(details.attachments[0].language, 'zh-CN');
 
-    // C6: Removing unmanaged translated PDF must keep file on disk AND report deletedFile: false
-    const removed = await service.removeTranslatedPdf({
+    // C6: Removing unmanaged translated PDF requires preview confirmation, blocks physical
+    // deletion of external files (NOT_MANAGED), and detaches with deletedFile=false.
+    await assert.rejects(
+      () => service.removeTranslatedPdf({
+        paperId: 'p-c6',
+        attachmentId: 'att-unmanaged-tr',
+        deleteFile: true,
+      }),
+      (err: any) => err?.code === 'PREVIEW_REQUIRED',
+    );
+    const blockedPreview = await service.previewAttachmentChange({
       paperId: 'p-c6',
+      action: 'remove',
       attachmentId: 'att-unmanaged-tr',
       deleteFile: true,
     });
+    assert.equal(
+      blockedPreview.blockedReasons.includes('NOT_MANAGED'),
+      true,
+      `unmanaged file deletion must be blocked as NOT_MANAGED, got: ${JSON.stringify(blockedPreview.blockedReasons)}`,
+    );
+    await assert.rejects(
+      () => service.removeTranslatedPdf({
+        paperId: 'p-c6',
+        attachmentId: 'att-unmanaged-tr',
+        deleteFile: true,
+        previewVersion: blockedPreview.previewVersion,
+        expectedUpdatedAt: blockedPreview.expectedUpdatedAt,
+        requestId: 'c6-remove-delete-blocked',
+      }),
+      (err: any) => err?.code === 'NOT_MANAGED',
+    );
+    assert.equal(existsSync(unmanagedPdf), true);
+
+    const detachPreview = await service.previewAttachmentChange({
+      paperId: 'p-c6',
+      action: 'remove',
+      attachmentId: 'att-unmanaged-tr',
+      deleteFile: false,
+    });
+    assert.deepEqual(detachPreview.blockedReasons, []);
+    const removed = await service.removeTranslatedPdf({
+      paperId: 'p-c6',
+      attachmentId: 'att-unmanaged-tr',
+      deleteFile: false,
+      previewVersion: detachPreview.previewVersion,
+      expectedUpdatedAt: detachPreview.expectedUpdatedAt,
+      requestId: 'c6-remove-detach',
+    });
     assert.equal(removed.deletedFile, false, 'unmanaged file outside storageDir must report deletedFile=false');
     assert.equal(existsSync(unmanagedPdf), true);
+    assert.equal(service.getPaperDetails({ paperId: 'p-c6' }).attachments.length, 0);
 
     // C7: Concurrent child category added under cat-parent must be caught EVEN when only expectedUpdatedAt is supplied!
     const concurrentStore = createLibraryStore(appPaths);

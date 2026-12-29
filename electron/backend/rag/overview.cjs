@@ -237,6 +237,7 @@ function parseJsonSafely(value) {
  */
 async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excludedDocumentKeys }) {
   const empty = {
+    sourceRevision: undefined,
     document: null,
     nodes: /** @type {Array<Record<string, any>>} */ ([]),
     totalCount: 0,
@@ -274,6 +275,9 @@ async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excl
     }));
 
     if (!page || typeof page !== 'object') break;
+    if (firstResponse && page.sourceRevision !== firstResponse.sourceRevision) {
+      throw new Error('rag_source_revision_mismatch');
+    }
     if (!firstResponse) firstResponse = page;
 
     const batchNodes = Array.isArray(page.nodes) ? page.nodes : [];
@@ -312,6 +316,7 @@ async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excl
   }
 
   return {
+    sourceRevision: firstResponse?.sourceRevision,
     document: documentMeta,
     nodes: allNodes,
     totalCount: Number(firstResponse?.totalCount) || allNodes.length,
@@ -862,6 +867,7 @@ async function generateDocumentOverview(params) {
     if (typeof ragStore?.saveDocumentOverview !== 'function') return;
     await Promise.resolve(ragStore.saveDocumentOverview({
       documentKey,
+      sourceRevision,
       sourceType,
       overviewStatus: status,
       overviewJson,
@@ -870,6 +876,15 @@ async function generateDocumentOverview(params) {
     }));
   }
 
+  async function checkSource() {
+    if (sourceRevision == null) return;
+    await ragStore.getDocumentIndexStatus({
+      documentKey, sourceType: resolvedSourceType, sourceRevision, checkSource: true,
+    });
+  }
+
+  /** @type {number | undefined} */
+  let sourceRevision;
   let resolvedSourceType = cleanString(params?.sourceType) || 'mineru-markdown';
   let resolvedDocType = normalizeOverviewDocType(params?.docType);
   /** @type {string | null} */
@@ -889,6 +904,7 @@ async function generateDocumentOverview(params) {
       excludedDocumentKeys: excludedList,
     });
 
+    sourceRevision = outline.sourceRevision;
     resolvedSourceType = cleanString(params?.sourceType)
       || cleanString(outline.document?.sourceType)
       || 'mineru-markdown';
@@ -1003,6 +1019,7 @@ async function generateDocumentOverview(params) {
         responseLanguage,
         paperTitle: resolvedTitle,
       });
+      await checkSource();
       const response = await chatFn(llmConfig, prompt.messages, {
         responseFormat: { type: 'json_object' },
         signal: controller.signal,
@@ -1019,6 +1036,7 @@ async function generateDocumentOverview(params) {
       if (typeof ragStore?.saveNodeSummary === 'function') {
         await Promise.resolve(ragStore.saveNodeSummary({
           documentKey,
+          sourceRevision,
           sourceType: resolvedSourceType,
           nodeId: node.nodeId,
           summaryText: parsed.formattedText,
@@ -1107,6 +1125,7 @@ async function generateDocumentOverview(params) {
           responseLanguage,
           paperTitle: resolvedTitle,
         });
+        await checkSource();
         const response = await chatFn(llmConfig, prompt.messages, {
           responseFormat: { type: 'json_object' },
           signal: controller.signal,
@@ -1123,6 +1142,7 @@ async function generateDocumentOverview(params) {
         if (typeof ragStore?.saveNodeSummary === 'function') {
           await Promise.resolve(ragStore.saveNodeSummary({
             documentKey,
+            sourceRevision,
             sourceType: resolvedSourceType,
             nodeId: node.nodeId,
             summaryText: parsed.formattedText,
@@ -1200,6 +1220,7 @@ async function generateDocumentOverview(params) {
         chapterSummaries: chapterCards,
         responseLanguage,
       });
+      await checkSource();
       const docResponse = await chatFn(llmConfig, docPrompt.messages, {
         responseFormat: { type: 'json_object' },
         signal: controller.signal,

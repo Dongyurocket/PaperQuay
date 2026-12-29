@@ -1,3 +1,5 @@
+import { useAttachmentZoom } from './hooks/useAttachmentZoom';
+import { matchesAttachment } from './readerAttachments';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { Minimize2 } from 'lucide-react';
@@ -108,6 +110,7 @@ interface ReaderWorkspaceProps {
   pdfSource: PdfSource;
   pdfData: Uint8Array | null;
   pdfScrollPosition: PdfScrollPosition | null;
+  pdfScrollPositions?: Record<string, PdfScrollPosition>;
   pdfReadingHeatmap: PdfReadingHeatmap | null;
   onPdfScrollPositionChange: (position: PdfScrollPosition) => void;
   onPdfReadingHeatmapChange: (heatmap: PdfReadingHeatmap) => void;
@@ -348,6 +351,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     active,
   } = props;
   const immersiveVisibility = getReaderImmersiveVisibility(immersiveReading);
+  const zoom = useAttachmentZoom(currentDocument.workspaceId, currentDocument.activeAttachmentId);
   const pdfCompareMode = readingViewMode === 'pdf-compare';
   const showDualPane = readingViewMode === 'dual-pane' || pdfCompareMode;
   const [selectedTranslatedPdfPath, setSelectedTranslatedPdfPath] = useState(currentDocument.translatedPdfPath ?? '');
@@ -356,7 +360,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
   }, [currentDocument.translatedPdfPath, currentDocument.workspaceId]);
   const translatedPdfVariants = useMemo(() => {
     const variants = (props.overviewPaper?.attachments ?? [])
-      .filter((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF && !attachment.missing)
+      .filter((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF && !attachment.missing &&
+        (!currentDocument.activeAttachmentId || currentDocument.pdfVariants?.some(entry => entry.attachmentId === attachment.id)))
       .map((attachment) => ({
         path: resolveAttachmentPdfPath(attachment, { storageDir: props.libraryStorageDir }),
         label: attachment.fileName || attachment.language || l('译版 PDF', 'Translated PDF'),
@@ -367,8 +372,11 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
       variants.unshift({ path: currentPath, label: getFileNameFromPath(currentPath) || l('译版 PDF', 'Translated PDF') });
     }
     return variants;
-  }, [currentDocument.translatedPdfPath, l, props.libraryStorageDir, props.overviewPaper]);
-  const translatedPdfPath = selectedTranslatedPdfPath;
+  }, [currentDocument.activeAttachmentId, currentDocument.pdfVariants, currentDocument.translatedPdfPath, l, props.libraryStorageDir, props.overviewPaper]);
+  const translatedPdfPath = currentDocument.activeAttachmentId &&
+    !translatedPdfVariants.some(entry => entry.path === selectedTranslatedPdfPath)
+    ? currentDocument.translatedPdfPath ?? '' : selectedTranslatedPdfPath;
+  const translatedAttachmentId = currentDocument.pdfVariants?.find(entry => entry.path === translatedPdfPath)?.attachmentId;
   const compareOriginalSource = useMemo<PdfSource>(
     () => originalPdfPath.trim() ? { kind: 'local-path', path: originalPdfPath } : null,
     [originalPdfPath],
@@ -416,7 +424,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
         }
 
         const location = anchor.pdfLocation;
-        if (!location?.bbox || !location.pageNumber) continue;
+        if (!location?.bbox || !location.pageNumber || !matchesAttachment(currentDocument, location)) continue;
 
         output.push({
           id: `note-anchor:${note.id}:${anchor.id}`,
@@ -435,7 +443,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     }
 
     return output;
-  }, [matchesCurrentDocument, notes]);
+  }, [currentDocument, matchesCurrentDocument, notes]);
   const pdfAnnotations = useMemo(
     () => [...notePdfAnnotations, ...annotations],
     [annotations, notePdfAnnotations],
@@ -456,7 +464,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
 
   // PDF 对照模式：左右两栏按页码（1-based）双向同步。
   // 规则：只有页码发生变化才向对方发送同步信号，且目标页与对端当前页相同则跳过，天然避免回环。
-  const [pdfCompareSyncEnabled, setPdfCompareSyncEnabled] = useState(true);
+  const [pdfCompareSyncEnabled, setPdfCompareSyncEnabled] = useState(!currentDocument.activeAttachmentId);
   const [leftPageSyncSignal, setLeftPageSyncSignal] = useState<{ context: string; page: number; token: number } | null>(null);
   const [rightPageSyncSignal, setRightPageSyncSignal] = useState<{ context: string; page: number; token: number } | null>(null);
   const lastLeftPageRef = useRef<number | null>(null);
@@ -581,6 +589,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
           } as CSSProperties}
         >
           <section
+            ref={zoom.setPane}
             className="reader-left-pane min-h-0 min-w-0 bg-[var(--pq-bg-secondary)]"
           >
             {originalUnavailable ? (
@@ -588,6 +597,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                 {l('原版 PDF 不可用', 'Original PDF unavailable')}
               </div>
             ) : <PdfViewer
+              zoomControllerRef={zoom.controller}
+              onZoomLabelChange={zoom.onZoomLabelChange}
               pane={pdfCompareMode ? 'compare-original' : 'reader'}
               onPageCountChange={handleLeftPageCountChange}
               onDocumentErrorChange={handleLeftDocumentErrorChange}
@@ -599,7 +610,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               readingHeatmap={pdfReadingHeatmap}
               currentPdfName={leftUsesOriginal ? getFileNameFromPath(originalPdfPath) : currentPdfName}
               defaultSaveDirectory={pdfAnnotationSaveDirectory}
-              originalPdfPath={originalPdfPath}
+              originalPdfPath={currentDocument.activeAttachmentId && leftPdfSource?.kind === 'local-path' ? leftPdfSource.path : originalPdfPath}
               translating={translating}
               translationProgressCompleted={translationProgressCompleted}
               translationProgressTotal={translationProgressTotal}
@@ -654,7 +665,11 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               >
                 {pdfCompareMode ? (
                   <TranslatedPdfPane
+                    key={translatedAttachmentId}
+                    attachmentId={translatedAttachmentId}
                     workspaceKey={currentDocument.workspaceId}
+                    scrollPosition={props.pdfScrollPositions?.[rightPageSyncContext]}
+                    onScrollPositionChange={onPdfScrollPositionChange}
                     translatedPdfPath={translatedPdfPath}
                     fileName={translatedPdfPath ? getFileNameFromPath(translatedPdfPath) : ''}
                     translatedPdfVariants={translatedPdfVariants}
@@ -785,7 +800,8 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
   } = props;
   const sourceLabel =
     formatReaderDocumentSource(l, currentDocument, selectedSectionTitle);
-  const pdfCompareAvailable = Boolean(
+  const pdfCompareAvailable = (!currentDocument.activeAttachmentId ||
+    currentDocument.activeAttachmentId === currentDocument.primaryAttachmentId) && Boolean(
     currentDocument.translatedPdfPath?.trim() ||
     (currentDocument.source === 'native-library' && props.onAttachTranslatedPdf),
   );

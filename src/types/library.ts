@@ -171,7 +171,14 @@ export interface LiteratureCategory {
 export interface LiteratureAttachment {
   id: string;
   paperId: string;
-  kind: 'pdf' | string;
+  kind: 'pdf' | 'translated-pdf' | 'version-pdf' | 'supplementary-pdf' | (string & {});
+  label?: string | null;
+  versionDate?: string | null;
+  source?: string | null;
+  pageCount?: number | null;
+  ownership?: string | boolean | null;
+  availability?: string;
+  shared?: boolean;
   originalPath: string | null;
   storedPath: string;
   relativePath: string | null;
@@ -234,6 +241,12 @@ export interface UpdateSavedViewRequest {
 }
 
 export interface LiteraturePaper {
+  /** Older snapshots may lack the source state. Explicit null means no primary. */
+  primaryAttachmentId?: string | null;
+  sourceRevision?: number;
+  sourcePaused?: boolean;
+  sourceStatus?: 'missing' | 'single' | 'ambiguous';
+  candidateAttachmentIds?: string[];
   id: string;
   title: string;
   titleZh: string | null;
@@ -652,6 +665,77 @@ export interface UpdateTranslatedPdfLanguagesResult {
 export interface RemoveAttachmentRequest {
   attachmentId: string;
   deleteFile?: boolean;
+}
+
+export type AttachmentChangeAction =
+  | 'attach-original' | 'replace' | 'remove' | 'relocate' | 'swap' | 'demote'
+  | 'set-primary' | 'attach-version' | 'attach-supplementary' | 'update-version'
+  | 'update-translation' | 'replace-translation' | 'attach-translation';
+
+export interface AttachmentChangePreviewRequest {
+  paperId: string;
+  action: AttachmentChangeAction;
+  attachmentId?: string;
+  originalAttachmentId?: string | null;
+  sourcePath?: string;
+  newPath?: string;
+  importMode?: 'copy' | 'keep';
+  oldDisposition?: 'detach' | 'translated' | 'delete' | 'version';
+  language?: string | null;
+  variant?: 'standard' | 'sbs';
+  deleteFile?: boolean;
+  rebuild?: boolean;
+  label?: string;
+  versionDate?: string;
+  source?: string;
+}
+
+export interface AttachmentPreviewFile {
+  id?: string;
+  fileName: string;
+  storedPath: string;
+  pageCount?: number | null;
+  fileSize?: number | null;
+  contentHash?: string | null;
+  title?: string | null;
+  doi?: string | null;
+  language?: string | null;
+  ownership?: LiteratureAttachment['ownership'];
+  shared?: boolean;
+  attachmentId?: string;
+}
+
+export interface AttachmentChangePreview {
+  previewVersion: string;
+  paperId: string;
+  action: AttachmentChangeAction;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  affectedFiles: AttachmentPreviewFile[];
+  affectedLocators: Array<Record<string, unknown>> | Record<string, unknown>;
+  affectedJobs: Array<Record<string, unknown>> | Record<string, unknown>;
+  warnings: string[];
+  blockedReasons: string[];
+  expectedUpdatedAt: number;
+}
+
+export interface AttachmentChangeCommitRequest extends AttachmentChangePreviewRequest {
+  previewVersion: string;
+  expectedUpdatedAt: number;
+  requestId: string;
+}
+
+export interface AttachmentChangeResult {
+  operationId: string;
+  paperId: string;
+  updatedAt: number;
+  primaryAttachmentId: string | null;
+  sourceRevision: number;
+  attachments: LiteratureAttachment[];
+  deletedFile: boolean;
+  warnings: string[];
+  indexStatus: string;
+  reviewCount: number | null;
 }
 
 export interface AssignPaperCategoryRequest {

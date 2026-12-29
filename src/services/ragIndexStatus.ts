@@ -1,3 +1,4 @@
+import { ragSourceRequest } from './ragSource.ts';
 import type { RagDocumentIndexStatus } from '../types/reader';
 import type { RagAggregateOptions, RagAggregateStatus } from '../shared/ragIndexStatus.cjs';
 import { MINERU_RAG_EXTRACTOR_VERSION } from '../shared/ragIndexVersions.ts';
@@ -70,7 +71,7 @@ export function emitRagIndexStatusUpdated(detail: RagIndexStatusUpdatedDetail): 
   }
 
   window.dispatchEvent(
-    new CustomEvent<RagIndexStatusUpdatedDetail>(RAG_INDEX_STATUS_UPDATED_EVENT, { detail }),
+    new CustomEvent<RagIndexStatusUpdatedDetail>(RAG_INDEX_STATUS_UPDATED_EVENT, { detail: ragSourceRequest(detail) }),
   );
 }
 
@@ -81,6 +82,8 @@ export interface RagIndexCandidateItem {
   title: string;
   /** false 表示已移出本地知识库，不参与自动/批量索引。 */
   ragEnabled?: boolean;
+  sourcePaused?: boolean;
+  primaryAttachmentId?: string | null;
   /** MinerU 是否已解析；缺省按未知处理（不参与候选）。 */
   mineruParsed?: boolean;
 }
@@ -101,7 +104,7 @@ export function selectRagIndexCandidates<
   onlyStale?: boolean;
 }): T[] {
   return input.items.filter((item) => {
-    if (item.ragEnabled === false) {
+    if (item.ragEnabled === false || item.sourcePaused || item.primaryAttachmentId === null) {
       return false;
     }
 
@@ -154,6 +157,8 @@ export interface RagBatchRequest {
 export interface RagBatchTarget {
   paperId: string;
   ragEnabled?: boolean;
+  sourcePaused?: boolean;
+  primaryAttachmentId?: string | null;
   mineruParsed: boolean;
   status: RagAggregateStatus;
 }
@@ -195,6 +200,11 @@ export function selectRagBatchTargets(
   for (const target of targets) {
     if (target.ragEnabled === false) {
       skipped.excluded += 1;
+      continue;
+    }
+
+    if (target.primaryAttachmentId === null || (target.sourcePaused && mode !== 'rebuild')) {
+      skipped.other += 1;
       continue;
     }
 

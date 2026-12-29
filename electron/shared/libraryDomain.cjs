@@ -345,6 +345,7 @@ function buildImportedPaperRecord({
       id: attachmentId,
       paperId,
       kind: 'pdf',
+      ownership: att.ownership ?? null,
       originalPath: att.originalPath,
       storedPath: att.storedPath,
       relativePath: att.relativePath ?? null,

@@ -281,6 +281,10 @@ test('CORE-08: COUNT(attachments) === COUNT(pdf_attachment_bindings) holds acros
     assert.equal(store.getPaper(paperAId).ragEnabled, false, 'ADR-0001: rag_enabled must survive');
 
     // 3. Relocate attachment
+    await assert.rejects(commands.library_relocate_attachment({
+      request: { attachmentId: attAId, newPath: pdfReloc },
+    }), /CONTENT_CHANGED_REQUIRES_REPLACE/);
+    writeFileSync(pdfReloc, '%PDF-1.7\nalpha\n');
     const relocated = await commands.library_relocate_attachment({
       request: { attachmentId: attAId, newPath: pdfReloc },
     });

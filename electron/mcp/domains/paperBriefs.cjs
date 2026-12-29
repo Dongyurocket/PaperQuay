@@ -3,7 +3,7 @@
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { normalizeDocType } = require('../../../src/shared/longDocOutline.cjs');
 const { computeLocatorState } = require('../../../src/shared/locatorState.cjs');
-const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+const { boundedInt, cleanString, getTableColumns, isRagSourceBlocked, isPdfSourceUnavailable } = require('./shared.cjs');
 
 /**
  * @param {any} db
@@ -161,21 +161,28 @@ function getDocumentOverview(service, {
   const safeLimit = boundedInt(limit, 50, 1, 100);
   const includeSummaries = includeNodeSummaries !== false;
   const fallbackDocType = normalizeDocType(details.itemType);
-  const fallbackPageCount = readPaperPageCountSafe(service, id);
+  const unavailable = isPdfSourceUnavailable(details);
+  const source = {
+    primaryAttachmentId: details.primaryAttachmentId ?? null,
+    sourceRevision: details.sourceRevision ?? 0,
+    sourcePaused: Boolean(details.sourcePaused),
+  };
+  const fallbackPageCount = unavailable ? 0 : readPaperPageCountSafe(service, id);
 
   // ADR-0003 Checkpoint 1 & 2: details.ragEnabled AND service.getExcludedPaperIds().
   const excludedIds = typeof service.getExcludedPaperIds === 'function'
     ? service.getExcludedPaperIds()
     : new Set();
   const docCandidates = paperIdCandidates(id);
-  const isRagExcluded = details.ragEnabled === false
+  const isRagExcluded = unavailable || details.ragEnabled === false
     || docCandidates.some((key) => excludedIds.has(key));
 
   if (isRagExcluded) {
     return {
       paperId: id,
       paperTitle: details.title,
-      ragEnabled: false,
+      ...source,
+      ragEnabled: unavailable ? details.ragEnabled : false,
       ragPaused: true,
       excluded: true,
       overviewStatus: 'excluded',
@@ -196,41 +203,43 @@ function getDocumentOverview(service, {
       hasMore: false,
       nextOffset: null,
       locatorState: 'source-limited',
-      warning: 'Paper is excluded from the local RAG index (ragEnabled: false); persisted RAG overview and node summaries are withheld.',
+      warning: unavailable ? 'PDF source processing is paused or the primary PDF was removed.' : 'Paper is excluded from the local RAG index (ragEnabled: false); persisted RAG overview and node summaries are withheld.',
     };
   }
 
   const ragDb = service.getRagDb();
-  if (!ragDb) {
-    return {
-      paperId: id,
-      paperTitle: details.title,
-      ragEnabled: true,
-      ragPaused: false,
-      excluded: false,
-      overviewStatus: 'none',
-      overviewModelKey: null,
-      overview: null,
-      docType: fallbackDocType,
-      pageCount: fallbackPageCount,
-      isLongDocument: false,
-      outlinePreferred: false,
-      structureSource: 'none',
-      structureConfidence: 0,
-      chapters: [],
-      nodes: [],
-      totalNodes: 0,
-      completedNodeCount: 0,
-      offset: safeOffset,
-      limit: safeLimit,
-      hasMore: false,
-      nextOffset: null,
-      locatorState: 'source-limited',
-      warning: `RAG database not found at: ${service.appPaths.ragDatabasePath}`,
-    };
-  }
-
   try {
+    const stale = ragDb && isRagSourceBlocked(service, ragDb, id, details);
+    if (!ragDb || stale) {
+      return {
+        paperId: id,
+        paperTitle: details.title,
+        ...source,
+        ragEnabled: true,
+        ragPaused: false,
+        excluded: false,
+        overviewStatus: 'none',
+        overviewModelKey: null,
+        overview: null,
+        docType: fallbackDocType,
+        pageCount: fallbackPageCount,
+        isLongDocument: false,
+        outlinePreferred: false,
+        structureSource: 'none',
+        structureConfidence: 0,
+        chapters: [],
+        nodes: [],
+        totalNodes: 0,
+        completedNodeCount: 0,
+        offset: safeOffset,
+        limit: safeLimit,
+        hasMore: false,
+        nextOffset: null,
+        locatorState: 'source-limited',
+        warning: stale ? 'The current PDF has no matching index.' : `RAG database not found at: ${service.appPaths.ragDatabasePath}`,
+      };
+    }
+
     const hasDocsTable = hasTable(ragDb, 'rag_documents');
     const hasNodesTable = hasTable(ragDb, 'rag_nodes');
 
@@ -238,6 +247,7 @@ function getDocumentOverview(service, {
       return {
         paperId: id,
         paperTitle: details.title,
+        ...source,
         ragEnabled: true,
         ragPaused: false,
         excluded: false,
@@ -316,6 +326,7 @@ function getDocumentOverview(service, {
       return {
         paperId: id,
         paperTitle: details.title,
+        ...source,
         ragEnabled: false,
         ragPaused: true,
         excluded: true,
@@ -345,6 +356,7 @@ function getDocumentOverview(service, {
       return {
         paperId: id,
         paperTitle: details.title,
+        ...source,
         ragEnabled: true,
         ragPaused: false,
         excluded: false,
@@ -498,6 +510,7 @@ function getDocumentOverview(service, {
     return {
       paperId: id,
       paperTitle: details.title,
+      ...source,
       sourceType: resolved.sourceType,
       ragEnabled: true,
       ragPaused: false,
@@ -522,7 +535,7 @@ function getDocumentOverview(service, {
       locatorState,
     };
   } finally {
-    ragDb.close();
+    ragDb?.close();
   }
 }
 

@@ -14,13 +14,14 @@ const {
   createToolHandlers,
   handleToolCall,
   detectUnknownArguments,
+  createErrorEnvelope,
   parseStructuredErrorText,
   handleMessage,
 } = require('../electron/mcp/mcpTools.cjs');
 const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 
-const EXPECTED_TOOL_COUNT = 49;
+const EXPECTED_TOOL_COUNT = 65;
 
 function createFakeService(overrides: Record<string, (...args: any[]) => any> = {}) {
   const calls: Array<{ method: string; args: any[] }> = [];
@@ -87,6 +88,10 @@ function minimalArguments(tool: any) {
     else if (schema.type === 'number') args[key] = 0;
     else args[key] = 'test';
   }
+  if (tool.name === 'preview_attachment_change') args.sourcePath = 'test.pdf';
+  if (tool.name === 'inspect_pdf_identity') args.paperId = 'test';
+  if (tool.name === 'update_version_pdf') args.label = 'accepted';
+  if (tool.name === 'update_translated_pdf') args.language = 'en';
   return args;
 }
 
@@ -132,7 +137,7 @@ test('documented defaults are present in the schemas', () => {
   assert.equal(schemaDefault('get_note', 'limit'), 12000);
   assert.equal(schemaDefault('zotero_search_items', 'limit'), 50);
   assert.equal(schemaDefault('delete_papers', 'deleteFiles'), false);
-  assert.equal(schemaDefault('remove_translated_pdf', 'deleteFile'), true);
+  assert.equal(schemaDefault('remove_translated_pdf', 'deleteFile'), false);
 });
 
 test('schema defaults are applied before dispatch to the service', async () => {
@@ -169,8 +174,8 @@ test('every tool declares valid MCP annotations aligned with read/write guards',
   const readOnlyTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === true);
   const writeTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === false);
 
-  assert.equal(readOnlyTools.length, 30, 'expected 30 read-only MCP tools');
-  assert.equal(writeTools.length, 19, 'expected 19 write MCP tools');
+  assert.equal(readOnlyTools.length, 32, 'expected 32 read-only MCP tools');
+  assert.equal(writeTools.length, 33, 'expected 33 write MCP tools');
   assert.equal(readOnlyTools.length + writeTools.length, TOOLS.length);
 
   for (const tool of TOOLS) {
@@ -277,6 +282,24 @@ test('structured error envelopes expose retry guidance and stable text parsing',
   assert.equal(result.structuredContent.retryable, true);
   assert.match(result.structuredContent.recoveryHint, /re-read|Re-read/i);
   assert.equal(parseStructuredErrorText(result.content[0].text).details.currentUpdatedAt, 4);
+});
+
+test('PDF lifecycle errors use stable structured codes and recovery hints', () => {
+  const cases: Array<[string, string, RegExp]> = [
+    ['PREVIEW_REQUIRED', 'PREVIEW_REQUIRED', /preview_attachment_change/],
+    ['VERSION_CONFLICT', 'PAPER_CONFLICT', /refresh expectedUpdatedAt/i],
+    ['EACCES', 'FILE_PERMISSION_DENIED', /permissions/i],
+    ['EBUSY', 'FILE_LOCKED', /Close applications/i],
+    ['SHARED_DELETE_BLOCKED', 'SHARED_FILE_CANNOT_BE_DELETED', /deleteFile false/i],
+    ['LOCATOR_LAYOUT_CONFLICT', 'LAYOUT_CONFLICT', /layout/i],
+    ['NO_PRIMARY_ATTACHMENT', 'NO_PRIMARY_PDF', /primary original PDF/i],
+    ['SOURCE_REVISION_CONFLICT', 'STALE_SOURCE', /latest paper details/i],
+  ];
+  for (const [inputCode, expectedCode, hint] of cases) {
+    const envelope = createErrorEnvelope('replace_original_pdf', Object.assign(new Error('rejected'), { code: inputCode }));
+    assert.equal(envelope.errorCode, expectedCode);
+    assert.match(envelope.recoveryHint, hint);
+  }
 });
 
 test('initialize reports the server name and an injectable version', async () => {

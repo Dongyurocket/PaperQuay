@@ -489,7 +489,8 @@ function rebuildDocumentVectors(db, documentKey) {
 
 // 全量重建所有文档的章节加权平均向量缓存：顺序扫描 vec 表并与 rag_chunks 关联章节元数据，
 // 按 (document_key, modelKey) 选定唯一主来源后执行加权池化。
-function rebuildAllDocumentVectors(db) {
+function rebuildAllDocumentVectors(db, barrier = null) {
+  const blocked = barrier ? barrier.snapshot().blocked : null;
   db.prepare('DELETE FROM rag_document_vectors').run();
 
   const upsert = db.prepare(`
@@ -541,6 +542,9 @@ function rebuildAllDocumentVectors(db) {
       const modelKey = readySources.get(`${documentKey}::${sourceType}`);
 
       if (!documentKey || !modelKey) {
+        continue;
+      }
+      if (blocked && sourceType !== 'note' && blocked.has(canonicalPaperId(documentKey))) {
         continue;
       }
 
@@ -611,12 +615,12 @@ function rebuildAllDocumentVectors(db) {
 }
 
 // 启动时只做有界的一批。其余由 createRagStore 在空闲时继续，避免一次扫完全库向量。
-function backfillDocumentVectors(db) {
-  return runBoundedVectorBackfill(db);
+function backfillDocumentVectors(db, barrier) {
+  return runBoundedVectorBackfill(db, VECTOR_BACKFILL_SYNC_LIMIT, barrier);
 }
 
 // 按 document_key 分批重建平均向量。不先清空缓存，中断后从游标继续。
-function stepDocumentVectorBackfill(db, limit = 8) {
+function stepDocumentVectorBackfill(db, limit = 8, barrier = null) {
   if (readStoreMeta(db, VECTOR_BACKFILL_META_KEY)) {
     return { done: true, processed: 0 };
   }
@@ -632,7 +636,9 @@ function stepDocumentVectorBackfill(db, limit = 8) {
   `).all(cursor, batchSize);
 
   for (const row of keys) {
-    rebuildDocumentVectors(db, row.documentKey);
+    const rebuild = () => rebuildDocumentVectors(db, row.documentKey);
+    if (barrier) barrier.backfill(db, row.documentKey, rebuild);
+    else rebuild();
   }
 
   if (keys.length < batchSize) {
@@ -645,11 +651,11 @@ function stepDocumentVectorBackfill(db, limit = 8) {
   return { done: false, processed: keys.length };
 }
 
-function runBoundedVectorBackfill(db, maxDocuments = VECTOR_BACKFILL_SYNC_LIMIT) {
+function runBoundedVectorBackfill(db, maxDocuments = VECTOR_BACKFILL_SYNC_LIMIT, barrier = null) {
   let processed = 0;
 
   while (processed < maxDocuments) {
-    const step = stepDocumentVectorBackfill(db, 8);
+    const step = stepDocumentVectorBackfill(db, 8, barrier);
     processed += step.processed;
     if (step.done) {
       return { done: true, processed };
@@ -2626,7 +2632,7 @@ function finalizeDocumentIndex(db, request) {
   });
 }
 
-function migrateFromLibraryRagIndexes(db, ragIndexes) {
+function migrateFromLibraryRagIndexes(db, ragIndexes, barrier) {
   const entries = Object.entries(ragIndexes && typeof ragIndexes === 'object' ? ragIndexes : {});
   const summary = {
     migratedCount: 0,
@@ -2644,8 +2650,12 @@ function migrateFromLibraryRagIndexes(db, ragIndexes) {
       const documentKey = status.documentKey || fallbackDocumentKey;
       const sourceType = status.sourceType || fallbackSourceType;
 
+      const write = (operation) => barrier
+        ? barrier.write('migration', { documentKey, sourceType, sourceRevision: 0 }, operation)
+        : operation();
+
       if (status.status === 'failed') {
-        reportFailure(db, {
+        write(() => reportFailure(db, {
           documentKey,
           title: value?.title || '',
           sourceType,
@@ -2654,7 +2664,7 @@ function migrateFromLibraryRagIndexes(db, ragIndexes) {
           totalChunkCount: status.totalChunkCount,
           errorMessage: status.lastError || 'Legacy RAG index failed',
           retryAfterMs: status.retryAfterMs,
-        });
+        }));
         summary.migratedCount += 1;
         continue;
       }
@@ -2663,7 +2673,7 @@ function migrateFromLibraryRagIndexes(db, ragIndexes) {
         Array.isArray(chunk?.embedding) && chunk.embedding.length > 0,
       );
 
-      indexDocument(db, {
+      write(() => indexDocument(db, {
         documentKey,
         title: value?.title || '',
         sourceType,
@@ -2671,9 +2681,10 @@ function migrateFromLibraryRagIndexes(db, ragIndexes) {
         embeddingModelKey: status.embeddingModelKey,
         totalChunkCount: status.totalChunkCount ?? chunks.length,
         chunks,
-      });
+      }));
       summary.migratedCount += 1;
     } catch (error) {
+      if (error instanceof Error && /^(?:rag_(?:source_|index_excluded)|MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW)/.test(error.message)) continue;
       summary.failedCount += 1;
       summary.errors.push({ key, message: toError(error) });
     }

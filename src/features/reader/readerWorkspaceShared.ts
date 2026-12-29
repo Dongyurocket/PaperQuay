@@ -52,7 +52,8 @@ export function syncAssistantPanelWidthToHost(options: {
   return nextWidth;
 }
 
-export interface ReaderWorkspaceDocument {
+export interface ReaderWorkspaceDocument extends Pick<import('../../types/reader').WorkspaceItem,
+  'primaryAttachmentId' | 'activeAttachmentId' | 'sourceRevision' | 'pdfVariants'> {
   workspaceId: string;
   itemKey: string;
   title: string;

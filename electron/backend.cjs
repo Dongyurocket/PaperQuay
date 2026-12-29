@@ -23,6 +23,8 @@ const { createNoteCommands } = require('./backend/noteCommands.cjs');
 const { createNoteStore } = require('./backend/noteStore.cjs');
 const { createNoteVault } = require('./backend/noteVault.cjs');
 const { createPdfMetadataCommands } = require('./backend/pdfMetadataCommands.cjs');
+const { createPdfAttachmentHistoryCommands } = require('./backend/pdfAttachmentHistory.cjs');
+const { createPdfCandidateSourceCommands } = require('./backend/pdfCandidateSources.cjs');
 const { createQaSessionCommands } = require('./backend/qaSessionCommands.cjs');
 const { createQaSessionStore } = require('./backend/qaSessionStore.cjs');
 const { createRetainPdfIntegration } = require('./backend/retainPdfIntegration.cjs');
@@ -341,6 +343,8 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     ragStore,
     store,
   };
+  context.pdfRecovery = require('./backend/pdfAttachmentLifecycle.cjs').recoverAttachmentChanges(context)
+    .catch(error => console.warn('Attachment recovery deferred', error.code));
   context.noteVault = createNoteVault(context);
   const { createNoteIndexer } = require('./backend/noteEmbedding.cjs');
   if (!ragStore.indexNote) {
@@ -462,6 +466,8 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     ...createMineruCacheCommands(context),
     ...createParseEditCommands(context),
     ...createLibraryCommands(context),
+    ...createPdfAttachmentHistoryCommands(context),
+    ...createPdfCandidateSourceCommands(context),
     ...createNoteCommands(context),
     ...createNoteExportCommands(context),
     ...createPdfMetadataCommands(context),

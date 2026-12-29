@@ -121,7 +121,8 @@ async function inspectPdfAssets(library, options = {}) {
         attachmentId: attachment.id,
         role: attachment.kind === 'translated-pdf' ? 'translated' : attachment.kind,
         path: attachment.storedPath,
-        ownership: await isRealManagedFilePath(attachment.storedPath, library.settings, appPaths),
+        ownership: attachment.ownership !== 'external' && attachment.ownership !== false
+          && await isRealManagedFilePath(attachment.storedPath, library.settings, appPaths),
         expectedHash: attachment.contentHash ?? null,
         status: 'unknown',
         byteLength: null,
@@ -270,6 +271,7 @@ function buildPdfAssetNamePlan(library, options = {}) {
     const attachments = Array.isArray(paper.attachments) ? paper.attachments : [];
     for (const attachment of attachments) {
       if (!attachment?.storedPath) continue;
+      if (!['pdf', 'translated-pdf'].includes(attachment.kind) || attachment.ownership === 'external') continue;
       const role = attachment.kind === 'translated-pdf' ? 'translated' : 'original';
       if (attachmentFilter && !attachmentFilter.has(attachment.id)) continue;
       if (roleFilter && !roleFilter.has(role)) continue;

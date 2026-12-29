@@ -1,3 +1,4 @@
+import { canUseOriginal } from './readerAttachments';
 import {
   useCallback,
   useMemo,
@@ -263,7 +264,7 @@ export function useReaderLibraryActions({
       mineruPath: string,
       markdownText?: string | null,
     ) => {
-      if (settings.ragAutoIndexAfterParse === false) {
+      if (!canUseOriginal(item) || item.ragEnabled === false || settings.ragAutoIndexAfterParse === false) {
         return;
       }
 

@@ -26,12 +26,26 @@ const {
   ensureGraphRelationSchema,
 } = require('./graphRelationStore.cjs');
 
-const LIBRARY_SCHEMA_VERSION = 2;
+const pdfStore = require('./pdfAttachmentStore.cjs');
 
-function openDatabase(databasePath) {
+const LIBRARY_SCHEMA_VERSION = 3;
+
+function openDatabase(databasePath, snapshotBeforeUpgrade = false) {
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
   const db = new DatabaseSync(databasePath, { timeout: 5000 });
   db.exec('PRAGMA busy_timeout = 5000;');
+  try {
+    const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
+    if (version > LIBRARY_SCHEMA_VERSION) throw new Error('UNSUPPORTED_LIBRARY_VERSION');
+    if (snapshotBeforeUpgrade && version < 3 && db.prepare("SELECT 1 FROM sqlite_master WHERE name='papers'").get()) {
+      const snapshot = databasePath + '.pre-v3.sqlite';
+      const destination = fs.existsSync(snapshot) ? snapshot + '.' + crypto.randomUUID() : snapshot;
+      db.exec('VACUUM main INTO ' + sqlStringLiteral(destination));
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA temp_store = MEMORY;');
@@ -352,6 +366,8 @@ function createSchema(db) {
   ensureQaSessionSchema(db);
   ensureGraphRelationSchema(db);
   applyLibrarySchemaMigrations(db);
+  pdfStore.ensurePdfLifecycleSchema(db, ensureColumn);
+  pdfStore.backfillPdfSources(db, ensureColumn);
 }
 
 function applyLibrarySchemaMigrations(db) {
@@ -368,6 +384,7 @@ function applyLibrarySchemaMigrations(db) {
     if (versionInTx < 2) {
       ensureGraphRelationSchema(db);
     }
+    if (versionInTx < 3) pdfStore.migratePdfSources(db, ensureColumn);
     db.exec(`PRAGMA user_version = ${LIBRARY_SCHEMA_VERSION};`);
   });
 
@@ -618,7 +635,7 @@ function hasPaperProcessingPageCountColumn(db) {
   }
 }
 
-function mapPaperRows(paperRows, { keywordRows, authorRows, tagRows, categoryRows, attachmentRows, processingStatusRows }) {
+function mapPaperRows(paperRows, { sources, keywordRows, authorRows, tagRows, categoryRows, attachmentRows, processingStatusRows }) {
   return paperRows.map((paper) => {
     const statusEntry = processingStatusRows?.get(paper.id);
     const mineruStatus = typeof statusEntry === 'string'
@@ -627,8 +644,9 @@ function mapPaperRows(paperRows, { keywordRows, authorRows, tagRows, categoryRow
     const pageCount = typeof statusEntry === 'object' && statusEntry !== null
       ? (statusEntry.pageCount ?? null)
       : null;
-    return {
+    return pdfStore.trackSnapshot({
       ...paper,
+      ...pdfStore.sourceFields(sources.get(paper.id), attachmentRows.get(paper.id) ?? []),
       tier: paper.tier ?? null,
       isFavorite: Boolean(paper.isFavorite),
       ragEnabled: paper.ragEnabled !== 0 && paper.ragEnabled !== false,
@@ -642,10 +660,11 @@ function mapPaperRows(paperRows, { keywordRows, authorRows, tagRows, categoryRow
       categoryIds: (categoryRows.get(paper.id) ?? []).map((row) => row.category_id),
       attachments: (attachmentRows.get(paper.id) ?? []).map(({ paper_id: _paperId, missing, ...attachment }) => ({
         ...attachment,
+        ownership: pdfStore.readOwnership(attachment.ownership),
         paperId: paper.id,
         missing: Boolean(missing),
       })),
-    };
+    });
   });
 }
 
@@ -705,6 +724,7 @@ function hydratePaperRows(db, paperRows) {
       stored_path AS storedPath,
       relative_path AS relativePath,
       language,
+      ${pdfStore.attachmentColumns(db)}
       file_name AS fileName,
       mime_type AS mimeType,
       file_size AS fileSize,
@@ -735,6 +755,7 @@ function hydratePaperRows(db, paperRows) {
   );
 
   return mapPaperRows(paperRows, {
+    sources: pdfStore.readSources(db, ids),
     keywordRows,
     authorRows,
     tagRows,
@@ -850,7 +871,8 @@ function getPaperFromDb(db, paperId) {
   if (!id) return null;
   const row = db.prepare(`SELECT ${paperSelectColumns(db)} FROM papers WHERE id = ?`).get(id);
   if (!row) return null;
-  return hydratePaperRows(db, [row])[0];
+  const paper = hydratePaperRows(db, [row])[0];
+  return pdfStore.recomputeEmptyHashesOnRead(db, paper);
 }
 
 /** 单篇列表摘要：只取列表/排序/阅读态字段并水合关联表，不返回正文类大字段。 */
@@ -1057,10 +1079,8 @@ function syncAttachmentPdfAssetInDb(db, attachment, options = {}) {
   const relativePath = cleanString(attachment.relativePath) || null;
   const fileName = cleanString(attachment.fileName) || (storedPath ? path.basename(storedPath) : '');
   const originalPath = cleanString(attachment.originalPath);
-  const availability = attachment.missing ? 'missing' : 'verified';
   const format = cleanString(attachment.mimeType) || 'application/pdf';
   const kind = cleanString(attachment.kind) || 'pdf';
-  const defaultRole = kind === 'translated-pdf' ? 'translated' : 'original';
 
   const existingBinding = db.prepare(`
     SELECT
@@ -1082,6 +1102,11 @@ function syncAttachmentPdfAssetInDb(db, attachment, options = {}) {
         WHERE asset_id = ?
       `).get(existingBinding.assetId)
     : null;
+  const availability = attachment.missing
+    ? 'missing'
+    : (attachment.availability === 'cloud-only' || existingAsset?.availability === 'cloud-only' || attachment.source === 'cloud-placeholder')
+      ? 'cloud-only'
+      : 'verified';
 
   const assetId = existingAsset?.assetId || `pdf_asset_${attachmentKey}`;
   const sha256 = cleanString(attachment.contentHash) || cleanString(existingAsset?.sha256) || '';
@@ -1112,7 +1137,7 @@ function syncAttachmentPdfAssetInDb(db, attachment, options = {}) {
     LIMIT 1
   `).get(assetId);
   const locationId = existingLocation?.locationId || `pdf_location_${attachmentKey}`;
-  const ownership = computeAttachmentOwnership(storedPath, options.settings ?? null, options.appPaths ?? null);
+  const ownership = pdfStore.assetOwnership(attachment.ownership) ?? computeAttachmentOwnership(storedPath, options.settings ?? null, options.appPaths ?? null);
 
   db.prepare(`
     INSERT INTO pdf_asset_locations (
@@ -1136,13 +1161,13 @@ function syncAttachmentPdfAssetInDb(db, attachment, options = {}) {
     timestamp,
   );
 
-  const role = cleanString(existingBinding?.role) || defaultRole;
+  const role = pdfStore.assetRole(kind) || cleanString(existingBinding?.role) || kind;
   const originalFilename = cleanString(existingBinding?.originalFilename)
     || (originalPath ? path.basename(originalPath) : '')
     || fileName;
   const effectiveDerivedFrom = kind === 'translated-pdf'
-    ? (existingBinding?.derivedFromAssetId ?? options.derivedFromAssetId ?? null)
-    : (existingBinding?.derivedFromAssetId ?? null);
+    ? (existingBinding ? existingBinding.derivedFromAssetId : options.derivedFromAssetId ?? null)
+    : null;
 
   db.prepare(`
     INSERT INTO pdf_attachment_bindings (
@@ -1174,7 +1199,7 @@ function syncAttachmentPdfAssetInDb(db, attachment, options = {}) {
  * 同步单篇文献全部附件至 PDF 资产治理表，并可选回收该文献已移除附件的绑定与孤儿资产。
  * @param {any} db
  * @param {Record<string, any>} paper
- * @param {{ settings?: Record<string, any> | null; appPaths?: { dataDir?: string } | null; pruneRemoved?: boolean }} [options]
+ * @param {{ settings?: Record<string, any> | null; appPaths?: { dataDir?: string } | null; pruneRemoved?: boolean; changedIds?: Set<string> }} [options]
  */
 function syncPaperPdfAssetsInDb(db, paper, options = {}) {
   const paperKey = cleanString(paper?.id);
@@ -1195,6 +1220,14 @@ function syncPaperPdfAssetsInDb(db, paper, options = {}) {
   let primaryOriginalAssetId = null;
 
   for (const attachment of ordered) {
+    if (options.changedIds && !options.changedIds.has(attachment.id)) {
+      activeAttachmentIds.add(attachment.id);
+      if (attachment.kind === 'pdf') {
+        primaryOriginalAssetId = db.prepare('SELECT asset_id FROM pdf_attachment_bindings WHERE attachment_id=?')
+          .get(attachment.id)?.asset_id ?? null;
+      }
+      continue;
+    }
     const synced = syncAttachmentPdfAssetInDb(db, attachment, {
       paperId: paperKey,
       settings: effectiveSettings,
@@ -1204,7 +1237,7 @@ function syncPaperPdfAssetsInDb(db, paper, options = {}) {
     });
     if (!synced) continue;
     activeAttachmentIds.add(synced.attachmentId);
-    if (attachment?.kind !== 'translated-pdf' && !primaryOriginalAssetId) {
+    if (attachment?.kind === 'pdf' && !primaryOriginalAssetId) {
       primaryOriginalAssetId = synced.assetId;
     }
   }
@@ -1267,6 +1300,7 @@ function reconcilePdfAssetsInDb(db, appPaths = null) {
       stored_path AS storedPath,
       relative_path AS relativePath,
       language,
+      ${pdfStore.attachmentColumns(db)}
       file_name AS fileName,
       mime_type AS mimeType,
       file_size AS fileSize,
@@ -1327,15 +1361,20 @@ function reconcilePdfAssetsInDb(db, appPaths = null) {
     }
     const expectedPath = normalizeStoredPathForAsset(attachment.storedPath);
     const expectedRel = cleanString(attachment.relativePath) || null;
-    const expectedOwnership = computeAttachmentOwnership(expectedPath, settings, appPaths);
+    const expectedOwnership = pdfStore.assetOwnership(attachment.ownership) ?? computeAttachmentOwnership(expectedPath, settings, appPaths);
     const expectedFileName = cleanString(attachment.fileName) || (expectedPath ? path.basename(expectedPath) : '') || null;
-    const expectedAvailability = attachment.missing ? 'missing' : 'verified';
+    const expectedAvailability = attachment.missing
+      ? 'missing'
+      : (asset.availability === 'cloud-only' || attachment.source === 'cloud-placeholder')
+        ? 'cloud-only'
+        : 'verified';
     const expectedHash = cleanString(attachment.contentHash);
     const parsedSize = Number(attachment.fileSize);
     const expectedSize = Number.isFinite(parsedSize) && parsedSize >= 0 ? Math.trunc(parsedSize) : 0;
 
     const drifted = !location
       || binding.paperId !== attachment.paperId
+      || binding.role !== (pdfStore.assetRole(attachment.kind) ?? binding.role)
       || (binding.language ?? null) !== (attachment.language ?? null)
       || (binding.displayName ?? null) !== expectedFileName
       || location.absolutePath !== expectedPath
@@ -1381,7 +1420,7 @@ function reconcilePdfAssetsInDb(db, appPaths = null) {
     /** @type {Map<string, string>} */
     const primaryOriginalAssetByPaper = new Map();
     for (const attachment of attachments) {
-      if (attachment.kind !== 'translated-pdf') {
+      if (attachment.kind === 'pdf') {
         const existingBinding = bindingByAttachmentId.get(attachment.id);
         if (existingBinding?.assetId && !primaryOriginalAssetByPaper.has(attachment.paperId)) {
           primaryOriginalAssetByPaper.set(attachment.paperId, existingBinding.assetId);
@@ -1402,7 +1441,7 @@ function reconcilePdfAssetsInDb(db, appPaths = null) {
           : null,
         timestamp,
       });
-      if (synced && attachment.kind !== 'translated-pdf' && !primaryOriginalAssetByPaper.has(attachment.paperId)) {
+      if (synced && attachment.kind === 'pdf' && !primaryOriginalAssetByPaper.has(attachment.paperId)) {
         primaryOriginalAssetByPaper.set(attachment.paperId, synced.assetId);
       }
       if (item.kind === 'backfill') backfilledCount += 1;
@@ -1646,7 +1685,7 @@ function commitAttachmentRenameInDb(db, input = {}) {
     }
 
     const bindingRole = cleanString(existingBinding?.role)
-      || (row.kind === 'translated-pdf' ? 'translated' : 'original');
+      || pdfStore.assetRole(row.kind) || row.kind;
     const preservedOriginalFilename = cleanString(existingBinding?.originalFilename)
       || cleanString(row.fileName)
       || path.basename(resolvedOld);
@@ -1773,6 +1812,7 @@ function loadLibraryFromDb(db, appPaths, normalizeLibrary) {
       stored_path AS storedPath,
       relative_path AS relativePath,
       language,
+      ${pdfStore.attachmentColumns(db)}
       file_name AS fileName,
       mime_type AS mimeType,
       file_size AS fileSize,
@@ -1801,7 +1841,7 @@ function loadLibraryFromDb(db, appPaths, normalizeLibrary) {
   );
   const papers = mapPaperRows(
     db.prepare(`SELECT ${paperSelectColumns(db)} FROM papers ORDER BY sort_order, title`).all(),
-    { keywordRows, authorRows, tagRows, categoryRows, attachmentRows, processingStatusRows },
+    { sources: pdfStore.readSources(db), keywordRows, authorRows, tagRows, categoryRows, attachmentRows, processingStatusRows },
   );
 
   return normalizeLibrary({
@@ -2052,13 +2092,43 @@ function listReferencesFetchedAtFromDb(db) {
 /**
  * D3 + R4: 写入单篇文献的 MinerU 解析状态与页数（严格遵守 ADR-0001 使用 UPSERT，禁用 INSERT OR REPLACE）。
  * 局部更新省略 `mineruStatus` / `mineruCacheDir` / `pageCount` 时自动保留库中已有值。
+ * 可选 `sourceRevision` / `expectedSourceRevision` 护栏：若当前文献的来源代次已变化，则忽略过期写回。
  * @param {any} db
- * @param {{ paperId?: string; mineruStatus?: string; mineruCacheDir?: string | null; pageCount?: number | null; page_count?: number | null; updatedAt?: number }} [entry]
+ * @param {{ paperId?: string; mineruStatus?: string; mineruCacheDir?: string | null; pageCount?: number | null; page_count?: number | null; updatedAt?: number; sourceRevision?: number | null; expectedSourceRevision?: number | null; strictRevision?: boolean }} [entry]
  */
 function upsertPaperProcessingStatusInDb(db, entry = {}) {
   const idValue = cleanString(entry.paperId);
   if (!idValue) return null;
   if (!db.prepare('SELECT 1 FROM papers WHERE id = ?').get(idValue)) return null;
+  const sourceState = pdfStore.readPaperSourceState(db, idValue);
+  if (sourceState.sourceStatus === 'ambiguous') {
+    throw pdfStore.ambiguousOriginalsError(idValue, sourceState.candidateAttachmentIds ?? []);
+  }
+  const revisionFence = entry.expectedSourceRevision !== undefined && entry.expectedSourceRevision !== null
+    ? entry.expectedSourceRevision
+    : entry.sourceRevision;
+  if (revisionFence !== undefined && revisionFence !== null) {
+    const expectedRevision = Number(revisionFence);
+    const actualRevision = Number(sourceState.sourceRevision ?? 0);
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision !== actualRevision) {
+      if (entry.strictRevision === true) {
+        /** @type {Error & { code?: string; expectedSourceRevision?: unknown; actualSourceRevision?: number }} */
+        const error = new Error(`PDF_SOURCE_REVISION_CONFLICT: expected sourceRevision ${revisionFence}, actual ${actualRevision}`);
+        error.code = 'PDF_SOURCE_REVISION_CONFLICT';
+        error.expectedSourceRevision = revisionFence;
+        error.actualSourceRevision = actualRevision;
+        throw error;
+      }
+      return {
+        ...getPaperProcessingStatusFromDb(db, idValue),
+        stale: true,
+        skipped: true,
+        reason: 'PDF_SOURCE_REVISION_CONFLICT',
+        expectedSourceRevision: revisionFence,
+        actualSourceRevision: actualRevision,
+      };
+    }
+  }
   const hasMineruStatus = Object.prototype.hasOwnProperty.call(entry, 'mineruStatus') && entry.mineruStatus !== undefined;
   const hasCacheDir = Object.prototype.hasOwnProperty.call(entry, 'mineruCacheDir') && entry.mineruCacheDir !== undefined;
   const hasPageCount =
@@ -2097,8 +2167,9 @@ function upsertPaperProcessingStatusInDb(db, entry = {}) {
 
 /**
  * D3 + R4: 批量校准写入 paper_processing_status（单事务 UPSERT，省略字段自动保留已有值）。
+ * 跳过处于歧义态或 `sourceRevision` 过期的条目。
  * @param {any} db
- * @param {Array<{ paperId: string; mineruStatus?: string; mineruCacheDir?: string | null; pageCount?: number | null; page_count?: number | null; updatedAt?: number }>} entries
+ * @param {Array<{ paperId: string; mineruStatus?: string; mineruCacheDir?: string | null; pageCount?: number | null; page_count?: number | null; updatedAt?: number; sourceRevision?: number | null; expectedSourceRevision?: number | null }>} entries
  */
 function batchUpsertPaperProcessingStatusesInDb(db, entries = []) {
   if (!Array.isArray(entries) || entries.length === 0) return 0;
@@ -2118,6 +2189,18 @@ function batchUpsertPaperProcessingStatusesInDb(db, entries = []) {
     for (const entry of entries) {
       const idValue = cleanString(entry?.paperId);
       if (!idValue || !existingStmt.get(idValue)) continue;
+      const sourceState = pdfStore.readPaperSourceState(db, idValue);
+      if (sourceState.sourceStatus === 'ambiguous') continue;
+      const revisionFence = entry.expectedSourceRevision !== undefined && entry.expectedSourceRevision !== null
+        ? entry.expectedSourceRevision
+        : entry.sourceRevision;
+      if (revisionFence !== undefined && revisionFence !== null) {
+        const expectedRevision = Number(revisionFence);
+        const actualRevision = Number(sourceState.sourceRevision ?? 0);
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision !== actualRevision) {
+          continue;
+        }
+      }
       const hasMineruStatus = Object.prototype.hasOwnProperty.call(entry, 'mineruStatus') && entry.mineruStatus !== undefined;
       const hasCacheDir = Object.prototype.hasOwnProperty.call(entry, 'mineruCacheDir') && entry.mineruCacheDir !== undefined;
       const hasPageCount =
@@ -2222,16 +2305,19 @@ function listPaperProcessingStatusSnapshotFromDb(db, { onlyUnknown = false, pape
   if (paperRows.length === 0) return [];
 
   const ids = paperRows.map((row) => row.id);
-  const placeholders = ids.map(() => '?').join(', ');
+  const sources = pdfStore.readSources(db, ids);
   const attachmentsByPaper = new Map();
   for (const att of db.prepare(`
-    SELECT paper_id AS paperId, stored_path AS storedPath, original_path AS originalPath, file_name AS fileName, kind, missing
+    SELECT id, paper_id AS paperId, stored_path AS storedPath, original_path AS originalPath,
+      relative_path AS relativePath, file_name AS fileName, kind, missing
     FROM attachments
-    WHERE paper_id IN (${placeholders}) AND kind = 'pdf'
+    WHERE paper_id IN (SELECT value FROM json_each(?)) AND kind = 'pdf'
     ORDER BY paper_id, created_at, id
-  `).all(...ids)) {
+  `).all(JSON.stringify(ids))) {
     const list = attachmentsByPaper.get(att.paperId) ?? [];
     list.push({
+      id: att.id,
+      relativePath: att.relativePath,
       storedPath: att.storedPath,
       originalPath: att.originalPath ?? null,
       fileName: att.fileName,
@@ -2243,6 +2329,7 @@ function listPaperProcessingStatusSnapshotFromDb(db, { onlyUnknown = false, pape
 
   return paperRows.map((row) => ({
     id: row.id,
+    ...pdfStore.sourceFields(sources.get(row.id), attachmentsByPaper.get(row.id) ?? []),
     title: row.title,
     ragEnabled: row.ragEnabled !== 0 && row.ragEnabled !== false,
     mineruStatus: normalizeMineruStatus(row.mineruStatus),
@@ -2446,24 +2533,9 @@ function createPaperWriters(db, appPaths = null, managedSettings = null) {
     INSERT INTO paper_categories (paper_id, category_id, sort_order)
     VALUES (?, ?, ?)
   `);
-  const insertAttachment = db.prepare(`
-    INSERT INTO attachments (
-      id,
-      paper_id,
-      kind,
-      original_path,
-      stored_path,
-      relative_path,
-      language,
-      file_name,
-      mime_type,
-      file_size,
-      content_hash,
-      created_at,
-      missing
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  const insertAttachment = pdfStore.createAttachmentWriter(db);
+  const checkSnapshot = pdfStore.createSnapshotGuard(db);
+  const writeSource = pdfStore.createSourceWriter(db);
 
   const insertRelationRows = (paper) => {
     (paper.keywords ?? []).forEach((keyword, index) => {
@@ -2488,28 +2560,14 @@ function createPaperWriters(db, appPaths = null, managedSettings = null) {
     (paper.categoryIds ?? []).forEach((categoryId, index) => {
       insertPaperCategory.run(paper.id, categoryId, index);
     });
-    (paper.attachments ?? []).forEach((attachment) => {
-      insertAttachment.run(
-        attachment.id,
-        paper.id,
-        attachment.kind || 'pdf',
-        attachment.originalPath ?? null,
-        attachment.storedPath,
-        attachment.relativePath ?? null,
-        attachment.language ?? null,
-        attachment.fileName,
-        attachment.mimeType,
-        Number(attachment.fileSize) || 0,
-        attachment.contentHash ?? null,
-        Number(attachment.createdAt) || 0,
-        boolToInteger(attachment.missing),
-      );
-    });
+    for (const attachment of paper.attachments ?? []) insertAttachment(paper.id, attachment);
   };
 
   const writers = {
     upsertRow(paper) {
+      const previous = checkSnapshot(paper);
       upsertPaper.run(...paperRowValues(paper));
+      writeSource(paper, previous);
     },
     insertRelations(paper) {
       insertRelationRows(paper);
@@ -2543,9 +2601,10 @@ function writePaperRowAndRelations(db, paper, appPaths = null) {
 /** 单项增量事务（P2-1）：UPSERT 一篇文献并重建其关联表，不重写全库。 */
 function savePaperToDb(db, paper, appPaths = null) {
   withTransaction(db, () => {
+    pdfStore.assertNotAmbiguous(db, paper?.id, paper);
     writePaperRowAndRelations(db, paper, appPaths);
   });
-  return paper;
+  return pdfStore.trackSnapshot(paper);
 }
 
 /**
@@ -2564,7 +2623,7 @@ function saveImportedPaperToDb(db, paper, { ragEnabled = true, appPaths = null }
     }
   });
   paper.ragEnabled = effectiveRagEnabled;
-  return paper;
+  return pdfStore.trackSnapshot(paper);
 }
 
 /** 单调递增的 updatedAt：同毫秒连续写入也不会绕过乐观并发检查。 */
@@ -2584,13 +2643,26 @@ const {
  * 显式传入布尔 `ragEnabled` 时，在同一事务内更新 `papers.rag_enabled`，
  * 保持 `savePaper`/`store.save` 不覆盖 `rag_enabled` 的防误覆盖不变式。
  * @param {any} db
- * @param {{ paperId: string; expectedUpdatedAt?: number | null; requireVersion?: boolean; ragEnabled?: boolean; change?: ((paper: any) => unknown) | null; appPaths?: { dataDir?: string } | null }} input
+ * @param {{ paperId: string; expectedUpdatedAt?: number | null; expectedSourceRevision?: number | null; requireVersion?: boolean; ragEnabled?: boolean; change?: ((paper: any) => unknown) | null; appPaths?: { dataDir?: string } | null }} input
  */
-function applyPaperChangeToDb(db, { paperId, expectedUpdatedAt, requireVersion, ragEnabled, change, appPaths = null }) {
+function applyPaperChangeToDb(db, { paperId, expectedUpdatedAt, expectedSourceRevision, requireVersion, ragEnabled, change, appPaths = null }) {
   const idValue = cleanString(paperId);
   const current = getPaperFromDb(db, idValue);
   if (!current) throw new Error(`Paper does not exist: ${idValue}`);
 
+  pdfStore.assertNotAmbiguous(db, idValue, current);
+  if (expectedSourceRevision !== undefined && expectedSourceRevision !== null) {
+    const expectedRevision = Number(expectedSourceRevision);
+    const actualRevision = Number(current.sourceRevision ?? 0);
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision !== actualRevision) {
+      /** @type {Error & { code?: string; expectedSourceRevision?: unknown; actualSourceRevision?: number }} */
+      const error = new Error(`PDF_SOURCE_REVISION_CONFLICT: expected sourceRevision ${expectedSourceRevision}, actual ${actualRevision}`);
+      error.code = 'PDF_SOURCE_REVISION_CONFLICT';
+      error.expectedSourceRevision = expectedSourceRevision;
+      error.actualSourceRevision = actualRevision;
+      throw error;
+    }
+  }
   assertRecordVersion('paper', idValue, expectedUpdatedAt, current.updatedAt, requireVersion);
   const hasRagEnabled = typeof ragEnabled === 'boolean';
   if (typeof change === 'function') {
@@ -2601,6 +2673,7 @@ function applyPaperChangeToDb(db, { paperId, expectedUpdatedAt, requireVersion, 
   } else if (!hasRagEnabled) {
     return current;
   }
+  pdfStore.assertNotAmbiguous(db, idValue, current);
   current.updatedAt = nextUpdatedAt(current.updatedAt);
   writePaperRowAndRelations(db, current, appPaths);
   if (hasRagEnabled) {
@@ -3101,6 +3174,11 @@ function saveLibraryToDb(db, appPaths, normalizeLibrary, library) {
   withTransaction(db, () => {
     // Keep parent rows alive for references, bookmarks, reading state and processing status.
     const previousIds = db.prepare('SELECT id FROM papers').all();
+    const writers = createPaperWriters(db, appPaths, normalized.settings);
+    for (const paper of normalized.papers) {
+      pdfStore.assertNotAmbiguous(db, paper.id, paper);
+      writers.upsertRow(paper);
+    }
     clearLibraryRelationsAndSettings(db);
     saveKeyValueTable(db, 'library_settings', normalized.settings);
     db.prepare(`
@@ -3123,7 +3201,6 @@ function saveLibraryToDb(db, appPaths, normalizeLibrary, library) {
       )
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const writers = createPaperWriters(db, appPaths, normalized.settings);
 
     for (const category of normalized.categories) {
       const isSystem = Boolean(category.isSystem);
@@ -3142,7 +3219,6 @@ function saveLibraryToDb(db, appPaths, normalizeLibrary, library) {
     }
 
     for (const paper of normalized.papers) {
-      writers.upsertRow(paper);
       writers.insertRelations(paper);
     }
 
@@ -3156,6 +3232,7 @@ function saveLibraryToDb(db, appPaths, normalizeLibrary, library) {
     }
   });
 
+  normalized.papers.forEach(pdfStore.trackSnapshot);
   return normalized;
 }
 
@@ -3295,7 +3372,7 @@ function normalizeStoredPaperYears(db) {
 }
 
 function createLibraryDatabaseStore(appPaths, helpers) {
-  let db = openDatabase(appPaths.libraryDatabasePath);
+  let db = openDatabase(appPaths.libraryDatabasePath, true);
   const { normalizeLibrary } = helpers;
 
   if (!databaseInitialized(db)) {
@@ -3453,6 +3530,19 @@ function createLibraryDatabaseStore(appPaths, helpers) {
       return deleteCategoriesFromDb(db, input);
     },
 
+    commitPdfAttachments(input) {
+      return withTransaction(db, () => {
+        const current = getPaperFromDb(db, input.paperId);
+        if (!current) throw new Error('PAPER_NOT_FOUND');
+        assertRecordVersion('paper', current.id, input.expectedUpdatedAt, current.updatedAt, true);
+        const updatedAt = nextUpdatedAt(current.updatedAt);
+        const { moves, changedIds } = pdfStore.updateAttachments(db, current, input, updatedAt);
+        syncPaperPdfAssetsInDb(db, { id: current.id, attachments: input.attachments }, { appPaths, changedIds });
+        pdfStore.finishOperation(db, input, moves, updatedAt);
+        return getPaperFromDb(db, current.id);
+      });
+    },
+
     applyPaperChange(input) {
       return applyPaperChange(db, { ...input, appPaths });
     },
@@ -3534,13 +3624,22 @@ function createLibraryDatabaseStore(appPaths, helpers) {
       return saveImportedPaperToDb(db, paper, { ...options, appPaths });
     },
 
-    recordPaperReading(paperId, lastReadAt, readingProgress) {
+    recordPaperReading(paperId, lastReadAt, readingProgress, attachmentId = undefined, sourceRevision = undefined) {
+      // Legacy callers can only refer to the initial source. Check the binding
+      // in the UPDATE so a concurrent attachment commit cannot race the write.
+      const legacy = attachmentId === undefined && sourceRevision === undefined;
       const result = db.prepare(`
         UPDATE papers
         SET last_read_at = MAX(COALESCE(last_read_at, 0), ?),
             reading_progress = MAX(COALESCE(reading_progress, 0), ?)
         WHERE id = ?
-      `).run(lastReadAt, readingProgress, paperId);
+          AND EXISTS (
+            SELECT 1 FROM paper_pdf_sources s
+            WHERE s.paper_id = papers.id AND s.source_revision = ?
+              AND s.primary_attachment_id IS NOT NULL
+              AND (? = 1 OR s.primary_attachment_id = ?)
+          )
+      `).run(lastReadAt, readingProgress, paperId, legacy ? 0 : sourceRevision, legacy ? 1 : 0, attachmentId ?? null);
       return result.changes > 0;
     },
 

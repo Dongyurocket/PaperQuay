@@ -791,7 +791,7 @@ async function measureDirectoryBytes(directory) {
 /**
  * 为当前活跃文献构建 MinerU 缓存目录候选名索引，用于判定某缓存目录归属哪篇论文以及是否属于已删论文。
  * @param {string} cacheRoot
- * @param {Array<{ id: string; title?: string | null; mineruCacheDir?: string | null; attachments?: Array<{ storedPath?: string | null; originalPath?: string | null }> }>} activePapers
+ * @param {Array<{ id: string; sourcePaused?: boolean; sourceRevision?: number; primaryAttachmentId?: string | null; title?: string | null; mineruCacheDir?: string | null; attachments?: Array<{ id?: string; storedPath?: string | null; originalPath?: string | null }> }>} activePapers
  */
 function buildActivePaperCacheDirIndex(cacheRoot, activePapers = []) {
   const dirNameToPaperId = new Map();
@@ -817,8 +817,8 @@ function buildActivePaperCacheDirIndex(cacheRoot, activePapers = []) {
 
     if (normalizedRoot) {
       for (const item of [
-        { workspaceId: `native-library:${paperId}`, itemKey: paperId, title },
-        { workspaceId: paperId, itemKey: paperId, title },
+        { workspaceId: `native-library:${paperId}`, itemKey: paperId, title, sourceRevision: paper.sourceRevision },
+        { workspaceId: paperId, itemKey: paperId, title, sourceRevision: paper.sourceRevision },
       ]) {
         for (const candidate of buildMineruCachePathCandidates(normalizedRoot, item)) {
           registerDirName(path.basename(candidate.directory), paperId);
@@ -1280,12 +1280,12 @@ async function reclaimMineruCache({
 
 /**
  * 探测单篇文献的 MinerU 解析状态（用于后台增量校准与解析事件刷新）。
- * @param {{ id: string; title?: string | null; mineruCacheDir?: string | null; attachments?: Array<{ storedPath?: string | null; originalPath?: string | null; relativePath?: string | null; kind?: string; missing?: boolean }> }} paper
+ * @param {{ id: string; sourcePaused?: boolean; sourceRevision?: number; primaryAttachmentId?: string | null; title?: string | null; mineruCacheDir?: string | null; attachments?: Array<{ id?: string; storedPath?: string | null; originalPath?: string | null; relativePath?: string | null; kind?: string; missing?: boolean }> }} paper
  * @param {{ cacheRoot?: string; autoLoadSiblingJson?: boolean; storageDir?: string }} [options]
  */
 async function probePaperMineruStatus(paper, { cacheRoot = '', autoLoadSiblingJson = true, storageDir = '' } = {}) {
   const paperId = canonicalPaperId(paper?.id);
-  if (!paperId) return { mineruStatus: 'unknown', mineruCacheDir: null };
+  if (!paperId || paper.sourcePaused) return { mineruStatus: 'unknown', mineruCacheDir: null };
 
   const normalizedRoot = cleanString(cacheRoot) ? path.resolve(cacheRoot) : '';
   const title = cleanString(paper.title);
@@ -1300,12 +1300,13 @@ async function probePaperMineruStatus(paper, { cacheRoot = '', autoLoadSiblingJs
     candidateDirs.push(cleanDir);
   };
 
-  if (paper.mineruCacheDir) {
+  if (!paper.sourceRevision && paper.mineruCacheDir) {
     addCandidateDir(paper.mineruCacheDir);
   }
 
   const pdfPaths = [];
   for (const att of paper.attachments ?? []) {
+    if (paper.sourcePaused || (paper.primaryAttachmentId !== undefined && att?.id !== paper.primaryAttachmentId)) continue;
     if (att?.kind && att.kind !== 'pdf') continue;
     const stored = cleanString(att?.storedPath);
     if (stored) pdfPaths.push(stored);
@@ -1316,8 +1317,8 @@ async function probePaperMineruStatus(paper, { cacheRoot = '', autoLoadSiblingJs
 
   if (normalizedRoot) {
     const items = [
-      { workspaceId: `native-library:${paperId}`, itemKey: paperId, title, localPdfPath: pdfPaths[0] || undefined },
-      { workspaceId: paperId, itemKey: paperId, title },
+      { workspaceId: `native-library:${paperId}`, itemKey: paperId, title, sourceRevision: paper.sourceRevision, localPdfPath: pdfPaths[0] || undefined },
+      { workspaceId: paperId, itemKey: paperId, title, sourceRevision: paper.sourceRevision },
     ];
     for (const item of items) {
       for (const cachePaths of buildMineruCachePathCandidates(normalizedRoot, item)) {
@@ -1338,7 +1339,7 @@ async function probePaperMineruStatus(paper, { cacheRoot = '', autoLoadSiblingJs
     }
   }
 
-  if (autoLoadSiblingJson) {
+  if (!paper.sourceRevision && autoLoadSiblingJson) {
     for (const pdfPath of pdfPaths) {
       const siblingDir = path.dirname(pdfPath);
       for (const fileName of PARSE_OUTPUT_FILE_NAMES) {
@@ -1395,6 +1396,7 @@ async function calibrateMineruProcessingStatuses({
   const stamp = Date.now();
 
   for (const paper of papers) {
+    if (paper.sourceStatus === 'ambiguous') continue;
     const probed = await probePaperMineruStatus(paper, {
       cacheRoot,
       autoLoadSiblingJson,
@@ -1412,6 +1414,7 @@ async function calibrateMineruProcessingStatuses({
         paperId: paper.id,
         mineruStatus: probed.mineruStatus,
         mineruCacheDir: probed.mineruCacheDir,
+        sourceRevision: paper.sourceRevision ?? 0,
         updatedAt: stamp,
       });
     }
@@ -1591,15 +1594,19 @@ async function syncPaperProcessingStatusForCacheDir({
     resolvedStatus = hasOutput ? 'parsed' : 'missing';
   }
 
+  const paperById = new Map(papers.map((paper) => [paper.id, paper]));
   const stamp = Date.now();
-  return store.batchUpsertPaperProcessingStatuses(
-    [...matchedPaperIds].map((paperId) => ({
+  const fencedUpdates = [...matchedPaperIds]
+    .filter((paperId) => paperById.get(paperId)?.sourceStatus !== 'ambiguous')
+    .map((paperId) => ({
       paperId,
       mineruStatus: resolvedStatus,
       mineruCacheDir: resolvedStatus === 'parsed' ? resolvedDir : null,
+      sourceRevision: paperById.get(paperId)?.sourceRevision ?? 0,
       updatedAt: stamp,
-    })),
-  );
+    }));
+  if (fencedUpdates.length === 0) return 0;
+  return store.batchUpsertPaperProcessingStatuses(fencedUpdates);
 }
 
 /**
@@ -1903,19 +1910,23 @@ function createMineruCacheCommands(context) {
     },
 
     /**
-     * D3: 更新单篇文献的 SQL MinerU 解析状态（ADR-0001 UPSERT）。
-     * @param {{ paperId?: string; mineruStatus?: string; mineruCacheDir?: string | null }} [args]
+     * D3: 更新单篇文献的 SQL MinerU 解析状态（ADR-0001 UPSERT，可选 sourceRevision 代次护栏）。
+     * @param {{ paperId?: string; mineruStatus?: string; mineruCacheDir?: string | null; sourceRevision?: number | null; expectedSourceRevision?: number | null }} [args]
      */
-    async library_set_paper_mineru_status({ paperId, mineruStatus, mineruCacheDir } = {}) {
+    async library_set_paper_mineru_status({ paperId, mineruStatus, mineruCacheDir, sourceRevision, expectedSourceRevision } = {}) {
       const idValue = cleanString(paperId);
       if (!idValue) throw new Error('paperId is required');
       if (typeof context.store?.upsertPaperProcessingStatus !== 'function') {
         throw new Error('Paper processing status store is unavailable');
       }
+      const revisionFence = expectedSourceRevision !== undefined && expectedSourceRevision !== null
+        ? expectedSourceRevision
+        : sourceRevision;
       const updated = context.store.upsertPaperProcessingStatus({
         paperId: idValue,
         mineruStatus,
         ...(mineruCacheDir !== undefined ? { mineruCacheDir } : {}),
+        ...(revisionFence !== undefined && revisionFence !== null ? { sourceRevision: revisionFence } : {}),
       });
       if (!updated) throw new Error(`Paper does not exist: ${idValue}`);
       return updated;

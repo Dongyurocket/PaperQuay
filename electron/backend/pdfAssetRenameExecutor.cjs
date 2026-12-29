@@ -68,9 +68,67 @@ function getErrorCode(error) {
   return error && typeof error === 'object' ? /** @type {any} */ (error).code : undefined;
 }
 
-/** @param {unknown} error */
-function isLockError(error) {
-  return LOCK_ERROR_CODES.has(getErrorCode(error));
+/** @param {number} pid */
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return getErrorCode(error) === 'EPERM';
+  }
+}
+
+/** @param {string | null | undefined} value */
+function roleOfAttachmentKind(value) {
+  switch (value) {
+    case 'pdf':
+    case 'original': return 'original';
+    case 'translated-pdf':
+    case 'translated': return 'translated';
+    case 'version-pdf':
+    case 'version': return 'version';
+    case 'supplementary-pdf':
+    case 'supplementary': return 'supplementary';
+    default: return '';
+  }
+}
+
+/**
+ * Check whether another process holds an active cross-process lifecycle lease
+ * in `pdf_change_operations` for the given paper (or any paper when `paperId` is omitted).
+ * @param {any} store
+ * @param {string | null} [paperId]
+ */
+function hasActiveLifecycleLease(store, paperId = null) {
+  const db = typeof store?.getDatabase === 'function' ? store.getDatabase() : null;
+  if (!db) return false;
+  try {
+    const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pdf_change_operations'").get();
+    if (!exists) return false;
+    const cols = new Set(db.prepare('PRAGMA table_info(pdf_change_operations)').all().map((/** @type {any} */ c) => c.name));
+    const leaseSelect = cols.has('lease_owner') && cols.has('lease_expires_at')
+      ? ', lease_owner, lease_expires_at'
+      : '';
+    const rows = db.prepare(`SELECT status, recovery_json${leaseSelect} FROM pdf_change_operations WHERE status IN ('preparing', 'committed')`).all();
+    const now = Date.now();
+    for (const row of rows) {
+      let state = null;
+      try { state = JSON.parse(String(row.recovery_json || '{}')); } catch { state = null; }
+      const leaseOwner = typeof row.lease_owner === 'string' ? row.lease_owner : '';
+      const leasePid = leaseOwner ? Number(leaseOwner.split(':')[0]) : Number(state?.pid || 0);
+      const expiresAt = Number(row.lease_expires_at);
+      const leaseActive = row.status === 'preparing'
+        ? (isPidAlive(leasePid) && (!Number.isFinite(expiresAt) || expiresAt > now))
+        : (Boolean(leaseOwner) && isPidAlive(leasePid) && Number.isFinite(expiresAt) && expiresAt > now);
+      if (!leaseActive) continue;
+      if (!paperId) return true;
+      if (!state?.paperId || state.paperId === paperId) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 /**
@@ -253,6 +311,11 @@ function assignRollbackComponents(items) {
   }
 }
 
+/** @param {unknown} error */
+function isLockError(error) {
+  return LOCK_ERROR_CODES.has(getErrorCode(error));
+}
+
 /**
  * @param {{
  *   item: Record<string, any>;
@@ -266,6 +329,20 @@ function assignRollbackComponents(items) {
 async function precheckPdfRenameItem({ item, store, settings, appPaths, pathPolicy, activeIds }) {
   if (activeIds.has(item.paperId)) {
     return { state: 'skipped', reason: '该文献正在执行 RetainPDF 翻译任务，已跳过' };
+  }
+  if (hasActiveLifecycleLease(store, item.paperId)) {
+    return { state: 'failed-locked', reason: '该文献正在执行附件变更，已跳过改名' };
+  }
+  if (typeof store.getPaper === 'function') {
+    const latestPaper = store.getPaper(item.paperId);
+    const latestAtt = latestPaper?.attachments?.find((/** @type {any} */ att) => att?.id === item.attachmentId);
+    if (!latestAtt || comparablePath(latestAtt.storedPath) !== comparablePath(item.currentPath)) {
+      return { state: 'skipped', reason: '附件绑定已改变，请刷新预览后重试' };
+    }
+    if (item.contentHash && latestAtt.contentHash
+        && String(latestAtt.contentHash).toLowerCase() !== String(item.contentHash).toLowerCase()) {
+      return { state: 'skipped', reason: '附件内容已更换，请刷新预览后重试' };
+    }
   }
   let sourceStat;
   try {
@@ -1241,9 +1318,29 @@ async function rollbackPdfAssetOperation(options) {
   };
 
   for (const entry of committedEntries) {
+    if (hasActiveLifecycleLease(store, entry.paperId)) {
+      setEntryResult(entry, { state: 'failed-locked', reason: '该文献正在执行附件变更，回滚已跳过', error: '' });
+      continue;
+    }
+    const current = store.getPaper?.(entry.paperId)?.attachments?.find(item => item.id === entry.attachmentId);
+    const expectedRole = roleOfAttachmentKind(cleanString(entry.role));
+    const currentRole = roleOfAttachmentKind(current?.kind);
+    const roleChanged = Boolean(expectedRole && currentRole && expectedRole !== currentRole);
+    if ((pathPolicy?.isReadAllowed && !pathPolicy.isReadAllowed(entry.newPath))
+        || (store.getPaper && (!current || roleChanged
+        || comparablePath(current.storedPath) !== comparablePath(entry.newPath)
+        || current.ownership === 'external'))) {
+      setEntryResult(entry, { state: 'rollback-conflict', reason: '附件绑定已改变，请重新核对', error: '' });
+      continue;
+    }
     let newStat = null;
     try {
       newStat = await lstatIfExists(entry.newPath);
+      if (newStat?.isFile() && /^[a-f0-9]{64}$/i.test(current?.contentHash || '')
+          && await require('./utils.cjs').hashFile(entry.newPath) !== current.contentHash.toLowerCase()) {
+        setEntryResult(entry, { state: 'rollback-conflict', reason: '文件内容已改变，请重新核对', error: '' });
+        continue;
+      }
     } catch (error) {
       setEntryResult(entry, {
         state: 'failed',
@@ -1706,6 +1803,7 @@ function listPdfAssetOperationSummaries(store, options = {}) {
 }
 
 module.exports = {
+  withPdfAssetRenameLock,
   applyPdfAssetNamePlan,
   listPdfAssetOperationSummaries,
   rollbackPdfAssetOperation,

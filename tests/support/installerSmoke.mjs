@@ -1,7 +1,8 @@
-// F2/§8 安装版冒烟：NSIS 安装 → 空 user-data-dir 启动 → 逐项验收。
-// 运行：node tests/support/installerSmoke.mjs --installer release/PaperQuay-0.4.37-win-x64.exe
+// F2/§8 安装版 / 未安装打包版冒烟：
+// 推荐（零破坏，绝不触发 NSIS /S 卸载本机安装）：
+//   node tests/support/installerSmoke.mjs --app-dir .tmp-work/<runId>/package/win-unpacked
 // 默认写入 .tmp-audit/installer-smoke/（传 PAPERQUAY_AUDIT_ROOT 改写到自定义目录，
-// 或显式传 PAPERQUAY_UPDATE_AUDIT_BASELINE=1 更新 docs/assets/audit-2026-11-24/installer-smoke/）。
+// 如 .tmp-work/<runId>/audit；或显式传 PAPERQUAY_UPDATE_AUDIT_BASELINE=1 更新基线）。
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -11,7 +12,151 @@ import readline from 'node:readline';
 import { createRequire } from 'node:module';
 import { launchPaperQuay, makeAuditDir } from './electronCdp.mjs';
 import { writePdfFixtures } from './pdfFixtures.mjs';
-import { fillWindowsFileDialog } from './windowsDialog.mjs';
+
+const WIN32_DIALOG_PS = String.raw`
+param(
+  [Parameter(Mandatory=$true)][int]$TargetProcessId,
+  [Parameter(Mandatory=$true)][string]$FilePath,
+  [int]$TimeoutSeconds = 30
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class PqSmokeWin32DialogHelper {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+  public const uint WM_SETTEXT = 0x000C;
+  public const uint BM_CLICK = 0x00F5;
+
+  public static string ClassOf(IntPtr hWnd) {
+    var sb = new StringBuilder(256);
+    GetClassName(hWnd, sb, sb.Capacity);
+    return sb.ToString();
+  }
+
+  public static IntPtr FindDialog(uint pid) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((hWnd, lParam) => {
+      uint winPid;
+      GetWindowThreadProcessId(hWnd, out winPid);
+      if (winPid == pid && IsWindowVisible(hWnd) && ClassOf(hWnd) == "#32770") {
+        found = hWnd;
+        return false;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  public static IntPtr FindEdit(IntPtr dlg) {
+    IntPtr id1148 = IntPtr.Zero;
+    IntPtr id1152 = IntPtr.Zero;
+    IntPtr id1001 = IntPtr.Zero;
+    IntPtr anyEdit = IntPtr.Zero;
+    EnumChildWindows(dlg, (hWnd, lParam) => {
+      if (ClassOf(hWnd) == "Edit") {
+        int id = GetDlgCtrlID(hWnd);
+        if (id == 1148) id1148 = hWnd;
+        else if (id == 1152) id1152 = hWnd;
+        else if (id == 1001) id1001 = hWnd;
+        else if (anyEdit == IntPtr.Zero) anyEdit = hWnd;
+      }
+      return true;
+    }, IntPtr.Zero);
+    if (id1148 != IntPtr.Zero) return id1148;
+    if (id1152 != IntPtr.Zero) return id1152;
+    if (id1001 != IntPtr.Zero) return id1001;
+    return anyEdit;
+  }
+
+  public static IntPtr FindConfirmButton(IntPtr dlg) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(dlg, (hWnd, lParam) => {
+      if (ClassOf(hWnd) == "Button" && GetDlgCtrlID(hWnd) == 1) {
+        found = hWnd;
+        return false;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+"@
+
+$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+$dlg = [IntPtr]::Zero
+$edit = [IntPtr]::Zero
+$btn = [IntPtr]::Zero
+while ((Get-Date) -lt $deadline) {
+  $dlg = [PqSmokeWin32DialogHelper]::FindDialog([uint32]$TargetProcessId)
+  if ($dlg -ne [IntPtr]::Zero) {
+    $edit = [PqSmokeWin32DialogHelper]::FindEdit($dlg)
+    $btn = [PqSmokeWin32DialogHelper]::FindConfirmButton($dlg)
+    if ($edit -ne [IntPtr]::Zero -and $btn -ne [IntPtr]::Zero) { break }
+  }
+  Start-Sleep -Milliseconds 150
+}
+if ($dlg -eq [IntPtr]::Zero) { throw "dialog #32770 not found for pid $TargetProcessId" }
+if ($edit -eq [IntPtr]::Zero) { throw "edit control not found in dialog" }
+if ($btn -eq [IntPtr]::Zero) { throw "confirm button (id=1) not found in dialog" }
+
+[void][PqSmokeWin32DialogHelper]::SendMessage($edit, [PqSmokeWin32DialogHelper]::WM_SETTEXT, [IntPtr]::Zero, $FilePath)
+Start-Sleep -Milliseconds 200
+[void][PqSmokeWin32DialogHelper]::PostMessage($btn, [PqSmokeWin32DialogHelper]::BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)
+Write-Output 'ok'
+`;
+
+function killIsolatedAppProcesses(userDataDir) {
+  if (process.platform !== 'win32' || !userDataDir) return;
+  const escaped = userDataDir.replace(/'/g, "''");
+  const ps = `Get-CimInstance Win32_Process -Filter "Name='electron.exe' OR Name='PaperQuay.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf('${escaped}', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+  spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+    stdio: 'ignore',
+    windowsHide: true,
+    timeout: 15_000,
+  });
+}
+
+async function fillNativeWindowsDialog({ processId, filePath, scriptDir, timeoutSeconds = 30 }) {
+  assert(processId, 'missing Electron processId for Windows dialog automation');
+  const scriptPath = path.join(scriptDir, `pq-smoke-dlg-${process.pid}-${Date.now()}.ps1`);
+  await fs.writeFile(scriptPath, WIN32_DIALOG_PS, 'utf8');
+  try {
+    await new Promise((resolve, reject) => {
+      const child = spawn('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy', 'Bypass',
+        '-File', scriptPath,
+        '-TargetProcessId', String(processId),
+        '-FilePath', filePath,
+        '-TimeoutSeconds', String(timeoutSeconds),
+      ], { stdio: ['ignore', 'pipe', 'pipe'], timeout: (timeoutSeconds + 10) * 1000 });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+      child.on('error', reject);
+      child.on('exit', (code) => {
+        if (code === 0 && stdout.includes('ok')) resolve(undefined);
+        else reject(new Error(`Win32 dialog automation failed (code ${code}): ${stderr || stdout}`));
+      });
+    });
+  } finally {
+    await fs.rm(scriptPath, { force: true }).catch(() => {});
+  }
+}
 
 const require = createRequire(import.meta.url);
 const { buildMineruCachePaths } = require('../../src/shared/mineruCachePaths.cjs');
@@ -247,14 +392,23 @@ async function main() {
   await fs.copyFile(simplePath, simpleInData);
   await fs.copyFile(chinesePath, chineseInData);
 
-  // 备份导出目标必须在数据/源目录之外；模拟用户此前通过目录对话框授权过它。
+  // 备份导出目标与笔记 Vault 必须在数据/源目录之外；模拟用户此前通过目录对话框授权过它们。
   const backupDir = path.join(workRoot, 'backups');
+  const vaultDir = path.join(workRoot, 'vault');
   await fs.mkdir(backupDir, { recursive: true });
+  await fs.mkdir(vaultDir, { recursive: true });
   await fs.writeFile(path.join(dataDir, '.paperquay-approved-roots.json'), JSON.stringify({
     version: 1,
-    readRoots: [backupDir],
-    writeRoots: [backupDir],
+    readRoots: [backupDir, vaultDir],
+    writeRoots: [backupDir, vaultDir],
   }), 'utf8');
+
+  const antiOcclusionArgs = [
+    '--no-sandbox',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-features=CalculateNativeWinOcclusion',
+  ];
 
   app = await launchPaperQuay({
     projectRoot,
@@ -264,7 +418,8 @@ async function main() {
     port: 9666,
     // 本机管理员/远程会话下 Chromium OS 沙箱在 app ready 前崩溃
     // (0x80000003)；webPreferences.sandbox 仍限制 preload 的 Node 访问。
-    extraArgs: ['--no-sandbox'],
+    // 同时传递 Windows 抗遮挡参数，避免后台窗口暂停 rAF/PDF.js 渲染与截图超时。
+    extraArgs: antiOcclusionArgs,
   });
 
   try {
@@ -332,9 +487,16 @@ async function main() {
       return { noteId: created.id };
     });
 
+    const selectPathViaDialog = async (command, filePath) => {
+      assert(filePath, `${command}: target path is missing`);
+      const selectPromise = invoke(command, {});
+      // Guard against unhandled rejection if dialog automation fails and app.stop() closes CDP.
+      selectPromise.catch(() => {});
+      await fillNativeWindowsDialog({ processId: app.child.pid, filePath, scriptDir: workRoot });
+      return await selectPromise;
+    };
+
     await step('Vault 同步', async () => {
-      const vaultDir = path.join(workRoot, 'vault');
-      await fs.mkdir(vaultDir, { recursive: true });
       await invoke('notes_vault_update_settings', { settings: { dir: vaultDir, autoSync: false } });
       const sync = await invoke('notes_vault_sync_now', { options: { background: false } });
       const files = await fs.readdir(vaultDir, { recursive: true });
@@ -347,21 +509,44 @@ async function main() {
       return { installed: status.installed, running: status.running, jobs: status.jobs?.length ?? 0 };
     });
 
+    const ageFilesForStableBackup = async (rootDir) => {
+      const past = new Date(Date.now() - 15_000);
+      const walk = async (dir) => {
+        const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+        for (const entry of entries) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            await walk(full);
+          } else if (entry.isFile()) {
+            await fs.utimes(full, past, past).catch(() => {});
+          }
+        }
+      };
+      await walk(rootDir);
+    };
+
     const exportResult = await step('备份导出', async () => {
+      // backupSources.cjs skips files with mtime < 10s as FILE_UNSTABLE_AT_EXPORT; age freshly created
+      // smoke fixtures past the 10s quiescence window so PDFs & vault files are included in the archive.
+      await ageFilesForStableBackup(dataDir);
+      await ageFilesForStableBackup(vaultDir);
       const destinationPath = path.join(backupDir, 'smoke-backup.pqbackup');
       const estimate = await invoke('backup_export_estimate', { options: {} });
+      const selectedDestination = await selectPathViaDialog('backup_select_destination', destinationPath);
+      assert(selectedDestination, 'select_destination returned null');
       const exported = await invoke('backup_export_start', {
-        destinationPath,
+        destinationPath: selectedDestination,
         password: PASSWORD,
         options: { verifyAfterExport: true },
         rendererState: {},
       });
-      const stat = await fs.stat(destinationPath);
+      const stat = await fs.stat(selectedDestination);
       assert(stat.size > 0, 'backup package is empty');
-      return { destinationPath, bytes: stat.size, estimateEntries: estimate?.entries ?? null, exported };
+      return { destinationPath: selectedDestination, bytes: stat.size, estimateEntries: estimate?.entries ?? null, exported };
     });
 
     await step('备份导入检查（拒绝未授权包路径）', async () => {
+      assert(exportResult?.destinationPath, 'backup export did not produce a package path');
       let rejected = false;
       let message = '';
       try {
@@ -375,9 +560,8 @@ async function main() {
     });
 
     const importSelection = await step('备份导入（原生对话框授权）', async () => {
-      const selectPromise = invoke('backup_select_package', {});
-      await fillWindowsFileDialog({ processId: app.child.pid, filePath: exportResult.destinationPath });
-      const selected = await selectPromise;
+      assert(exportResult?.destinationPath, 'backup export did not produce a package path');
+      const selected = await selectPathViaDialog('backup_select_package', exportResult.destinationPath);
       assert(selected, 'select_package returned null');
       const inspected = await invoke('backup_import_inspect', { packagePath: selected, password: PASSWORD });
       assert(inspected?.manifest || inspected?.summary || inspected?.ok !== false, `inspect failed: ${JSON.stringify(inspected)}`);
@@ -428,7 +612,7 @@ async function main() {
         appPath: null,
         userDataDir,
         port: 9667,
-        extraArgs: ['--no-sandbox'],
+        extraArgs: antiOcclusionArgs,
       });
       await app.waitFor(`document.readyState === 'complete' && Boolean(window.paperquay)`);
 
@@ -437,26 +621,41 @@ async function main() {
       await fs.mkdir(restoreLibrary, { recursive: true });
       await fs.mkdir(restoreVault, { recursive: true });
 
-      const libraryPromise = invoke('backup_select_library_dir', {});
-      await fillWindowsFileDialog({ processId: app.child.pid, filePath: restoreLibrary });
-      const selectedLibrary = await libraryPromise;
+      // New Electron session has a fresh in-memory authorizedPackages set; re-authorize the package via dialog.
+      const selectedPackage = await selectPathViaDialog('backup_select_package', importSelection.selected);
+      assert(selectedPackage, 'select_package returned null after restart');
+
+      const selectedLibrary = await selectPathViaDialog('backup_select_library_dir', restoreLibrary);
       assert(selectedLibrary, 'select_library_dir returned null');
 
-      const vaultPromise = invoke('backup_select_vault_dir', {});
-      await fillWindowsFileDialog({ processId: app.child.pid, filePath: restoreVault });
-      const selectedVault = await vaultPromise;
+      const selectedVault = await selectPathViaDialog('backup_select_vault_dir', restoreVault);
       assert(selectedVault, 'select_vault_dir returned null');
 
       const stage = await invoke('backup_import_stage', {
-        packagePath: importSelection.selected,
+        packagePath: selectedPackage,
         password: PASSWORD,
         targets: { libraryStorageDir: selectedLibrary, notesVaultDir: selectedVault },
         currentRendererState: {},
       });
-      const restoredLibraryFiles = await fs.readdir(restoreLibrary, { recursive: true });
-      const restoredVaultFiles = await fs.readdir(restoreVault, { recursive: true });
+      assert(stage?.ok !== false && stage?.restartRequired, `backup_import_stage failed: ${JSON.stringify(stage)}`);
+
+      // backup_import_stage stages into .pq-import-* and triggers auto-relaunch (--paperquay-restore-resume)
+      // after ~500ms; wait for pending.json to be consumed and targets populated before checking files.
+      const pendingPath = path.join(userDataDir, 'PaperQuay-restore', 'pending.json');
+      const deadline = Date.now() + 30_000;
+      let restoredLibraryFiles = [];
+      let restoredVaultFiles = [];
+      while (Date.now() < deadline) {
+        const pendingExists = await fs.access(pendingPath).then(() => true).catch(() => false);
+        restoredLibraryFiles = await fs.readdir(restoreLibrary, { recursive: true }).catch(() => []);
+        restoredVaultFiles = await fs.readdir(restoreVault, { recursive: true }).catch(() => []);
+        if (!pendingExists && (restoredLibraryFiles.length > 0 || restoredVaultFiles.length > 0)) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
       assert(restoredLibraryFiles.length > 0 || restoredVaultFiles.length > 0,
-        `restore targets are empty: ${JSON.stringify(stage)}`);
+        `restore targets are empty after restart apply: ${JSON.stringify(stage)}`);
       return {
         stage: { restartRequired: Boolean(stage?.restartRequired), keys: Object.keys(stage ?? {}) },
         restoredLibraryFiles: restoredLibraryFiles.length,
@@ -464,7 +663,10 @@ async function main() {
       };
     });
   } finally {
-    if (app) await app.stop();
+    if (app) await app.stop().catch(() => {});
+    // Also clean up any detached --paperquay-restore-resume relaunch bound to this isolated userDataDir.
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    killIsolatedAppProcesses(userDataDir);
     const payloadAsar = path.join(installDir, 'resources', 'app.asar');
     const payloadAsarBytes = await fs.stat(payloadAsar).then((stat) => stat.size).catch(() => null);
     const payloadSha256 = payloadAsarBytes ? await hashFile(payloadAsar).catch(() => null) : null;
@@ -510,6 +712,7 @@ async function main() {
     ].join('\n'), 'utf8');
     console.log(`[smoke] results: ${path.join(OUT_DIR, 'smoke-results.json')}`);
     console.log(`[smoke] pass=${summary.pass} fail=${summary.fail}`);
+    if (summary.fail > 0) process.exitCode = 1;
   }
 }
 

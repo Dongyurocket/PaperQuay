@@ -41,6 +41,7 @@
     "electron/backend/libraryCommands.cjs",
     "electron/backend/libraryDatabaseStore.cjs",
     "electron/backend/libraryMetadata.cjs",
+    "electron/backend/originalPdfAttachments.cjs",
     "electron/backend/libraryQuery.cjs",
     "electron/backend/libraryRagStatusFilter.cjs",
     "electron/backend/libraryStore.cjs",
@@ -68,6 +69,8 @@
     "electron/backend/pathPolicy.cjs",
     "electron/backend/pdfAssetGovernance.cjs",
     "electron/backend/pdfAssetRenameExecutor.cjs",
+    "electron/backend/pdfAttachmentLifecycle.cjs",
+    "electron/backend/pdfLocators.cjs",
     "electron/backend/pdfMetadataCommands.cjs",
     "electron/backend/pdfSplitter.cjs",
     "electron/backend/prompts/blockReparsePrompt.cjs",
@@ -185,6 +188,13 @@
     "src/shared/qaSynthesisMapReduce.cjs",
     "src/shared/qaTokenEstimate.cjs",
     "src/shared/qaToolDefinitions.cjs",
-    "electron/backend/graphRelationStore.cjs"
+    "electron/backend/graphRelationStore.cjs",
+    "electron/backend/pdfAttachmentStore.cjs",
+    "electron/backend/pdfAttachmentHistory.cjs",
+    "electron/backend/pdfCandidateSources.cjs",
+    "electron/backend/pdfQuality.cjs",
+    "electron/backend/pdfRebuildDispatcher.cjs",
+    "electron/backend/rag/sourceBarrier.cjs",
+    "electron/mcp/domains/pdfAttachments.cjs"
   ]
 }

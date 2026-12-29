@@ -1,3 +1,6 @@
+import { EXTERNAL_LIBRARY_WRITE_EVENT } from '../../services/externalWrite';
+import { resolvePdfLocator } from '../../services/pdfLocators';
+import { mapAnchorJump } from './readerAttachments';
 import {
   memo,
   useCallback,
@@ -413,6 +416,15 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   const [selectedLibraryItemId, setSelectedLibraryItemId] = useState<string | null>(null);
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [readerBridges, setReaderBridges] = useState<Record<string, ReaderTabBridgeState>>({});
+  const [pinnedEditors, setPinnedEditors] = useState<Record<string, WorkspaceItem>>({});
+  const pinEditor = useCallback((tabId: string, view?: WorkspaceItem) => {
+    setPinnedEditors(previous => {
+      const next = { ...previous };
+      if (view) next[tabId] = view;
+      else delete next[tabId];
+      return next;
+    });
+  }, []);
   const [recentReaderTabIds, setRecentReaderTabIds] = useState<string[]>([]);
   const activeReaderTabId = useMemo(() => {
     const tab = tabs.find((item) => item.id === activeTabId);
@@ -460,6 +472,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   const [ragCompacting, setRagCompacting] = useState(false);
   const notePaperCandidatesRequestedRef = useRef(false);
   const resolvedLibraryPaperIdsRef = useRef<Set<string>>(new Set());
+  const [attachmentRequest, setAttachmentRequest] = useState<{ paperId: string; attachmentId?: string }>();
   const [pendingNoteAnchorJump, setPendingNoteAnchorJump] =
     useState<JumpToNoteAnchorEventDetail | null>(null);
 
@@ -696,12 +709,13 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     const currentTabIdSet = new Set(currentTabIds);
     for (const tabId of previousReaderTabIdsRef.current) {
       if (!currentTabIdSet.has(tabId)) {
+        pinEditor(tabId);
         removeReaderQaTab(tabId);
         removeReaderQaBridge(tabId);
       }
     }
     previousReaderTabIdsRef.current = currentTabIds;
-  }, [readerTabs]);
+  }, [pinEditor, readerTabs]);
   const mountedReaderTabIds = useMemo(
     () => chooseMountedReaderTabIds({
       readerTabIds: readerTabs.map((tab) => tab.id),
@@ -1128,8 +1142,11 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     });
   }, []);
 
+  const anchorJumpGeneration = useRef(0);
   const openNoteAnchorJump = useCallback(
     async (detail: JumpToNoteAnchorEventDetail) => {
+      const generation = ++anchorJumpGeneration.current;
+      setPendingNoteAnchorJump(null);
       const workspaceId = resolveNoteAnchorWorkspaceId(detail);
 
       if (!workspaceId) {
@@ -1139,10 +1156,20 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         return;
       }
 
-      const pendingDetail: JumpToNoteAnchorEventDetail = {
-        ...detail,
-        targetPaperId: workspaceId,
-      };
+      const paperId = workspaceId.slice('native-library:'.length);
+      let pendingDetail: JumpToNoteAnchorEventDetail = { ...detail, targetPaperId: workspaceId };
+      if (workspaceId.startsWith('native-library:') && detail.jumpSource !== 'agent-rag') {
+        try {
+          const mapping = await resolvePdfLocator(paperId, detail.noteId, detail.anchorId);
+          if (generation !== anchorJumpGeneration.current) return;
+          pendingDetail = mapAnchorJump(pendingDetail, mapping);
+        } catch {
+          if (generation === anchorJumpGeneration.current) {
+            setError(l('无法核对引用来源，请重试', 'Could not verify the reference source. Retry the jump.'));
+          }
+          return;
+        }
+      }
 
       const existingItem = workspaceItemMap.get(workspaceId);
       if (existingItem) {
@@ -1159,11 +1186,10 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         return;
       }
 
-      const paperId = workspaceId.slice('native-library:'.length);
-
       try {
         // 单条查询：不拉取、也不覆盖全库快照，避免 1000 条截断影响窗口外文献。
         const paper = await getLibraryPaper(paperId);
+        if (generation !== anchorJumpGeneration.current) return;
         const workspaceItem = paper
           ? createNativeLibraryWorkspaceItem(paper, librarySettings?.storageDir)
           : null;
@@ -1189,6 +1215,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         openTab(workspaceItem.workspaceId, workspaceItem.title);
         setPendingNoteAnchorJump(pendingDetail);
       } catch (nextError) {
+        if (generation !== anchorJumpGeneration.current) return;
         const message =
           nextError instanceof Error
             ? nextError.message
@@ -1202,9 +1229,8 @@ function Reader({ workspaceActive = true }: ReaderProps) {
 
   const handleOpenLibraryPaperFromShelf = useCallback(
     (paper: LiteraturePaper) => {
-      setResolvedLibraryPapers((current) => (
-        current[paper.id] ? current : { ...current, [paper.id]: paper }
-      ));
+      setAttachmentRequest({ paperId: paper.id });
+      setResolvedLibraryPapers(current => ({ ...current, [paper.id]: paper }));
       handleOpenNativeLibraryPaper(paper);
     },
     [handleOpenNativeLibraryPaper],
@@ -1363,6 +1389,10 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         return;
       }
 
+      const workspaceId = `native-library:${detail.paper.id}`;
+      const previous = workspaceItemMap.get(workspaceId);
+      if ((previous?.sourceRevision ?? 0) > (detail.paper.sourceRevision ?? 0)) return;
+
       if (detail.pathMap && Object.keys(detail.pathMap).length > 0) {
         remapPaperHistoryPaths(detail.pathMap, [`native-library:${detail.paper.id}`]);
       }
@@ -1376,14 +1406,43 @@ function Reader({ workspaceActive = true }: ReaderProps) {
 
       const refreshedItem = createNativeLibraryWorkspaceItem(detail.paper, librarySettings?.storageDir);
 
-      if (refreshedItem) {
-        handleWorkspaceItemResolved(refreshedItem);
+      if (previous?.sourceRevision !== detail.paper.sourceRevision ||
+          previous?.sourcePaused !== detail.paper.sourcePaused ||
+          previous?.primaryAttachmentId !== refreshedItem?.primaryAttachmentId || !refreshedItem) {
+        setLibraryPreviewStates(current => {
+          const next = { ...current };
+          delete next[workspaceId];
+          return next;
+        });
+        setLibraryTranslationSnapshots(current => {
+          const next = { ...current };
+          delete next[workspaceId];
+          return next;
+        });
+      }
+      if (previous || readerTabs.some(tab => tab.documentId === workspaceId)) {
+        setNativeLibraryItems(current => {
+          const others = current.filter(item => item.workspaceId !== workspaceId);
+          return refreshedItem ? [refreshedItem, ...others] : others;
+        });
       }
     };
 
+    const refreshOpenPapers = () => {
+      const ids = new Set(readerTabs.map(tab => tab.documentId).filter(id => id?.startsWith('native-library:')));
+      for (const id of ids) {
+        void getLibraryPaper(id.slice('native-library:'.length)).then(paper => {
+          if (paper) emitNativePaperUpdated(paper);
+        }).catch(() => undefined);
+      }
+    };
+    window.addEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, refreshOpenPapers);
     window.addEventListener(NATIVE_PAPER_UPDATED_EVENT, handleNativePaperUpdated);
-    return () => window.removeEventListener(NATIVE_PAPER_UPDATED_EVENT, handleNativePaperUpdated);
-  }, [handleWorkspaceItemResolved, librarySettings?.storageDir]);
+    return () => {
+      window.removeEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, refreshOpenPapers);
+      window.removeEventListener(NATIVE_PAPER_UPDATED_EVENT, handleNativePaperUpdated);
+    };
+  }, [librarySettings?.storageDir, readerTabs, setLibraryPreviewStates, setLibraryTranslationSnapshots, workspaceItemMap]);
 
   useEffect(() => {
     const handleOpenStandalonePdfEvent = () => {
@@ -1395,7 +1454,9 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         return;
       }
 
-      void handleNotePaperClick(detail.paperId);
+      const { paperId, attachmentId } = detail as OpenLibraryPaperEventDetail & { attachmentId?: string };
+      setAttachmentRequest({ paperId, attachmentId });
+      void handleNotePaperClick(paperId);
     };
     const handleJumpToNoteAnchorEvent = (event: Event) => {
       const detail = (event as CustomEvent<JumpToNoteAnchorEventDetail>).detail;
@@ -1547,13 +1608,21 @@ function Reader({ workspaceActive = true }: ReaderProps) {
               </div>
 
               {readerTabs.map((tab) => {
-              const item = workspaceItemMap.get(tab.documentId);
+              const currentItem = workspaceItemMap.get(tab.documentId);
+              const pinnedEditor = pinnedEditors[tab.id];
+              const item = currentItem ?? pinnedEditor;
 
               if (!item) {
-                return null;
+                const paperId = tab.documentId.replace(/^native-library:/, '');
+                if (!resolvedLibraryPapers[paperId]) return null;
+                return (
+                  <div key={tab.id} hidden={tab.id !== activeTabId} className="p-4 text-sm text-[var(--pq-text-muted)]" role="status">
+                    {l('暂无可用 PDF，请在文献详情中添加或重新定位附件', 'Add or relocate a PDF in paper details')}
+                  </div>
+                );
               }
 
-              const mounted = mountedReaderTabIds.includes(tab.id);
+              const mounted = Boolean(pinnedEditor) || mountedReaderTabIds.includes(tab.id);
 
               return (
                 <div key={tab.id} className="h-full min-h-0 overflow-hidden" hidden={tab.id !== activeTabId}>
@@ -1561,6 +1630,10 @@ function Reader({ workspaceActive = true }: ReaderProps) {
                   <DocumentReaderTab
                     tabId={tab.id}
                     document={item}
+                    pinnedEditor={pinnedEditor}
+                    removed={!currentItem}
+                    onPinEditor={pinEditor}
+                    attachmentRequest={attachmentRequest?.paperId === item.itemKey ? attachmentRequest : undefined}
                     isActive={workspaceActive && tab.id === activeTabId}
                     settings={settings}
                     readerApiConfig={readerSecrets}

@@ -6,6 +6,8 @@ const { rrfFuse } = require('../shared/ragSearch.cjs');
 const schema = require('./rag/schema.cjs');
 const indexing = require('./rag/indexing.cjs');
 const retrieval = require('./rag/retrieval.cjs');
+const { canonicalPaperId } = require('../../src/shared/paperIdentity.cjs');
+const { createSourceBarrier, blockedSince } = require('./rag/sourceBarrier.cjs');
 const runs = require('./rag/runs.cjs');
 
 function createRagStore(appPaths, options = {}) {
@@ -14,11 +16,27 @@ function createRagStore(appPaths, options = {}) {
   }
 
   const readOnly = options.readOnly === true;
-  let db = readOnly
+  let db;
+  const barrier = createSourceBarrier(appPaths, () => db);
+  const backfillDocumentVectors = (connection) => indexing.backfillDocumentVectors(connection, barrier);
+  db = readOnly
     ? schema.openReadOnlyDatabase(appPaths.ragDatabasePath)
     : schema.openDatabase(appPaths.ragDatabasePath, {
       deferVectorBackfill: options.deferVectorBackfill === true,
-    }, { backfillDocumentVectors: indexing.backfillDocumentVectors });
+    }, { backfillDocumentVectors });
+
+  function hidden(request, snapshot = barrier.snapshot(request)) {
+    return request?.sourceType !== 'note' && snapshot.blocked.has(canonicalPaperId(request?.documentKey));
+  }
+
+  async function rerank(request, config) {
+    const before = barrier.snapshot(request);
+    const response = await retrieval.retrieveDocumentChunksWithRerank(db, barrier.scoped(request, before), ftsAvailable, config);
+    const blocked = blockedSince(before, barrier.snapshot(request));
+    const visible = (row) => row.sourceType === 'note' || !blocked.has(canonicalPaperId(row.documentKey));
+    return Array.isArray(response) ? response.filter(visible) : { ...response, results: response.results.filter(visible) };
+  }
+
   let ftsAvailable = readOnly
     ? Boolean(
       options.disableFts !== true &&
@@ -48,7 +66,7 @@ function createRagStore(appPaths, options = {}) {
       }
 
       try {
-        const step = indexing.stepDocumentVectorBackfill(db, 8);
+        const step = indexing.stepDocumentVectorBackfill(db, 8, barrier);
         if (!step.done) {
           scheduleVectorBackfill();
         }
@@ -84,7 +102,7 @@ function createRagStore(appPaths, options = {}) {
       return runs.createAgentRun(db, request);
     },
     finalizeDocumentIndex(request) {
-      return indexing.finalizeDocumentIndex(db, request);
+      return barrier.write('finalizeDocumentIndex', request, () => indexing.finalizeDocumentIndex(db, request));
     },
     finishAgentRun(request) {
       return runs.finishAgentRun(db, request);
@@ -96,33 +114,60 @@ function createRagStore(appPaths, options = {}) {
       return runs.getAgentRunEvents(db, request);
     },
     getChunkContext(request) {
-      return retrieval.getChunkContext(db, request);
+      return barrier.read(request, (scoped) => retrieval.getChunkContext(db, scoped));
     },
     getDocumentIndexStatus(request) {
-      return indexing.getDocumentIndexStatus(db, request);
+      if (request?.checkSource === true) barrier.check(request);
+      const before = barrier.snapshot(request);
+      if (hidden(request, before)) return null;
+      const status = indexing.getDocumentIndexStatus(db, request);
+      if (!status || request?.sourceType === 'note') return status;
+      const blocked = blockedSince(before, barrier.snapshot(request));
+      return blocked.has(canonicalPaperId(request?.documentKey)) ? null : status;
     },
-    upsertDocumentStructure(request) { return indexing.upsertDocumentStructure(db, request); },
-    setDocumentLongDocOverride(request) { return indexing.setDocumentLongDocOverride(db, request); },
-    saveNodeSummary(request) { return indexing.saveNodeSummary(db, request); },
-    saveDocumentOverview(request) { return indexing.saveDocumentOverview(db, request); },
-    getDocumentStructureMeta(request) { return retrieval.getDocumentStructureMeta(db, request); },
-    getDocumentOutlineTree(request) { return retrieval.getDocumentOutlineTree(db, request); },
-    readDocumentSection(request) { return retrieval.readDocumentSection(db, request); },
-    searchNodeSummaries(request) { return retrieval.searchNodeSummaries(db, request); },
+    upsertDocumentStructure(request) {
+      return barrier.write('upsertDocumentStructure', request, () => indexing.upsertDocumentStructure(db, request));
+    },
+    setDocumentLongDocOverride(request) {
+      return barrier.write('setDocumentLongDocOverride', request, () => indexing.setDocumentLongDocOverride(db, request));
+    },
+    saveNodeSummary(request) {
+      return barrier.write('saveNodeSummary', request, () => indexing.saveNodeSummary(db, request));
+    },
+    saveDocumentOverview(request) {
+      return barrier.write('saveDocumentOverview', request, () => indexing.saveDocumentOverview(db, request));
+    },
+    getDocumentStructureMeta(request) {
+      return barrier.read(request, (scoped) => retrieval.getDocumentStructureMeta(db, scoped));
+    },
+    getDocumentOutlineTree(request) {
+      const { result: tree, snapshot } = barrier.readWithSnapshot(
+        request,
+        (scoped) => retrieval.getDocumentOutlineTree(db, scoped),
+      );
+      const revision = snapshot.revisions.get(canonicalPaperId(request.documentKey));
+      return revision == null ? tree : { ...tree, sourceRevision: revision };
+    },
+    readDocumentSection(request) {
+      return barrier.read(request, (scoped) => retrieval.readDocumentSection(db, scoped));
+    },
+    searchNodeSummaries(request) {
+      return barrier.read(request, (scoped) => retrieval.searchNodeSummaries(db, scoped));
+    },
     stepVectorBackfill(limit = 8) {
-      return indexing.stepDocumentVectorBackfill(db, limit);
+      return indexing.stepDocumentVectorBackfill(db, limit, barrier);
     },
     vectorBackfillStatus() {
       return indexing.documentVectorBackfillStatus(db);
     },
     indexDocument(request) {
-      return indexing.indexDocument(db, request);
+      return barrier.write('indexDocument', request, () => indexing.indexDocument(db, request));
     },
     indexDocumentLexical(request) {
-      return indexing.indexDocumentLexical(db, request);
+      return barrier.write('indexDocumentLexical', request, () => indexing.indexDocumentLexical(db, request));
     },
     attachChunkVectors(request) {
-      return indexing.attachChunkVectors(db, request);
+      return barrier.write('attachChunkVectors', request, () => indexing.attachChunkVectors(db, request));
     },
     isFtsAvailable() {
       return ftsAvailable;
@@ -131,40 +176,54 @@ function createRagStore(appPaths, options = {}) {
       return runs.listAgentRunUsageBySession(db, request);
     },
     listDocumentSimilarities(request) {
-      return retrieval.listDocumentSimilarities(db, request);
+      return barrier.read(request, (scoped) => retrieval.listDocumentSimilarities(db, scoped));
     },
     listIndexedChunkIds(request) {
-      return indexing.listIndexedChunkIds(db, request);
+      const before = barrier.snapshot(request);
+      if (hidden(request, before)) return [];
+      const ids = indexing.listIndexedChunkIds(db, request);
+      if (!ids.length || request?.sourceType === 'note') return ids;
+      const blocked = blockedSince(before, barrier.snapshot(request));
+      return blocked.has(canonicalPaperId(request?.documentKey)) ? [] : ids;
     },
     listIndexStatuses() {
-      return indexing.listIndexStatuses(db);
+      const before = barrier.snapshot();
+      const rows = indexing.listIndexStatuses(db);
+      const blocked = blockedSince(before, barrier.snapshot());
+      return rows.filter((row) => row?.sourceType === 'note' || !blocked.has(canonicalPaperId(row?.documentKey)));
     },
     prepareStagedRebuild(request) {
-      return indexing.prepareStagedRebuild(db, request);
+      return barrier.write('prepareStagedRebuild', request, () => indexing.prepareStagedRebuild(db, request));
     },
     stageReusedChunks(request) {
-      return indexing.stageReusedChunks(db, request);
+      return barrier.write('stageReusedChunks', request, () => indexing.stageReusedChunks(db, request));
     },
     stageEmbeddedChunks(request) {
-      return indexing.stageEmbeddedChunks(db, request);
+      return barrier.write('stageEmbeddedChunks', request, () => indexing.stageEmbeddedChunks(db, request));
     },
     commitStagedRebuild(request) {
-      return indexing.commitStagedRebuild(db, request);
+      return barrier.write('commitStagedRebuild', request, () => indexing.commitStagedRebuild(db, request));
     },
     failStagedRebuild(request) {
-      return indexing.failStagedRebuild(db, request);
+      return barrier.write('failStagedRebuild', request, () => indexing.failStagedRebuild(db, request));
     },
     discardStagedRebuild(request) {
-      return indexing.discardStagedRebuild(db, request);
+      if (!request.sourceType) return indexing.discardStagedRebuild(db, request);
+      return barrier.write('discardStagedRebuild', request, () => indexing.discardStagedRebuild(db, request));
     },
     stampIndexExtractorVersion(request) {
-      return indexing.stampIndexExtractorVersion(db, request);
+      return barrier.write('stampIndexExtractorVersion', request, () => indexing.stampIndexExtractorVersion(db, request));
     },
     storageStats(statsOptions = {}) {
       return indexing.computeDetailedStorageStats(db, appPaths.ragDatabasePath, statsOptions);
     },
     reclaimSupersededPdfText(reclaimOptions = {}) {
-      return indexing.reclaimSupersededPdfText(db, reclaimOptions);
+      const blocked = barrier.snapshot().blocked;
+      const pausedPaperIds = [
+        ...(Array.isArray(reclaimOptions?.pausedPaperIds) ? reclaimOptions.pausedPaperIds : []),
+        ...blocked,
+      ];
+      return indexing.reclaimSupersededPdfText(db, { ...reclaimOptions, pausedPaperIds });
     },
     pruneOrphanRagIndexes(pruneOptions = {}) {
       return indexing.pruneOrphanRagIndexes(db, pruneOptions);
@@ -179,28 +238,41 @@ function createRagStore(appPaths, options = {}) {
       return runs.listInterruptedAgentRuns(db, request);
     },
     migrateFromLibraryRagIndexes(ragIndexes) {
-      return indexing.migrateFromLibraryRagIndexes(db, ragIndexes);
+      return indexing.migrateFromLibraryRagIndexes(db, ragIndexes, barrier);
     },
     reportFailure(request) {
-      return indexing.reportFailure(db, request);
+      return barrier.write('reportFailure', request, () => indexing.reportFailure(db, request));
     },
     retrieveDocumentChunks(request) {
       if (request?.rerank && (request.rerank.enabled === true || request.rerank.llmFallbackEnabled === true)) {
-        return retrieval.retrieveDocumentChunksWithRerank(db, request, ftsAvailable, rerankCallOptions);
+        return rerank(request, rerankCallOptions);
       }
-      return retrieval.retrieveDocumentChunks(db, request, ftsAvailable);
+      return barrier.read(request, (scoped) => retrieval.retrieveDocumentChunks(db, scoped, ftsAvailable));
     },
     retrieveDocumentChunksWithRerank(request, callOptions = {}) {
-      return retrieval.retrieveDocumentChunksWithRerank(db, request, ftsAvailable, {
+      return rerank(request, {
         ...rerankCallOptions,
         ...(callOptions && typeof callOptions === 'object' ? callOptions : {}),
       });
     },
     expandPostRerankContext(request) {
-      return retrieval.expandPostRerankContext(db, request);
+      const singleDocScope = Boolean(request?.documentKey) && (
+        !Array.isArray(request?.chunks)
+        || request.chunks.every((chunk) => {
+          const chunkId = canonicalPaperId(chunk?.documentKey || chunk?.paperId);
+          return !chunkId || chunkId === canonicalPaperId(request.documentKey);
+        })
+      );
+      const scopeRequest = singleDocScope
+        ? request
+        : { excludedDocumentKeys: request?.excludedDocumentKeys };
+      return barrier.read(scopeRequest, (scoped) => retrieval.expandPostRerankContext(db, {
+        ...(request && typeof request === 'object' ? request : {}),
+        excludedDocumentKeys: scoped?.excludedDocumentKeys ?? request?.excludedDocumentKeys,
+      }));
     },
     retrieveKeywordChunks(request) {
-      return retrieval.retrieveKeywordChunks(db, request, ftsAvailable);
+      return barrier.read(request, (scoped) => retrieval.retrieveKeywordChunks(db, scoped, ftsAvailable));
     },
     drainBackgroundFtsRebuild(rebuildOptions = {}) {
       if (readOnly) {
@@ -227,7 +299,7 @@ function createRagStore(appPaths, options = {}) {
       return schema.getFtsRebuildStatus(db);
     },
     readDocumentPages(request) {
-      return retrieval.readDocumentPages(db, request);
+      return barrier.read(request, (scoped) => retrieval.readDocumentPages(db, scoped));
     },
     retrieveNoteVectors(request) {
       return retrieval.retrieveNoteVectors(db, request);
@@ -258,7 +330,7 @@ function createRagStore(appPaths, options = {}) {
         await fsp.rm(replacementPath, { force: true }).catch(() => {});
         db = schema.openDatabase(appPaths.ragDatabasePath, {
           deferVectorBackfill: options.deferVectorBackfill === true,
-        }, { backfillDocumentVectors: indexing.backfillDocumentVectors });
+        }, { backfillDocumentVectors });
         ftsAvailable = schema.initializeFtsSchema(db, {
           disabled: options.disableFts === true,
           autoSchedule: options.deferFtsRebuild !== true,

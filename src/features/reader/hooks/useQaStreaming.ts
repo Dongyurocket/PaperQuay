@@ -1,3 +1,4 @@
+import { attachmentSource, canUseOriginal } from '../readerAttachments';
 import { useCallback } from 'react';
 import { getAppSettingsSecretsSnapshot } from '../../../app/settings/appSettingsCache';
 import { getQaResearchSkill, parseQaResearchSkillCommand } from '../../../shared/qaResearchSkills.cjs';
@@ -78,7 +79,7 @@ export function useQaStreaming(
       },
     ) => {
       const ragEnabledForQa =
-        qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
+        canUseOriginal(currentDocument) && qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
       // 关闭本地 RAG 时自动将生效范围回退到当前文献，避免范围选择器隐藏后停留在 selected/library 锁死。
       const effectiveQaScopeMode: ReaderQaScopeMode = ragEnabledForQa ? qaScopeMode : 'current';
       const effectiveRetrievalMode: QaRetrievalMode =
@@ -352,7 +353,7 @@ export function useQaStreaming(
       );
       const question = expandedTemplate.expanded.trim();
       if (!currentDocument || !question) return;
-      const effectiveScope = qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off' ? qaScopeMode : 'current';
+      const effectiveScope = canUseOriginal(currentDocument) && qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off' ? qaScopeMode : 'current';
       if (turnSkill && !turnSkill.allowedScopes.includes(effectiveScope)) {
         setQaError(lRef.current(
           `「${turnSkill.label}」不支持当前范围，请在模式状态条切换到允许的检索范围。`,
@@ -492,7 +493,7 @@ export function useQaStreaming(
           !params.outlineNodes?.length &&
           desktopService.isDesktopBridgeAvailable?.() &&
           typeof desktopService.getRagDocumentOutlineTree === 'function' &&
-          currentDocument.ragEnabled !== false
+          canUseOriginal(currentDocument) && currentDocument.ragEnabled !== false
             ? await desktopService.getRagDocumentOutlineTree({ documentKey: buildReaderRagDocumentKey(currentDocument), limit: 200 }).catch(() => null)
             : null;
         const directiveResolution = resolveQaDirectives({
@@ -506,7 +507,7 @@ export function useQaStreaming(
         });
 
         const adaptiveBudgetEnabled = (qaRetrievalMode ?? settings.qaRetrievalMode) === 'adaptive' &&
-          activeQaPreset.supportsTools !== 'off' && qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
+          canUseOriginal(currentDocument) && activeQaPreset.supportsTools !== 'off' && qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
         const tokenBudget = computeQaTokenBudget({
           activeQaPreset, nextMessages, directiveContext: directiveResolution.injectedContext,
           question, l: lRef.current, activeSkillId: turnSkill?.id, selectedExcerpt,
@@ -545,6 +546,11 @@ export function useQaStreaming(
           );
         }
 
+        const citations = qaRequest.citations.map(citation =>
+          currentDocument.activeAttachmentId && !citation.attachmentId &&
+          (citation.paperId === currentDocument.itemKey || (!citation.paperId && effectiveScope === 'current'))
+            ? { ...citation, ...attachmentSource(currentDocument), paperId: currentDocument.itemKey }
+            : citation);
         streamAssistantMessage = {
           ...nextAssistantMessage,
           qaContext: {
@@ -554,11 +560,11 @@ export function useQaStreaming(
               !(selectedExcerpt.structuredBlocks?.length && selectedExcerpt.structuredBlocks.every((block) => Number.isSafeInteger(block.pageIndex) && block.pageIndex >= 0))
               ? { selectionWithoutPage: true } : {}),
           },
-          citations: qaRequest.citations,
+          citations,
         };
         readerQaStreamStore.start(currentSession.id, nextAssistantMessage.id, {
           qaContext: qaRequest.qaContext,
-          citations: qaRequest.citations,
+          citations,
           modelId: activeQaPreset.id,
           modelLabel: activeQaPreset.label,
           renderMode: qaAnswerRenderMode,
@@ -597,7 +603,7 @@ export function useQaStreaming(
 
         const { configured: embeddingConfigured, config: embedding } = buildQaEmbeddingConfig(settings, embeddingApiKey);
         const adaptiveEnabled = (qaRetrievalMode ?? settings.qaRetrievalMode ?? 'single') === 'adaptive' &&
-          activeQaPreset.supportsTools !== 'off' && qaRagEnabled && settings.localRagEnabled &&
+          canUseOriginal(currentDocument) && activeQaPreset.supportsTools !== 'off' && qaRagEnabled && settings.localRagEnabled &&
           settings.ragSourceMode !== 'off' && qaRequest.qaContext.retrievalState === 'retrieved' && embeddingConfigured;
 
         const longDocMeta = resolveLongDocTurnMeta(outlineTreeSnapshot, state.pdfPageCountSnapshot?.count);

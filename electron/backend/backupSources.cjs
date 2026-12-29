@@ -13,6 +13,100 @@ const MAX_ENTRIES = 200_000;
 const MAX_WARNINGS = 1_000;
 const VAULT_MANIFEST = '.paperquay-vault.json';
 const UNSTABLE_SUFFIXES = ['.tmp', '.part', '.crdownload'];
+const FORBIDDEN_OPERATION_PATH_KEYS = new Set([
+  'storedPath', 'originalPath', 'stored_path', 'original_path',
+  'real', 'library', 'temp', 'destination', 'quarantine',
+  'sourcePath', 'newPath', 'absolutePath', 'filePath', 'directory', 'root',
+]);
+
+/** @param {unknown} value */
+function looksLikeAbsolutePath(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed)) return true;
+  if (/^\\\\[^\\]+\\[^\\]+/.test(trimmed)) return true;
+  if (/^\/\/[^/]+\/[^/]+/.test(trimmed)) return true;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && /^\/(?:[^/\0]+\/?)+$/.test(trimmed)) return true;
+  return false;
+}
+
+/**
+ * Recursively strip machine-local absolute paths and forbidden path fields from JSON values.
+ * @param {unknown} value
+ * @param {boolean} [isResultRoot]
+ * @returns {any}
+ */
+function scrubOperationValue(value, isResultRoot = false) {
+  if (typeof value === 'string') {
+    return looksLikeAbsolutePath(value) ? null : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubOperationValue(item, false));
+  }
+  if (!value || typeof value !== 'object') return value;
+  /** @type {Record<string, any>} */
+  const output = {};
+  for (const [key, entry] of Object.entries(/** @type {Record<string, any>} */ (value))) {
+    if (isResultRoot && key === 'attachments') continue;
+    if (FORBIDDEN_OPERATION_PATH_KEYS.has(key)) continue;
+    if (key === 'fileName' && typeof entry === 'string' && looksLikeAbsolutePath(entry)) {
+      output[key] = path.win32.basename(entry);
+      continue;
+    }
+    if (typeof entry === 'string' && looksLikeAbsolutePath(entry)) continue;
+    output[key] = scrubOperationValue(entry, false);
+  }
+  return output;
+}
+
+/** @param {string | null | undefined} raw */
+function sanitizeOperationResultJson(raw) {
+  if (raw == null || raw === '') return raw ?? null;
+  try {
+    const parsed = JSON.parse(String(raw));
+    return JSON.stringify(scrubOperationValue(parsed, true));
+  } catch {
+    return '{}';
+  }
+}
+
+/** @param {string | null | undefined} raw @param {string | null | undefined} status */
+function sanitizeOperationRecoveryJson(raw, status) {
+  if (status === 'completed') return '{}';
+  if (raw == null || raw === '') return '{}';
+  try {
+    const parsed = JSON.parse(String(raw));
+    const scrubbed = scrubOperationValue(parsed, false);
+    return JSON.stringify(scrubbed && typeof scrubbed === 'object' ? scrubbed : {});
+  } catch {
+    return '{}';
+  }
+}
+
+/**
+ * Scrub absolute paths and transient process leases from `pdf_change_operations`
+ * (and `pdf_change_operations_archive` if present) inside an open SQLite database.
+ * @param {any} db
+ */
+function scrubPdfChangeOperationsInDb(db) {
+  for (const table of ['pdf_change_operations', 'pdf_change_operations_archive']) {
+    if (!tableExists(db, table)) continue;
+    const cols = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((/** @type {any} */ col) => col.name));
+    const hasLeaseOwner = cols.has('lease_owner');
+    const hasLeaseExpires = cols.has('lease_expires_at');
+    const rows = db.prepare(`SELECT rowid AS _rowid, status, result_json, recovery_json FROM ${table}`).all();
+    const setClauses = ['result_json = ?', 'recovery_json = ?'];
+    if (hasLeaseOwner) setClauses.push('lease_owner = NULL');
+    if (hasLeaseExpires) setClauses.push('lease_expires_at = NULL');
+    const update = db.prepare(`UPDATE ${table} SET ${setClauses.join(', ')} WHERE rowid = ?`);
+    for (const row of rows) {
+      const nextResult = sanitizeOperationResultJson(row.result_json);
+      const nextRecovery = sanitizeOperationRecoveryJson(row.recovery_json, row.status);
+      update.run(nextResult, nextRecovery, row._rowid);
+    }
+  }
+}
 
 function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -265,6 +359,22 @@ function makeEntry({ kind, sourcePath, data, sourceRoot, relativePath, packagePa
   };
 }
 
+// The live library may have changed between the initial estimate and VACUUM INTO.
+// Match each exported PDF to the attachment rows in the actual encrypted snapshot.
+function snapshotPdfAttachments(snapshotPath) {
+  const db = openReadOnly(snapshotPath);
+  try {
+    if (!tableExists(db, 'paper_pdf_sources')) return null;
+    return db.prepare(`
+      SELECT paper_id AS paperId, id, kind, stored_path AS storedPath, original_path AS originalPath,
+        file_name AS fileName, content_hash AS contentHash, missing
+      FROM attachments ORDER BY paper_id, created_at, id
+    `).all();
+  } finally {
+    db.close();
+  }
+}
+
 function canSnapshotRag(context) {
   return Boolean(context.ragStore?.available && typeof context.ragStore.snapshotTo === 'function');
 }
@@ -361,6 +471,14 @@ async function collectBackupSources(context, {
         deep: true,
         ...workerSnapshotOptions(context, signal),
       });
+      if (kind === 'library' && typeof context.createBackupSnapshotWorker === 'function') {
+        const snapshotDb = openSqliteWithTimeout(targetPath);
+        try {
+          scrubPdfChangeOperationsInDb(snapshotDb);
+        } finally {
+          snapshotDb.close();
+        }
+      }
       counts = { ...counts, ...snapshot.counts };
       const stat = await fsp.stat(targetPath);
       const entry = makeEntry({
@@ -453,29 +571,31 @@ async function collectBackupSources(context, {
   const graphPath = path.join(context.appPaths.dataDir, 'paperquay-knowledge-graph-relations.json');
   await addPathEntry('knowledge-graph', graphPath, 'data/knowledge-graph-relations.json', {}, 'deflate-raw');
 
-  const attachmentSeen = new Set();
   if (options.includePdfs) {
-    for (const paper of Array.isArray(library?.papers) ? library.papers : []) {
-      for (const attachment of Array.isArray(paper?.attachments) ? paper.attachments : []) {
-        const sourcePath = cleanString(attachment?.storedPath);
-        if (!sourcePath || attachment?.missing === true) {
-          pushWarning(warnings, { code: 'FILE_MISSING_AT_EXPORT', kind: attachment?.kind === 'translated-pdf' ? 'translated-pdf' : 'library-pdf', originalName: safeSegment(attachment?.fileName || attachment?.name || 'attachment.pdf') });
-          continue;
-        }
-        const kind = attachment?.kind === 'translated-pdf' ? 'translated-pdf' : 'library-pdf';
-        const targetRoot = kind === 'translated-pdf' ? 'translated' : 'library';
-        const extension = path.extname(sourcePath).slice(0, 12) || '.pdf';
-        const entryName = `${safeSegment(paper.id, 'paper')}-${safeSegment(attachment.id, 'attachment')}${extension}`;
-        const dedupeKey = `${kind}:${path.resolve(sourcePath).toLowerCase()}`;
-        if (attachmentSeen.has(dedupeKey)) continue;
-        attachmentSeen.add(dedupeKey);
-        await addPathEntry(kind, sourcePath, `${targetRoot}/${entryName}`, {
-          paperId: String(paper.id), attachmentId: String(attachment.id), fileName: safeSegment(attachment.fileName || path.basename(sourcePath)),
-          sourceAbsolutePath: path.resolve(sourcePath),
-          originalSourcePath: cleanString(attachment.originalPath) ? path.resolve(attachment.originalPath) : null,
-          expectedContentHash: cleanString(attachment.contentHash),
-        });
+    const attachmentSeen = new Set();
+    const snapshot = snapshots ? snapshotPdfAttachments(path.join(stagingDir, 'paperquay-library.sqlite')) : null;
+    const attachments = snapshot ?? (library?.papers ?? []).flatMap(paper =>
+      (paper.attachments ?? []).map(item => ({ ...item, paperId: paper.id })));
+    for (const attachment of attachments) {
+      const sourcePath = cleanString(attachment?.storedPath);
+      if (!sourcePath || attachment?.missing) {
+        pushWarning(warnings, { code: 'FILE_MISSING_AT_EXPORT', kind: attachment?.kind === 'translated-pdf' ? 'translated-pdf' : 'library-pdf', originalName: safeSegment(attachment?.fileName || attachment?.name || 'attachment.pdf') });
+        continue;
       }
+      const kind = attachment?.kind === 'translated-pdf' ? 'translated-pdf' : 'library-pdf';
+      const targetRoot = kind === 'translated-pdf' ? 'translated' : 'library';
+      const extension = path.extname(sourcePath).slice(0, 12) || '.pdf';
+      const entryName = `${safeSegment(attachment.paperId, 'paper')}-${safeSegment(attachment.id, 'attachment')}${extension}`;
+      const absolute = path.resolve(sourcePath);
+      const dedupeKey = kind + ':' + (process.platform === 'win32' ? absolute.toLowerCase() : absolute);
+      if (attachmentSeen.has(dedupeKey)) continue;
+      attachmentSeen.add(dedupeKey);
+      await addPathEntry(kind, sourcePath, `${targetRoot}/${entryName}`, {
+        paperId: String(attachment.paperId), attachmentId: String(attachment.id), fileName: safeSegment(attachment.fileName || path.basename(sourcePath)),
+        sourceAbsolutePath: path.resolve(sourcePath),
+        originalSourcePath: cleanString(attachment.originalPath) ? path.resolve(attachment.originalPath) : null,
+        expectedContentHash: cleanString(attachment.contentHash),
+      });
     }
   }
 
@@ -615,8 +735,12 @@ module.exports = {
   collectBackupSources,
   estimateBackupSources,
   identifySourceRoot,
+  looksLikeAbsolutePath,
   normalizeOptions,
   pathInside,
   safeRelativePath,
   safeSegment,
+  sanitizeOperationRecoveryJson,
+  sanitizeOperationResultJson,
+  scrubPdfChangeOperationsInDb,
 };

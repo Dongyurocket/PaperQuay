@@ -89,7 +89,7 @@ function storageDirFor(settings, appPaths) {
 }
 
 async function canDeleteOwnedFile(listAttachmentsByStoredPath, attachment, allowedDirs) {
-  if (!attachment?.storedPath) {
+  if (!attachment?.storedPath || attachment.ownership === 'external') {
     return false;
   }
 
@@ -333,15 +333,18 @@ async function addTranslatedPdfAttachment({
   const previousAttachments = paper.attachments;
   const previousUpdatedAt = paper.updatedAt;
 
+  let copyCreated = false;
   try {
     if (copiedToLibrary) {
       await fsp.copyFile(cleanSource, storedPath, require('node:fs').constants.COPYFILE_EXCL);
+      copyCreated = true;
     }
     const stat = await fsp.stat(storedPath);
     const attachment = {
       id: attachmentId,
       paperId: paper.id,
       kind: attachmentKind,
+      ownership: 'managed',
       originalPath: cleanSource,
       storedPath,
       relativePath: isSubPath(storageDir, storedPath)
@@ -386,7 +389,7 @@ async function addTranslatedPdfAttachment({
   } catch (error) {
     paper.attachments = previousAttachments;
     paper.updatedAt = previousUpdatedAt;
-    if (copiedToLibrary) {
+    if (copyCreated) {
       await fsp.rm(storedPath, { force: true }).catch(() => {});
     }
     throw error;

@@ -12,7 +12,6 @@ const {
 } = require('../../../src/shared/pdfjsBlockRepairCore.cjs');
 const { sanitizeHeadingTextLite } = require('../../../src/shared/typographyNormalize.cjs');
 const {
-  buildMineruCachePathCandidates,
   getMineruJsonPathCandidates,
 } = require('../../../src/shared/mineruCachePaths.cjs');
 const {
@@ -20,7 +19,8 @@ const {
   normalizeMineruJsonPages,
 } = require('../../../src/shared/mineruBlockAdapter.cjs');
 const { resolveMineruAssetPath: resolveMineruAssetPathShared } = require('../../backend/mineruAssetPaths.cjs');
-const { boundedInt, cleanString } = require('./shared.cjs');
+const { findMineruBlockForPaper, paperCacheCandidates } = require('./mineruBlockLookup.cjs');
+const { boundedInt, cleanString, isPdfSourceUnavailable } = require('./shared.cjs');
 const { computeLocatorState } = require('../../../src/shared/locatorState.cjs');
 const { createMineruLongDocHelpers } = require('./mineruLongDocHelpers.cjs');
 const {
@@ -153,25 +153,10 @@ function imageMimeType(filePath) {
 
 /**
  * 按 paperId + blockId/pageIndex 在 MinerU 缓存中定位块。
- * @param {{ cacheRoot: string; dataDir?: string; paperId: string; paperTitle?: string; blockId?: string; pageIndex?: number | null }} options
+ * @param {{ cacheRoot: string; dataDir?: string; paperId: string; paperTitle?: string; sourceRevision?: number; blockId?: string; pageIndex?: number | null }} options
  */
-function locateMineruFigureBlock({ cacheRoot, dataDir = '', paperId, paperTitle, blockId, pageIndex }) {
-  const canonicalId = canonicalPaperId(paperId);
-  /** @type {Array<any>} */
-  const candidateCaches = [];
-  const seenDirectories = new Set();
-
-  for (const item of [
-    { workspaceId: `native-library:${canonicalId}`, itemKey: canonicalId, title: paperTitle },
-    { workspaceId: canonicalId, itemKey: canonicalId, title: paperTitle },
-  ]) {
-    for (const cachePaths of buildMineruCachePathCandidates(cacheRoot, item)) {
-      if (seenDirectories.has(cachePaths.directory)) continue;
-      seenDirectories.add(cachePaths.directory);
-      candidateCaches.push(cachePaths);
-    }
-  }
-
+function locateMineruFigureBlock({ cacheRoot, dataDir = '', paperId, paperTitle, sourceRevision, blockId, pageIndex }) {
+  const candidateCaches = paperCacheCandidates(cacheRoot, paperId, paperTitle, sourceRevision);
   for (const cachePaths of candidateCaches) {
     for (const jsonPath of getMineruJsonPathCandidates(cachePaths)) {
       let parsed;
@@ -216,25 +201,10 @@ function locateMineruFigureBlock({ cacheRoot, dataDir = '', paperId, paperTitle,
 
 /**
  * 从 MinerU 缓存提取章节标题（content_list / content_list_v2 / middle.json）。
- * @param {{ cacheRoot: string; dataDir: string; paperId: string; paperTitle?: string; maxDepth: number }} options
+ * @param {{ cacheRoot: string; dataDir: string; paperId: string; paperTitle?: string; sourceRevision?: number; maxDepth: number }} options
  */
-function collectMineruOutline({ cacheRoot, dataDir, paperId, paperTitle, maxDepth }) {
-  const canonicalId = canonicalPaperId(paperId);
-  /** @type {Array<any>} */
-  const candidateCaches = [];
-  const seenDirectories = new Set();
-
-  for (const item of [
-    { workspaceId: `native-library:${canonicalId}`, itemKey: canonicalId, title: paperTitle },
-    { workspaceId: canonicalId, itemKey: canonicalId, title: paperTitle },
-  ]) {
-    for (const cachePaths of buildMineruCachePathCandidates(cacheRoot, item)) {
-      if (seenDirectories.has(cachePaths.directory)) continue;
-      seenDirectories.add(cachePaths.directory);
-      candidateCaches.push(cachePaths);
-    }
-  }
-
+function collectMineruOutline({ cacheRoot, dataDir, paperId, paperTitle, sourceRevision, maxDepth }) {
+  const candidateCaches = paperCacheCandidates(cacheRoot, paperId, paperTitle, sourceRevision);
   for (const cachePaths of candidateCaches) {
     for (const jsonPath of getMineruJsonPathCandidates(cachePaths)) {
       let parsed;
@@ -357,15 +327,17 @@ function readPaperFigure(service, { paperId = '', blockId = '', pageIndex = null
   const details = service.getPaperDetails({ paperId: targetId });
   if (!details) throw new Error(`Paper does not exist: ${targetId}`);
 
-  const cacheRoot = service.resolveMineruCacheDir();
-  const { located, edit, cacheDir, deleted } = locateMineruFigureBlock({
-    cacheRoot,
-    dataDir: service.appPaths.dataDir,
-    paperId: targetId,
-    paperTitle: details.title,
-    blockId: wantedBlockId,
-    pageIndex: wantedPage,
-  });
+  const { located, edit, cacheDir, deleted } = isPdfSourceUnavailable(details)
+    ? { located: null, edit: undefined, cacheDir: '', deleted: false }
+    : locateMineruFigureBlock({
+        cacheRoot: service.resolveMineruCacheDir(),
+        sourceRevision: details.sourceRevision,
+        dataDir: service.appPaths.dataDir,
+        paperId: targetId,
+        paperTitle: details.title,
+        blockId: wantedBlockId,
+        pageIndex: wantedPage,
+      });
 
   if (!located) {
     return {
@@ -527,21 +499,11 @@ function listPaperFiguresAndTables(service, {
   if (end != null && (!Number.isSafeInteger(end) || end < 1)) throw new Error('pageEnd must be a positive integer');
   if (start != null && end != null && start > end) throw new Error('pageStart must be <= pageEnd');
 
-  const cacheRoot = service.resolveMineruCacheDir();
-  const seenDirectories = new Set();
   /** @type {Array<Record<string, any>>} */
   const allItems = [];
-  const candidateCaches = [];
-  for (const item of [
-    { workspaceId: `native-library:${id}`, itemKey: id, title: details.title },
-    { workspaceId: id, itemKey: id, title: details.title },
-  ]) {
-    for (const cachePaths of buildMineruCachePathCandidates(cacheRoot, item)) {
-      if (seenDirectories.has(cachePaths.directory)) continue;
-      seenDirectories.add(cachePaths.directory);
-      candidateCaches.push(cachePaths);
-    }
-  }
+  const candidateCaches = isPdfSourceUnavailable(details)
+    ? []
+    : paperCacheCandidates(service.resolveMineruCacheDir(), id, details.title, details.sourceRevision);
 
   const textFromValue = (value) => {
     if (typeof value === 'string') return value.trim();
@@ -643,8 +605,6 @@ function listPaperFiguresAndTables(service, {
     countsByKind,
   };
 }
-
-const { findMineruBlockForPaper } = require('./mineruBlockLookup.cjs');
 
 module.exports = {
   collectMineruOutline,

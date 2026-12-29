@@ -63,7 +63,9 @@ function stableDocumentKey(item) {
 }
 
 function buildMineruCachePaths(rootDir, item) {
-  return buildCachePaths(rootDir, `document-${hashString(stableDocumentKey(item))}`);
+  const revision = Number.isSafeInteger(item?.sourceRevision) && item.sourceRevision > 0
+    ? '-r' + item.sourceRevision : '';
+  return buildCachePaths(rootDir, `document-${hashString(stableDocumentKey(item))}${revision}`);
 }
 
 function buildTitleMineruCachePaths(rootDir, item) {
@@ -83,6 +85,7 @@ function getMineruJsonPathCandidates(cachePaths) {
 }
 
 function buildMineruCachePathCandidates(rootDir, item) {
+  if (item?.sourceRevision > 0) return [buildMineruCachePaths(rootDir, item)];
   const candidates = [
     buildMineruCachePaths(rootDir, item),
     buildTitleMineruCachePaths(rootDir, item),

@@ -67,6 +67,9 @@ const fixtures: Record<string, string> = {
           onClick: () => onDraftChange({ ...draft, title: '草稿标题' }),
         }, 'change draft'));
     }`,
+  PaperAttachments: 'export default function PaperAttachments() { return null; }',
+  PdfQualityPanel: 'export function PdfQualityPanel() { return null; }',
+  PdfLocatorPanel: 'export function PdfLocatorPanel() { return null; }',
   PaperDetailsStatusBar: `export default function PaperDetailsStatusBar() { return null; }`,
   MetadataRecognitionDialog: `export default function MetadataRecognitionDialog() { return null; }`,
   usePaperFileLocationMenu: `export const usePaperFileLocationMenu = () => [];`,

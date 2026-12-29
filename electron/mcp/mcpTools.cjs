@@ -76,6 +76,7 @@ const EXPECTED_UPDATED_AT_SCHEMA = {
     'The updatedAt value read from get_paper_details/list_categories. Required while PaperQuay is running. A single number applies to one record; an object maps paperId to updatedAt for batch tools. A mismatch is rejected with PAPER_CONFLICT and the current updatedAt.',
 };
 
+const pdfAttachments = require('./domains/pdfAttachments.cjs');
 const definitions = [
   {
     name: 'search_papers',
@@ -1643,10 +1644,15 @@ const definitions = [
     method: 'attachTranslatedPdf',
     annotations: ANNOTATIONS_WRITE_CREATE,
     description:
-      'Attach a local translated PDF to a paper. Copies the file into the library translated-pdf directory and appends a translated-pdf attachment (multiple languages/versions are kept; duplicate content hashes return duplicate: true without copying again). Returns attachmentId, language, storedPath, relativePath, attached, duplicate, replaced (false), and pageCountMismatch when the translated page count differs from the original. Does not reject on a page-count mismatch. Refused while the desktop app is running unless allowWhileAppRunning is true.',
+      'Call preview_attachment_change with action attach-translation, then submit the same options with previewVersion, expectedUpdatedAt and requestId. Calls without previewVersion return PREVIEW_REQUIRED with the preview parameters to use.',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
+        previewVersion: pdfAttachments.confirmation.previewVersion,
+        requestId: pdfAttachments.confirmation.requestId,
+        rebuild: { type: 'boolean' },
+        importMode: { type: 'string', enum: ['copy', 'keep'] },
         paperId: { type: 'string', description: 'The unique ID of the paper in PaperQuay.' },
         sourcePath: { type: 'string', description: 'Absolute path of the translated PDF to attach.' },
         language: {
@@ -1655,8 +1661,8 @@ const definitions = [
         },
         variant: {
           type: 'string',
-          enum: ['default', 'sbs'],
-          description: "Optional translated PDF edition variant ('default' for standard translated PDF, 'sbs' for bilingual side-by-side PDF).",
+          enum: ['default', 'standard', 'sbs'],
+          description: "Optional translated PDF edition variant ('standard' or legacy 'default' for standard translated PDF, 'sbs' for bilingual side-by-side PDF).",
         },
         expectedUpdatedAt: {
           type: 'number',
@@ -1673,10 +1679,14 @@ const definitions = [
     method: 'removeTranslatedPdf',
     annotations: ANNOTATIONS_WRITE_DESTRUCTIVE,
     description:
-      'Remove a translated-pdf attachment from a paper. Specify attachmentId to remove a specific edition when multiple translated PDFs exist; if omitted, removes the most recently attached translated PDF. By default also deletes the stored managed copy after the database commit and reports truthful deletedFile.',
+      'Call preview_attachment_change with action remove and a specific translated attachmentId, then submit the same fields with previewVersion, expectedUpdatedAt and requestId. deleteFile defaults to false. Calls without previewVersion return PREVIEW_REQUIRED.',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
+        previewVersion: pdfAttachments.confirmation.previewVersion,
+        requestId: pdfAttachments.confirmation.requestId,
+        rebuild: { type: 'boolean' },
         paperId: { type: 'string', description: 'The unique ID of the paper in PaperQuay.' },
         attachmentId: {
           type: 'string',
@@ -1684,8 +1694,8 @@ const definitions = [
         },
         deleteFile: {
           type: 'boolean',
-          description: 'Also delete the stored translated PDF if managed and unshared (default true).',
-          default: true,
+          description: 'Delete only a managed, exclusive file when that exact attachment is bound by the preview.',
+          default: false,
         },
         expectedUpdatedAt: {
           type: 'number',
@@ -1696,6 +1706,12 @@ const definitions = [
       required: ['paperId'],
     },
   },
+  ...pdfAttachments.definitions({
+    read: ANNOTATIONS_READ_LOCAL,
+    write: ANNOTATIONS_WRITE_UPDATE,
+    destructive: ANNOTATIONS_WRITE_DESTRUCTIVE,
+    allow: ALLOW_WHILE_APP_RUNNING_SCHEMA,
+  }),
   {
     name: 'preview_pdf_filename_normalization',
     domain: 'pdfNaming',
@@ -1793,6 +1809,9 @@ const implementations = new WeakMap();
 // Keep legacy service methods callable without creating a second unguarded entry point.
 function bindToolImplementation(descriptor, execute) {
   function invoke(args = {}) {
+    if (descriptor.domain === 'pdfAttachments' || descriptor.domain === 'translatedPdfs') {
+      args = applySchemaDefaults(descriptor.name, validateToolArguments(descriptor.name, args));
+    }
     return descriptor.handler(this, args);
   }
   implementations.set(invoke, execute);
@@ -1833,7 +1852,7 @@ const TOOL_DESCRIPTORS = Object.freeze(definitions.map(({ name, domain, method, 
     handler(service, args = {}) {
       const implementation = implementations.get(service[method]);
       const execute = implementation || ((runtime, options) => runtime[method](options));
-      if (!mutating) return execute(service, args);
+      if (!mutating) return finishReadback(name, execute(service, args));
       const runGuarded = () => guardWriteOperation(service, args, scope, conditional, execute);
       return execute.constructor?.name === 'AsyncFunction'
         ? Promise.resolve().then(runGuarded)
@@ -1841,6 +1860,44 @@ const TOOL_DESCRIPTORS = Object.freeze(definitions.map(({ name, domain, method, 
     },
   });
 }));
+
+function finishReadback(name, result) {
+  if (!['get_paper_details', 'get_paper_brief', 'get_papers_brief'].includes(name)) return result;
+  return result && typeof result.then === 'function'
+    ? result.then(enrichPaperReadback)
+    : enrichPaperReadback(result);
+}
+
+function enrichPaperReadback(result) {
+  if (!result || typeof result !== 'object') return result;
+  if (Array.isArray(result.papers)) {
+    return { ...result, papers: result.papers.map(enrichPaperReadback) };
+  }
+  const paper = result.paper && typeof result.paper === 'object'
+    ? { ...result.paper }
+    : result.id ? { ...result } : null;
+  const attachments = Array.isArray(result.attachments) ? result.attachments : paper?.attachments;
+  if (!Array.isArray(attachments)) return result;
+  const originalCount = attachments.filter((attachment) => attachment.kind === 'pdf').length;
+  const primaryAttachmentId = result.primaryAttachmentId ?? paper?.primaryAttachmentId ?? null;
+  const sourceStatus = result.sourceStatus ?? paper?.sourceStatus
+    ?? (originalCount > 1 ? 'ambiguous' : originalCount === 1 && primaryAttachmentId ? 'single' : 'missing');
+  const enrichedAttachments = attachments.map((attachment) => ({
+    ...attachment,
+    role: attachment.role ?? ({
+      pdf: 'original', 'translated-pdf': 'translated', 'version-pdf': 'version', 'supplementary-pdf': 'supplementary',
+    }[attachment.kind] ?? 'unknown'),
+    available: attachment.available ?? Boolean(attachment.storedPath && !attachment.missing),
+  }));
+  const source = {
+    sourceStatus,
+    sourceRevision: result.sourceRevision ?? paper?.sourceRevision ?? 0,
+    sourcePaused: Boolean(result.sourcePaused ?? paper?.sourcePaused),
+    primaryAttachmentId,
+  };
+  if (paper) return { ...result, paper: { ...paper, ...source }, attachments: enrichedAttachments, ...source };
+  return { ...result, ...source, attachments: enrichedAttachments };
+}
 
 const descriptors = new Map(TOOL_DESCRIPTORS.map((tool) => [tool.name, tool]));
 const TOOL_ANNOTATIONS = Object.freeze(Object.fromEntries(TOOL_DESCRIPTORS.map((tool) => [tool.name, tool.annotations])));
@@ -1984,6 +2041,7 @@ function validateToolArguments(name, args) {
   const suggestions = Object.fromEntries(
     unknownKeys.map((key) => [key, suggestArgumentKey(key, allowedKeys)]),
   );
+  /** @type {Array<{path: string, keyword: string, message?: string, [key: string]: any}>} */
   const issues = [];
   for (const required of tool.inputSchema?.required ?? []) {
     if (!Object.prototype.hasOwnProperty.call(source, required) || source[required] === undefined) {
@@ -2028,6 +2086,7 @@ function validateToolArguments(name, args) {
       });
     }
   }
+  if (!issues.length && !unknownKeys.length) issues.push(...pdfAttachments.validate(name, source));
   if (unknownKeys.length > 0 || issues.length > 0) {
     const fragments = [
       unknownKeys.length > 0 ? `Unknown argument(s): ${unknownKeys.join(', ')}` : '',
@@ -2114,11 +2173,25 @@ function readResource(service, uri) {
 }
 
 function errorCodeFor(error) {
-  if (typeof error?.code === 'string' && error.code) return error.code;
+  if (typeof error?.code === 'string' && error.code) {
+    const code = error.code.toUpperCase();
+    if (['VERSION_CONFLICT', 'STALE_VERSION'].includes(code)) return 'PAPER_CONFLICT';
+    if (['SOURCE_REVISION_CONFLICT', 'STALE_SOURCE_REVISION'].includes(code)) return 'STALE_SOURCE';
+    if (['NO_PRIMARY_ATTACHMENT', 'PRIMARY_PDF_MISSING'].includes(code)) return 'NO_PRIMARY_PDF';
+    if (['SHARED_FILE_DELETE', 'SHARED_DELETE_BLOCKED'].includes(code)) return 'SHARED_FILE_CANNOT_BE_DELETED';
+    if (['LOCATOR_LAYOUT_CONFLICT', 'PDF_LAYOUT_CONFLICT'].includes(code)) return 'LAYOUT_CONFLICT';
+    if (['CONTENT_CHANGED_REQUIRES_REPLACE', 'UNVERIFIED_CONTENT_REQUIRES_REPLACE'].includes(code)) return 'PREVIEW_REQUIRED';
+    if (code === 'PATH_NOT_AUTHORIZED') return 'FILE_PERMISSION_DENIED';
+    if (['EACCES', 'EPERM'].includes(code)) return 'FILE_PERMISSION_DENIED';
+    if (['EBUSY', 'ETXTBSY', 'FILE_LOCKED'].includes(code)) return 'FILE_LOCKED';
+    return code;
+  }
   const message = String(error?.message || '');
   if (/PAPERQUAY_MCP_WRITE=off|write tools are disabled/i.test(message)) return 'MCP_WRITE_DISABLED';
   if (/桌面应用正在运行|app.*running|parallel write/i.test(message)) return 'APP_RUNNING_WRITE_BLOCKED';
   if (/anchor|锚点/i.test(message)) return 'NOTE_ANCHOR_MISSING';
+  if (/locked|sharing violation|being used by another process/i.test(message)) return 'FILE_LOCKED';
+  if (/permission denied|access is denied|access denied/i.test(message)) return 'FILE_PERMISSION_DENIED';
   if (/conflict|stale version|版本冲突/i.test(message)) return 'PAPER_CONFLICT';
   return 'TOOL_EXECUTION_ERROR';
 }
@@ -2136,6 +2209,23 @@ function errorRecoveryHint(code) {
     APP_RUNNING_WRITE_BLOCKED: 'Close PaperQuay and retry, or explicitly allow a checked parallel write with its version token.',
     MCP_WRITE_DISABLED: 'Unset PAPERQUAY_MCP_WRITE=off or enable MCP writes before retrying.',
     NOTE_ANCHOR_MISSING: 'Read the note contentJson and preserve every anchor before retrying the content update.',
+    PREVIEW_EXPIRED: 'Run preview_attachment_change again and confirm the new preview.',
+    PREVIEW_CONFLICT: 'Recheck the PDF and options and run preview_attachment_change again.',
+    FILE_CHANGED: 'Verify the PDF identity and request a new preview.',
+    SHARED_FILE_CANNOT_BE_DELETED: 'Detach the attachment with deleteFile false to keep shared bytes.',
+    TRANSLATION_CONFLICT: 'Choose another language or variant, or preview the specific translation replacement.',
+    PATH_NOT_AUTHORIZED: 'Choose the PDF in PaperQuay and retry with an authorized path.',
+    ATTACHMENT_ROLE_CONFLICT: 'Read get_paper_details and preview the current attachment again.',
+    SOURCE_PAUSED: 'Check the primary attachment and resume processing in PaperQuay.',
+    PREVIEW_REQUIRED: 'Call preview_attachment_change with the suggested action, then repeat the same parameters with previewVersion, expectedUpdatedAt and requestId.',
+    MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW: 'Review all original PDF attachments in get_paper_details and resolve the primary PDF before retrying.',
+    REBUILD_NOT_STARTED: 'Check rebuild.reason, then retry when a rebuild runner is available.',
+    FILE_PERMISSION_DENIED: 'Check file permissions and choose a readable, writable PDF location before retrying.',
+    FILE_LOCKED: 'Close applications holding the PDF and retry the preview and commit.',
+    LAYOUT_CONFLICT: 'Review the affected layout and locator details, then preview the change again.',
+    NO_PRIMARY_PDF: 'Select or attach a primary original PDF before requesting rebuild.',
+    STALE_SOURCE: 'Read the latest paper details and preview the change against the current source revision.',
+    VERSION_CONFLICT: 'Read the current paper version and preview the intended change again.',
     RESOURCE_NOT_FOUND: 'Call resources/list or resources/templates/list and use a valid URI.',
     TOOL_EXECUTION_ERROR: 'Inspect the message and details, then correct the source data or retry if the failure is transient.',
   }[code] || 'Inspect the message and details, then retry when the underlying condition is resolved.';
@@ -2146,6 +2236,9 @@ function errorRetryable(code) {
     'NOTE_CONFLICT',
     'PAPER_CONFLICT',
     'GRAPH_RELATION_CONFLICT',
+    'PREVIEW_EXPIRED',
+    'PREVIEW_CONFLICT',
+    'PREVIEW_REQUIRED',
     'BACKUP_RESTORE_PENDING',
     'APP_RUNNING_WRITE_BLOCKED',
   ]).has(code);

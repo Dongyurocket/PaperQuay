@@ -390,6 +390,9 @@ test('LIB-06/3: LiteraturePaperDetails localizes itemType, auto-scrolls on Edit,
       paperDetailsSections: 'export const loadPaperDetailsSections = () => ({ information: false, abstract: false, overview: false, keywords: false, notes: false, readingTime: true }); export const persistPaperDetailsSections = () => {};',
       paperOverviewPresentation: 'export const parsePaperOverviewForDisplay = () => [];',
       PaperEditForm: 'import React from "react"; export default function PaperEditForm() { return React.createElement("div", { "data-mock-edit": "1" }, "edit-form"); }',
+      PaperAttachments: 'import React from "react"; export default function PaperAttachments({ paper }) { return React.createElement("section", { "data-attachments-for": paper.id }); }',
+      PdfQualityPanel: 'export function PdfQualityPanel() { return null; }',
+      PdfLocatorPanel: 'export function PdfLocatorPanel() { return null; }',
       PaperDetailsStatusBar: 'export default function PaperDetailsStatusBar() { return null; }',
       PaperRagPanel: 'export default function PaperRagPanel() { return null; }',
       MetadataRecognitionDialog: 'export default function MetadataRecognitionDialog() { return null; }',
@@ -451,6 +454,11 @@ test('LIB-06/3: LiteraturePaperDetails localizes itemType, auto-scrolls on Edit,
     onSavePaper: async () => undefined,
     onRestorePaperSelection: () => {},
   });
+  assert.deepEqual(
+    [...view.container.querySelectorAll('[data-attachments-for]')].map(node => node.getAttribute('data-attachments-for')),
+    ['p-det-2'],
+    'switching papers leaves exactly one attachment section for the current paper',
+  );
   assert.match(view.container.textContent ?? '', /Journal/);
   assert.equal((view.container.textContent ?? '').includes('journalArticle'), false);
 
@@ -708,6 +716,7 @@ test('LIB-06/2a,2b,2c: LiteratureLibraryView uses Include/Exclude KB, single-row
       LibraryConfirmDialog: 'export default function LibraryConfirmDialog() { return null; }',
       LibraryTextInputDialog: 'export default function LibraryTextInputDialog() { return null; }',
       LiteratureCategorySidebar: 'export default function LiteratureCategorySidebar() { return null; }',
+      useAttachmentRebuild: 'export const useAttachmentRebuild = () => ({ states: {} });',
       LiteraturePaperDetails: 'import React from "react"; export default function LiteraturePaperDetails() { return React.createElement("div", { "data-details-content": "1" }, "Paper details body"); }',
       TranslatedPdfLanguageBatchDialog: 'export default function TranslatedPdfLanguageBatchDialog() { return null; }',
       TranslatedPdfLanguageConfirmDialog: 'export default function TranslatedPdfLanguageConfirmDialog() { return null; }',

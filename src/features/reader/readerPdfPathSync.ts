@@ -1,3 +1,4 @@
+import { attachmentHistory } from './readerAttachments.ts';
 import type {
   PaperHistoryRecord,
   PdfReadingHeatmap,
@@ -134,7 +135,11 @@ function pdfVariantsChanged(
   if (left.length !== right.length) return true;
   for (let i = 0; i < left.length; i += 1) {
     if (
-      left[i]?.path !== right[i]?.path
+      left[i]?.attachmentId !== right[i]?.attachmentId
+      || left[i]?.contentHash !== right[i]?.contentHash
+      || left[i]?.pageCount !== right[i]?.pageCount
+      || left[i]?.label !== right[i]?.label
+      || left[i]?.path !== right[i]?.path
       || left[i]?.name !== right[i]?.name
       || left[i]?.role !== right[i]?.role
     ) {
@@ -306,7 +311,9 @@ export function computeReaderPathHotSync(
     (incomingDocument.attachmentFilename ?? '') !== (currentDocument.attachmentFilename ?? '');
   const variantsDidChange = pdfVariantsChanged(currentDocument.pdfVariants, incomingDocument.pdfVariants);
 
-  if (!localChanged && !translatedChanged && !attachmentNameChanged && !variantsDidChange) {
+  const identityChanged = currentDocument.activeAttachmentId !== incomingDocument.activeAttachmentId ||
+    currentDocument.sourceRevision !== incomingDocument.sourceRevision;
+  if (!identityChanged && !localChanged && !translatedChanged && !attachmentNameChanged && !variantsDidChange) {
     return {
       changed: false,
       nextDocument: currentDocument,
@@ -320,11 +327,14 @@ export function computeReaderPathHotSync(
   }
 
   const pathMap: Record<string, string> = {};
-  if (prevLocal && nextLocal && prevLocal !== nextLocal) {
-    pathMap[prevLocal] = nextLocal;
-  }
-  if (prevTranslated && nextTranslated && prevTranslated !== nextTranslated) {
-    pathMap[prevTranslated] = nextTranslated;
+  if (incomingDocument.activeAttachmentId) {
+    for (const previous of currentDocument.pdfVariants ?? []) {
+      const next = incomingDocument.pdfVariants?.find(entry => entry.attachmentId === previous.attachmentId);
+      if (next && next.path !== previous.path) pathMap[previous.path] = next.path;
+    }
+  } else {
+    if (prevLocal && nextLocal && prevLocal !== nextLocal) pathMap[prevLocal] = nextLocal;
+    if (prevTranslated && nextTranslated && prevTranslated !== nextTranslated) pathMap[prevTranslated] = nextTranslated;
   }
 
   const mapPath = createExactPathRemapper(pathMap);
@@ -340,6 +350,21 @@ export function computeReaderPathHotSync(
       : {}),
   };
 
+  if (incomingDocument.activeAttachmentId) {
+    const history = attachmentHistory({
+      document: currentDocument, pdfScrollPositions: scrollPositions, pdfReadingHeatmaps: readingHeatmaps,
+    }, incomingDocument);
+    return {
+      changed: true,
+      nextDocument: incomingDocument,
+      nextPdfPath: nextLocal,
+      nextPdfSource: nextLocal ? { kind: 'local-path' as const, path: nextLocal } : null,
+      nextSummarySourceKey: identityChanged ? '' : remapPaperSummarySourceKey(currentSummarySourceKey, mapPath),
+      nextScrollPositions: history.pdfScrollPositions,
+      nextReadingHeatmaps: history.pdfReadingHeatmaps,
+      pathMap,
+    };
+  }
   const nextPdfPath = currentPdfPath ? mapPath(currentPdfPath) : currentPdfPath;
   let nextPdfSource = currentPdfSource;
   if (currentPdfSource?.kind === 'local-path') {

@@ -612,7 +612,7 @@ async function resolvePdfOutlineTree(pdfDocument, rawOutline) {
  *   onRangeRead?: (event: { begin: number; end: number; length: number }) => void;
  * }} [context]
  */
-function createPdfMetadataCommands(context = {}) {
+function createPdfReader(context = {}) {
   const { appPaths = {}, approvedWritePaths = new Set(), store } = context;
   const pathPolicy = context.pathPolicy ?? createPathPolicy({
     appPaths,
@@ -768,10 +768,32 @@ function createPdfMetadataCommands(context = {}) {
     }
   }
 
+/**
+ * @param {unknown} box
+ * @returns {[number, number, number, number] | null}
+ */
+function normalizePdfBox(box) {
+  if (!Array.isArray(box) || box.length !== 4) return null;
+  const values = box.map((item) => Number(item));
+  return values.every((item) => Number.isFinite(item))
+    ? /** @type {[number, number, number, number]} */ ([values[0], values[1], values[2], values[3]])
+    : null;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number}
+ */
+function normalizePdfRotation(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return ((Math.trunc(num) % 360) + 360) % 360;
+}
+
   /**
-   * @param {{ path?: string; startPage?: number; endPage?: number; maxPages?: number }} [args]
+   * @param {{ path?: string; startPage?: number; endPage?: number; maxPages?: number; includeGeometry?: boolean }} [args]
    */
-  async function extractTextPages({ path: filePath, startPage, endPage, maxPages } = {}) {
+  async function extractTextPages({ path: filePath, startPage, endPage, maxPages, includeGeometry = false } = {}) {
     return withStreamedPdfDocument(filePath, async ({ pdfDocument }) => {
       const pageCount = Number.isInteger(pdfDocument.numPages) ? pdfDocument.numPages : 0;
       const normalizedStart = Number.isInteger(startPage) && /** @type {number} */ (startPage) >= 1
@@ -806,17 +828,59 @@ function createPdfMetadataCommands(context = {}) {
         };
       }
 
-      /** @type {Array<{ pageNumber: number; text: string; charCount: number }>} */
+      const shouldIncludeGeometry = includeGeometry === true;
+      const rawPageLabels = shouldIncludeGeometry
+        ? await pdfDocument.getPageLabels?.().catch(() => null)
+        : null;
+
+      /** @type {Array<{ pageNumber: number; text: string; charCount: number; width?: number; height?: number; rotation?: number; mediaBox?: [number, number, number, number] | null; cropBox?: [number, number, number, number] | null; pageLabel?: string | null }>} */
       const pages = [];
       for (let pageNumber = normalizedStart; pageNumber <= effectiveEnd; pageNumber += 1) {
         const page = await pdfDocument.getPage(pageNumber);
         try {
           const textContent = await page.getTextContent();
           const text = normalizeExtractedPageText(joinPdfTextItems(textContent?.items ?? []));
+          if (!shouldIncludeGeometry) {
+            pages.push({
+              pageNumber,
+              text,
+              charCount: text.length,
+            });
+            continue;
+          }
+
+          // Strict 1-based pageNumber -> 0-based pageIndex boundary conversion.
+          const pageIndex = pageNumber - 1;
+          const viewBox = normalizePdfBox(page.view);
+          const mediaBox = normalizePdfBox(page.mediaBox)
+            ?? (viewBox ? /** @type {[number, number, number, number]} */ ([...viewBox]) : null);
+          const cropBox = normalizePdfBox(page.cropBox)
+            ?? (viewBox ? /** @type {[number, number, number, number]} */ ([...viewBox]) : null);
+          const rotation = normalizePdfRotation(page.rotate);
+          const viewport = typeof page.getViewport === 'function' ? page.getViewport({ scale: 1 }) : null;
+          const activeBox = cropBox ?? mediaBox;
+          const rawWidth = activeBox ? Math.abs(activeBox[2] - activeBox[0]) : 0;
+          const rawHeight = activeBox ? Math.abs(activeBox[3] - activeBox[1]) : 0;
+          const rotatedQuarterTurn = rotation === 90 || rotation === 270;
+          const width = Number.isFinite(viewport?.width)
+            ? Number(viewport.width)
+            : (rotatedQuarterTurn ? rawHeight : rawWidth);
+          const height = Number.isFinite(viewport?.height)
+            ? Number(viewport.height)
+            : (rotatedQuarterTurn ? rawWidth : rawHeight);
+          const rawLabel = Array.isArray(rawPageLabels) ? rawPageLabels[pageIndex] : null;
+          const pageLabel = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : null;
+
           pages.push({
             pageNumber,
             text,
             charCount: text.length,
+            width,
+            height,
+            rotation,
+            mediaBox,
+            cropBox,
+            pageLabel,
           });
         } finally {
           page.cleanup?.();
@@ -1003,12 +1067,33 @@ function createPdfMetadataCommands(context = {}) {
     }
   }
 
+  function inspectAttachment(file) {
+    return withStreamedPdfDocument(file, async ({ pdfDocument }) => {
+      const info = (await pdfDocument.getMetadata().catch(() => null))?.info || {};
+      const first = await pdfDocument.getPage(1);
+      try {
+        const lines = collectPageLines(await first.getTextContent());
+        const title = metadataString(info.Title) || lines.find(line => !isLowSignalLine(line.text))?.text || null;
+        const head = lines.map(line => line.text).join(' ').split(/\breferences\b|参考文献/i)[0];
+        const doi = [title, info.Subject, info.Keywords, head].join(' ').match(/\b10\.\d{4,9}\/[-._;()/:a-z0-9]+\b/i)?.[0] ?? null;
+        return { pageCount: pdfDocument.numPages, title, doi };
+      } finally {
+        first.cleanup?.();
+      }
+    });
+  }
+  return { inspectAttachment, readMetadataPreview, extractTextPages, extractOutline, probeHealth };
+}
+
+/** @param {Parameters<typeof createPdfReader>[0]} [context] */
+function createPdfMetadataCommands(context = {}) {
+  const { readMetadataPreview, extractTextPages, extractOutline, probeHealth } = createPdfReader(context);
   return {
     /** @param {{ path?: string }} [args] */
     async pdf_read_metadata_preview({ path: filePath } = {}) {
       return readMetadataPreview(filePath);
     },
-    /** @param {{ path?: string; startPage?: number; endPage?: number; maxPages?: number }} [args] */
+    /** @param {{ path?: string; startPage?: number; endPage?: number; maxPages?: number; includeGeometry?: boolean }} [args] */
     async pdf_extract_text_pages(args = {}) {
       return extractTextPages(args);
     },
@@ -1029,6 +1114,7 @@ module.exports = {
   DEFAULT_PDF_RANGE_CHUNK_SIZE,
   createFileHandleRangeTransport,
   createPdfMetadataCommands,
+  createPdfReader,
   resolvePdfOutlineTree,
   selectHealthProbePageNumbers,
   // 导出纯函数便于单测校验与渲染层一致的行切分行为。

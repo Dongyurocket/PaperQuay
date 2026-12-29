@@ -1,10 +1,9 @@
 # PaperQuay v{{VERSION}}
 
-## 本版本更新（v0.11.0 — 长文档 RAG 优化 Phase 3 & Phase 4 收官）
+## 本版本更新（v0.12.0 — PDF 附件全生命周期治理、版本管理与 MCP 65 工具）
 
-- **确定性大纲节点树与长文档结构派生表**：新增纯 JS `longDocOutline.cjs`，按「PDF 原生目录置信度校验 > 去噪 MinerU 标题树 > 12–15 页合成节」构建统一节点树（标注 `front_matter`/`body`/`appendix`/`references`/`index` 并对超 12 页/15K tok 节点递归细分），持久化至 `rag_documents`、`rag_nodes`、`rag_nodes_fts`、`rag_chunks.node_id` 及 `paper_processing_status.page_count`；落地长文档自动阈值（`≥50` 页或 `≥180` 块，或书/论文/报告 `≥30` 页，大纲引导 `≥25` 页）与单篇手动开关。
-- **按需可恢复两层章节总览与单篇按章 Map-Reduce**：新增 `electron/backend/rag/overview.cjs`，严禁入库自动触发，提供零 LLM 费用预估、分文体（`thesis`/`textbook`/`report`/`manual`/`paper`）自底向上并发生成、逐节点持久化、随时暂停与零重复计费续跑、`agent_runs` 记账，以及一键导出带 `paperquay://anchor` 合法 Tiptap JSON 的 PaperQuay 笔记（绝不自动改写 Obsidian Vault）；通用化 `qaSynthesisMapReduce.cjs` 支持单本长文档按章分组 Map-Reduce 并实时推送逐章进度。
-- **Agentic 工具箱升级与防 Context Rot 动态预算**：`get_paper_outline` 支持分页与节点元数据彻底消灭 80 条硬截断、`search_evidence` 支持页码/章节/节点过滤、`read_paper_pages` 长文档放宽至 5 页/4,000 tok，新增 `read_section` 与异步缓存版 `list_paper_figures_and_tables`；长文档动态放大至 5–6 轮 / 18 次工具 / 32K 证据硬顶（含 64K 未配置窗口兜底、超 2 轮工具原文折叠、大纲引导防早停与 `adaptive` 多轮指代消解）。
-- **阅读器 UX 闭环与 MCP 49 工具只读对齐**：`PdfOutlinePanel` 支持章节页码区间、摘要气泡与「围绕本节提问/加入范围」，`QaComposerBar` 新增章节范围胶囊、`@chapter` 指令与锁定单章（`≤20K` tok）Prompt Caching 前缀 + 跨章 RAG 去重，侧边栏新增按需 `LongDocOverviewPanel`；MCP 升级至 49 工具（新增 `get_document_overview` 并对齐分页大纲/范围检索/按节读正文），旧库全表/列降级兼容并通过 500 页合成教材端到端与 `.pqbackup` 导出恢复回归测试。
+- **PDF 附件全生命周期与原子安全恢复（B1–B3）**：保持 `paperId` 及分类、标签、收藏、引用、笔记锚点（ADR-0002）与 QA 会话不变，支持原文/译版/历史版本/补充件四角色共存、只读预览确认更换、角色互换与安全移除（默认仅解除关联不删盘）；旧库多原文持久化为 `ambiguous` 待核状态并支持单事务 `set-primary` 合法核定；`result_json`、`recovery_json` v2 与 `.pqbackup` 归档彻底脱敏零本机绝对路径；新增 `fsp.open('wx')` 原子暂存、无硬链接与 Windows 文件占用降级恢复及 SQLite `BEGIN IMMEDIATE` 跨进程租约锁。
+- **全通道 RAG/异步写回隔离与 MCP 65 工具（B4–B6）**：RAG 检索、post-rerank 上下文扩展、相似文档、大纲、图谱及 MCP 正文读取全面实施双快照来源屏障与歧义拦截，为 `aiSummary`/MinerU/RetainPDF 补齐 `sourceRevision` 写回围栏；MCP 升级至 **65 工具（32 只读 / 33 写入）**，封堵旧译版无预览写旁路（默认 `deleteFile=false`）并统一 `pdfRebuildDispatcher.cjs` 重建状态机；桌面端补齐 6 态文件可用性检测、阅读器单选项角色徽章与全量双语/45 视图 0 违规无障碍审计。
+- **多版本历史回看、几何感知定位迁移与质量检查/缺件补齐（B7–B10）**：新增版本预置标签、真实文件系统导出与基于 `pdf_attachment_history.asset_id` 的解绑历史安全回看；定位迁移新增页面尺寸/旋转/裁剪框/页标签检测、全候选匹配与 8 列证据持久化且确保原锚点只读无损；本地 PDF 身份检查升级范围流式读取与 14 样本固定矩阵（作者/年/卷/期/电子文章号全校验），并新增用户显式勾选的 `DOI`/`Crossref`/`CORE` 结构化候选查询适配器与可恢复批处理台账。
 
 下载 `PaperQuay-{{VERSION}}-win-x64.exe` 覆盖安装。发布工作流会校验版本、构建 Windows x64 安装包、`.exe.blockmap` 与 `stable.yml`。

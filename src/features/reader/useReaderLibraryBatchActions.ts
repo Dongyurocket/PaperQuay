@@ -1,3 +1,4 @@
+import { canUseOriginal } from './readerAttachments';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
@@ -71,6 +72,8 @@ export function useReaderLibraryBatchActions({
   summaryConfigured,
   syncLibraryParsedState,
 }: UseReaderLibraryBatchActionsOptions): UseReaderLibraryBatchActionsResult {
+  const currentItems = useRef(allKnownItems);
+  currentItems.current = allKnownItems;
   const autoMineruAttemptedRef = useRef<Set<string>>(new Set());
   const autoSummaryAttemptedRef = useRef<Set<string>>(new Set());
   const batchMineruRunningRef = useRef(false);
@@ -122,6 +125,7 @@ export function useReaderLibraryBatchActions({
       }
 
       const candidates = allKnownItems.filter((item) => {
+        if (!canUseOriginal(item)) return false;
         const attemptKey = getAutoParseAttemptKey(item);
         return !(auto && autoMineruAttemptedRef.current.has(attemptKey));
       });
@@ -203,6 +207,10 @@ export function useReaderLibraryBatchActions({
             }
 
             const item = candidates[currentIndex];
+            const isCurrent = () => currentItems.current.some(live =>
+              live.workspaceId === item.workspaceId && live.sourceRevision === item.sourceRevision &&
+              live.primaryAttachmentId === item.primaryAttachmentId && canUseOriginal(live));
+            if (!isCurrent()) continue;
             const attemptKey = getAutoParseAttemptKey(item);
             const currentLabel = `${currentIndex + 1}/${candidates.length} ${item.title}`;
 
@@ -220,6 +228,7 @@ export function useReaderLibraryBatchActions({
             try {
               const existingParse = await findExistingMineruJson(item);
 
+              if (!isCurrent()) continue;
               if (existingParse) {
                 const reusedState = syncLibraryParsedState(
                   item,
@@ -266,6 +275,7 @@ export function useReaderLibraryBatchActions({
                 timeoutSecs: 900,
                 pollIntervalSecs: 5,
               });
+              if (!isCurrent()) continue;
               const { result, jsonText } = parseResult;
 
               if (!jsonText?.trim()) {
@@ -298,6 +308,7 @@ export function useReaderLibraryBatchActions({
                 qualitySummary,
               }).catch(() => null);
 
+              if (!isCurrent()) continue;
               const resolvedJsonPath =
                 result.contentJsonPath ||
                 result.middleJsonPath ||
@@ -438,7 +449,7 @@ export function useReaderLibraryBatchActions({
 
       const concurrency = clampBatchConcurrency(settings.libraryBatchConcurrency);
       const preparedCandidates = await Promise.all(
-        allKnownItems.map(async (item) => {
+        allKnownItems.filter(canUseOriginal).map(async (item) => {
           const parseResult =
             settings.summarySourceMode === 'mineru-markdown'
               ? await findExistingMineruJson(item)

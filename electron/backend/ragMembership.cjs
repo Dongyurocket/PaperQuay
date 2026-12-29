@@ -4,6 +4,7 @@
  * 移出知识库只改 rag_enabled 标记、保留已有索引，重新加入后立即恢复可用。
  */
 
+const { assertSource } = require('./rag/sourceBarrier.cjs');
 const RAG_INDEX_EXCLUDED_MESSAGE = 'rag_index_excluded';
 const RAG_INDEX_MISSING_PAPER_MESSAGE = 'rag_index_excluded: paper_missing';
 const RAG_INDEX_WRITE_COMMANDS = [
@@ -73,9 +74,11 @@ function assertPaperAllowsRagIndex(store, request) {
     }
     return;
   }
-  if (paper.ragEnabled !== false) return;
-
-  throw new Error(RAG_INDEX_EXCLUDED_MESSAGE);
+  if (paper.ragEnabled === false) throw new Error(RAG_INDEX_EXCLUDED_MESSAGE);
+  // Old unversioned IPC calls still receive the worker's authoritative database check.
+  if (paper.sourceRevision || paper.sourcePaused || request.sourceRevision !== undefined || request.rebuild) {
+    assertSource(paper, request, true);
+  }
 }
 
 function guardRagIndexCommands(commands, { store, withPaperRagLock }) {

@@ -360,6 +360,11 @@ function normalizePdfLocation(value) {
 
   return {
     pageNumber,
+    ...(cleanString(value.attachmentId) ? {
+      attachmentId: cleanString(value.attachmentId),
+      contentHash: cleanString(value.contentHash) || undefined,
+      sourceRevision: Number.isSafeInteger(value.sourceRevision) ? value.sourceRevision : undefined,
+    } : {}),
     boundingRect: boundingRect ?? undefined,
     bbox: bbox ?? undefined,
     bboxCoordinateSystem,

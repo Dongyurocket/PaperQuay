@@ -1,3 +1,4 @@
+import { ragSourceRequest, type RagSourceVersion } from './ragSource.ts';
 import { invoke } from '../platform/electron/core.ts';
 import {
   buildEmbeddingModelKey,
@@ -28,6 +29,7 @@ import type {
 } from '../types/reader';
 
 interface RagEmbeddingOptions {
+  indexSource?: RagSourceVersion & { documentKey: string; sourceType: RagDocumentSourceType };
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -45,7 +47,7 @@ export interface RagIndexDocumentLexicalChunkInput extends RagChunkInput {
   contentHash?: string | null;
 }
 
-export interface RagIndexDocumentLexicalRequest {
+export interface RagIndexDocumentLexicalRequest extends RagSourceVersion {
   documentKey: string;
   title?: string;
   sourceType: RagDocumentSourceType | 'note';
@@ -72,7 +74,7 @@ export interface RagAttachChunkVectorInput {
   contentHash?: string | null;
 }
 
-export interface RagAttachChunkVectorsRequest {
+export interface RagAttachChunkVectorsRequest extends RagSourceVersion {
   documentKey: string;
   sourceType: RagDocumentSourceType | 'note';
   sourceSignature?: string;
@@ -221,7 +223,7 @@ export async function cancelEmbeddingRequest(
   }
 }
 
-interface RagRetrieveRequest extends RagRetrievalRangeFilter {
+interface RagRetrieveRequest extends RagSourceVersion, RagRetrievalRangeFilter {
   documentKey?: string;
   embeddingModelKey?: string;
   sourceSignature?: string;
@@ -239,7 +241,7 @@ interface RagRetrieveRequest extends RagRetrievalRangeFilter {
   enableAutoMerge?: boolean;
 }
 
-export interface RagRetrieveKeywordRequest extends RagRetrievalRangeFilter {
+export interface RagRetrieveKeywordRequest extends RagSourceVersion, RagRetrievalRangeFilter {
   documentKey?: string;
   embeddingModelKey?: string;
   sourceSignature?: string;
@@ -710,7 +712,7 @@ const activeIndexingControllers = new Map<string, Set<AbortController>>();
 const activeReadingPriorityHints = new Map<string, EmbeddingPriorityHint>();
 
 function normalizeRegistryDocumentKey(documentKey: string): string {
-  return documentKey.trim().replace(/^native-library:/, '');
+  return ragSourceRequest({ documentKey }).documentKey.trim().replace(/^native-library:/, '');
 }
 
 export function registerActiveRagIndexingController(
@@ -828,6 +830,10 @@ export async function embedRagChunks(
   options: RagEmbeddingOptions,
   callOptions?: RagEmbeddingCallOptions,
 ): Promise<RagIndexedChunkInput[]> {
+  const { indexSource, ...embedding } = options;
+  if (indexSource) {
+    await checkRagIndexSource(indexSource);
+  }
   try {
     return await invokeWithEmbeddingAbort<RagIndexedChunkInput[]>(
       'rag_embed_chunks',
@@ -835,7 +841,7 @@ export async function embedRagChunks(
         request: {
           chunks,
           embedding: {
-            ...options,
+            ...embedding,
             baseUrl: normalizeBaseUrl(options.baseUrl) ?? options.baseUrl.trim(),
           },
         },
@@ -854,7 +860,7 @@ export async function ragIndexDocumentLexical(
   request: RagIndexDocumentLexicalRequest,
 ): Promise<RagIndexDocumentLexicalResult> {
   try {
-    return await invoke<RagIndexDocumentLexicalResult>('rag_index_document_lexical', { request });
+    return await invoke<RagIndexDocumentLexicalResult>('rag_index_document_lexical', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '本地 RAG 词法索引写入失败'));
   }
@@ -864,30 +870,36 @@ export async function ragAttachChunkVectors(
   request: RagAttachChunkVectorsRequest,
 ): Promise<RagAttachChunkVectorsResult> {
   try {
-    return await invoke<RagAttachChunkVectorsResult>('rag_attach_chunk_vectors', { request });
+    return await invoke<RagAttachChunkVectorsResult>('rag_attach_chunk_vectors', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '本地 RAG 分块向量挂载失败'));
   }
 }
 
 export async function ragIndexDocument(
-  request: RagIndexDocumentRequest,
+  request: RagIndexDocumentRequest & RagSourceVersion,
 ): Promise<void> {
   try {
-    await invoke('rag_index_document', { request });
+    await invoke('rag_index_document', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '本地 RAG 索引写入失败'));
   }
 }
 
 export async function ragReportDocumentIndexFailure(
-  request: RagReportDocumentIndexFailureRequest,
+  request: RagReportDocumentIndexFailureRequest & RagSourceVersion,
 ): Promise<void> {
   try {
-    await invoke('rag_report_document_index_failure', { request });
+    await invoke('rag_report_document_index_failure', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '本地 RAG 索引失败状态写入失败'));
   }
+}
+
+export async function checkRagIndexSource(
+  request: RagSourceVersion & { documentKey: string; sourceType: RagDocumentSourceType },
+): Promise<void> {
+  await invoke('rag_get_document_index_status', { request: { ...request, checkSource: true } });
 }
 
 export async function ragGetDocumentIndexStatus(
@@ -896,10 +908,7 @@ export async function ragGetDocumentIndexStatus(
 ): Promise<RagDocumentIndexStatus | null> {
   try {
     return await invoke<RagDocumentIndexStatus | null>('rag_get_document_index_status', {
-      request: {
-        documentKey,
-        sourceType,
-      },
+      request: ragSourceRequest({ documentKey, sourceType }),
     });
   } catch (error) {
     throw new Error(toErrorMessage(error, '读取本地 RAG 索引状态失败'));
@@ -912,10 +921,7 @@ export async function ragListIndexedChunkIds(
 ): Promise<string[]> {
   try {
     const result = await invoke<string[]>('rag_list_indexed_chunk_ids', {
-      request: {
-        documentKey,
-        sourceType,
-      },
+      request: ragSourceRequest({ documentKey, sourceType }),
     });
     return Array.isArray(result) ? result.filter((id) => typeof id === 'string') : [];
   } catch (error) {
@@ -924,10 +930,10 @@ export async function ragListIndexedChunkIds(
 }
 
 export async function ragFinalizeDocumentIndex(
-  request: RagFinalizeDocumentIndexRequest,
+  request: RagFinalizeDocumentIndexRequest & RagSourceVersion,
 ): Promise<RagDocumentIndexStatus | null> {
   try {
-    return await invoke<RagDocumentIndexStatus | null>('rag_finalize_document_index', { request });
+    return await invoke<RagDocumentIndexStatus | null>('rag_finalize_document_index', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '本地 RAG 索引状态收敛失败'));
   }
@@ -942,80 +948,80 @@ export async function ragListIndexStatuses(): Promise<RagDocumentIndexStatus[]> 
 }
 
 export async function ragPrepareStagedRebuild(
-  request: RagStagedRebuildRequest,
+  request: RagStagedRebuildRequest & RagSourceVersion,
 ): Promise<{ stagedChunkIds: string[] }> {
   try {
-    return await invoke<{ stagedChunkIds: string[] }>('rag_prepare_staged_rebuild', { request });
+    return await invoke<{ stagedChunkIds: string[] }>('rag_prepare_staged_rebuild', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '准备 RAG 暂存重建失败'));
   }
 }
 
-export async function ragStageReusedChunks(request: {
+export async function ragStageReusedChunks(request: RagSourceVersion & {
   documentKey: string;
   sourceType: RagDocumentSourceType;
   embeddingModelKey: string;
   chunks: RagChunkInput[];
 }): Promise<RagStageReusedChunksResult> {
   try {
-    return await invoke<RagStageReusedChunksResult>('rag_stage_reused_chunks', { request });
+    return await invoke<RagStageReusedChunksResult>('rag_stage_reused_chunks', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '复用旧 RAG 向量失败'));
   }
 }
 
-export async function ragStageEmbeddedChunks(request: {
+export async function ragStageEmbeddedChunks(request: RagSourceVersion & {
   documentKey: string;
   sourceType: RagDocumentSourceType;
   chunks: RagIndexedChunkInput[];
 }): Promise<{ stagedChunkIds: string[] }> {
   try {
-    return await invoke<{ stagedChunkIds: string[] }>('rag_stage_embedded_chunks', { request });
+    return await invoke<{ stagedChunkIds: string[] }>('rag_stage_embedded_chunks', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '写入 RAG 暂存向量失败'));
   }
 }
 
 export async function ragCommitStagedRebuild(
-  request: RagStagedRebuildRequest,
+  request: RagStagedRebuildRequest & RagSourceVersion,
 ): Promise<RagDocumentIndexStatus | null> {
   try {
-    return await invoke<RagDocumentIndexStatus | null>('rag_commit_staged_rebuild', { request });
+    return await invoke<RagDocumentIndexStatus | null>('rag_commit_staged_rebuild', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '提交 RAG 暂存重建失败'));
   }
 }
 
-export async function ragFailStagedRebuild(request: {
+export async function ragFailStagedRebuild(request: RagSourceVersion & {
   documentKey: string;
   sourceType: RagDocumentSourceType;
   errorMessage: string;
 }): Promise<void> {
   try {
-    await invoke('rag_fail_staged_rebuild', { request });
+    await invoke('rag_fail_staged_rebuild', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '记录 RAG 重建失败状态失败'));
   }
 }
 
-export async function ragDiscardStagedRebuild(request: {
+export async function ragDiscardStagedRebuild(request: RagSourceVersion & {
   documentKey: string;
   sourceType: RagDocumentSourceType;
 }): Promise<void> {
   try {
-    await invoke('rag_discard_staged_rebuild', { request });
+    await invoke('rag_discard_staged_rebuild', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '清理 RAG 暂存重建失败'));
   }
 }
 
-export async function ragStampExtractorVersion(request: {
+export async function ragStampExtractorVersion(request: RagSourceVersion & {
   documentKey: string;
   sourceType: RagDocumentSourceType;
   extractorVersion: string | null;
 }): Promise<RagDocumentIndexStatus | null> {
   try {
-    return await invoke<RagDocumentIndexStatus | null>('rag_stamp_extractor_version', { request });
+    return await invoke<RagDocumentIndexStatus | null>('rag_stamp_extractor_version', { request: ragSourceRequest(request) });
   } catch (error) {
     throw new Error(toErrorMessage(error, '补写 RAG 抽取器版本失败'));
   }
@@ -1134,7 +1140,7 @@ export async function rerankRagChunks(
   }
 }
 
-export interface RagChunkContextRequest {
+export interface RagChunkContextRequest extends RagSourceVersion {
   documentKey: string;
   sourceType: RagDocumentSourceType;
   chunkId: string;

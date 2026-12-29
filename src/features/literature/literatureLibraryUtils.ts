@@ -661,6 +661,8 @@ export function createNativeWorkspaceItemForPaper(
     workspaceId,
     groupKey: workspaceId,
     ragEnabled: paper.ragEnabled,
+    sourceRevision: paper.sourceRevision,
+    sourcePaused: paper.sourcePaused,
   };
 }
 
@@ -685,7 +687,7 @@ export function mineruOutputPathCandidatesForPaper(
 
   const pdfPath = paperPdfPath(paper, { storageDir });
 
-  if (pdfPath && autoLoadSiblingJson) {
+  if (!paper.sourceRevision && pdfPath && autoLoadSiblingJson) {
     for (const candidatePath of guessSiblingJsonPaths(pdfPath)) {
       candidates.add(candidatePath);
     }

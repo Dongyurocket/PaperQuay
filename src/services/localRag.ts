@@ -27,6 +27,8 @@ import {
   type RagRetrievalTraceMetadata,
   type ReaderRagPreparedDocument,
 } from '../features/reader/readerRag';
+import { canUseOriginal } from '../features/reader/readerAttachments';
+import { ragIndexTaskKey } from './ragSource';
 import { textSignature } from '../features/reader/readerShared';
 import {
   applyPerPaperDiversityQuota,
@@ -44,6 +46,7 @@ import {
   buildRagEmbeddingModelKey,
   cancelActiveRagIndexing,
   cancelEmbeddingRequest,
+  checkRagIndexSource,
   embedRagChunks,
   embedRagText,
   getActiveReadingPriorityHint,
@@ -216,7 +219,7 @@ export function getCachedPreparedRagDocument(input: {
       ? input.sourceSignature
       : computePreparedRagDocumentSourceSignature(input);
   const cacheKey = buildPreparedRagDocumentCacheKey({
-    documentKey,
+    documentKey: ragIndexTaskKey(documentKey, input.item),
     sourceSignature,
     extractorVersion,
   });
@@ -1329,7 +1332,7 @@ export async function resolveLocalRag(input: {
     throw error;
   }
 
-  if (input.item.ragEnabled === false) {
+  if (input.item.ragEnabled === false || !canUseOriginal(input.item)) {
     return { kind: 'excluded' };
   }
 
@@ -1337,6 +1340,27 @@ export async function resolveLocalRag(input: {
     return {
       kind: 'disabled',
     };
+  }
+
+  const sourceRevision = input.item.source === 'native-library' ? input.item.sourceRevision : undefined;
+  const documentKey = buildReaderRagDocumentKey(input.item);
+  const taskKey = ragIndexTaskKey(documentKey, { sourceRevision });
+  const checkSource = async () => {
+    if (sourceRevision === undefined) return true;
+    try {
+      await checkRagIndexSource({ documentKey, sourceType: 'pdf-text', sourceRevision });
+      return true;
+    } catch (error) {
+      if (isRagAbortError(error, input.signal)) throw error;
+      if (error instanceof Error && /rag_source_|rag_index_excluded/.test(error.message)) return false;
+      throw error;
+    }
+  };
+  try {
+    if (!(await checkSource())) return { kind: 'excluded' };
+  } catch (error) {
+    if (isRagAbortError(error, input.signal)) throw error;
+    return { kind: 'failed', errorMessage: error instanceof Error ? error.message : String(error) };
   }
 
   let effectivePdfDocumentText = input.pdfDocumentText;
@@ -1398,7 +1422,7 @@ export async function resolveLocalRag(input: {
     const batchSize = Math.max(1, input.settings.embeddingBatchSize || 24);
     const initialStatuses = await Promise.all(
       preparedDocument.sources.map((source) =>
-        ragGetDocumentIndexStatus(preparedDocument.documentKey, source.sourceType),
+        ragGetDocumentIndexStatus(taskKey, source.sourceType),
       ),
     );
 
@@ -1429,6 +1453,10 @@ export async function resolveLocalRag(input: {
 
     for (let index = 0; index < preparedDocument.sources.length; index += 1) {
       const source = preparedDocument.sources[index];
+      const embedding = sourceRevision === undefined ? input.embedding : {
+        ...input.embedding,
+        indexSource: { documentKey, sourceType: source.sourceType, sourceRevision },
+      };
 
       if (hasUsableIndex(index)) {
         if (
@@ -1439,7 +1467,7 @@ export async function resolveLocalRag(input: {
         ) {
           // 内容签名一致，只是旧数据没有版本号：补写即可，不重建。
           void ragStampExtractorVersion({
-            documentKey: preparedDocument.documentKey,
+            documentKey: taskKey,
             sourceType: source.sourceType,
             extractorVersion: source.extractorVersion ?? null,
           }).catch(() => {
@@ -1449,13 +1477,13 @@ export async function resolveLocalRag(input: {
 
         if (needsBackgroundRebuild(index)) {
           void rebuildSourceStaged({
-            documentKey: preparedDocument.documentKey,
+            documentKey: taskKey,
             title: preparedDocument.title,
             sourceType: source.sourceType,
             sourceSignature: source.sourceSignature,
             extractorVersion: source.extractorVersion ?? null,
             chunks: source.chunks,
-            embedding: input.embedding,
+            embedding,
             batchSize,
             concurrency,
             priorityPageIndex: input.priorityPageIndex,
@@ -1470,13 +1498,13 @@ export async function resolveLocalRag(input: {
 
       if (input.syncIndexing === false) {
         void ensurePreparedSourceIndexed({
-          documentKey: preparedDocument.documentKey,
+          documentKey: taskKey,
           title: preparedDocument.title,
           sourceType: source.sourceType,
           sourceSignature: source.sourceSignature,
           extractorVersion: source.extractorVersion ?? null,
           chunks: source.chunks,
-          embedding: input.embedding,
+          embedding,
           batchSize,
           concurrency,
           priorityPageIndex: input.priorityPageIndex,
@@ -1493,13 +1521,13 @@ export async function resolveLocalRag(input: {
         throw error;
       }
       const ensured = await ensurePreparedSourceIndexed({
-        documentKey: preparedDocument.documentKey,
+        documentKey: taskKey,
         title: preparedDocument.title,
         sourceType: source.sourceType,
         sourceSignature: source.sourceSignature,
         extractorVersion: source.extractorVersion ?? null,
         chunks: source.chunks,
-        embedding: input.embedding,
+        embedding,
         batchSize,
         concurrency,
         priorityPageIndex: input.priorityPageIndex,
@@ -1528,7 +1556,7 @@ export async function resolveLocalRag(input: {
 
   const statuses = await Promise.all(
     preparedDocument.sources.map((source) =>
-      ragGetDocumentIndexStatus(preparedDocument.documentKey, source.sourceType),
+      ragGetDocumentIndexStatus(taskKey, source.sourceType),
     ),
   );
   const statusSummary = summarizeRagIndexStatuses(statuses);
@@ -1596,6 +1624,7 @@ export async function resolveLocalRag(input: {
       queryEmbedding = input.precomputedQueryEmbedding;
     } else {
       try {
+        if (!(await checkSource())) return { kind: 'excluded' };
         queryEmbedding = input.resolveQueryEmbedding
           ? await input.resolveQueryEmbedding(queryText)
           : await embedRagText(queryText, input.embedding, { signal: input.signal });
@@ -1641,6 +1670,7 @@ export async function resolveLocalRag(input: {
 
         return ragRetrieveDocumentChunksWithDiagnostics({
           documentKey: preparedDocument.documentKey,
+          ...(sourceRevision !== undefined ? { sourceRevision } : {}),
           sourceType: source.sourceType,
           embeddingModelKey,
           sourceSignature: storedSignature,
@@ -2096,12 +2126,12 @@ export async function resolveScopedLocalRag(input: {
     libraryKeys.add(item.itemKey);
     libraryKeys.add(item.workspaceId);
     libraryKeys.add(`native-library:${item.itemKey}`);
-    if (item.ragEnabled === false) {
+    if (item.ragEnabled === false || !canUseOriginal(item)) {
       excluded.add(normalizeRagKey(item.itemKey));
       excluded.add(item.itemKey);
     }
   }
-  const allExcluded = input.libraryItems.every((item) => item.ragEnabled === false);
+  const allExcluded = input.libraryItems.every((item) => item.ragEnabled === false || !canUseOriginal(item));
   const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
   const statuses = await ragListIndexStatuses();
   const readyKeys = [...new Set(statuses

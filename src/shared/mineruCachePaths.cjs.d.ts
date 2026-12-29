@@ -11,6 +11,7 @@ export interface MineruCachePaths {
 }
 
 export interface MineruCacheItemLike {
+  sourceRevision?: number;
   workspaceId?: string;
   itemKey?: string;
   localPdfPath?: string;

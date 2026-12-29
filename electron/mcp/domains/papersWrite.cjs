@@ -196,6 +196,7 @@ function importPdfs(service, {
         sortOrder: Math.min(0, ...papers.map((item) => item.sortOrder ?? 0)) - 1,
         categoryIds: resolvedCategoryId ? [resolvedCategoryId] : [],
         attachment: {
+          ownership: effectiveMode === 'keep' ? 'external' : 'managed',
           originalPath: sourcePath,
           originalFileName,
           storedPath,
@@ -500,7 +501,8 @@ function describeDeletePreview({ papers: sourcePapers, settings, appPaths = null
     const attachments = (paper.attachments || []).map((/** @type {any} */ attachment) => {
       const references = findAttachmentsByStoredPath(attachment.storedPath || '');
       const shared = references.some((entry) => entry.id !== attachment.id);
-      const managed = attachment.storedPath ? isRealManagedFilePathSync(attachment.storedPath, managedRoots) : false;
+      const owned = attachment.ownership == null || attachment.ownership === 'managed' || attachment.ownership === true;
+      const managed = Boolean(owned && attachment.storedPath && isRealManagedFilePathSync(attachment.storedPath, managedRoots));
       const selectedForRemoval = deleteFiles === true || explicitFileIds.has(paper.id);
       const willDelete = selectedForRemoval && !shared && managed;
       if (shared && attachment.storedPath) {

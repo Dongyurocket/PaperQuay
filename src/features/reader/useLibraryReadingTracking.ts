@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { invoke } from '../../platform/electron/core.ts';
-import { LIBRARY_READING_UPDATED_EVENT } from '../literature/libraryEvents.ts';
+import { LIBRARY_READING_UPDATED_EVENT, NATIVE_PAPER_UPDATED_EVENT, type NativePaperUpdatedEventDetail } from '../literature/libraryEvents.ts';
 import type { PdfScrollPosition, WorkspaceItem } from '../../types/reader';
 import { createLibraryReadingWriter, libraryReadingProgress, nativeLibraryPaperId } from './libraryReadingProgress.ts';
 
@@ -12,6 +12,7 @@ export function useLibraryReadingTracking(options: {
   pageCount: number;
   position: PdfScrollPosition | null;
 }) {
+  const valid = useRef(false);
   const writerRef = useRef<ReturnType<typeof createLibraryReadingWriter> | null>(null);
   if (!writerRef.current) {
     writerRef.current = createLibraryReadingWriter(async (request) => {
@@ -22,28 +23,42 @@ export function useLibraryReadingTracking(options: {
     });
   }
   const writer = writerRef.current;
-  const paperId = options.active && options.sourceKey && options.document.workspaceId === options.expectedWorkspaceId
+  const { activeAttachmentId, primaryAttachmentId } = options.document;
+  const sourceRevision = activeAttachmentId ? options.document.sourceRevision ?? 0 : undefined;
+  const currentPrimary = !activeAttachmentId || activeAttachmentId === primaryAttachmentId;
+  const paperId = currentPrimary && options.active && options.sourceKey && options.document.workspaceId === options.expectedWorkspaceId
     ? nativeLibraryPaperId(options.document)
     : null;
 
   useEffect(() => {
     if (!paperId) return undefined;
-    writer.record({ paperId, lastReadAt: Date.now() });
+    valid.current = true;
+    writer.record({ paperId, attachmentId: activeAttachmentId, sourceRevision, lastReadAt: Date.now() });
+    const invalidate = (event: Event) => {
+      const paper = (event as CustomEvent<NativePaperUpdatedEventDetail>).detail?.paper;
+      if (paper?.id === paperId && (paper.sourceRevision ?? 0) > (sourceRevision ?? 0)) {
+        valid.current = false;
+        writer.discard();
+      }
+    };
+    window.addEventListener(NATIVE_PAPER_UPDATED_EVENT, invalidate);
     writer.flush();
     const flush = () => writer.flush();
     window.addEventListener('beforeunload', flush);
     return () => {
+      window.removeEventListener(NATIVE_PAPER_UPDATED_EVENT, invalidate);
       window.removeEventListener('beforeunload', flush);
       flush();
+      valid.current = false;
     };
-  }, [paperId, writer]);
+  }, [activeAttachmentId, sourceRevision, paperId, writer]);
 
   const recordPosition = useCallback((position: PdfScrollPosition) => {
-    if (!paperId || position.sourceKey !== options.sourceKey) return;
+    if (!valid.current || !paperId || position.sourceKey !== options.sourceKey) return;
     const progress = libraryReadingProgress(position, options.pageCount);
     if (progress === null) return;
-    writer.record({ paperId, lastReadAt: Date.now(), readingProgress: progress });
-  }, [paperId, options.pageCount, options.sourceKey, writer]);
+    writer.record({ paperId, attachmentId: activeAttachmentId, sourceRevision, lastReadAt: Date.now(), readingProgress: progress });
+  }, [activeAttachmentId, sourceRevision, paperId, options.pageCount, options.sourceKey, writer]);
 
   useEffect(() => {
     if (options.position) {

@@ -1018,6 +1018,26 @@ function createLibraryMetadataCommands({
       return result;
     },
 
+    async library_record_reading({ request }) {
+      const paperId = cleanString(request?.paperId);
+      const timestamp = request?.lastReadAt;
+      const progress = request?.readingProgress;
+      if (!paperId || !Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp > Date.now() + 60_000) {
+        throw new Error('Invalid reading timestamp or paper ID');
+      }
+      if (progress != null && (typeof progress !== 'number' || !Number.isFinite(progress) || progress < 0 || progress > 1)) {
+        throw new Error('Invalid reading progress');
+      }
+      const { attachmentId, sourceRevision } = request;
+      if (attachmentId !== undefined || sourceRevision !== undefined) {
+        if (typeof attachmentId !== 'string' || !attachmentId.trim() ||
+            !Number.isSafeInteger(sourceRevision) || sourceRevision < 0) {
+          throw new Error('Invalid reading source');
+        }
+      }
+      return store.recordPaperReading(paperId, timestamp, progress ?? 0, attachmentId, sourceRevision);
+    },
+
     async lookup_literature_metadata({ request }) {
       const settings = typeof store.loadSettings === 'function'
         ? store.loadSettings()

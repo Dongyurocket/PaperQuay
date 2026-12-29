@@ -1,6 +1,6 @@
 # PaperQuay 用户手册
 
-> 适用版本：**v0.11.0**。更新日期：2026-12-27。
+> 适用版本：**v0.12.0**。更新日期：2026-12-29。
 > 配套文档：[README](../README.md)、[笔记宪章](./notes-charter.md)、[MCP 接入指南](./MCP_AGENT_INTEGRATION.md)、[开发手册](./DEVELOPMENT.zh-CN.md)、[更新日志](../CHANGELOG.md)。
 
 本手册介绍导入、阅读、翻译、概览、问答、笔记和备份操作。开发、构建与发布流程见[开发手册](./DEVELOPMENT.zh-CN.md)。
@@ -158,6 +158,35 @@ PaperQuay 本地优先。`<数据目录>` 指 Electron 用户数据目录，Wind
 
 ---
 
+### 2.9 管理 PDF、定位迁移、身份检查与缺件补齐
+
+在详情的「附件」区，同一篇文献（沿用唯一 `paperId` 与既有分类、标签、收藏、引用、笔记、摘录、QA 会话）支持四类 PDF 共存：**主原文**（`pdf`）、**译版**（`translated-pdf`，支持普通译版 `standard` 与双栏对照 `sbs` 多语种/多版本共存）、**其他原文版本**（`version-pdf`）与**补充材料**（`supplementary-pdf`）。点击「添加」可附加对应角色，默认复制到文库；选择外链时需显式确认，移动存储离线后需重新连接。行内「更多操作」支持打开文件、在文件夹中显示、复制完整路径、导出副本、重新定位、更改角色或移除附件；无全文时显示「未附加全文」空状态，题录、笔记与 QA 仍可正常阅读。
+
+- **更换原文、角色互换、设为主原文与歧义核定（先预览后确认）**：
+  - **更换原文**：选择新 PDF 后先进入影响预览（列出受影响文件、定位、缓存、索引与运行任务，无法确定的项标为未知而不记作 `0`），核对首末页预览、题名与页数后再确认。若候选文件疑似含额外页（如 8 页含额外首页/他篇摘要），界面给出 `POSSIBLE_EXTRA_PAGES` 警告并支持核对末页，绝不自动裁页。将旧原文（例如误挂的 29 页双语稿）改挂为译版时，选择「保留为译版」并填写语言（中英交替重排选普通译版 `standard`，并排对照选双栏版 `sbs`）；也可将旧原文降级为「其他原文版本」并立即填写版本标签与说明。
+  - **版本预置标签**：添加/编辑其他原文版本或将旧原文降级为其他版本时，支持 5 种预置版本标签——`preprint`（预印本）、`accepted`（录用稿）、`published`（出版版）、`revised`（修订稿）、`unknown`（未知版本），以及自定义版本说明、来源与日期。
+  - **角色互换与设为主原文**：若两份文件已挂在同一题录下，可从译版行选择「互换原文与译版」（绝不隐式重命名磁盘文件；普通译版不会自动提升为原文）。要更改默认阅读与检索来源，可在其他原文版本行选择「设为主原文」。
+  - **多原文旧库歧义核定**：旧库若存在多份 `kind='pdf'` 原文，升级后将进入歧义态（保留全部候选附件并暂停写入与检索），需通过「设为主原文 / 核定主原文」（`set-primary` / `resolve-primary`）在单事务内指定唯一主原文，同级多余原文自动无损降级为其他原文版本（保留原附件 ID、哈希与磁盘文件）。
+  - **移除附件与内联提升**：移除附件默认仅解除关联并保留磁盘文件（`deleteFile=false`）；物理删除仅限已确认归属且未被共享的受管副本，删除前默认焦点落在「取消」。移除主原文且存在其他可用版本时，可在对话框内联选择提升替代版本或留空。换版或移除主原文后，旧索引立即退出当前检索且自动解析暂停；确认时默认不触发重建（`rebuild=false`），勾选重建前会提示解析/嵌入提供方与外部调用，已排除知识库的文献禁用重建。
+  - **阅读器联动与多版本进度隔离**：阅读器按附件独立记录与恢复阅读进度（原文与译版/其他版本互不按页号覆盖），临时切换非主版本不会触发全文解析、翻译或 RAG 任务；存在未保存 PDF 批注时，切换或换版前会先拦截提示保存或取消。
+
+- **解绑历史回看与重新定位**：
+  - 在附件区可展开「历史附件记录」查看曾解绑的旧 PDF（通过 `pdf_attachment_history.asset_id` 联查资产位置并经路径授权与 SHA-256 校验）。文件仍可访问（`available`）时可直接重新打开核对；若文件已移动或缺失（`unlocatable`）或内容已变更（`hash-mismatch`），界面会展示关联的原始摘录、待复核数量，并提供「重新定位」（仅同内容文件移动）或「重新附加」入口。
+
+- **复核摘录定位（PDF 定位迁移）**：
+  - 在「复核摘录定位」中选择目标版本，系统提取目标页文本、页标签（`pageLabel`）与页面几何信息（尺寸、`bboxPageSize`、旋转角 `rotation`、`mediaBox`/`cropBox`），扫描全页全部候选位置（不在首个重复命中处截断），并标出结构化复核原因（跨页 `cross-page`、重复文本 `repeated-text`、公式 `formula`、短摘录 `short-excerpt`、扫描无文本 `scan-no-text`、双语重排 `bilingual-reflow`、几何不匹配 `geometry-mismatch`、旧源已解绑 `source-detached`）。
+  - 无法可靠自动匹配时一律交由人工选页（严禁按总页数比例推算）。用户可核对原始摘录与候选上下文后采用候选页、手动输入实际页码、跳过或撤销；所有操作只写入独立定位映射表，原始摘录、坐标与笔记锚点（`paperquay://anchor/<id>`）始终只读保留。
+
+- **本地 PDF 身份质量检查**：
+  - 支持单篇与批量本地 PDF 身份检查（流式按范围读取文件，不整文件载入内存；快速模式抽读前 2 页以识别封面页与正文首页，深度模式增读中页与末页）。比对 DOI、题名、作者、年份、卷、期、电子文章号（如 `e1042`）、页数与中英文比例，输出 6 类明确判定标签：**一致**、**疑似译版**、**疑似错配**、**疑似页数异常**、**重复候选**、**证据不足**，并展开逐项依据与 SHA-256。全过程纯本地运行，零文库写入、零外部网络请求、零自动下载。
+
+- **显式外部候选来源查询与可恢复批处理**：
+  - 缺件补齐支持从已授权的本地目录（含目录指纹快速断点校验）或 Zotero 存储目录查找候选，也支持在用户**显式勾选**外部来源（**DOI** / **Crossref** / **CORE**）后发起结构化元数据查询。
+  - **隐私与安全边界**：外部查询仅向所选公开接口发送规范化 DOI 或公开题名，绝不发送本地路径、笔记、标签或批注，绝不自动下载 PDF，也绝不自动替换附件。返回的候选展示来源、版本说明、公开链接、体积/页数、比对证据与冲突字段；人工下载或选定的本地/授权 PDF 逐项经附件预览确认后入库。
+  - 批量检查与补齐持久化逐文献结果台账（`success` / `conflict` / `skipped` / `failed`），支持暂停、继续、取消、断点续跑与多窗口冲突保护。
+
+文库首次从旧 SQLite 格式升级时会生成同目录的 `.pre-v3.sqlite` 快照。快照只含文库数据库，完整恢复还需要文件、笔记与索引。跨设备迁移请使用包含 PDF 的加密备份，恢复后核对外链缺件清单。
+
 ## 3. 阅读器
 
 ### 3.1 论文概览页
@@ -177,7 +206,7 @@ PaperQuay 本地优先。`<数据目录>` 指 Electron 用户数据目录，Wind
 
 - **单行顶栏**：标题单行省略；旁边的 `ⓘ` 显示作者、年份、文件、来源、当前块、状态和操作提示。
 - **视图切换**：“概览 / 阅读”和 PDF 视图（单栏、PDF 双栏、PDF 对照）。窄窗口只显示图标。
-- **PDF 版本**：有多个版本时显示下拉。
+- **PDF 版本**：仅有一个 PDF 时展示当前版本角色徽章（原文 / 译版 / 其他版本 / 补充材料），有多个版本时显示下拉切换（仅作用于当前标签页）。
 - **沉浸阅读**：点顶栏的沉浸图标或按 `Ctrl+Shift+F`（macOS 为 `Command+Shift+F`）。顶栏和工具行隐藏，只留退出按钮。按 `Esc` 或再次按快捷键退出。
 
 ### 3.3 PDF 阅读与工具行
@@ -533,7 +562,7 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 ## 8. MCP 与外部 Agent 接入
 
 - **启动方式**：安装版服务位于 `resources/paperquay-mcp/server.cjs`（附带 `schemaVersion: 2` 源码图清单与 `paperquay-mcp.cmd` / `paperquay-mcp.sh` 启动包装器）。“设置 → MCP 服务”支持切换**标准模式**（用应用自带 Electron 和 `ELECTRON_RUN_AS_NODE=1` 启动，无需另装 Node.js）与**免环境变量兼容模式**（Windows 经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`，适用于禁用 `env` 的客户端；AppImage 保持标准模式），也可用系统 Node.js ≥ 22.13 绝对路径直连 `server.cjs`，按客户端（Proma、`Claude / Cursor / Antigravity`、`Codex`）一键生成配置。
-- **能力**：支持 `2025-06-18` / `2025-03-26` / `2024-11-05` 协议协商与会话级 `structuredContent`（`>= 2025-03-26`），共提供 **46 个工具（28 个只读、18 个写入）**、**4 个 MCP Resources**（`library/overview`、离线打包的 `notes/charter`、`paper/{paperId}/brief`、`paper/{paperId}/outline`）与 **6 个 MCP Prompts**（`paperquay_xray_paper` 等）。能力涵盖文献检索与详情；文库统计、单篇与批量精读上下文（`get_paper_brief`/`get_papers_brief`）、章节大纲（支持 `parse-edits` FNV-1a-64 指纹校验）、参考文献与引用导出、PDF 批注读取、图表公式目录与读取（`list_paper_figures_and_tables`/`read_paper_figure`）、只读 QA 会话检索与读取（`list_qa_sessions`/`get_qa_session`）、单篇知识图谱邻域（`get_paper_graph_neighbors`）；知识库混合检索（支持单篇 `paperId` 或多篇 `paperIds`）、正文切片（默认 `sourceType: "auto"` 按页优先 MinerU、缺页回退 PDF，支持页范围、`offset` 分页、`blockId`/`chunkId` + `around` 邻域定位与 `maxChars` 预算，统一返回 `locatorState`）；Zotero 预检与同步；文库写入（含原版与译版 PDF 文件名正则化预览/执行/撤销，删除文献同事务级联清理 QA 会话）；笔记维护（含只读 `notes_fts` 滞后探测与 LIKE 补全）。所有工具在调用前均执行严格参数校验（未知字段、缺必填项或类型/枚举/范围错误返回 `INVALID_ARGUMENTS` 附拼写建议与结构化错误信封 `retryable`/`recoveryHint`），大纲、概览、批注与图表全线双标 0-based `pageIndex` 与 1-based `pageNumber`。仓库 `skills/` 配套 5 个自包含 Skill（含 `paperquay-research-workflow` 路由器与递归同步脚本）。
+- **能力**：支持 `2025-06-18` / `2025-03-26` / `2024-11-05` 协议协商与会话级 `structuredContent`（`>= 2025-03-26`），共提供 **65 个工具（32 个只读、33 个写入）**、**4 个 MCP Resources**（`library/overview`、离线打包的 `notes/charter`、`paper/{paperId}/brief`、`paper/{paperId}/outline`）与 **7 个 MCP Prompts**（`paperquay_xray_paper`、`paperquay_lineage_graph` 等）。能力涵盖文献检索与详情；文库统计、单篇与批量精读上下文（`get_paper_brief`/`get_papers_brief`）、章节大纲（支持 `parse-edits` FNV-1a-64 指纹校验）、参考文献与引用导出、PDF 批注读取、图表公式目录与读取（`list_paper_figures_and_tables`/`read_paper_figure`）、只读 QA 会话检索与读取（`list_qa_sessions`/`get_qa_session`）、单篇与全局知识图谱分析（`get_paper_graph_neighbors`/`get_library_graph_summary`/`list_graph_relations`/`list_author_aliases`）；知识库混合检索（支持单篇 `paperId` 或多篇 `paperIds`）、正文切片（默认 `sourceType: "auto"` 按页优先 MinerU、缺页回退 PDF，支持页范围、`offset` 分页、`blockId`/`chunkId` + `around` 邻域定位与 `maxChars` 预算，统一返回 `locatorState`）；本地 PDF 身份检查（`inspect_pdf_identity`）与全套预览确认式附件生命周期工具（`preview_attachment_change` 及原文/译版/其他版本/补充材料增删改换与角色切换）；Zotero 预检与同步；文库写入（含原版与译版 PDF 文件名正则化预览/执行/撤销，删除文献同事务级联清理 QA 会话）；笔记维护（含只读 `notes_fts` 滞后探测与 LIKE 补全）。所有工具在调用前均执行严格参数校验（未知字段、缺必填项或类型/枚举/范围错误返回 `INVALID_ARGUMENTS` 附拼写建议与结构化错误信封 `retryable`/`recoveryHint`），大纲、概览、批注与图表全线双标 0-based `pageIndex` 与 1-based `pageNumber`。仓库 `skills/` 配套 5 个自包含 Skill（含 `paperquay-research-workflow` 路由器与递归同步脚本）。
 - **写入护栏**：
   1. `PAPERQUAY_MCP_WRITE=off` 时全局只读，优先级最高。
   2. 检测到桌面应用运行时默认拒绝写入。运行标记损坏或无法读取时，同样拒绝。

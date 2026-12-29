@@ -250,6 +250,11 @@ function readDocumentVectorMetadata(db, request = {}) {
   ];
   const params = [];
 
+  const blocked = expandExcludedDocumentKeys(request.excludedDocumentKeys);
+  if (blocked.size) {
+    where.push('document_key NOT IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify([...blocked]));
+  }
   if (allowedDocumentKeys) {
     where.push('document_key IN (SELECT value FROM json_each(?))');
     params.push(JSON.stringify(Array.from(allowedDocumentKeys).sort()));

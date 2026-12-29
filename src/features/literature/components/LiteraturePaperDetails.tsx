@@ -38,7 +38,11 @@ import MetadataRecognitionDialog from '../details/MetadataRecognitionDialog';
 import { usePaperFileLocationMenu } from '../usePaperFileLocationMenu';
 import LiteratureReadingTimeChart from './LiteratureReadingTimeChart';
 import RetainPdfTranslationPanel from './RetainPdfTranslationPanel';
-import TranslatedPdfLanguageDialog from './TranslatedPdfLanguageDialog';
+import type { AttachmentRebuild } from '../hooks/useAttachmentRebuild';
+import PaperAttachments, { type AttachmentIntent } from './PaperAttachments';
+import { primaryPdf } from '../attachmentChange';
+import { PdfQualityPanel } from './PdfQualityPanel';
+import { PdfLocatorPanel } from './PdfLocatorPanel';
 import { Dialog } from '../../../ui/dialog';
 import { Menu, type MenuEntry } from '../../../ui/menu';
 import { toast } from '../../../ui/toast';
@@ -64,9 +68,11 @@ interface LiteraturePaperDetailsProps {
   onTranslatePaper?: (paper: LiteraturePaper) => void;
   onTranslatePaperTitle?: (paper: LiteraturePaper) => Promise<string | null>;
   onGenerateTranslatedPdf?: (paper: LiteraturePaper) => void;
-  onAttachTranslatedPdf?: (paper: LiteraturePaper) => void;
-  onRemoveTranslatedPdf?: (paper: LiteraturePaper) => void;
-  onUpdateTranslatedPdfLanguage?: (paper: LiteraturePaper, attachmentId: string, language: string | null) => Promise<void>;
+  attachmentRebuild: AttachmentRebuild;
+  attachmentIntent?: AttachmentIntent;
+  onAttachmentIntent: (intent?: AttachmentIntent) => void;
+  onAttachmentRefresh: () => Promise<void>;
+  demoMode?: boolean;
   onRetainPdfChanged?: () => void;
   onGenerateSummary?: (paper: LiteraturePaper) => void;
   ragStatus?: LiteraturePaperRagStatus;
@@ -214,9 +220,11 @@ export default function LiteraturePaperDetails({
   onTranslatePaper,
   onTranslatePaperTitle,
   onGenerateTranslatedPdf,
-  onAttachTranslatedPdf,
-  onRemoveTranslatedPdf,
-  onUpdateTranslatedPdfLanguage,
+  attachmentRebuild,
+  attachmentIntent,
+  onAttachmentIntent,
+  onAttachmentRefresh,
+  demoMode,
   onRetainPdfChanged,
   onGenerateSummary,
   ragStatus = 'none',
@@ -244,7 +252,6 @@ export default function LiteraturePaperDetails({
   const [switchDialogOpen, setSwitchDialogOpen] = useState(false);
   const [recognitionOpen, setRecognitionOpen] = useState(false);
   const [citationExportOpen, setCitationExportOpen] = useState(false);
-  const [languageDialogOpen, setLanguageDialogOpen] = useState(false);
   const [openMenu, setOpenMenu] = useState<MenuPosition | null>(null);
   const [inlineField, setInlineField] = useState<InlineFieldKey | null>(null);
   const [externalNotice, setExternalNotice] = useState<'changed' | 'conflict' | null>(null);
@@ -500,21 +507,28 @@ export default function LiteraturePaperDetails({
       if (!isDetailsPanelVisible(root) || !isEventInsideDetails(root, event)) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault();
-        if (!saving && !recognitionOpen && !languageDialogOpen && !switchDialogOpen) {
+        if (!saving && !recognitionOpen && !switchDialogOpen) {
           const errors = validatePaperDraft(draft);
           setDraftErrors(errors);
           if (Object.keys(errors).length === 0) {
             void saveRequestRef.current(buildPaperDraftUpdateRequest(paper, draft), draft.categories).catch(() => {});
           }
         }
-      } else if (event.key === 'Escape' && !recognitionOpen && !languageDialogOpen && !switchDialogOpen) {
+      } else if (event.key === 'Escape' && !recognitionOpen && !switchDialogOpen) {
         event.preventDefault();
         closeEditRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draft, editing, languageDialogOpen, paper, recognitionOpen, saving, switchDialogOpen]);
+  }, [draft, editing, paper, recognitionOpen, saving, switchDialogOpen]);
+
+  const original = paper && primaryPdf(paper);
+  const canProcess = Boolean(original && !original.missing);
+  const translatedAction = (action: AttachmentIntent['action']) => {
+    if (!paper || demoMode || saving) return;
+    onAttachmentIntent({ paperId: paper.id, action, attachmentId: translatedPdf?.attachment.id });
+  };
 
   const toggleFavorite = async () => {
     if (!paper || saving) return;
@@ -698,17 +712,31 @@ export default function LiteraturePaperDetails({
             ragIndexRunning={ragIndexRunning}
             storageDir={storageDir}
             onOpenPaper={onOpenPaper}
-            onRunMineruParse={onRunMineruParse}
-            onTranslatePaper={onTranslatePaper}
+            onRunMineruParse={canProcess ? onRunMineruParse : undefined}
+            onTranslatePaper={canProcess ? onTranslatePaper : undefined}
             onGenerateSummary={onGenerateSummary}
             onSetRagMembership={onSetRagMembership}
-            onIndexPaperRag={onIndexPaperRag}
-            onGenerateTranslatedPdf={onGenerateTranslatedPdf}
-            onAttachTranslatedPdf={onAttachTranslatedPdf}
-            onRemoveTranslatedPdf={onRemoveTranslatedPdf}
-            onSetTranslatedPdfLanguage={() => setLanguageDialogOpen(true)}
+            onIndexPaperRag={canProcess ? onIndexPaperRag : undefined}
+            onGenerateTranslatedPdf={canProcess ? onGenerateTranslatedPdf : undefined}
+            onAttachTranslatedPdf={() => translatedAction(translatedPdf ? 'replace-translation' : 'attach-translation')}
+            onRemoveTranslatedPdf={() => translatedAction('remove')}
+            onSetTranslatedPdfLanguage={() => translatedAction('update-translation')}
             onNormalizeTranslatedPdfNames={onNormalizeTranslatedPdfNames}
           />
+
+          <PaperAttachments
+            key={`attachments:${paper.id}`}
+            paper={paper}
+            storageDir={storageDir}
+            disabled={Boolean(demoMode || saving)}
+            rebuild={attachmentRebuild}
+            canRebuild={Boolean(ragIndexAvailable && !ragIndexRunning && !ragIndexing && actionState?.status !== 'running')}
+            intent={attachmentIntent}
+            onHandled={() => onAttachmentIntent(undefined)}
+            onRefresh={onAttachmentRefresh}
+          />
+          {!demoMode && <PdfQualityPanel paper={paper} />}
+          {!demoMode && <PdfLocatorPanel paper={paper} />}
 
           <PaperRagPanel
             paper={paper}
@@ -718,13 +746,19 @@ export default function LiteraturePaperDetails({
             indexing={ragIndexing}
             busy={ragMembershipBusy || ragIndexRunning || actionState?.status === 'running'}
             mineruParsed={Boolean(paperStatus?.mineruParsed)}
-            onAction={(action) => onRagAction?.(paper, action)}
+            onAction={(action) => {
+              if (!canProcess && ['build', 'retry', 'update', 'rebuild', 'parse-mineru'].includes(action)) {
+                onAttachmentIntent({ paperId: paper.id, action: original ? 'relocate' : 'attach-original', attachmentId: original?.id });
+              } else {
+                onRagAction?.(paper, action);
+              }
+            }}
           />
 
           <RetainPdfTranslationPanel
             key={paper.id}
             paperId={paper.id}
-            hasPdf={Boolean(paperPdfPath(paper, storageDir))}
+            hasPdf={canProcess && Boolean(paperPdfPath(paper, storageDir))}
             translatedAttachmentId={translatedPdf?.attachment.id ?? null}
             translatedAttachmentIds={activeTranslatedAttachmentIds}
             onChanged={onRetainPdfChanged}
@@ -799,7 +833,6 @@ export default function LiteraturePaperDetails({
       {openMenu ? <Menu x={openMenu.x} y={openMenu.y} entries={openMenu.entries} onClose={() => { setOpenMenu(null); openMenu.anchor.focus(); }} keyboardAnchor={openMenu.anchor} width={260} /> : null}
       <CitationExportModal open={citationExportOpen} papers={[paper]} onClose={() => setCitationExportOpen(false)} />
       {recognitionOpen ? <MetadataRecognitionDialog open paper={paper} pdfPath={paperPdfPath(paper, storageDir)} onClose={() => setRecognitionOpen(false)} onApply={(request) => saveRequest(request, paper.categoryIds).then(() => {})} /> : null}
-      {languageDialogOpen && translatedPdf && onUpdateTranslatedPdfLanguage ? <TranslatedPdfLanguageDialog paperTitle={paper.title} fileName={translatedPdf.attachment.fileName} language={translatedPdf.attachment.language ?? null} saving={saving} onClose={() => setLanguageDialogOpen(false)} onSave={(language) => onUpdateTranslatedPdfLanguage(paper, translatedPdf.attachment.id, language).then(() => setLanguageDialogOpen(false))} onClear={() => onUpdateTranslatedPdfLanguage(paper, translatedPdf.attachment.id, null).then(() => setLanguageDialogOpen(false))} /> : null}
       <Dialog
         open={switchDialogOpen}
         onClose={() => {

@@ -1,3 +1,4 @@
+import { attachmentSource, matchesAttachment } from '../readerAttachments';
 import { confirmAction } from '../../../ui/confirmHost';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -177,6 +178,10 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         return;
       }
 
+      if (!matchesAttachment(currentDocument, note.pdfLocation ?? note)) {
+        setStatusMessage(lRef.current('请核对笔记的来源版本', 'Check the source version of this note'));
+        return;
+      }
       const highlightTarget = buildNotePdfHighlightTarget(note);
 
       if (!highlightTarget) {
@@ -193,7 +198,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         ),
       );
     }, [
-      currentDocument.workspaceId,
+      currentDocument,
       lRef,
       setActiveNoteId,
       setActivePdfHighlight,
@@ -204,18 +209,26 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       setWorkspaceStage,
     ]);
   const applyNoteAnchorJump = useCallback((detail: JumpToNoteAnchorEventDetail) => {
+      if (!matchesAttachment(currentDocument, detail.pdfLocation ?? detail)) {
+        setStatusMessage(lRef.current('旧版来源待确认，请核对引用文件', 'Check the source PDF for this historical reference'));
+        return true;
+      }
       const agentRagJump = detail.jumpSource === 'agent-rag';
       const label = detail.anchorLabel
         ? noteAnchorDisplayText(detail.anchorLabel, lRef.current)
         : detail.noteTitle
           ? noteDisplayTitle(detail.noteTitle, lRef.current)
           : lRef.current('未命名引用', 'Untitled reference');
-      if (agentRagJump && pdfPageCount === 0) return false;
+      if ((agentRagJump || currentDocument.activeAttachmentId) && pdfPageCount === 0) return false;
+      if (detail.pageIndex != null && pdfPageCount > 0 && (detail.pageIndex < 0 || detail.pageIndex >= pdfPageCount)) {
+        setStatusMessage(lRef.current('引用页码超出当前 PDF 范围', 'Reference page is outside this PDF'));
+        return true;
+      }
       if (agentRagJump && detail.blockId && restoringDocumentBlocks) return false;
       // Agent citations require the original block; unrelated same-page blocks are only a page fallback.
       const target = agentRagJump
         ? resolveAgentCitationJumpTarget(detail, flatBlocks, pdfPageCount)
-        : resolveNoteAnchorJumpTarget(detail, flatBlocks);
+        : resolveNoteAnchorJumpTarget(detail, detail.pdfLocation && !detail.blockId ? [] : flatBlocks);
       const { block: targetBlock, highlightTarget, shouldWaitForBlocks } = target;
 
       if ('invalidPage' in target && target.invalidPage) {
@@ -272,6 +285,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       return true;
     }, [
       activateBlock,
+      currentDocument,
       flatBlocks,
       lRef,
       pdfPageCount,
@@ -291,7 +305,8 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       const targetWorkspaceId = resolveNoteAnchorWorkspaceId(note, anchor);
       const detail = buildNoteAnchorJumpDetail(note, anchor);
 
-      if (targetWorkspaceId && !isSamePaperId(targetWorkspaceId, currentDocument.workspaceId)) {
+      if (currentDocument.source === 'native-library' ||
+          (targetWorkspaceId && !isSamePaperId(targetWorkspaceId, currentDocument.workspaceId))) {
         setActiveNoteId(note.id);
         setAssistantActivePanel('notes');
         emitJumpToNoteAnchor(detail);
@@ -299,7 +314,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       }
 
       applyNoteAnchorJump(detail);
-    }, [applyNoteAnchorJump, currentDocument.workspaceId, setActiveNoteId, setAssistantActivePanel]);
+    }, [applyNoteAnchorJump, currentDocument, setActiveNoteId, setAssistantActivePanel]);
   const handleCreateNote = useCallback(
       async (request: CreateNoteRequest) => {
         setNotesSaving(true);
@@ -762,7 +777,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           anchorClientY: selection.anchorClientY,
           anchorClientRect: selection.anchorClientRect,
           placement: selection.placement,
-          pdfLocation: blockPdfLocation,
+          pdfLocation: blockPdfLocation && { ...blockPdfLocation, ...attachmentSource(currentDocument) },
           image: selection.image,
         };
 
@@ -770,7 +785,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         resetSelectedExcerptTranslationState();
         void handleAddSelectionToNote(nextExcerpt);
       },
-      [handleAddSelectionToNote, lRef, resetSelectedExcerptTranslationState, setSelectedExcerpt, setStatusMessage],
+      [currentDocument, handleAddSelectionToNote, lRef, resetSelectedExcerptTranslationState, setSelectedExcerpt, setStatusMessage],
     );
   const handlePendingNoteAnchorInsertHandled = useCallback((requestId: string) => {
       setPendingNoteAnchorInsert((current) =>
@@ -1154,7 +1169,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       return;
     }
 
-    if (pendingNoteAnchorJump.jumpSource === 'agent-rag' && (pdfOpenFailed || pdfDocumentError)) {
+    if (pdfOpenFailed || pdfDocumentError) {
       setStatusMessage(lRef.current('引用 PDF 不可用，无法定位片段；请检查附件后重试', 'The reference PDF is unavailable; check the attachment and retry'));
       onPendingNoteAnchorJumpHandled?.(pendingNoteAnchorJump.requestId);
       return;

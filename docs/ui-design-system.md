@@ -1,6 +1,6 @@
 # PaperQuay UI 设计系统
 
-> 适用版本：v0.11.0（2026-12-27）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
+> 适用版本：v0.12.0（2026-12-29）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
 
 ## 一、设计令牌
 
@@ -228,3 +228,49 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 2. 检查引用该令牌的组件在浅色与深色下的表现，两套主题都截图。
 3. 改语义色前先算色相与对比度：语义色之间色相差 ≥30°，正文文字对底 ≥4.5:1。
 4. 在 `docs/changes/` 记录改了什么、为什么、验证了什么。
+
+## 七、PDF 附件、定位复核与质量检查交互规范
+
+### 7.1 六态附件可用性枚举
+
+除健康态 `available`（可用）外，后端探测（`electron/backend/libraryAttachmentAvailability.cjs`）与前端详情区（`src/features/literature/components/PaperAttachments.tsx`）统一采用 6 种不可用/进行中状态枚举（文案须走双语 `l(...)`）：
+
+| 状态枚举 | 中文标签 | 英文标签 | 探测与保护约束 |
+| --- | --- | --- | --- |
+| `missing` | 文件缺失 | Missing | 路径为空、文件不存在或非普通文件 |
+| `denied` | 无权限 | Access denied | 文件/目录访问抛出 `EACCES` / `EPERM` |
+| `cloud-only` | 云端未下载 | Cloud only | 通过 Windows 离线/重解析属性或 `.icloud` 等元标记先判定，**严禁在判定前读取文件内容以免触发云端回拉** |
+| `encrypted` | 已加密 | Encrypted | 有界首尾采样检测到 PDF `/Encrypt` 标记 |
+| `corrupt` | 文件损坏 | Corrupt | 空文件、缺失 `%PDF-` 文件头或大文件截断缺 `%%EOF` |
+| `checking` | 检查中 | Checking | 探测进行中的过渡态 |
+
+### 7.2 阅读器顶栏版本角色徽章
+
+- `HeaderPdfVersionControl`（`src/features/reader/readerWorkspaceHeader.tsx`）**即使仅存在单一 PDF 选项（`availablePdfOptions.length <= 1`）也必须展示当前版本角色徽章**（`data-testid="reader-pdf-role-badge"`，高度 `32px` / `h-8`，圆角 `--pq-radius-sm`，字号 `11px`，表面与边框令牌 `--pq-surface-1` / `--pq-border` / `--pq-text-muted`），完整覆盖 `Original` / `Translated` / `Version` / `Supplementary` 四类角色。
+- 存在多个可用 PDF 时切换为同尺寸 `<select>` 下拉控件；阅读器的临时版本切换仅作用于当前标签页，更改主原文始终从文献详情区发起。
+
+### 7.3 确认焦点、键盘导航与防重复提交
+
+- **预览与输入保持**：原文及译版变更须先展示影响预览（未知项明确显示未知而非 `0`）；任一选项变更立即失效旧预览并要求重新预览；校验失败保留用户输入，提交期间通过互斥锁禁用重复操作。
+- **危险确认默认焦点在「取消」**：在 `AttachmentChangeDialog` 中执行移除（`action === 'remove'`）或物理删除（`deleteFile` / `oldDisposition === 'delete'`）时，显式列出对象与数量并默认将焦点落在「取消」按钮（`requestAnimationFrame(() => cancel.current?.focus())`），移除附件默认 `deleteFile = false`。
+- **键盘导航与焦点归还**：详情附件行操作菜单以角色与文件名命名，统一复用 `src/ui/menu.tsx` 的 `Menu`（支持 `Enter` / `ArrowDown` / `ArrowUp` / `Home` / `End` / `Esc`，关闭时将焦点归还给触发按钮 `keyboardAnchor`）；对话框复用 `Dialog` 的焦点陷阱与焦点归还机制。
+
+### 7.4 内联双语 i18n 静态守卫覆盖
+
+以下 6 个附件、定位与质量检查组件已全部纳入 `tests/uiA11yI18n.test.ts` 的 `NOTES_I18N_GUARDED_FILES`，所有用户可见文案、`title` 与 `aria-label` 均须通过内联 `l('中文', 'English')` / `pickLocaleText(...)` 包裹：
+
+- `src/features/literature/components/PaperAttachments.tsx`
+- `src/features/literature/components/AttachmentChangeDialog.tsx`
+- `src/features/literature/components/AttachmentImpact.tsx`
+- `src/features/literature/components/AttachmentPreview.tsx`
+- `src/features/literature/components/PdfLocatorPanel.tsx`
+- `src/features/literature/components/PdfQualityPanel.tsx`
+
+### 7.5 打开态浮层 axe、窄屏与高 DPI 验收覆盖
+
+`tests/axeAudit.test.mjs`（`PAPERQUAY_AXE=1`）对附件生命周期界面实施打开态自动化无障碍与视觉矩阵校验（每次扫描前等待 ≥700ms 过渡稳定，要求 0 serious/critical `violation`、0 未解决 `label-content-name-mismatch` 与 0 意外 serious/critical `incomplete`）：
+
+- **深浅双主题打开态**：覆盖 `attachment-menu`、`attachment-change-dialog`、`pdf-locator-panel`、`pdf-quality-panel`；
+- **英文界面（`en-US`）**：覆盖 `library-attachments`、`attachment-change-dialog`、`pdf-locator-panel`；
+- **窄屏基线（`960×720`）**：通过 CDP `Emulation.setDeviceMetricsOverride` 覆盖 `library-attachments`、`attachment-change-dialog`；
+- **高 DPI 缩放（`1.5x`）**：通过 `deviceScaleFactor: 1.5` 覆盖 `library-attachments`、`pdf-quality-panel`。

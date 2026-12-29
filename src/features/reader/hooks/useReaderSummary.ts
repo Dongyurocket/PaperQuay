@@ -1,3 +1,4 @@
+import { canUseOriginal } from '../readerAttachments';
 import { useCallback, useEffect, useMemo } from 'react';
 import { shouldReadOverviewCache } from '../overview/overviewTaskState';
 import {
@@ -117,7 +118,7 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
       paperSummaryNextSourceKey ||
       `${currentDocument.workspaceId}::preview::${currentJsonName}::${flatBlocks.length}`;
   useEffect(() => {
-    if (!currentDocument.workspaceId) {
+    if (!currentDocument.workspaceId || !canUseOriginal(currentDocument)) {
       return;
     }
 
@@ -156,6 +157,11 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
     paperSummaryLoading,
     statusMessage,
   ]);
+  useEffect(() => () => {
+    summaryRequestIdRef.current += 1;
+    cachedSummaryRequestIdRef.current += 1;
+  }, [summaryRequestIdRef, cachedSummaryRequestIdRef]);
+
   const saveSummaryCache = useCallback(
       async (item: WorkspaceItem, sourceKey: string, summary: PaperSummary) => {
         await summaryCacheWriter.current(() => writePreviewSummaryCache({
@@ -259,7 +265,8 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
           return;
         }
 
-        if (!currentDocument) {
+        if (!currentDocument || !canUseOriginal(currentDocument)) {
+          setStatusMessage(lRef.current('请先恢复原文处理或切换至主 PDF', 'Resume original processing or switch to the primary PDF first'));
           return;
         }
 
@@ -433,6 +440,7 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
   useEffect(() => {
     if (
       !currentDocument ||
+      !canUseOriginal(currentDocument) ||
       !shouldAutoLoadCachedSummary({
         sourceKey: paperSummaryNextSourceKey,
         currentSourceKey: paperSummarySourceKey,
@@ -492,6 +500,7 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
     }
 
     if (
+      !canUseOriginal(currentDocument) ||
       !settings.autoGenerateSummary ||
       !summaryConfigured ||
       paperSummaryLoading ||

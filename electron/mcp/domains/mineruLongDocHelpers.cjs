@@ -4,7 +4,6 @@ const fs = require('node:fs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { sanitizeHeadingTextLite } = require('../../../src/shared/typographyNormalize.cjs');
 const {
-  buildMineruCachePathCandidates,
   getMineruJsonPathCandidates,
 } = require('../../../src/shared/mineruCachePaths.cjs');
 const {
@@ -16,7 +15,8 @@ const {
   normalizeDocType,
 } = require('../../../src/shared/longDocOutline.cjs');
 const { aggregateLocatorState, computeLocatorState } = require('../../../src/shared/locatorState.cjs');
-const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+const { paperCacheCandidates } = require('./mineruBlockLookup.cjs');
+const { boundedInt, cleanString, getTableColumns, isRagSourceBlocked, isPdfSourceUnavailable } = require('./shared.cjs');
 const {
   blockCaptionText,
   blockFootnoteText,
@@ -369,6 +369,31 @@ function createMineruLongDocHelpers({
     const cleanQuery = cleanString(query);
     const fallbackDocType = normalizeDocType(details.itemType);
 
+    const emptyOutline = (pageCount = 0) => ({
+      paperId: id,
+      paperTitle: details.title,
+      source: 'none',
+      sections: [],
+      nodes: [],
+      total: 0,
+      totalCount: 0,
+      offset: safeOffset,
+      limit: safeLimit,
+      hasMore: false,
+      nextOffset: null,
+      structureSource: 'none',
+      structureConfidence: 0,
+      isLongDocument: false,
+      outlinePreferred: false,
+      pageCount,
+      docType: fallbackDocType,
+      locatorState: 'source-limited',
+      message: 'No parsed headings were found. Parse the PDF in PaperQuay first, or read content page by page with read_paper_content.',
+    });
+    if (isPdfSourceUnavailable(details)) {
+      return emptyOutline();
+    }
+
     // ADR-0003 Checkpoint 1 & 2: details.ragEnabled AND service.getExcludedPaperIds().
     const excludedIds = typeof service.getExcludedPaperIds === 'function'
       ? service.getExcludedPaperIds()
@@ -382,6 +407,7 @@ function createMineruLongDocHelpers({
       const ragDb = service.getRagDb();
       if (ragDb) {
         try {
+          if (isRagSourceBlocked(service, ragDb, id, details)) return emptyOutline();
           const target = resolveRagOutlineTarget(ragDb, id, excludedIds);
           if (target) {
             // ADR-0003 Checkpoint 3: re-verify matched document_key before returning rows.
@@ -550,6 +576,7 @@ function createMineruLongDocHelpers({
       dataDir: service.appPaths.dataDir,
       paperId: id,
       paperTitle: details.title,
+      sourceRevision: details.sourceRevision,
       maxDepth: 6,
     });
 
@@ -587,6 +614,7 @@ function createMineruLongDocHelpers({
     const ragDb = isRagExcluded ? null : service.getRagDb();
     if (ragDb) {
       try {
+        if (isRagSourceBlocked(service, ragDb, id, details)) return emptyOutline();
         if (getTableColumns(ragDb, 'rag_chunks').has('section_path')) {
           const docPlaceholders = docCandidates.map(() => '?').join(', ');
           const rows = ragDb.prepare(`
@@ -663,27 +691,7 @@ function createMineruLongDocHelpers({
       }
     }
 
-    return {
-      paperId: id,
-      paperTitle: details.title,
-      source: 'none',
-      sections: [],
-      nodes: [],
-      total: 0,
-      totalCount: 0,
-      offset: safeOffset,
-      limit: safeLimit,
-      hasMore: false,
-      nextOffset: null,
-      structureSource: 'none',
-      structureConfidence: 0,
-      isLongDocument: false,
-      outlinePreferred: false,
-      pageCount: fallbackPageCount,
-      docType: fallbackDocType,
-      locatorState: 'source-limited',
-      message: 'No parsed headings were found. Parse the PDF in PaperQuay first, or read content page by page with read_paper_content.',
-    };
+    return emptyOutline(fallbackPageCount);
   }
 
   /**
@@ -715,21 +723,12 @@ function createMineruLongDocHelpers({
     const targetKey = cleanString(nodeId) || cleanString(sectionId);
     if (!id || !targetKey) return null;
 
-    const cacheRoot = service.resolveMineruCacheDir();
+    const details = service.getPaperDetails({ paperId: id });
+    if (!details || isPdfSourceUnavailable(details)) return null;
     const dataDir = service.appPaths.dataDir;
-    /** @type {Array<any>} */
-    const candidateCaches = [];
-    const seenDirectories = new Set();
-    for (const item of [
-      { workspaceId: `native-library:${id}`, itemKey: id, title: paperTitle },
-      { workspaceId: id, itemKey: id, title: paperTitle },
-    ]) {
-      for (const cachePaths of buildMineruCachePathCandidates(cacheRoot, item)) {
-        if (seenDirectories.has(cachePaths.directory)) continue;
-        seenDirectories.add(cachePaths.directory);
-        candidateCaches.push(cachePaths);
-      }
-    }
+    const candidateCaches = paperCacheCandidates(
+      service.resolveMineruCacheDir(), id, details.title || paperTitle, details.sourceRevision,
+    );
 
     for (const cachePaths of candidateCaches) {
       for (const jsonPath of getMineruJsonPathCandidates(cachePaths)) {

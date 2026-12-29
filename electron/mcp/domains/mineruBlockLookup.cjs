@@ -6,7 +6,7 @@ const {
   buildMineruCachePathCandidates,
   getMineruJsonPathCandidates,
 } = require('../../../src/shared/mineruCachePaths.cjs');
-const { cleanString, getTableColumns } = require('./shared.cjs');
+const { cleanString, getTableColumns, isPdfSourceUnavailable, isRagSourceBlocked } = require('./shared.cjs');
 const {
   blockCaptionText,
   blockFootnoteText,
@@ -15,6 +15,28 @@ const {
   resolveMatchingFigureParseEdit,
   stripHtmlText,
 } = require('./mineruTableHelpers.cjs');
+
+/**
+ * Keep both workspace aliases on the same PDF revision, including legacy revision zero.
+ * @param {string} cacheRoot
+ * @param {string} paperId
+ * @param {string | undefined} title
+ * @param {number} [sourceRevision]
+ */
+function paperCacheCandidates(cacheRoot, paperId, title, sourceRevision = 0) {
+  const itemKey = canonicalPaperId(paperId);
+  const directories = new Set();
+  const candidates = [];
+  for (const workspaceId of [`native-library:${itemKey}`, itemKey]) {
+    const item = { workspaceId, itemKey, title, sourceRevision };
+    for (const paths of buildMineruCachePathCandidates(cacheRoot, item)) {
+      if (directories.has(paths.directory)) continue;
+      directories.add(paths.directory);
+      candidates.push(paths);
+    }
+  }
+  return candidates;
+}
 
 /**
  * Extract plain readable text for a normalized MinerU block (used for anchor verification excerpts).
@@ -69,48 +91,35 @@ function findMineruBlockForPaper(service, paperId, blockId, paperTitle = '', dep
   const targetBlockId = cleanString(blockId);
   if (!id || !targetBlockId) return { found: false };
 
+  const details = service.getPaperDetails({ paperId: id });
+  if (!details || isPdfSourceUnavailable(details)) return { found: false };
   const mineru = deps ?? require('./mineru.cjs');
-  const title = cleanString(paperTitle) || (() => {
-    try {
-      return cleanString(service.getPaperDetails({ paperId: id })?.title);
-    } catch {
-      return '';
-    }
-  })();
-
+  const title = cleanString(details.title) || cleanString(paperTitle);
   const cacheRoot = service.resolveMineruCacheDir();
-  const seenDirectories = new Set();
-  for (const item of [
-    { workspaceId: `native-library:${id}`, itemKey: id, title },
-    { workspaceId: id, itemKey: id, title },
-  ]) {
-    for (const cachePaths of buildMineruCachePathCandidates(cacheRoot, item)) {
-      if (seenDirectories.has(cachePaths.directory)) continue;
-      seenDirectories.add(cachePaths.directory);
-      for (const jsonPath of getMineruJsonPathCandidates(cachePaths)) {
-        let parsed;
-        try {
-          parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
-        } catch {
-          continue;
-        }
-        const blocks = mineru.loadNormalizedMineruBlocks(jsonPath, parsed);
-        const edits = mineru.loadMineruParseEdits(service.appPaths.dataDir, jsonPath);
-        for (const entry of blocks) {
-          if (entry.blockId !== targetBlockId) continue;
-          const edit = resolveMatchingFigureParseEdit(entry.block, edits[targetBlockId]);
-          if (edit?.deleted) continue;
-          const pageIndex = Number.isInteger(entry.pageIndex) && entry.pageIndex >= 0
-            ? Number(entry.pageIndex)
-            : null;
-          return {
-            found: true,
-            source: 'blocks',
-            pageIndex,
-            pageNumber: pageIndex === null ? null : pageIndex + 1,
-            excerpt: extractMineruBlockExcerpt(entry.block, edit),
-          };
-        }
+  for (const cachePaths of paperCacheCandidates(cacheRoot, id, title, details.sourceRevision)) {
+    for (const jsonPath of getMineruJsonPathCandidates(cachePaths)) {
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+      } catch {
+        continue;
+      }
+      const blocks = mineru.loadNormalizedMineruBlocks(jsonPath, parsed);
+      const edits = mineru.loadMineruParseEdits(service.appPaths.dataDir, jsonPath);
+      for (const entry of blocks) {
+        if (entry.blockId !== targetBlockId) continue;
+        const edit = resolveMatchingFigureParseEdit(entry.block, edits[targetBlockId]);
+        if (edit?.deleted) continue;
+        const pageIndex = Number.isInteger(entry.pageIndex) && entry.pageIndex >= 0
+          ? Number(entry.pageIndex)
+          : null;
+        return {
+          found: true,
+          source: 'blocks',
+          pageIndex,
+          pageNumber: pageIndex === null ? null : pageIndex + 1,
+          excerpt: extractMineruBlockExcerpt(entry.block, edit),
+        };
       }
     }
   }
@@ -118,6 +127,7 @@ function findMineruBlockForPaper(service, paperId, blockId, paperTitle = '', dep
   const ragDb = service.getRagDb({ withVec: false });
   if (ragDb) {
     try {
+      if (isRagSourceBlocked(service, ragDb, id, details)) return { found: false };
       const cols = getTableColumns(ragDb, 'rag_chunks');
       if (cols.has('block_id') && cols.has('document_key')) {
         const candidates = paperIdCandidates(id);
@@ -152,6 +162,7 @@ function findMineruBlockForPaper(service, paperId, blockId, paperTitle = '', dep
 }
 
 module.exports = {
+  paperCacheCandidates,
   extractMineruBlockExcerpt,
   findMineruBlockForPaper,
 };

@@ -1,0 +1,609 @@
+import { useEffect, useRef, useState } from 'react';
+import { useLocaleText } from '../../../i18n/uiLanguage';
+import { openExternalUrl } from '../../../services/desktop';
+import { normalizeDoi } from '../details/paperDetailsDraft';
+import { emitNativePaperUpdated } from '../libraryEvents';
+import { confirmedChange, primaryPdf } from '../attachmentChange';
+import AttachmentImpact from './AttachmentImpact';
+import {
+  fingerprint, openCheckpoint, pageFingerprint, paperVersion,
+  type BatchOutcomeEntry, type BatchOutcomeStatus, type InspectionPlan, type QualityPlan, type SearchPlan,
+} from './PdfQualityCheckpoint';
+import {
+  commitLibraryAttachmentChange, getLibraryPaper, listAllLibraryPapers, previewLibraryAttachmentChange,
+} from '../../../services/library';
+import {
+  candidateChange, findPdfCandidates, inspectPdfIdentity, queryExternalPdfCandidates, selectPdfSearchDirectory,
+  type ExternalPdfCandidate, type ExternalPdfSourceId, type ExternalSourceError,
+  type PdfCandidate, type PdfIdentity, type PdfQualitySource,
+} from '../../../services/pdfQuality';
+import type { AttachmentChangeCommitRequest, AttachmentChangePreview, LiteraturePaper } from '../../../types/library';
+
+const button = 'pq-button px-2 py-1 text-xs disabled:opacity-50';
+const row = 'flex flex-wrap items-center gap-2';
+const ALL_EXTERNAL_SOURCES: readonly ExternalPdfSourceId[] = ['doi', 'crossref', 'core'];
+
+function outcomeStatusForIdentity(item: PdfIdentity): BatchOutcomeStatus {
+  if (item.status === 'consistent') return 'success';
+  if (item.status === 'insufficient') return 'failed';
+  return 'conflict';
+}
+
+function Evidence({ item }: { item: PdfIdentity }) {
+  const l = useLocaleText();
+  const statuses = {
+    consistent: l('一致', 'Consistent'),
+    translation: l('疑似译版，核对语言与版式', 'Possible translation. Check language and layout.'),
+    mismatch: l('疑似错配，核对原文', 'Possible mismatch. Verify the original.'),
+    'page-anomaly': l('疑似页数异常，核对首尾页', 'Check the first and last pages.'),
+    duplicate: l('重复候选，核对已有附件', 'Possible duplicate. Check existing files.'),
+    insufficient: l('证据不足，请人工检查', 'Insufficient evidence. Review manually.'),
+  };
+  const reasons = {
+    missing: l('缺全文', 'Missing PDF'), denied: l('请重新授权', 'Reauthorize access'),
+    unreadable: l('无法读取 PDF', 'Unreadable PDF'), 'no-text': l('无可提取文字', 'No extractable text'),
+    'too-large': l('超过 96 MiB', 'Over 96 MiB'), changed: l('文件已变化', 'File changed'),
+    ambiguous: l('请先指定主原文', 'Choose a primary PDF'), 'unknown-paper': l('文献已失效', 'Paper unavailable'),
+    collection: l('刊物合订本', 'Collected issue'),
+  };
+  const fields: Record<string, string> = {
+    pages: l('页码与页数', 'Pages'), title: l('题名', 'Title'), version: l('版本', 'Version'),
+    author: l('作者', 'Author'), year: l('年份', 'Year'), volume: l('卷', 'Volume'), issue: l('期', 'Issue'),
+    producer: l('生成工具', 'Producer'), header: l('页眉', 'Header'), 'other-doi': l('其他 DOI', 'Other DOI'),
+    duplicate: l('重复哈希', 'Duplicate hash'), 'Han/Latin': l('汉字/拉丁字母', 'Han/Latin'),
+    cover: l('封面', 'Cover'), supplement: l('补充页', 'Supplement'), collection: l('合订本', 'Collected issue'),
+    'article-number': l('文章号', 'Article number'), text: l('文本层', 'Text layer'),
+  };
+  return <div className="space-y-1">
+    <strong>{statuses[item.status]}</strong> {item.reason && reasons[item.reason]}
+    {item.pageCount && <span> · {item.pageCount} {l('页', 'pages')}</span>}
+    {!!item.evidence.length && <details>
+      <summary>{l('查看依据', 'Evidence')}</summary>
+      <ul>{item.evidence.map((e, index) => <li key={index}>
+        {e.conflict && <strong>{l('冲突', 'Conflict')} · </strong>}
+        {e.page && 'p. ' + e.page + ' · '}{fields[e.field] ?? e.field} · {e.expected && e.expected !== e.actual && e.expected + ' → '}{e.actual}
+      </li>)}</ul>
+      {item.contentHash && <p>SHA-256 · {item.contentHash}</p>}
+    </details>}
+  </div>;
+}
+
+interface Props { paper: LiteraturePaper }
+interface Selection { request: AttachmentChangeCommitRequest | null; preview: AttachmentChangePreview; sourcePath: string }
+type Task = { run: (active: () => boolean) => Promise<void>; paused: boolean };
+
+export function PdfQualityPanel({ paper }: Props) {
+  return <QualitySession key={paper.id} paper={paper} />;
+}
+
+function QualitySession({ paper }: Props) {
+  const l = useLocaleText();
+  const [checkpoint] = useState(() => openCheckpoint(paper.id));
+  const [saved, setSaved] = useState(checkpoint.initial);
+  const [storageIssue, setStorageIssue] = useState(false);
+  const [library, setLibrary] = useState<LiteraturePaper[]>([]);
+  const [selected, setSelected] = useState(new Set([paper.id]));
+  const [missing, setMissing] = useState(false);
+  const [deep, setDeep] = useState(saved?.kind === 'inspection' ? saved.deep : true);
+  const [items, setItems] = useState<PdfIdentity[]>([]);
+  const [target, setTarget] = useState(paper);
+  const [candidates, setCandidates] = useState<PdfCandidate[]>([]);
+  const [shown, setShown] = useState(20);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [externalSources, setExternalSources] = useState<Set<ExternalPdfSourceId>>(() => new Set(ALL_EXTERNAL_SOURCES));
+  const [externalCandidates, setExternalCandidates] = useState<ExternalPdfCandidate[]>([]);
+  const [externalErrors, setExternalErrors] = useState<ExternalSourceError[]>([]);
+  const [externalQueried, setExternalQueried] = useState(false);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [progress, setProgress] = useState('');
+  const [error, setError] = useState('');
+  const [ledger, setLedger] = useState<Record<string, BatchOutcomeEntry>>(() => saved?.outcomes ?? {});
+  const [outcomes, setOutcomes] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<'idle' | 'running' | 'paused' | 'cancelled'>('idle');
+  const task = useRef<Task | null>(null);
+  const generation = useRef(0);
+  useEffect(() => () => {
+    generation.current++;
+    task.current = null;
+  }, []);
+  const locked = busy || phase === 'running';
+  function persist(plan: QualityPlan | null) {
+    setStorageIssue(!checkpoint.save(plan));
+    setSaved(plan);
+  }
+
+  function recordOutcome(paperId: string, status: BatchOutcomeStatus, code: string | null, detail?: string) {
+    const entry: BatchOutcomeEntry = { paperId, status, code, updatedAt: Date.now() };
+    setLedger(previous => ({ ...previous, [paperId]: entry }));
+    if (detail !== undefined) {
+      setOutcomes(previous => ({ ...previous, [paperId]: detail }));
+    }
+    return entry;
+  }
+
+  function discard() {
+    generation.current++;
+    task.current = null;
+    persist(null);
+    setLedger({});
+    setOutcomes({});
+    setPhase('idle');
+    setProgress('');
+    setError('');
+  }
+  const visible = library.filter(p => {
+    const primary = primaryPdf(p);
+    return !missing || !primary?.storedPath || primary.missing;
+  });
+  const batch = visible.filter(p => selected.has(p.id));
+  const notices: Record<string, string> = {
+    unreadable: l('已跳过无法读取的文件', 'Skipped unreadable files'),
+    denied: l('请重新授权目录', 'Select the folder again to grant access'),
+    missing: l('文件已移动', 'Files moved'),
+    changed: l('文件已变化', 'Files changed'),
+    duplicate: l('已合并内容相同的候选', 'Identical candidates grouped'),
+    'too-large': l('已跳过超过 96 MiB 的文件', 'Skipped files over 96 MiB'),
+    truncated: l('已检查 10000 个目录项，请选择更小的目录', 'Reached 10,000 entries. Choose a smaller folder.'),
+  };
+  const sourceLabels: Record<ExternalPdfSourceId, string> = {
+    doi: 'DOI',
+    crossref: 'Crossref',
+    core: 'CORE',
+  };
+  const externalErrorLabels: Record<ExternalSourceError['code'], string> = {
+    'permission-denied': l('权限不足或需认证', 'Permission denied or authentication required'),
+    'not-found': l('未找到匹配记录', 'No matching record found'),
+    'service-error': l('外部服务暂时不可用或超时', 'External service unavailable or timed out'),
+  };
+  const ledgerStatusLabels: Record<BatchOutcomeStatus, string> = {
+    success: l('成功', 'Success'),
+    conflict: l('冲突', 'Conflict'),
+    skipped: l('已跳过', 'Skipped'),
+    failed: l('失败', 'Failed'),
+  };
+  const evidenceFields: Record<string, string> = {
+    doi: 'DOI',
+    title: l('题名', 'Title'),
+    author: l('作者', 'Author'),
+    year: l('年份', 'Year'),
+    pages: l('页数', 'Pages'),
+  };
+
+  async function perform(action: () => Promise<void>) {
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resume(job: Task) {
+    const run = ++generation.current;
+    const active = () => task.current === job && generation.current === run;
+    task.current = job;
+    job.paused = false;
+    setPhase('running');
+    setError('');
+    try {
+      await job.run(active);
+      if (!active()) return;
+      if (job.paused) setPhase('paused');
+      else {
+        task.current = null;
+        setPhase('idle');
+      }
+    } catch (err) {
+      if (!active()) return;
+      setError(String(err));
+      setPhase('paused');
+    }
+  }
+
+  async function verifyPlan(current: ReturnType<typeof paperVersion>) {
+    const latest = await getLibraryPaper(current.id);
+    if (!latest || latest.updatedAt !== current.updatedAt || latest.sourceRevision !== current.sourceRevision ||
+      latest.primaryAttachmentId !== current.primaryAttachmentId) {
+      throw Error(l('文献已变化，请重新选择并检查', 'Paper changed. Select it again and restart.'));
+    }
+    return latest;
+  }
+
+  function check(papers: LiteraturePaper[], plan: InspectionPlan = {
+    kind: 'inspection', deep, papers: papers.map(paperVersion), completed: [], outcomes: {},
+  }) {
+    const activeOutcomes: Record<string, BatchOutcomeEntry> = { ...(plan.outcomes ?? {}) };
+    plan.outcomes = activeOutcomes;
+    setSelection(null);
+    setCandidates([]);
+    setWarnings([]);
+    let cursor = plan.completed.length;
+    setProgress(cursor + ' / ' + papers.length);
+    setDeep(plan.deep);
+    setSelected(new Set(papers.map(item => item.id)));
+    setLedger(activeOutcomes);
+    if (cursor === 0) persist(plan);
+    setItems(plan.completed.map((summary, index) => ({
+      ...summary, paperId: papers[index].id, attachmentId: null, fileName: primaryPdf(papers[index])?.fileName ?? '',
+      evidence: [], title: null, doi: null, contentHash: null,
+    })));
+    const job: Task = { paused: false, async run(active) {
+      while (cursor < papers.length && !job.paused) {
+        const current = papers[cursor];
+        await verifyPlan(current);
+        if (!active()) return;
+        const result = await inspectPdfIdentity({ paperIds: [current.id], depth: plan.deep ? 'deep' : 'quick' });
+        if (!active()) return;
+        const item = result.items[0];
+        if (item?.paperId !== current.id) throw Error(l('检查结果与文献不符', 'Unexpected paper in inspection result'));
+        plan.completed.push({ status: item.status, reason: item.reason ?? null, pageCount: item.pageCount });
+        const status = outcomeStatusForIdentity(item);
+        const entry: BatchOutcomeEntry = {
+          paperId: current.id,
+          status,
+          code: item.reason ?? item.status,
+          updatedAt: Date.now(),
+        };
+        activeOutcomes[current.id] = entry;
+        plan.outcomes = activeOutcomes;
+        setLedger({ ...activeOutcomes });
+        setItems(previous => [...previous, item]);
+        cursor++;
+        setProgress(cursor + ' / ' + papers.length);
+        persist(cursor === papers.length ? null : plan);
+        if (cursor === papers.length) job.paused = false;
+      }
+    } };
+    void resume(job);
+  }
+
+  async function restore(plan: QualityPlan) {
+    const run = ++generation.current;
+    if (plan.outcomes) {
+      setLedger({ ...plan.outcomes });
+    }
+    if (plan.kind === 'search') {
+      const current = await verifyPlan(plan.paper);
+      if (run === generation.current) await search(plan.source, current, plan);
+      return;
+    }
+    const papers: LiteraturePaper[] = [];
+    for (const version of plan.papers) {
+      papers.push(await verifyPlan(version));
+      if (run !== generation.current) return;
+    }
+    setLibrary(papers);
+    setMissing(false);
+    check(papers, plan);
+  }
+
+  async function search(source: PdfQualitySource, current: LiteraturePaper, savedSearch?: SearchPlan) {
+    const run = generation.current;
+    const directory = await selectPdfSearchDirectory(source === 'zotero' ? l('选择 Zotero storage 目录', 'Choose Zotero storage') : l('选择 PDF 目录', 'Choose PDF folder'));
+    if (!directory) return;
+    const directoryHash = await fingerprint(directory);
+    if (run !== generation.current) return;
+    if (savedSearch && savedSearch.directoryHash !== directoryHash) {
+      throw Error(l('请选择原搜索目录', 'Choose the original search folder.'));
+    }
+    const plan: SearchPlan = savedSearch ?? {
+      kind: 'search',
+      paper: paperVersion(current),
+      source,
+      directoryHash,
+      pages: [],
+      cursor: 0,
+      total: 0,
+      outcomes: Object.keys(ledger).length > 0 ? { ...ledger } : undefined,
+    };
+    if (!savedSearch) persist(plan);
+    setTarget(current);
+    setSelection(null);
+    setCandidates([]);
+    setShown(20);
+    setWarnings([]);
+    setProgress(savedSearch ? l('正在核对已搜索的文件…', 'Verifying previous files…') : l('搜索中…', 'Searching…'));
+    const found = new Map<string, PdfCandidate>();
+    const issues = new Set<string>();
+    let cursor = 0;
+    const job: Task = { paused: false, async run(active) {
+      await verifyPlan(current);
+      if (!active()) return;
+      while (!job.paused && cursor >= 0) {
+        const result = await findPdfCandidates({ paperId: current.id, directory, source, cursor, limit: 10 });
+        const hash = await pageFingerprint(result);
+        if (!active()) return;
+        if (cursor === 0 && result.directoryFingerprint) {
+          if (plan.directoryFingerprint && plan.directoryFingerprint !== result.directoryFingerprint) {
+            throw Error(l('目录内容已变化，请重新搜索', 'Folder contents changed. Start a new search.'));
+          }
+          plan.directoryFingerprint = result.directoryFingerprint;
+        }
+        if (cursor < plan.cursor && plan.pages[cursor / 10] !== hash) {
+          throw Error(l('目录内容已变化，请重新搜索', 'Folder contents changed. Start a new search.'));
+        }
+        if (cursor === plan.cursor && result.nextCursor !== null) {
+          plan.pages.push(hash);
+          plan.cursor = result.nextCursor;
+          plan.total = result.total;
+          persist(plan);
+        }
+        for (const warning of result.warnings) issues.add(warning);
+        for (const file of result.candidates) {
+          const key = file.contentHash || file.sourcePath;
+          if (found.has(key)) issues.add('duplicate');
+          else found.set(key, file);
+        }
+        setCandidates([...found.values()].sort((a, b) => Number(b.status === 'consistent') - Number(a.status === 'consistent')));
+        setWarnings([...issues]);
+        setProgress((result.nextCursor ?? result.total) + ' / ' + result.total);
+        cursor = result.nextCursor ?? -1;
+        if (cursor < 0) {
+          persist(null);
+          job.paused = false;
+        }
+      }
+    } };
+    void resume(job);
+  }
+
+  async function queryExternal(current: LiteraturePaper) {
+    const selectedSources = ALL_EXTERNAL_SOURCES.filter(source => externalSources.has(source));
+    if (!selectedSources.length) {
+      throw Error(l('请至少勾选一个外部来源', 'Select at least one external source.'));
+    }
+    const doi = normalizeDoi(current.doi ?? '');
+    const title = current.title?.trim() || null;
+    if (!doi && !title) {
+      throw Error(l('缺少公开 DOI 或题名，无法查询外部候选', 'A public DOI or title is required to query external sources.'));
+    }
+    setTarget(current);
+    setExternalQueried(false);
+    setExternalCandidates([]);
+    setExternalErrors([]);
+    const result = await queryExternalPdfCandidates({
+      paperId: current.id,
+      doi: doi || null,
+      title,
+      sources: selectedSources,
+    });
+    setExternalCandidates(result.candidates);
+    setExternalErrors(result.errors);
+    setExternalQueried(true);
+  }
+
+  async function previewCandidate(file: PdfCandidate) {
+    setSelection(null);
+    task.current = null;
+    setPhase('idle');
+    const latest = await verifyPlan(target);
+    const change = candidateChange(latest, file);
+    const preview = await previewLibraryAttachmentChange(change);
+    const request = confirmedChange(change, preview, latest.updatedAt);
+    if (!preview.blockedReasons.length && (!request || !file.contentHash ||
+      !preview.affectedFiles.some(f => f.contentHash === file.contentHash && f.storedPath === file.sourcePath))) {
+      recordOutcome(latest.id, 'conflict', 'changed');
+      throw Error(l('文件或文献已变化，请重新搜索', 'File or paper changed. Search again.'));
+    }
+    if (preview.blockedReasons.length > 0) {
+      recordOutcome(latest.id, 'conflict', 'blocked');
+    }
+    setTarget(latest);
+    setSelection({ preview, request, sourcePath: file.sourcePath });
+  }
+
+  async function confirm(choice: Selection) {
+    if (!choice.request) return;
+    try {
+      const result = await commitLibraryAttachmentChange(choice.request);
+      const message = [l('已完成', 'Completed'), result.indexStatus, l('待复核', 'Review') + ' ' + (result.reviewCount ?? '—'), ...result.warnings].join(' · ');
+      recordOutcome(target.id, 'success', 'committed', message);
+      setSelection(null);
+      setCandidates([]);
+      setItems(previous => previous.filter(item => item.paperId !== target.id));
+    } catch (err) {
+      recordOutcome(target.id, 'failed', 'commit-failed', String(err));
+      throw err;
+    }
+    const updated = await getLibraryPaper(target.id);
+    if (updated) {
+      setTarget(updated);
+      setLibrary(previous => previous.map(p => p.id === updated.id ? updated : p));
+      emitNativePaperUpdated(updated);
+    }
+  }
+
+  function sources(current: LiteraturePaper) {
+    const doi = normalizeDoi(current.doi ?? '');
+    const links = doi && !/[?#\\]/.test(doi) ? [
+      [l('DOI / 出版社', 'DOI / publisher'), 'https://doi.org/' + doi.split('/').map(encodeURIComponent).join('/')],
+      ['Crossref', 'https://search.crossref.org/?q=' + encodeURIComponent(doi)],
+      [l('CORE 开放仓储', 'CORE repositories'), 'https://core.ac.uk/search?q=' + encodeURIComponent(doi)],
+    ] : [];
+    const hasPublicId = Boolean(doi || current.title?.trim());
+    return <div className={row} role="group" aria-label={l('查找候选', 'Find candidates') + ' · ' + current.title}>
+      <button type="button" className={button} disabled={locked} onClick={() => void perform(() => search('local', current))}>{l('本地目录', 'Local folder')}</button>
+      <button type="button" className={button} disabled={locked} onClick={() => void perform(() => search('zotero', current))}>{l('Zotero 存储目录', 'Zotero storage')}</button>
+      <div className="w-full space-y-1 rounded bg-[var(--pq-surface-1)] p-2">
+        <div className={row}>
+          <span>{l('外部候选来源', 'External sources')}:</span>
+          {ALL_EXTERNAL_SOURCES.map(sourceId => (
+            <label key={sourceId} className="inline-flex items-center gap-1">
+              <input
+                type="checkbox"
+                disabled={locked}
+                checked={externalSources.has(sourceId)}
+                onChange={e => {
+                  const next = new Set(externalSources);
+                  if (e.target.checked) next.add(sourceId);
+                  else next.delete(sourceId);
+                  setExternalSources(next);
+                }}
+              />
+              {sourceLabels[sourceId]}
+            </label>
+          ))}
+          <button
+            type="button"
+            className={button}
+            disabled={locked || externalSources.size === 0 || !hasPublicId}
+            onClick={() => void perform(() => queryExternal(current))}
+          >
+            {l('查询结构化候选', 'Query structured candidates')}
+          </button>
+        </div>
+        <p className="text-[var(--pq-text-muted)]">
+          {l('仅向所选公开来源发送 DOI 或题名，不自动下载或替换。', 'Sends only public DOI or title to selected sources. Never auto-downloads or auto-replaces.')}
+        </p>
+      </div>
+      {links.length > 0 && <details className="w-full">
+        <summary>{l('用公开 DOI 在浏览器中查询', 'Look up public DOI in browser')} · {doi}</summary>
+        {links.map(([label, url]) => <div key={url} className="my-1">
+          <button type="button" className={button} disabled={busy} onClick={() => void perform(() => openExternalUrl(url))}>{label} ↗</button>
+          <p className="text-[var(--pq-text-muted)]">{url}</p>
+        </div>)}
+        <p>{l('取得授权 PDF 后，选择本地目录预览。', 'After saving an authorized PDF, choose its local folder to preview it.')}</p>
+      </details>}
+    </div>;
+  }
+
+  const ledgerEntries = Object.values(ledger);
+  const unledgeredOutcomes = Object.entries(outcomes).filter(([id]) => !ledger[id]);
+
+  return <section className="space-y-2 break-words text-xs text-[var(--pq-text)] [overflow-wrap:anywhere]" aria-label={l('PDF 检查与补齐', 'PDF quality')}>
+    {storageIssue && <p role="status">{l('断点保存失败，进度仅在当前面板可用。', 'Could not save progress. Resume in this panel only.')}</p>}
+    {saved && phase !== 'running' && <div className={row}>
+      {phase === 'idle' && <>
+        <span>{saved.kind === 'inspection'
+          ? l('上次检查', 'Previous check') + ' · ' + saved.completed.length + ' / ' + saved.papers.length
+          : l('上次搜索，请重新选择原目录', 'Previous search. Reselect the original folder') + ' · ' + saved.cursor + ' / ' + saved.total}</span>
+        <button type="button" className={button} disabled={busy} onClick={() => void perform(() => restore(saved))}>{l('继续上次任务', 'Resume saved task')}</button>
+      </>}
+      <button type="button" className={button} disabled={busy} onClick={discard}>{l('清除断点', 'Discard checkpoint')}</button>
+    </div>}
+    <div className={row}>
+      <button type="button" className={button} disabled={locked} onClick={() => check([paper])}>{l('检查 PDF 与题录', 'Check PDF against metadata')}</button>
+      <label><input type="checkbox" disabled={locked} checked={deep} onChange={e => setDeep(e.target.checked)} /> {l('抽查正文和末页', 'Sample body and last page')}</label>
+      <button type="button" className={button} disabled={locked} onClick={() => void perform(async () => setLibrary(await listAllLibraryPapers()))}>{l('选择多篇', 'Select papers')}</button>
+    </div>
+    {library.length > 0 && <fieldset disabled={locked} className="space-y-2">
+      <label><input type="checkbox" checked={missing} onChange={e => setMissing(e.target.checked)} /> {l('仅缺全文', 'Missing full text only')}</label>
+      <div className="max-h-40 overflow-auto">{visible.map(p => <label key={p.id} className="block">
+        <input type="checkbox" checked={selected.has(p.id)} onChange={e => {
+          const next = new Set(selected);
+          if (e.target.checked) next.add(p.id);
+          else next.delete(p.id);
+          setSelected(next);
+        }} /> {p.title || p.id}
+      </label>)}</div>
+      <button type="button" className={button} onClick={() => setSelected(new Set(visible.map(p => p.id)))}>{l('全选', 'Select all')}</button>
+      <button type="button" className={button} disabled={!batch.length} onClick={() => check(batch)}>{l('检查所选', 'Check selected')} ({batch.length})</button>
+    </fieldset>}
+    <div className={row}>
+      <span role="status">{progress} {phase === 'cancelled' && l('已取消', 'Cancelled')}</span>
+      {phase === 'running' && <button type="button" className={button} onClick={() => {
+        if (task.current) task.current.paused = true;
+      }}>{l('暂停', 'Pause')}</button>}
+      {(phase === 'paused' || phase === 'cancelled') && <button type="button" className={button} disabled={busy} onClick={() => task.current && void resume(task.current)}>{l('继续或重试', 'Resume or retry')}</button>}
+      {(phase === 'paused' || phase === 'running') && <button type="button" className={button} onClick={() => {
+        generation.current++;
+        setPhase('cancelled');
+      }}>{l('取消', 'Cancel')}</button>}
+    </div>
+    {error && <p role="alert" className="text-[var(--pq-danger)]">{error}</p>}
+    <p>{l('查找候选', 'Find candidates')} · {paper.title}</p>
+    {sources(paper)}
+    <div className="max-h-64 space-y-3 overflow-auto">{items.map(item => {
+      const current = library.find(p => p.id === item.paperId) ?? paper;
+      return <article key={item.paperId}>
+        <p>{current.title} · {item.fileName}</p>
+        <Evidence item={item} />
+        {current.id !== paper.id && sources(current)}
+      </article>;
+    })}</div>
+    {externalErrors.length > 0 && <div className="space-y-1" role="status">
+      {externalErrors.map((errItem, index) => (
+        <p key={`${errItem.source}-${index}`} className="text-[var(--pq-danger)]">
+          {sourceLabels[errItem.source]} · {externalErrorLabels[errItem.code]}
+          {errItem.statusCode ? ` (HTTP ${errItem.statusCode})` : ''}
+        </p>
+      ))}
+    </div>}
+    {externalQueried && externalCandidates.length === 0 && externalErrors.length === 0 && (
+      <p role="status">{l('所选外部来源未返回候选记录。', 'Selected external sources returned no candidates.')}</p>
+    )}
+    {externalCandidates.length > 0 && <div className="max-h-72 space-y-2 overflow-auto rounded bg-[var(--pq-surface-1)] p-2">
+      <strong>{l('结构化外部候选', 'Structured external candidates')} · {target.title}</strong>
+      {externalCandidates.map((cand, index) => (
+        <article key={`${cand.source}-${cand.publicUrl}-${index}`} className="space-y-1 border-b border-[var(--pq-border)] pb-2 last:border-b-0">
+          <p>
+            <strong>{sourceLabels[cand.source]}</strong> · {cand.versionDescription}
+            {' · '}{cand.fileSize ? `${Math.ceil(cand.fileSize / 1024)} KiB` : l('大小未知', 'Size unknown')}
+            {' · '}{cand.pageCount ? `${cand.pageCount} ${l('页', 'pages')}` : l('页数未知', 'Pages unknown')}
+          </p>
+          <p className="text-[var(--pq-text-muted)]">{cand.publicUrl}</p>
+          {cand.conflicts.length > 0 && (
+            <p className="text-[var(--pq-danger)]">
+              <strong>{l('存在冲突', 'Conflicts')}:</strong> {cand.conflicts.map(f => evidenceFields[f] ?? f).join(' · ')}
+            </p>
+          )}
+          {cand.evidence.length > 0 && (
+            <ul>
+              {cand.evidence.map((e, eIndex) => (
+                <li key={eIndex}>
+                  {e.conflict && <strong>{l('冲突', 'Conflict')} · </strong>}
+                  {evidenceFields[e.field] ?? e.field} · {e.expected && e.expected !== e.actual ? `${e.expected} → ` : ''}{e.actual}
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className={row}>
+            <button type="button" className={button} disabled={busy} onClick={() => void perform(() => openExternalUrl(cand.publicUrl))}>
+              {l('打开公开链接', 'Open public link')} ↗
+            </button>
+            <button type="button" className={button} disabled={locked} onClick={() => void perform(() => search('local', target))}>
+              {l('选择本地已下载 PDF 预览', 'Choose saved local PDF to preview')}
+            </button>
+          </div>
+        </article>
+      ))}
+    </div>}
+    {warnings.length > 0 && <p role="status">{warnings.map(w => notices[w] ?? w).join(' · ')}</p>}
+    {candidates.length > 0 && <div className="max-h-72 space-y-3 overflow-auto">
+      <strong>{target.title} · {target.doi}</strong>
+      {candidates.slice(0, shown).map(file => <article key={file.sourcePath}>
+        <p>{file.source === 'zotero' ? 'Zotero' : l('本地', 'Local')} · {file.sourcePath} · {Math.ceil(file.fileSize / 1024)} KiB · {file.version}</p>
+        <Evidence item={file} />
+        <button type="button" className={button} disabled={locked} onClick={() => void perform(() => previewCandidate(file))}>
+          {l('预览', 'Preview')} {file.fileName}
+        </button>
+      </article>)}
+      {candidates.length > shown && <button type="button" className={button} onClick={() => setShown(shown + 20)}>{l('显示更多候选', 'Show more candidates')}</button>}
+    </div>}
+    {selection && <div className="space-y-2 rounded bg-[var(--pq-surface-1)] p-2">
+      <strong>{target.title} · {selection.preview.action === 'replace' ? l('替换并保留旧版本', 'Replace and keep previous version') : l('复制并添加原文', 'Copy and attach original')}</strong>
+      <AttachmentImpact preview={selection.preview} current={primaryPdf(target)} candidate={selection.sourcePath} />
+      <div className={row}>
+        <button type="button" className={button} disabled={busy} onClick={() => {
+          setSelection(null);
+          recordOutcome(target.id, 'skipped', 'skipped', l('已跳过此候选', 'Candidate skipped'));
+        }}>{l('跳过此候选', 'Skip candidate')}</button>
+        <button type="button" className={button} disabled={locked || !selection.request} onClick={() => void perform(() => confirm(selection))}>
+          {l('确认', 'Confirm')} {selection.preview.action === 'replace' ? l('替换原文', 'replacement') : l('添加原文', 'attachment')}
+        </button>
+      </div>
+    </div>}
+    {ledgerEntries.map(entry => {
+      const title = library.find(p => p.id === entry.paperId)?.title ?? (entry.paperId === paper.id ? paper.title : entry.paperId);
+      const detail = outcomes[entry.paperId];
+      return <p role="status" key={entry.paperId}>
+        {title} · {ledgerStatusLabels[entry.status]}{detail ? ` · ${detail}` : ''}
+      </p>;
+    })}
+    {unledgeredOutcomes.map(([id, message]) => <p role="status" key={id}>{library.find(p => p.id === id)?.title ?? paper.title} · {message}</p>)}
+  </section>;
+}

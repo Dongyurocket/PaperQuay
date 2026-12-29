@@ -1,3 +1,4 @@
+import { locationAttachmentId, matchesAttachment } from '../readerAttachments';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { emitJumpToNoteAnchor } from '../../../app/appEvents';
 import {
@@ -179,9 +180,11 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
         citation.pageIndex !== null && citation.pageIndex !== undefined
           ? `P${citation.pageIndex + 1}`
           : citation.label;
-      emitJumpToNoteAnchor({
+      const jump = {
         requestId: `qa-cite-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
-        jumpSource: 'agent-rag',
+        jumpSource: 'agent-rag' as const,
+        attachmentId: citation.attachmentId,
+        contentHash: citation.contentHash,
         targetPaperId,
         noteId: `qa-citation:${citation.id}`,
         noteTitle: citation.paperTitle || targetPaperId,
@@ -193,7 +196,8 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
         pageIndex: citation.pageIndex ?? null,
         previewText: citation.previewText ?? null,
         sourceType: citation.sourceType,
-      });
+      };
+      emitJumpToNoteAnchor(jump);
       setStatusMessage(
         lRef.current(
           `正在新标签页打开《${citation.paperTitle ?? targetPaperId}》并跳转到 ${pageLabel}`,
@@ -208,6 +212,11 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     (citation: DocumentChatCitation) => {
       if (citation.paperId && citation.paperId !== currentDocument.itemKey) {
         handleOpenCitationInNewTab(citation);
+        return;
+      }
+      if (!matchesAttachment(currentDocument, citation)) {
+        if (locationAttachmentId(citation) && citation.paperId) handleOpenCitationInNewTab(citation);
+        else setStatusMessage(lRef.current('旧版来源待确认，请核对引用文件', 'Check the source PDF for this historical citation'));
         return;
       }
       const samePageBlocks =
@@ -280,7 +289,7 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     [
       activateBlock,
       assistantDetached,
-      currentDocument.itemKey,
+      currentDocument,
       flatBlocks,
       handleOpenCitationInNewTab,
       lRef,

@@ -61,6 +61,22 @@ function requestSchema(properties = {}, required = Object.keys(properties)) {
   return fields({ request: objectSchema(properties, { required, additionalProperties: true }) });
 }
 
+const pdfChange = {
+  paperId: string, action: { enum: ['attach-original', 'replace', 'remove', 'relocate', 'swap', 'demote',
+    'set-primary', 'resolve-primary', 'attach-version', 'attach-supplementary', 'attach-translation', 'replace-translation',
+    'update-translation', 'update-version'] },
+  attachmentId: string, originalAttachmentId: optionalString, sourcePath: string, newPath: string,
+  language: optionalString, variant: { enum: ['default', 'standard', 'sbs'] },
+  importMode: { enum: ['copy', 'keep'] }, oldDisposition: { enum: ['detach', 'translated', 'version', 'delete'] },
+  label: string, source: string, versionDate: string, deleteFile: bool, rebuild: bool,
+};
+const pdfStrings = stringArraySchema();
+const pdfPage = { cursor: count, limit: pageNumber };
+const pdfState = fields({
+  paperId: string, state: string, sourceStatus: string, primaryAttachmentId: optionalString, sourceRevision: count,
+  sourcePaused: bool, candidateAttachmentIds: pdfStrings, contentHash: optionalString, warnings: pdfStrings,
+}, ['paperId', 'state', 'primaryAttachmentId', 'sourceRevision', 'candidateAttachmentIds', 'contentHash', 'warnings']);
+
 const exportOptions = {
   type: ['object', 'null'],
   properties: {
@@ -114,6 +130,78 @@ const COMMAND_SCHEMAS = {
   library_get_settings: { args: objectSchema() },
   library_init: { args: objectSchema() },
   library_inspect_pdf_assets: { args: objectSchema() },
+  library_preview_pdf_locators: {
+    args: fields({ request: fields({ paperId: string, attachmentId: string }) }),
+    result: { type: 'array', items: record },
+  },
+  library_save_pdf_locator: {
+    args: fields({ request: fields({ paperId: string, attachmentId: string, noteId: string, anchorId: string,
+      action: { enum: ['accept', 'skip', 'undo'] }, pageNumber, token: string },
+    ['paperId', 'attachmentId', 'noteId', 'anchorId', 'action', 'token']) }),
+    result: record,
+  },
+  library_resolve_pdf_locator: {
+    args: fields({ request: fields({ paperId: string, noteId: string, anchorId: string }) }),
+    result: { type: ['object', 'null'] },
+  },
+  library_export_pdf_copy: {
+    args: fields({ request: fields({ paperId: string, attachmentId: string, destination: string }) }), result: bool,
+  },
+  library_preview_attachment_change: {
+    args: fields({ request: fields(pdfChange, ['paperId', 'action']) }),
+    result: fields({ paperId: string, action: string, expectedUpdatedAt: count, previewVersion: string,
+      before: pdfState, after: pdfState, affectedFiles: { type: 'array', items: record },
+      affectedLocators: { type: 'array', items: record }, affectedJobs: { type: 'array', items: record },
+      warnings: pdfStrings, blockedReasons: pdfStrings }),
+  },
+  library_commit_attachment_change: {
+    args: fields({ request: fields({ ...pdfChange, expectedUpdatedAt: count, previewVersion: string, requestId: string },
+      ['paperId', 'action', 'expectedUpdatedAt', 'previewVersion', 'requestId']) }),
+    result: fields({ paperId: string, operationId: string, action: string, primaryAttachmentId: optionalString,
+      sourceRevision: count, sourceStatus: string, attachments: { type: 'array', items: record },
+      affectedAttachments: { type: 'array', items: record }, updatedAt: count, warnings: pdfStrings,
+      deletedFile: bool, reviewCount: { type: ['integer', 'null'] }, indexStatus: string, rebuild: record },
+    ['paperId', 'operationId', 'primaryAttachmentId', 'sourceRevision', 'attachments', 'updatedAt', 'warnings',
+      'deletedFile', 'reviewCount', 'indexStatus']),
+  },
+  library_list_attachment_history: {
+    args: fields({
+      request: fields({ paperId: string, detachedOnly: bool }, ['paperId']),
+    }),
+    result: { type: 'array', items: record },
+  },
+  library_reopen_historical_attachment: {
+    args: fields({
+      request: fields({ paperId: string, attachmentId: string, operationId: optionalString }, ['paperId', 'attachmentId']),
+    }),
+    result: record,
+  },
+  library_inspect_pdf_identity: {
+    args: fields({ request: fields({ ...pdfPage, paperIds: pdfStrings, depth: { enum: ['quick', 'deep'] } }, ['paperIds']) }),
+    result: fields({ total: count, nextCursor: { type: ['integer', 'null'] }, items: { type: 'array', items: record } }),
+  },
+  library_find_pdf_candidates: {
+    args: fields({ request: fields({ ...pdfPage, paperId: string, directory: string, source: string }, ['paperId', 'directory']) }),
+    result: fields({ total: count, nextCursor: { type: ['integer', 'null'] }, warnings: pdfStrings,
+      candidates: { type: 'array', items: record }, directoryFingerprint: optionalString },
+    ['total', 'nextCursor', 'warnings', 'candidates']),
+  },
+  library_query_external_pdf_candidates: {
+    args: fields({
+      request: fields({
+        paperId: string,
+        doi: optionalString,
+        title: optionalString,
+        sources: { type: 'array', items: { type: 'string', enum: ['doi', 'crossref', 'core'] }, minItems: 1 },
+      }, ['sources']),
+    }),
+    result: fields({
+      candidates: { type: 'array', items: record },
+      errors: { type: 'array', items: record },
+      queriedSources: { type: 'array', items: { type: 'string', enum: ['doi', 'crossref', 'core'] } },
+      deduplicatedCount: count,
+    }),
+  },
   library_list_categories: { args: objectSchema() },
   library_list_citation_keys: { args: objectSchema() },
   library_list_paper_ids: { args: objectSchema({ request: record }) },
@@ -121,9 +209,15 @@ const COMMAND_SCHEMAS = {
   library_list_tags: { args: objectSchema() },
   library_move_category: { args: requestSchema({ categoryId: string, parentId: optionalString }, ['categoryId']) },
   library_query_papers: { args: objectSchema({ request: record }) },
-  library_record_reading: { args: requestSchema({ paperId: string, lastReadAt: { type: 'integer' } }) },
+  library_record_reading: { args: requestSchema({
+    paperId: string, lastReadAt: { type: 'integer' }, attachmentId: string, sourceRevision: count,
+  }, ['paperId', 'lastReadAt']) },
   library_relocate_attachment: { args: requestSchema({ attachmentId: string, newPath: string }) },
-  library_remove_attachment: { args: requestSchema({ attachmentId: string }) },
+  library_remove_attachment: {
+    args: objectSchema({
+      request: objectSchema({ attachmentId: string, deleteFile: bool }, { required: ['attachmentId'], additionalProperties: true }),
+    }, { required: ['request'] }),
+  },
   library_reorder_papers: { args: requestSchema({ paperIds: stringArraySchema() }) },
   library_select_pdf_files: { args: objectSchema() },
   library_set_paper_categories: { args: requestSchema({ paperId: string, categoryIds: stringArraySchema() }) },

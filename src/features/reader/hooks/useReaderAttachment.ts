@@ -1,0 +1,32 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { JumpToNoteAnchorEventDetail } from '../../../app/appEvents';
+import type { WorkspaceItem } from '../../../types/reader';
+import { locationAttachmentId, selectReaderAttachment } from '../readerAttachments';
+
+export function useReaderAttachment(
+  document: WorkspaceItem,
+  pendingJump?: JumpToNoteAnchorEventDetail | null,
+  request?: { attachmentId?: string },
+) {
+  const jumpId = locationAttachmentId(pendingJump?.pdfLocation) ?? locationAttachmentId(pendingJump);
+  const { sourceRevision, pdfVariants } = document;
+  const [selection, setSelection] = useState<{ id?: string; revision?: number }>({
+    id: request?.attachmentId, revision: sourceRevision,
+  });
+  const [lastRequest, setLastRequest] = useState(request);
+  if (request !== lastRequest) {
+    setLastRequest(request);
+    if (request) setSelection({ id: request.attachmentId, revision: sourceRevision });
+  }
+  useEffect(() => {
+    if (jumpId) setSelection({ id: jumpId, revision: sourceRevision });
+  }, [jumpId, sourceRevision]);
+
+  const selectedId = jumpId ?? (selection.revision === sourceRevision ? selection.id : undefined);
+  const view = useMemo(() => selectReaderAttachment(document, selectedId), [document, selectedId]);
+  const selectPath = useCallback((path: string) => {
+    const variant = pdfVariants?.find(entry => entry.path === path);
+    if (variant?.attachmentId) setSelection({ id: variant.attachmentId, revision: sourceRevision });
+  }, [pdfVariants, sourceRevision]);
+  return { view, selectPath };
+}

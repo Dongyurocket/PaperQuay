@@ -148,20 +148,37 @@ function HeaderReadingModeTabs({
 
 function HeaderPdfVersionControl({
   currentPdfPath,
+  currentPdfVariantLabel,
   availablePdfOptions,
   onCurrentPdfPathChange,
 }: Pick<
   ReaderWorkspaceHeaderProps,
-  'currentPdfPath' | 'availablePdfOptions' | 'onCurrentPdfPathChange'
+  'currentPdfPath' | 'currentPdfVariantLabel' | 'availablePdfOptions' | 'onCurrentPdfPathChange'
 >) {
   const l = useLocaleText();
-
-  if (availablePdfOptions.length <= 1) {
-    return null;
-  }
-
   const selectedPdfOption =
     availablePdfOptions.find((option) => option.path === currentPdfPath) ?? availablePdfOptions[0];
+
+  if (availablePdfOptions.length <= 1) {
+    const badgeLabel = selectedPdfOption?.label || currentPdfVariantLabel;
+    if (!badgeLabel) {
+      return null;
+    }
+    const badgeTitle = selectedPdfOption?.title && selectedPdfOption.title !== badgeLabel
+      ? `${badgeLabel} · ${selectedPdfOption.title}`
+      : badgeLabel;
+
+    return (
+      <span
+        data-testid="reader-pdf-role-badge"
+        title={badgeTitle}
+        aria-label={`${l('PDF 版本', 'PDF version')}: ${badgeLabel}`}
+        className="inline-flex h-8 min-w-0 max-w-44 items-center rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2.5 text-[11px] font-medium text-[var(--pq-text-muted)]"
+      >
+        <span className="truncate">{badgeLabel}</span>
+      </span>
+    );
+  }
 
   return (
     <label className="relative inline-flex h-8 min-w-0 max-w-44 items-center rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[11px] text-[var(--pq-text-muted)]">
@@ -175,7 +192,7 @@ function HeaderPdfVersionControl({
       >
         {availablePdfOptions.map((option) => (
           <option key={option.path} value={option.path}>
-            {option.label}
+            {option.title ? `${option.label} · ${option.title}` : option.label}
           </option>
         ))}
       </select>
@@ -296,7 +313,7 @@ export function ReaderWorkspaceHeader({
   documentCreators,
   documentYear,
   currentPdfName,
-  currentPdfVariantLabel: _currentPdfVariantLabel,
+  currentPdfVariantLabel,
   currentPdfPath,
   availablePdfOptions,
   workspaceStage,
@@ -325,6 +342,7 @@ export function ReaderWorkspaceHeader({
     `${l('作者', 'Author')}: ${documentCreators || l('未知作者', 'Unknown author')}`,
     documentYear ? `${l('年份', 'Year')}: ${documentYear}` : '',
     currentPdfName ? `${l('文件', 'File')}: ${currentPdfName}` : '',
+    currentPdfVariantLabel ? `${l('PDF 版本', 'PDF version')}: ${currentPdfVariantLabel}` : '',
     activeBlockSummary ? `${l('当前块', 'Current block')}: ${activeBlockSummary}` : '',
     statusMessage ? `${l('状态', 'Status')}: ${statusMessage}` : '',
     l('单击预览，双击进入阅读；Ctrl + 滚轮缩放。', 'Single-click to preview, double-click to read; Ctrl + scroll to zoom.'),
@@ -373,6 +391,7 @@ export function ReaderWorkspaceHeader({
           {workspaceStage === 'reading' ? (
             <HeaderPdfVersionControl
               currentPdfPath={currentPdfPath}
+              currentPdfVariantLabel={currentPdfVariantLabel}
               availablePdfOptions={availablePdfOptions}
               onCurrentPdfPathChange={onCurrentPdfPathChange}
             />

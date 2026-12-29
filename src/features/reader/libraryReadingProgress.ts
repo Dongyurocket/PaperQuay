@@ -3,6 +3,8 @@ import type { PdfScrollPosition, WorkspaceItem } from '../../types/reader';
 export interface LibraryReadingUpdate {
   paperId: string;
   lastReadAt: number;
+  attachmentId?: string;
+  sourceRevision?: number;
   readingProgress?: number;
 }
 
@@ -44,16 +46,22 @@ export function createLibraryReadingWriter(
 
   return {
     record(update: LibraryReadingUpdate) {
-      const previous = pending.get(update.paperId);
+      const key = JSON.stringify([update.paperId, update.attachmentId, update.sourceRevision]);
+      const previous = pending.get(key);
       const progress = update.readingProgress === undefined ? previous?.readingProgress
         : previous?.readingProgress === undefined ? update.readingProgress
           : Math.max(previous.readingProgress, update.readingProgress);
-      pending.set(update.paperId, {
-        paperId: update.paperId,
+      pending.set(key, {
+        ...update,
         lastReadAt: Math.max(previous?.lastReadAt ?? 0, update.lastReadAt),
         ...(progress === undefined ? {} : { readingProgress: progress }),
       });
       if (timer === null) timer = setTimeout(flush, delayMs);
+    },
+    discard() {
+      pending.clear();
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
     },
     flush,
   };
