@@ -296,24 +296,36 @@ jobs:
           node electron/build.cjs ${{ matrix.args }} 2>&1 | tee electron-build.log
 
       - name: Verify Windows installer upgrade
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_from != '' }}
+        if: ${{ github.event_name == 'push' || inputs.upgrade_from != '' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           UPGRADE_FROM: ${{ inputs.upgrade_from }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:UPGRADE_FROM -notmatch '^(?:app-)?v(\d+\.\d+\.\d+)$') { throw 'Expected a stable release tag' }
+          $releaseUrl = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/latest"
+          if ($env:UPGRADE_FROM) {
+            if ($env:UPGRADE_FROM -notmatch '^(?:app-)?v\d+\.\d+\.\d+$') { throw 'Expected a stable release tag' }
+            $releaseUrl = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/tags/$env:UPGRADE_FROM"
+          }
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $release = Invoke-RestMethod $releaseUrl -Headers $headers -SkipHttpErrorCheck -StatusCodeVariable httpStatus
+          if ($httpStatus -eq 404 -and !$env:UPGRADE_FROM) { Write-Output 'First stable release, no previous installation to upgrade'; exit 0 }
+          if ($httpStatus -ne 200 -or $release.draft -or $release.prerelease) { throw 'Could not read the previous stable release' }
+          $tag = $release.tag_name
+          if ($tag -notmatch '^(?:app-)?v(\d+\.\d+\.\d+)$') { throw "Expected a stable release tag, got $tag" }
           $previous = $Matches[1]
           $candidate = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ([version]$previous -ge [version]$candidate) { throw 'Expected an earlier release' }
+          $oldName = "PaperQuay-$previous-win-x64.exe"
+          $asset = $release.assets | Where-Object name -eq $oldName
+          if ([version]$previous -ge [version]$candidate -or !$asset) {
+            if ($env:UPGRADE_FROM) { throw "Expected an earlier Windows x64 installer at $tag" }
+            Write-Output "Latest stable release $tag has no earlier Windows x64 installer for this upgrade"
+            exit 0
+          }
           $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'paperquay-upgrade')
           $installDir = Join-Path $work.FullName 'PaperQuay'
-          $oldName = "PaperQuay-$previous-win-x64.exe"
-          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:UPGRADE_FROM" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $release.draft -or $release.prerelease) { throw 'Expected a published stable release' }
-          $asset = $release.assets | Where-Object name -eq $oldName
-          gh release download $env:UPGRADE_FROM --repo $env:GITHUB_REPOSITORY --pattern $oldName --dir $work.FullName
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern $oldName --dir $work.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Could not download the previous installer' }
           $env:GH_TOKEN = $null
           $oldInstaller = Join-Path $work.FullName $oldName
