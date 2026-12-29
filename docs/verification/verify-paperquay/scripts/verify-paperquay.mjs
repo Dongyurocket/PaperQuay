@@ -647,10 +647,24 @@ async function driveLibraryNaming(client, session, logger, evidenceDir) {
   await switchWorkspace(client, '文库');
   await client.reload();
   await switchWorkspace(client, '文库');
-  await clickVisibleSelector(client, `[data-paper-row-id=${JSON.stringify(paperId)}]`, {
+  const rowSelector = `[data-paper-row-id=${JSON.stringify(paperId)}]`;
+  await clickVisibleSelector(client, rowSelector, {
     description: `paper row ${paperId}`,
     timeoutMs: 20_000,
   });
+  const selectedRow = `${rowSelector}[aria-current="true"]`;
+  const layout = await client.waitFor(
+    `document.querySelector(${JSON.stringify(selectedRow)})?.closest('[data-library-details-mode]')?.dataset.libraryDetailsMode`,
+    { timeoutMs: 15_000, label: 'selected paper in library layout' },
+  );
+  if (layout === 'drawer') {
+    const drawerButton = 'button[data-library-open-details-drawer]';
+    const expanded = await client.waitFor(
+      `document.querySelector(${JSON.stringify(drawerButton)})?.getAttribute('aria-expanded')`,
+      { timeoutMs: 15_000, label: 'details drawer control' },
+    );
+    if (expanded === 'false') await clickVisibleSelector(client, drawerButton, { description: '查看详情' });
+  }
   await client.waitFor(`(() => {
     ${VISIBILITY_HELPER_JS}
     return [...document.querySelectorAll('button[aria-label="更多文献操作"]')].some(__pqIsVisible);
@@ -736,16 +750,25 @@ async function driveLibraryNaming(client, session, logger, evidenceDir) {
     screenshot: shotApplied,
   });
 
-  // 一键撤销整理并验证恢复原文件名。
+  // 单篇弹窗只操作本篇。撤销批次从全库文件名整理入口执行。
+  const normalizeDialog = '[role="dialog"][aria-labelledby="pdf-filename-normalize-title"]';
+  const closeNormalize = `${normalizeDialog} button[aria-label="关闭"]`;
+  await clickVisibleSelector(client, closeNormalize, { description: '关闭单篇文件名整理' });
+  if (layout === 'drawer') {
+    await clickVisibleSelector(client, '[data-library-close-details-drawer]', { description: '关闭详情面板' });
+  }
+  await clickVisibleSelector(client, 'button[aria-label="设置"]');
+  await clickVisibleButtonByText(client, '文库与 Zotero', { selector: 'nav[aria-label="设置分区"] button' });
+  await clickVisibleButtonByText(client, '预览并整理现有 PDF 文件名');
   const undoLabel = await clickVisibleButtonByText(client, '撤销上次整理（', {
-    selector: '[role="dialog"] button',
+    selector: `${normalizeDialog} button`,
   });
   await clickVisibleButtonByText(client, '撤销整理', {
     selector: '[role="dialog"] button',
   });
   const rollbackStatusText = await client.waitFor(`(() => {
     ${VISIBILITY_HELPER_JS}
-    const status = [...document.querySelectorAll('[role="dialog"] [role="status"]')].find(__pqIsVisible);
+    const status = [...document.querySelectorAll(${JSON.stringify(`${normalizeDialog} [role="status"]`)})].find(__pqIsVisible);
     if (!status) return null;
     const text = (status.textContent || '').trim();
     return text.includes('已撤销') ? text : null;
@@ -774,8 +797,9 @@ async function driveLibraryNaming(client, session, logger, evidenceDir) {
     screenshot: shotRollback,
   });
 
-  await clickVisibleSelector(client, '[role="dialog"] button[aria-label="关闭"]', {
-    description: 'close normalize dialog',
+  await clickVisibleSelector(client, closeNormalize, { description: '关闭全库文件名整理' });
+  await clickVisibleButtonByText(client, '关闭', {
+    selector: '[aria-labelledby="pq-preferences-title"] header button',
   });
   return { journey, status: 'passed', paperId, beforeRenamePath, afterRenamePath };
 }
@@ -855,11 +879,9 @@ async function driveReaderCompare(client, session, logger, evidenceDir) {
     ${VISIBILITY_HELPER_JS}
     const renderedPanes = [...document.querySelectorAll('.paperquay-pdf-linked[data-pdf-phase="page-rendered"]')].filter(__pqIsVisible);
     const translatedHeader = [...document.querySelectorAll('.pq-translated-pane-header')].find(__pqIsVisible);
-    const hasTranslatedMarker = Boolean(
-      translatedHeader?.querySelector('.pq-translated-pane-title')?.textContent?.includes('翻译版 PDF')
-      || translatedHeader?.querySelector('[aria-label="翻译版 PDF 缩放"]'),
-    );
-    return renderedPanes.length >= 2 && Boolean(translatedHeader) && hasTranslatedMarker;
+    const translatedPage = translatedHeader?.parentElement?.querySelector('.paperquay-pdf-linked[data-pdf-phase="page-rendered"]');
+    return renderedPanes.length >= 2 && renderedPanes.includes(translatedPage)
+      && Boolean(translatedHeader?.querySelector('[data-testid="translated-pdf-page-indicator"]'));
   })()`, { timeoutMs: 60_000, label: 'dual PDF compare both panes rendered' });
 
   const shotCompare = path.join(evidenceDir, 'reader-compare-02-compare-rendered.png');
@@ -874,30 +896,33 @@ async function driveReaderCompare(client, session, logger, evidenceDir) {
   });
 
   // 校验「滚动同步」开关可切换并恢复。
-  const syncTitleBefore = await client.evaluate(`(() => {
+  const syncButton = '.pq-translated-pane-header button[aria-pressed]';
+  const syncPressed = `document.querySelector(${JSON.stringify(syncButton)})?.getAttribute('aria-pressed')`;
+  const before = await client.waitFor(syncPressed, { label: 'scroll sync state' });
+  if (before !== 'true' && before !== 'false') throw new Error(`Invalid scroll sync state: ${before}`);
+  const toggled = before === 'true' ? 'false' : 'true';
+  const inToolbar = await client.evaluate(`(() => {
     ${VISIBILITY_HELPER_JS}
-    const btn = [...document.querySelectorAll('button')].find((el) => __pqIsVisible(el) && (el.textContent || '').includes('滚动同步'));
-    return btn ? btn.getAttribute('title') : null;
+    return __pqIsVisible(document.querySelector(${JSON.stringify(syncButton)}));
   })()`);
-  await clickVisibleButtonByText(client, '滚动同步', { selector: 'button' });
-  const syncTitleAfterToggle = await client.evaluate(`(() => {
-    ${VISIBILITY_HELPER_JS}
-    const btn = [...document.querySelectorAll('button')].find((el) => __pqIsVisible(el) && (el.textContent || '').includes('滚动同步'));
-    return btn ? btn.getAttribute('title') : null;
-  })()`);
-  if (!syncTitleBefore || !syncTitleAfterToggle || syncTitleBefore === syncTitleAfterToggle) {
-    throw new Error(`Expected scroll sync button title to toggle: before=${syncTitleBefore}, after=${syncTitleAfterToggle}`);
+  for (const expected of [toggled, before]) {
+    let selector = syncButton;
+    if (!inToolbar) {
+      await clickVisibleSelector(client, '.pq-translated-pane-header button[aria-haspopup="menu"]');
+      selector = `[role="menu"] [role="menuitemcheckbox"][aria-checked="${expected === 'false'}"]`;
+    }
+    await clickVisibleButtonByText(client, '滚动同步', { selector });
+    await client.waitFor(`${syncPressed} === ${JSON.stringify(expected)}`, { label: `scroll sync becomes ${expected}` });
   }
-  await clickVisibleButtonByText(client, '滚动同步', { selector: 'button' });
 
   const shotSync = path.join(evidenceDir, 'reader-compare-03-sync-toggled.png');
   await client.screenshot(shotSync);
   await logger.record({
     journey,
     step: 'toggle-scroll-sync',
-    entryPoint: 'button containing 滚动同步',
+    entryPoint: inToolbar ? '滚动同步' : '更多译版工具 -> 滚动同步',
     status: 'passed',
-    detail: { syncTitleBefore, syncTitleAfterToggle },
+    detail: { before, toggled, restored: before },
     screenshot: shotSync,
   });
 
@@ -968,7 +993,7 @@ async function driveSidebarQa(client, session, logger, evidenceDir) {
   const xrayState = await client.waitFor(`(() => {
     ${VISIBILITY_HELPER_JS}
     const bar = [...document.querySelectorAll('[data-testid="qa-research-status"]')].find(__pqIsVisible);
-    const sendBtn = [...document.querySelectorAll('.pq-chat-composer button[aria-label="发送"]')].find(__pqIsVisible);
+    const sendBtn = [...document.querySelectorAll('.pq-chat-composer button[data-testid="qa-send"]')].find(__pqIsVisible);
     if (!bar || !sendBtn) return null;
     const text = (bar.textContent || '').trim();
     if (!text.includes('可直接运行')) return null;
@@ -1003,7 +1028,7 @@ async function driveSidebarQa(client, session, logger, evidenceDir) {
   const ideaState = await client.waitFor(`(() => {
     ${VISIBILITY_HELPER_JS}
     const bar = [...document.querySelectorAll('[data-testid="qa-research-status"]')].find(__pqIsVisible);
-    const sendBtn = [...document.querySelectorAll('.pq-chat-composer button[aria-label="发送"]')].find(__pqIsVisible);
+    const sendBtn = [...document.querySelectorAll('.pq-chat-composer button[data-testid="qa-send"]')].find(__pqIsVisible);
     if (!bar || !sendBtn) return null;
     const text = (bar.textContent || '').trim();
     if (!text.includes('需输入素材')) return null;
@@ -1194,7 +1219,7 @@ async function driveNotesVault(client, session, logger, evidenceDir) {
 async function driveKnowledgeGraph(client, session, logger, evidenceDir) {
   const journey = 'knowledge-graph';
   const paper = await ensureFixturePaperImported(client, session, logger, journey);
-  await switchWorkspace(client, '图谱');
+  await switchWorkspace(client, '知识图谱');
   await clickVisibleSelector(client, '[aria-label="放大"]');
   const graph = await client.evaluate("window.paperquay.invoke('knowledge_graph_get', { request: {} })");
   if (!JSON.stringify(graph).includes(paper.id)) throw new Error('Graph is missing the fixture paper');

@@ -12,7 +12,7 @@ Library import and PDF filename normalization lets a user import PDFs into Paper
 ## How to get to it (user POV)
 
 - Click `导入 PDF` (`button[title="导入 PDF"]`) in the library toolbar or empty-state call to action, or drag and drop PDF files onto the library list.
-- Select a paper row (`[data-paper-row-id]`) in the `文库` workspace, click `更多文献操作` (`button[aria-label="更多文献操作"]`) in the details pane, and choose `规范化 PDF 文件名…` (`[role="menuitem"]`).
+- Select a paper row in `文库`. In a narrow window, click `查看详情` to open the details drawer. In the details pane, click `更多文献操作` and choose `规范化 PDF 文件名…`.
 - Select multiple papers in the library and trigger batch normalization from the batch action bar.
 - Open `设置` (`button[aria-label="设置"]`), choose `文库与 Zotero`, and open whole-library or translated-only PDF filename normalization.
 
@@ -24,11 +24,11 @@ Preconditions:
 - Runtime fixture `audit-simple.pdf` exists under `<userDataDir>/PaperQuay/verify-fixtures/`.
 
 - **Run automated journey.** Execute `node docs/verification/verify-paperquay/scripts/verify-paperquay.mjs drive --run-id <id> --journey library-naming`. The command exits `0` and writes `library-naming-01..04.png` plus `actions.jsonl` into `.tmp-work/verify-evidence/<id>/`.
-- **Import and trigger renameable diff.** Switch to `button[aria-label="文库"]`; seed `audit-simple.pdf` via `library_import_pdfs` (`importMode: "copy"`) because headless CDP cannot operate native `showOpenDialog`, then update the paper's metadata via `library_update_paper` (`title`, `year`, `authors`) so the managed PDF filename differs from the active naming template. Selecting `[data-paper-row-id="<paperId>"]` reveals `button[aria-label="更多文献操作"]` (`library-naming-01-selected.png`).
+- **Prepare a file for renaming.** In the library, seed `audit-simple.pdf` with `library_import_pdfs` in copy mode. Update its title, year and authors with `library_update_paper` so its filename differs from the naming template. Select the paper and, if its details are collapsed, click `查看详情` (`library-naming-01-selected.png`).
 - **Open normalization preview.** Click `button[aria-label="更多文献操作"]`, then click `[role="menu"] [role="menuitem"]` containing `规范化 PDF 文件名`. The dialog `#pdf-filename-normalize-title` (`规范化 PDF 文件名`) opens, finishes loading (`正在生成文件名预览` disappears), and shows `可改名 1` with `执行规范化 (` enabled (`library-naming-02-preview.png`).
 - **Apply normalization and verify disk side effect.** Click the primary dialog button containing `执行规范化 (`. A `[role="status"]` banner appears containing `整理结果 · 规范化完成` (`已改名 1 项`). A read-only `library_get_paper` lookup and host `fs.access` check confirm `storedPath` changed, the renamed PDF exists on disk, and the old path no longer exists (`library-naming-03-applied.png`).
-- **Rollback normalization and verify restoration.** Click the dialog button containing `撤销上次整理（`, then click `撤销整理` in the `ConfirmDialog`. The `[role="status"]` banner updates to `整理结果 · 已撤销`. Read-only `library_get_paper` and host `fs.access` confirm the original `storedPath` is restored on disk (`library-naming-04-rolled-back.png`).
-- **Close dialog.** Click `[role="dialog"] button[aria-label="关闭"]`. The dialog closes cleanly with zero uncaught renderer exceptions.
+- **Undo the batch.** Close the single-paper dialog and any open details drawer. In `设置 → 文库与 Zotero`, open `预览并整理现有 PDF 文件名…`. Click `撤销上次整理` and confirm with `撤销整理`. Check the `已撤销` result, the restored SQLite attachment path and the file at its original location (`library-naming-04-rolled-back.png`).
+- **Close the windows.** Close the normalization dialog, then close settings.
 
 ## Gotchas
 
