@@ -4,6 +4,10 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.12.1] - 2026-12-29
+
+- **修复非受管附件物理删除前置校验顺序**：在 `electron/backend/pdfAttachmentLifecycle.cjs` 中，当移除请求指定 `deleteFile=true` 时，先于 `inspectFile` 校验 `ownership === 'managed'` 与受管存储目录归属，确保任何外部未授权目录路径均稳定返回 `NOT_MANAGED` 而不依赖平台临时目录授权策略。
+
 ## [0.12.0] - 2026-12-29
 
 本版本完整交付 PDF 附件全生命周期治理与版本管理方案（B1–B10）：在不改变文献 `paperId` 及既有分类、标签、收藏、引用、笔记锚点（ADR-0002）与 QA 会话的前提下，打通原文/译版/历史版本/补充件四角色共存、只读预览确认与原子恢复、跨进程互斥、全通道 RAG/MCP 来源屏障、解绑历史安全回看、页面几何感知定位迁移、本地 PDF 身份质量检查与结构化候选来源补齐，并将 MCP 服务升级至 65 工具（32 只读 / 33 写入）。

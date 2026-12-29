@@ -1,6 +1,6 @@
 # PaperQuay v{{VERSION}}
 
-## 本版本更新（v0.12.0 — PDF 附件全生命周期治理、版本管理与 MCP 65 工具）
+## 本版本更新（v{{VERSION}} — PDF 附件全生命周期治理、版本管理与 MCP 65 工具）
 
 - **PDF 附件全生命周期与原子安全恢复（B1–B3）**：保持 `paperId` 及分类、标签、收藏、引用、笔记锚点（ADR-0002）与 QA 会话不变，支持原文/译版/历史版本/补充件四角色共存、只读预览确认更换、角色互换与安全移除（默认仅解除关联不删盘）；旧库多原文持久化为 `ambiguous` 待核状态并支持单事务 `set-primary` 合法核定；`result_json`、`recovery_json` v2 与 `.pqbackup` 归档彻底脱敏零本机绝对路径；新增 `fsp.open('wx')` 原子暂存、无硬链接与 Windows 文件占用降级恢复及 SQLite `BEGIN IMMEDIATE` 跨进程租约锁。
 - **全通道 RAG/异步写回隔离与 MCP 65 工具（B4–B6）**：RAG 检索、post-rerank 上下文扩展、相似文档、大纲、图谱及 MCP 正文读取全面实施双快照来源屏障与歧义拦截，为 `aiSummary`/MinerU/RetainPDF 补齐 `sourceRevision` 写回围栏；MCP 升级至 **65 工具（32 只读 / 33 写入）**，封堵旧译版无预览写旁路（默认 `deleteFile=false`）并统一 `pdfRebuildDispatcher.cjs` 重建状态机；桌面端补齐 6 态文件可用性检测、阅读器单选项角色徽章与全量双语/45 视图 0 违规无障碍审计。

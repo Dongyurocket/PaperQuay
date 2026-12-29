@@ -693,6 +693,10 @@ async function planChange(context, request, timestamp) {
       ? null
       : paper.attachments.find((/** @type {any} */ item) => item.id === before.primaryAttachmentId));
     if (source) {
+      if (deleting) {
+        requireChange(normalizeOwnership(source.ownership) === 'managed', 'NOT_MANAGED');
+        requireChange(Boolean(encodeManagedLocation(source.storedPath, settings, context.appPaths)), 'NOT_MANAGED');
+      }
       try {
         old = await inspectFile(source.storedPath, pathPolicy, action !== 'relocate');
       } catch (error) {
