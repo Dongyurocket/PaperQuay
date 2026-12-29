@@ -50,7 +50,7 @@ function resolvePrimaryPdfState(paper) {
 }
 
 function translation(item, request) {
-  let language = item.kind === 'translated-pdf' && item.language !== undefined ? item.language : 'und';
+  let language = item.kind === 'translated-pdf' && item.language !== undefined ? item.language : 'zh-CN';
   if (request.language !== undefined) {
     language = request.language === null ? null : canonicalizeBcp47Language(request.language);
     requireChange(request.language === null || language !== null, 'INVALID_LANGUAGE');

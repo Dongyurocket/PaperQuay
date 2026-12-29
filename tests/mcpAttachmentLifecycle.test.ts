@@ -236,14 +236,16 @@ test('real preview, commit, replay and readback preserve one paper across versio
   assert.equal(edited.attachments.find((item: any) => item.id === attachmentId).label, 'preprint');
   await change('remove_version_pdf', 'remove', { attachmentId });
   const translated = await change('attach_translated_pdf', 'attach-translation', {
-    sourcePath: await sample('translated', 29), language: 'zh-CN', variant: 'standard',
+    sourcePath: await sample('translated', 29), variant: 'standard',
   });
   const translation = translated.attachments.find((item: any) => item.kind === 'translated-pdf');
+  assert.equal(translation.language, 'zh-CN');
   await change('update_translated_pdf', 'update-translation', { attachmentId: translation.id, variant: 'sbs' });
   const revised = await change('replace_translated_pdf', 'replace-translation', {
     attachmentId: translation.id, sourcePath: await sample('revised', 14),
   });
   const revisedId = revised.attachments.find((item: any) => item.kind === 'translated-pdf').id;
+  assert.equal(revised.attachments.find((item: any) => item.id === revisedId).language, 'zh-CN');
   const swapped = await change('swap_pdf_roles', 'swap', {
     originalAttachmentId: version.id, attachmentId: revisedId, language: 'fr',
   });
@@ -253,6 +255,7 @@ test('real preview, commit, replay and readback preserve one paper across versio
   assert.ok(!detached.attachments.some((item: any) => item.id === version.id));
   const demoted = await change('demote_original_pdf', 'demote', { attachmentId: revisedId });
   assert.equal(demoted.primaryAttachmentId, null);
+  assert.equal(demoted.attachments.find((item: any) => item.id === revisedId).language, 'zh-CN');
   const sourcePath = await sample('new', 3);
   const original = await change('attach_original_pdf', 'attach-original', { sourcePath });
   const relocated = await change('relocate_attachment', 'relocate', {

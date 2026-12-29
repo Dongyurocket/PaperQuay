@@ -215,7 +215,7 @@ async function addTranslatedPdfAttachment({
   const isReplaceMode = Boolean(replaceExisting) || Boolean(explicitReplaceId);
   const explicitTarget = explicitReplaceId && (paper.attachments || []).find(item => item.id === explicitReplaceId);
   const normalizedVariant = normalizeTranslatedPdfVariant(variant ?? inferTranslatedPdfVariant(explicitTarget));
-  let attachmentLanguage = language === undefined ? 'und' : null;
+  let attachmentLanguage = language === undefined ? 'zh-CN' : null;
   if (language !== undefined && language !== null) {
     attachmentLanguage = canonicalizeBcp47Language(language);
     if (!attachmentLanguage) throw new Error(`Invalid BCP 47 language tag: ${language}`);

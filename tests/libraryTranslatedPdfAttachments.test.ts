@@ -102,7 +102,6 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
         paperId: 'paper-translated',
         sourcePath: firstSourcePath,
         kind: 'translated-pdf',
-        language: 'zh-CN',
       },
     });
     const firstAttachment = firstUpdate.attachments.find(
@@ -142,6 +141,7 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
         paperId: 'paper-translated',
         sourcePath: secondSourcePath,
         kind: 'translated-pdf',
+        variant: 'sbs',
       },
     });
     const translatedAttachments = secondUpdate.attachments.filter(
@@ -151,10 +151,7 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
     const latestTranslation = translatedAttachments.find((item) => item.id !== firstAttachment.id);
     assert.ok(latestTranslation);
     assert.deepEqual(secondUpdate.attachmentOutcome, { status: 'added', attachmentId: latestTranslation.id });
-    assert.equal(latestTranslation.language, 'und');
-    await assert.rejects(commands.library_add_attachment({ request: {
-      ...sameFileRequest, language: null,
-    } }), { code: 'TRANSLATION_CONFLICT' });
+    assert.equal(latestTranslation.language, 'zh-CN');
     assert.notEqual(latestTranslation.storedPath, firstAttachment.storedPath);
     assert.equal(existsSync(firstAttachment.storedPath), true);
     assert.equal(existsSync(latestTranslation.storedPath), true);
@@ -592,7 +589,7 @@ test('translated PDF replacement preserves the previous attachment when persiste
       paperId: 'paper-save-failure', sourcePath: secondSourcePath, replaceAttachmentId: firstAttachment.id,
     } });
     await commands.library_update_translated_pdf_languages({ request: { changes: [{
-      paperId: 'paper-save-failure', attachmentId: firstAttachment.id, expectedLanguage: 'und', language: 'fr',
+      paperId: 'paper-save-failure', attachmentId: firstAttachment.id, expectedLanguage: 'zh-CN', language: 'fr',
     }] } });
     await assert.rejects(replacing, { code: 'PAPER_CONFLICT' });
     const persistedPaper = store.load().papers.find((paper) => paper.id === 'paper-save-failure');

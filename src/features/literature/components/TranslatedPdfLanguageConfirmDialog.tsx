@@ -20,7 +20,7 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   english: 'en', japanese: 'ja', german: 'de', french: 'fr', spanish: 'es', korean: 'ko',
 };
 
-export default function TranslatedPdfLanguageConfirmDialog({ paperTitle, fileName, defaultLanguage, busy = false, replacing = false, onClose, onConfirm }: Props) {
+export default function TranslatedPdfLanguageConfirmDialog({ paperTitle, fileName, defaultLanguage = 'zh-CN', busy = false, replacing = false, onClose, onConfirm }: Props) {
   const l = useLocaleText();
   const presetSelectId = useId();
   const customInputId = useId();

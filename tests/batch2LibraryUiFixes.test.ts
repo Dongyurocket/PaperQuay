@@ -1003,6 +1003,25 @@ test('translation replacement names the action and only submits a valid or unset
   assert.deepEqual(values, ['pt-BR', null]);
 });
 
+test('translated PDF confirmation defaults an omitted language to zh-CN', async (t) => {
+  currentLocale = 'en-US';
+  const { default: ConfirmLanguage } = await loadBundledModule(
+    'src/features/literature/components/TranslatedPdfLanguageConfirmDialog.tsx', {},
+  );
+  const values: Array<string | null> = [];
+  const view = await mountComponent(ConfirmLanguage, {
+    paperTitle: 'Paper', fileName: 'translation.pdf',
+    onClose() {}, onConfirm: (language: string | null) => values.push(language),
+  });
+  t.after(() => view.unmount());
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const input = dialog.querySelector('input')!;
+  const submit = dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  assert.equal(input.value, 'zh-CN');
+  await act(async () => submit.click());
+  assert.deepEqual(values, ['zh-CN']);
+});
+
 test('single-paper rename limits select-all to the visible tab and omits library rollback history', async (t) => {
   currentLocale = 'en-US';
   const { default: Normalize } = await loadBundledModule(

@@ -167,6 +167,9 @@ export default function TranslatedPdfLanguageDialogs({ active, demoMode, request
   saving: boolean;
 }) {
   const { translatedPdfLanguageDraft, setTranslatedPdfLanguageDraft } = jobs;
+  const replacingAttachment = jobs.translatedPdfAttachDraft
+    ? paperTranslatedPdfAttachment(jobs.translatedPdfAttachDraft.paper, storageDir)?.attachment
+    : null;
   const consumedEdit = useRef<TranslatedLanguageEditRequest | null>(null);
   useEffect(() => {
     if (!request) {
@@ -199,9 +202,10 @@ export default function TranslatedPdfLanguageDialogs({ active, demoMode, request
         onClear={() => saveTranslatedLanguage(null)}
       />}
       {jobs.translatedPdfAttachDraft ? <TranslatedPdfLanguageConfirmDialog
-        replacing={Boolean(paperTranslatedPdfAttachment(jobs.translatedPdfAttachDraft.paper, storageDir))}
+        replacing={Boolean(replacingAttachment)}
         paperTitle={jobs.translatedPdfAttachDraft.paper.title}
         fileName={getFileNameFromPath(jobs.translatedPdfAttachDraft.sourcePath)}
+        defaultLanguage={replacingAttachment?.language ?? (replacingAttachment ? null : undefined)}
         busy={saving}
         onClose={() => jobs.setTranslatedPdfAttachDraft(null)}
         onConfirm={jobs.handleConfirmTranslatedPdfAttach}
