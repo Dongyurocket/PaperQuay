@@ -20,8 +20,8 @@ test('Reader resolves workspace items on demand instead of loading the full libr
   assert.equal(source.includes('readPaperById(paperId)'), true);
   assert.equal(source.includes('createPaperSnapshotReads(getLibraryPaper)'), true);
 
-  // 全库候选只在助手侧栏打开后按需加载，不再挂载时拉取。
-  assert.equal(source.includes('showReaderAssistantSidebar || notePaperCandidatesRequestedRef.current'), true);
+  // 全库候选只在助手侧栏打开后按需加载，并在文库变更后按脏标记刷新，不再挂载时拉取。
+  assert.equal(source.includes('!showReaderAssistantSidebar || !notePaperCandidatesDirtyRef.current'), true);
   assert.equal(source.includes('listAllLibraryPapers({ sortBy: \'updatedAt\', sortDirection: \'desc\' })'), true);
 
   // 概览使用按需缓存，而不是全库数组查找。

@@ -401,6 +401,10 @@ test('KG-01/02/05 UI: KnowledgeGraphWorkspace avoids double get on activate, dec
       libraryEvents: `
         export const LIBRARY_READING_UPDATED_EVENT = 'lib-reading';
         export const NATIVE_PAPER_UPDATED_EVENT = 'paper-updated';
+        export const LIBRARY_CATEGORIES_UPDATED_EVENT = 'lib-categories-updated';
+        export const LIBRARY_PAPERS_DELETED_EVENT = 'lib-papers-deleted';
+        export const LIBRARY_PAPERS_IMPORTED_EVENT = 'lib-papers-imported';
+        export const LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT = 'lib-rag-membership-updated';
       `,
       useTabsStore: 'export const useTabsStore = (sel) => sel({ openNoteTab() {} });',
       perfTrace: 'export const perfMark = () => {}; export const perfMeasure = () => {};',

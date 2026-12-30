@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.14.1。更新日期：2026-12-30。
+> 适用版本：v0.14.2。更新日期：2026-12-30。
 
 PaperQuay 基于**单核心 Operation Catalog**（`electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`）同时提供两套全量外部接口：
 

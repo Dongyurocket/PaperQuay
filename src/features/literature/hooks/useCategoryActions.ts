@@ -11,6 +11,7 @@ import {
 } from '../../../services/library';
 import { toast } from '../../../ui/toast';
 import type { LiteratureCategory, LiteraturePaper } from '../../../types/library';
+import { emitLibraryCategoriesUpdated, emitNativePaperUpdated } from '../libraryEvents';
 import type { LibraryCatalog } from './useLibraryCatalog';
 import type { LibraryConfirmDialogState } from './useBatchOperations';
 
@@ -129,6 +130,7 @@ export function useCategoryActions({
 
         const nextCategories = await listLibraryCategories();
         setCategories(nextCategories);
+        emitLibraryCategoriesUpdated();
         // 创建后切到新分类并直接查询：先登记条件键，避免防抖 effect 重复同一查询。
         markCategoryQueryHandled(category.id);
         setSelectedCategoryId(category.id);
@@ -148,6 +150,7 @@ export function useCategoryActions({
           name,
         });
         setCategories(await listLibraryCategories());
+        emitLibraryCategoriesUpdated();
         setStatusMessage(l('分类已重命名', 'Category renamed'));
       }
 
@@ -192,6 +195,7 @@ export function useCategoryActions({
       const nextSelectedCategoryId = allCategory?.id ?? nextCategories[0]?.id ?? null;
 
       setCategories(nextCategories);
+      emitLibraryCategoriesUpdated();
       // 删除后切到回退分类并直接查询：先登记条件键，避免防抖 effect 重复同一查询。
       markCategoryQueryHandled(nextSelectedCategoryId);
       setSelectedCategoryId(nextSelectedCategoryId);
@@ -223,6 +227,7 @@ export function useCategoryActions({
         defaultRagEnabled: nextDefaultRagEnabled,
       });
       setCategories(await listLibraryCategories());
+      emitLibraryCategoriesUpdated();
       const message = nextDefaultRagEnabled
         ? l(
           `分类「${category.name}」的新导入文献将默认加入本地知识库。`,
@@ -310,6 +315,7 @@ export function useCategoryActions({
       });
 
       setCategories(await listLibraryCategories());
+      emitLibraryCategoriesUpdated();
       setSelectedCategoryId(movedCategory.id);
       setStatusMessage(
         parentId
@@ -335,13 +341,15 @@ export function useCategoryActions({
     }
 
     try {
-      await assignPaperToLibraryCategory({
+      const updatedPaper = await assignPaperToLibraryCategory({
         paperId,
         categoryId: category.id,
       });
+      emitNativePaperUpdated(updatedPaper);
       const nextCategories = await listLibraryCategories();
 
       setCategories(nextCategories);
+      emitLibraryCategoriesUpdated();
       // 拖放分配后切到目标分类并直接查询：先登记条件键，避免防抖 effect 重复同一查询。
       markCategoryQueryHandled(category.id);
       setSelectedCategoryId(category.id);

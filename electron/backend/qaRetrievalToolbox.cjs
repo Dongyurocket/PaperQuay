@@ -466,6 +466,19 @@ function createQaRetrievalToolbox(deps = {}) {
       return null;
     }
   }
+  function hasLiveLibraryDb() {
+    if (sharedStoreDb('library')) return true;
+    const filename = appPaths.libraryDatabasePath || (appPaths.dataDir
+      ? path.join(appPaths.dataDir, 'paperquay-library.sqlite') : '');
+    return Boolean(filename && fs.existsSync(filename));
+  }
+  function hasAuthoritativeRagExclusions() {
+    return Boolean(excludedRagKeysFn || typeof store?.listRagDisabledPaperIds === 'function' || hasLiveLibraryDb());
+  }
+  function hasAuthoritativePdfSources() {
+    if (!hasLiveLibraryDb()) return false;
+    return readDb('library', (db) => hasTable(db, 'paper_pdf_sources') || hasTable(db, 'attachments'), false);
+  }
   function allowedKey(key) {
     const canonical = canonicalDocumentKey(key);
     return Boolean(canonical) && (scopeMode === 'library'
@@ -476,11 +489,14 @@ function createQaRetrievalToolbox(deps = {}) {
     // RAG-09: Cache the exclusion set per turn when backed by the shared library store,
     // keyed on SQLite (data_version, total_changes) so any mid-turn toggle of rag_enabled
     // immediately invalidates the cache (preserving ADR-0003 permission freshness).
+    const authoritative = hasAuthoritativeRagExclusions();
     const stamp = libraryVersionStamp();
     if (stamp !== null && exclusionCache.stamp === stamp && exclusionCache.set) {
       const merged = new Set(exclusionCache.set);
-      for (const [key, paper] of knownPapers) {
-        if (paper.ragEnabled === false || paper.ragEnabled === 0) merged.add(key);
+      if (!authoritative) {
+        for (const [key, paper] of knownPapers) {
+          if (paper.ragEnabled === false || paper.ragEnabled === 0) merged.add(key);
+        }
       }
       return merged;
     }
@@ -499,15 +515,19 @@ function createQaRetrievalToolbox(deps = {}) {
       exclusionCache.stamp = stamp;
       exclusionCache.set = new Set(result);
     }
-    for (const [key, paper] of knownPapers) {
-      if (paper.ragEnabled === false || paper.ragEnabled === 0) result.add(key);
+    if (!authoritative) {
+      for (const [key, paper] of knownPapers) {
+        if (paper.ragEnabled === false || paper.ragEnabled === 0) result.add(key);
+      }
     }
     return result;
   }
   const visible = (key, excluded) => {
+    const allowed = allowedKey(key) && !excluded.has(canonicalDocumentKey(key));
+    if (!allowed) return false;
+    if (hasAuthoritativeRagExclusions()) return true;
     const paper = registry.resolvePaperRef(key);
-    return allowedKey(key) && !excluded.has(canonicalDocumentKey(key))
-      && paper?.ragEnabled !== false && paper?.ragEnabled !== 0;
+    return paper?.ragEnabled !== false && paper?.ragEnabled !== 0;
   };
   function resolve(ref) {
     const input = text(ref) || (scopeMode === 'current' ? currentDocumentKey : '');
@@ -881,11 +901,13 @@ function createQaRetrievalToolbox(deps = {}) {
     turnSources ??= before;
     const excluded = await exclusions(signal);
     for (const id of blockedSince(turnSources, before)) excluded.add(id);
-    for (const [id, paper] of knownPapers) {
-      if (paper.sourcePaused || paper.primaryAttachmentId === null
-          || paper.sourceStatus === 'ambiguous' || paper.state === 'ambiguous'
-          || (paper.sourceRevision != null && before.revisions.has(id) && before.revisions.get(id) !== paper.sourceRevision)) {
-        excluded.add(id);
+    if (!hasAuthoritativePdfSources()) {
+      for (const [id, paper] of knownPapers) {
+        if (paper.sourcePaused || paper.primaryAttachmentId === null
+            || paper.sourceStatus === 'ambiguous' || paper.state === 'ambiguous'
+            || (paper.sourceRevision != null && before.revisions.has(id) && before.revisions.get(id) !== paper.sourceRevision)) {
+          excluded.add(id);
+        }
       }
     }
     let response;
@@ -1904,10 +1926,11 @@ function createQaRetrievalToolbox(deps = {}) {
       const known = new Set(papers.map((paper) => canonicalDocumentKey(paper.documentKey || paper.paperId || paper.id)));
       papers = [...papers, ...stored.filter((paper) => !known.has(canonicalDocumentKey(paper.paperId)))];
     }
+    const authoritative = hasAuthoritativeRagExclusions();
     return papers.filter((paper) => {
       const id = paper.documentKey || paper.paperId || paper.id;
       const author = authorNames(paper).join(', ');
-      if (!visible(id, blocked) || paper.ragEnabled === false || paper.ragEnabled === 0) return false;
+      if (!visible(id, blocked) || (!authoritative && (paper.ragEnabled === false || paper.ragEnabled === 0))) return false;
       if (searched) return true; // searchPapers also searches keywords/translated titles.
       return (!args.query || `${paper.title ?? ''} ${author}`.toLowerCase().includes(text(args.query).toLowerCase()))
         && (!args.author || author.toLowerCase().includes(text(args.author).toLowerCase()))
@@ -2665,8 +2688,9 @@ function createQaRetrievalToolbox(deps = {}) {
       }
       if (name === 'list_scope_papers') {
         const { response, excluded } = await guarded((blocked) => listPapers(args, blocked, signal), signal);
+        const authoritative = hasAuthoritativeRagExclusions();
         const papers = response.filter((paper) => visible(paper.documentKey || paper.paperId || paper.id, excluded)
-          && paper.ragEnabled !== false && paper.ragEnabled !== 0);
+          && (authoritative || (paper.ragEnabled !== false && paper.ragEnabled !== 0)));
         const statuses = ragStore?.listIndexStatuses
           ? await withSignal(() => ragStore.listIndexStatuses(), signal) : [];
         // Status reads can yield too: recheck before publishing paper metadata.

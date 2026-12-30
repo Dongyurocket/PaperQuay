@@ -4,6 +4,7 @@ const {
   aggregateRagIndexStatus,
   groupRagIndexStatuses,
 } = require('../../src/shared/ragIndexStatus.cjs');
+const { canonicalPaperId } = require('../../src/shared/paperIdentity.cjs');
 const { MINERU_RAG_EXTRACTOR_VERSION } = require('../../src/shared/ragIndexVersions.cjs');
 
 const RAG_STATUS_VALUES = new Set(['ready', 'stale', 'pending', 'failed', 'none']);
@@ -36,9 +37,17 @@ function applyRagStatusFilter(request, input = {}) {
   if (!input.ragAvailable) {
     matchingIds = ragStatus === 'none' ? enabledPapers.map((paper) => paper.id) : [];
   } else {
-    const grouped = groupRagIndexStatuses(
-      Array.isArray(input.statuses) ? input.statuses : [],
-    );
+    const normalizedStatuses = [];
+    for (const entry of Array.isArray(input.statuses) ? input.statuses : []) {
+      if (!entry || typeof entry !== 'object' || entry.sourceType === 'note') continue;
+      const canonical = canonicalPaperId(entry.documentKey);
+      normalizedStatuses.push(
+        canonical && canonical !== entry.documentKey
+          ? { ...entry, documentKey: canonical }
+          : entry,
+      );
+    }
+    const grouped = groupRagIndexStatuses(normalizedStatuses);
     const options = {
       extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
       ...(input.embeddingModelKey ? { embeddingModelKey: input.embeddingModelKey } : {}),

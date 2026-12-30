@@ -29,9 +29,15 @@ function normalizeMineruStatus(value) {
 }
 
 /**
- * Read RAG index entries for computing aggregated status per canonical paper ID.
+ * Read RAG index entries and `rag_pdf_sources` revision stamps for computing
+ * aggregated status per canonical paper ID consistent with `sourceBarrier`.
  * @param {any} service
- * @returns {{ available: boolean; grouped: Record<string, any[]>; embeddingModelKey: string | null }}
+ * @returns {{
+ *   available: boolean;
+ *   grouped: Record<string, any[]>;
+ *   embeddingModelKey: string | null;
+ *   indexedRevisions: Map<string, number>;
+ * }}
  */
 function readRagStatusesForSearch(service) {
   let embeddingModelKey = null;
@@ -48,12 +54,12 @@ function readRagStatusesForSearch(service) {
 
   const ragDb = typeof service.getRagDb === 'function' ? service.getRagDb({ withVec: false }) : null;
   if (!ragDb) {
-    return { available: false, grouped: {}, embeddingModelKey };
+    return { available: false, grouped: {}, embeddingModelKey, indexedRevisions: new Map() };
   }
   try {
     const cols = getTableColumns(ragDb, 'rag_indexes');
     if (cols.size === 0) {
-      return { available: false, grouped: {}, embeddingModelKey };
+      return { available: false, grouped: {}, embeddingModelKey, indexedRevisions: new Map() };
     }
     const rows = ragDb.prepare(`
       SELECT
@@ -76,14 +82,139 @@ function readRagStatusesForSearch(service) {
       indexedChunkCount: Number(row.indexedChunkCount) || 0,
       lexicalReadyAt: row.lexicalReadyAt === null || row.lexicalReadyAt === undefined ? null : Number(row.lexicalReadyAt),
     }));
+
+    /** @type {Map<string, number>} */
+    const indexedRevisions = new Map();
+    const ragSourceCols = getTableColumns(ragDb, 'rag_pdf_sources');
+    if (ragSourceCols.size > 0) {
+      const revRows = ragDb.prepare('SELECT paper_id AS paperId, source_revision AS sourceRevision FROM rag_pdf_sources').all();
+      for (const revRow of revRows) {
+        const cid = canonicalPaperId(revRow.paperId) || cleanString(revRow.paperId);
+        if (cid) {
+          indexedRevisions.set(cid, Number(revRow.sourceRevision) || 0);
+        }
+      }
+    }
+
     return {
       available: true,
       grouped: /** @type {Record<string, any[]>} */ (groupRagIndexStatuses(normalized)),
       embeddingModelKey,
+      indexedRevisions,
     };
   } finally {
     ragDb.close();
   }
+}
+
+/**
+ * Read `paper_pdf_sources` & original-PDF ambiguity state from the already-open library DB,
+ * matching `sourceBarrier` (`readSourceBarrier`), `service.getExcludedPaperIds()`, and `listRagIndexStatuses`.
+ * @param {any} db
+ * @param {{ sourceCols: Set<string>; attachmentCols: Set<string>; paperIds?: string[] | null }} opts
+ */
+function readPdfSourceStateForSearch(db, { sourceCols, attachmentCols, paperIds = null }) {
+  /** @type {Map<string, number>} */
+  const origPdfCountByPaper = new Map();
+  if (attachmentCols.size > 0) {
+    const hasFilter = Array.isArray(paperIds) && paperIds.length > 0;
+    const placeholders = hasFilter ? paperIds.map(() => '?').join(', ') : '';
+    const origRows = db.prepare(`
+      SELECT paper_id AS paperId, COUNT(*) AS cnt
+      FROM attachments
+      WHERE ${hasFilter ? `paper_id IN (${placeholders}) AND ` : ''}(kind = 'pdf' OR kind IS NULL OR trim(kind) = '')
+      GROUP BY paper_id
+    `).all(...(hasFilter ? paperIds : []));
+    for (const row of origRows) {
+      origPdfCountByPaper.set(row.paperId, Number(row.cnt) || 0);
+    }
+  }
+
+  /** @type {Map<string, { primaryAttachmentId: string | null; sourceRevision: number; sourcePaused: boolean; sourceStatus: string | null }>} */
+  const sourceMetaByPaper = new Map();
+  if (sourceCols.size > 0) {
+    const hasFilter = Array.isArray(paperIds) && paperIds.length > 0;
+    const placeholders = hasFilter ? paperIds.map(() => '?').join(', ') : '';
+    const srcRows = db.prepare(`
+      SELECT
+        paper_id AS paperId,
+        primary_attachment_id AS primaryAttachmentId,
+        COALESCE(source_revision, 0) AS sourceRevision,
+        COALESCE(source_paused, 0) AS sourcePaused,
+        ${sourceCols.has('source_status') ? 'source_status AS sourceStatus' : 'NULL AS sourceStatus'}
+      FROM paper_pdf_sources
+      ${hasFilter ? `WHERE paper_id IN (${placeholders})` : ''}
+    `).all(...(hasFilter ? paperIds : []));
+    for (const row of srcRows) {
+      sourceMetaByPaper.set(row.paperId, {
+        primaryAttachmentId: cleanString(row.primaryAttachmentId) || null,
+        sourceRevision: Number(row.sourceRevision) || 0,
+        sourcePaused: Boolean(row.sourcePaused),
+        sourceStatus: cleanString(row.sourceStatus) || null,
+      });
+    }
+  }
+
+  return { origPdfCountByPaper, sourceMetaByPaper };
+}
+
+/**
+ * Compute effective RAG status for one paper aligned with `sourceBarrier` & `listRagIndexStatuses`.
+ * @param {{
+ *   paperId: string;
+ *   ragEnabled: boolean;
+ *   origPdfCount: number;
+ *   sourceMeta?: { primaryAttachmentId: string | null; sourceRevision: number; sourcePaused: boolean; sourceStatus: string | null } | null;
+ *   ragSnap: { available: boolean; grouped: Record<string, any[]>; indexedRevisions: Map<string, number> };
+ *   statusOptions: Record<string, any>;
+ * }} input
+ * @returns {{ effectiveStatus: string; sourceBlocked: boolean }}
+ */
+function resolvePaperEffectiveRagStatus({
+  paperId,
+  ragEnabled,
+  origPdfCount,
+  sourceMeta,
+  ragSnap,
+  statusOptions,
+}) {
+  const cid = canonicalPaperId(paperId) || paperId;
+  const isAmbiguous = sourceMeta?.sourceStatus === 'ambiguous' || origPdfCount > 1;
+  if (isAmbiguous) {
+    return { effectiveStatus: 'ambiguous', sourceBlocked: true };
+  }
+  if (!ragEnabled) {
+    return { effectiveStatus: 'excluded', sourceBlocked: true };
+  }
+  if (sourceMeta?.sourcePaused) {
+    return { effectiveStatus: 'paused', sourceBlocked: true };
+  }
+
+  const sourceRevision = sourceMeta ? sourceMeta.sourceRevision : 0;
+  const primaryAttachmentId = sourceMeta ? sourceMeta.primaryAttachmentId : null;
+  const hasIndexedStamp = ragSnap.indexedRevisions.has(cid);
+  const missingPrimaryAfterRevision = Boolean(
+    sourceMeta && !primaryAttachmentId && (sourceRevision > 0 || hasIndexedStamp),
+  );
+  if (missingPrimaryAfterRevision) {
+    return { effectiveStatus: 'none', sourceBlocked: true };
+  }
+
+  if (!ragSnap.available) {
+    return { effectiveStatus: 'none', sourceBlocked: false };
+  }
+
+  // When a paper's PDF source revision advanced past the stamped RAG revision,
+  // `sourceBarrier` hides its old index rows until rebuilt.
+  const indexedRevision = ragSnap.indexedRevisions.get(cid) ?? 0;
+  if (sourceMeta && sourceRevision !== indexedRevision) {
+    return { effectiveStatus: 'none', sourceBlocked: false };
+  }
+
+  return {
+    effectiveStatus: aggregateRagIndexStatus(ragSnap.grouped[cid], statusOptions),
+    sourceBlocked: false,
+  };
 }
 
 const VALID_MISSING_FIELDS = new Set([
@@ -418,7 +549,7 @@ function searchPapers(service, {
       }
     }
 
-    /** @type {{ available: boolean; grouped: Record<string, any[]>; embeddingModelKey: string | null } | null} */
+    /** @type {{ available: boolean; grouped: Record<string, any[]>; embeddingModelKey: string | null; indexedRevisions: Map<string, number> } | null} */
     let ragStatusSnapshot = null;
     if (cleanRagIndexStatuses.length > 0) {
       ragStatusSnapshot = readRagStatusesForSearch(service);
@@ -429,16 +560,24 @@ function searchPapers(service, {
       };
       const ragEnabledCol = paperCols.has('rag_enabled') ? 'rag_enabled AS ragEnabled' : '1 AS ragEnabled';
       const allPaperRows = db.prepare(`SELECT id, ${ragEnabledCol} FROM papers`).all();
+      const { origPdfCountByPaper, sourceMetaByPaper } = readPdfSourceStateForSearch(db, {
+        sourceCols,
+        attachmentCols,
+      });
       /** @type {string[]} */
       const matchingIds = [];
       for (const row of allPaperRows) {
         const isEnabled = row.ragEnabled !== 0 && row.ragEnabled !== false;
-        if (!isEnabled) continue;
-        const cid = canonicalPaperId(row.id) || row.id;
-        const status = ragStatusSnapshot.available
-          ? aggregateRagIndexStatus(ragStatusSnapshot.grouped[cid], statusOptions)
-          : 'none';
-        if (wantedSet.has(status)) {
+        const { effectiveStatus, sourceBlocked } = resolvePaperEffectiveRagStatus({
+          paperId: row.id,
+          ragEnabled: isEnabled,
+          origPdfCount: origPdfCountByPaper.get(row.id) || 0,
+          sourceMeta: sourceMetaByPaper.get(row.id) ?? null,
+          ragSnap: ragStatusSnapshot,
+          statusOptions,
+        });
+        if (sourceBlocked) continue;
+        if (wantedSet.has(effectiveStatus)) {
           matchingIds.push(row.id);
         }
       }
@@ -604,38 +743,11 @@ function searchPapers(service, {
         }
       }
 
-      /** @type {Map<string, number>} */
-      const origPdfCountByPaper = new Map();
-      if (attachmentCols.size > 0) {
-        const origRows = db.prepare(`
-          SELECT paper_id AS paperId, COUNT(*) AS cnt
-          FROM attachments
-          WHERE paper_id IN (${placeholders}) AND (kind = 'pdf' OR kind IS NULL OR trim(kind) = '')
-          GROUP BY paper_id
-        `).all(...paperIds);
-        for (const row of origRows) {
-          origPdfCountByPaper.set(row.paperId, Number(row.cnt) || 0);
-        }
-      }
-
-      /** @type {Map<string, { primaryAttachmentId: string | null; sourceStatus: string | null }>} */
-      const sourceMetaByPaper = new Map();
-      if (sourceCols.size > 0) {
-        const srcRows = db.prepare(`
-          SELECT
-            paper_id AS paperId,
-            primary_attachment_id AS primaryAttachmentId,
-            ${sourceCols.has('source_status') ? 'source_status AS sourceStatus' : 'NULL AS sourceStatus'}
-          FROM paper_pdf_sources
-          WHERE paper_id IN (${placeholders})
-        `).all(...paperIds);
-        for (const row of srcRows) {
-          sourceMetaByPaper.set(row.paperId, {
-            primaryAttachmentId: cleanString(row.primaryAttachmentId) || null,
-            sourceStatus: cleanString(row.sourceStatus) || null,
-          });
-        }
-      }
+      const { origPdfCountByPaper, sourceMetaByPaper } = readPdfSourceStateForSearch(db, {
+        sourceCols,
+        attachmentCols,
+        paperIds,
+      });
 
       for (const pid of paperIds) {
         const origCount = origPdfCountByPaper.get(pid) || 0;
@@ -652,11 +764,16 @@ function searchPapers(service, {
         ...(ragSnap.embeddingModelKey ? { embeddingModelKey: ragSnap.embeddingModelKey } : {}),
       };
       for (const row of rows) {
-        const cid = canonicalPaperId(row.id) || row.id;
-        const computed = ragSnap.available
-          ? aggregateRagIndexStatus(ragSnap.grouped[cid], statusOptions)
-          : 'none';
-        ragIndexStatusByPaper.set(row.id, computed);
+        const isEnabled = row.ragEnabled !== 0 && row.ragEnabled !== false;
+        const { effectiveStatus } = resolvePaperEffectiveRagStatus({
+          paperId: row.id,
+          ragEnabled: isEnabled,
+          origPdfCount: origPdfCountByPaper.get(row.id) || 0,
+          sourceMeta: sourceMetaByPaper.get(row.id) ?? null,
+          ragSnap,
+          statusOptions,
+        });
+        ragIndexStatusByPaper.set(row.id, effectiveStatus);
       }
     }
 

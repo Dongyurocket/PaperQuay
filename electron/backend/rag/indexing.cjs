@@ -3543,72 +3543,94 @@ function removeNoteIndex(db, { id }) {
   });
 }
 
-function removeDocumentIndex(db, { documentKey }) {
+/**
+ * @param {any} db
+ * @param {{ documentKey?: string; sourceType?: string | null }} [request]
+ */
+function removeDocumentIndex(db, { documentKey = '', sourceType = null } = {}) {
   const keys = paperIdCandidates(documentKey);
   if (keys.length === 0) return { removed: false };
 
+  const rawSourceType = cleanString(sourceType).toLowerCase();
+  const scopedSourceType = !rawSourceType || rawSourceType === 'all'
+    ? null
+    : normalizeSourceType(rawSourceType);
+  if (scopedSourceType === 'note') {
+    throw new Error('removeDocumentIndex does not support sourceType "note"; use removeNoteIndex');
+  }
+
   return withTransaction(db, () => {
     const placeholders = keys.map(() => '?').join(', ');
+    const sourceFilterSql = scopedSourceType ? 'AND source_type = ?' : "AND source_type != 'note'";
+    const sourceFilterParams = scopedSourceType ? [...keys, scopedSourceType] : keys;
     const indexCount = Number(
       db.prepare(
         `SELECT COUNT(*) AS count FROM rag_indexes
-         WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
-      ).get(...keys)?.count,
+         WHERE document_key IN (${placeholders}) ${sourceFilterSql}`,
+      ).get(...sourceFilterParams)?.count,
     ) || 0;
     const chunkCount = Number(
       db.prepare(
         `SELECT COUNT(*) AS count FROM rag_chunks
-         WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
-      ).get(...keys)?.count,
+         WHERE document_key IN (${placeholders}) ${sourceFilterSql}`,
+      ).get(...sourceFilterParams)?.count,
     ) || 0;
     const xrefCount = hasChunkXrefsTable(db)
       ? (Number(
         db.prepare(
           `SELECT COUNT(*) AS count FROM ${XREF_TABLE_NAME}
-           WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
-        ).get(...keys)?.count,
+           WHERE document_key IN (${placeholders}) ${sourceFilterSql}`,
+        ).get(...sourceFilterParams)?.count,
       ) || 0)
       : 0;
     const docMetaCount = hasRagDocumentsTable(db)
       ? (Number(
         db.prepare(
           `SELECT COUNT(*) AS count FROM ${RAG_DOCUMENTS_TABLE_NAME}
-           WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
-        ).get(...keys)?.count,
+           WHERE document_key IN (${placeholders}) ${sourceFilterSql}`,
+        ).get(...sourceFilterParams)?.count,
       ) || 0)
       : 0;
     const nodeCount = hasRagNodesTable(db)
       ? (Number(
         db.prepare(
           `SELECT COUNT(*) AS count FROM ${RAG_NODES_TABLE_NAME}
-           WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
-        ).get(...keys)?.count,
+           WHERE document_key IN (${placeholders}) ${sourceFilterSql}`,
+        ).get(...sourceFilterParams)?.count,
       ) || 0)
       : 0;
 
     for (const key of keys) {
-      deleteDocumentSourceData(db, key, 'mineru-markdown');
-      deleteDocumentSourceData(db, key, 'pdf-text');
-      if (hasChunkXrefsTable(db)) {
-        db.prepare(`DELETE FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
-      }
-      if (hasRagNodesTable(db)) {
-        if (hasRagNodesFtsTable(db)) {
-          db.prepare(
-            `DELETE FROM ${RAG_NODES_FTS_TABLE_NAME}
-             WHERE rowid IN (
-               SELECT rowid FROM ${RAG_NODES_TABLE_NAME}
-               WHERE document_key = ? AND source_type != 'note'
-             )`,
-          ).run(key);
+      if (scopedSourceType) {
+        deleteDocumentSourceData(db, key, scopedSourceType);
+        db.prepare('DELETE FROM rag_index_staging WHERE document_key = ? AND source_type = ?')
+          .run(key, scopedSourceType);
+        db.prepare('DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type = ?')
+          .run(key, scopedSourceType);
+      } else {
+        deleteDocumentSourceData(db, key, 'mineru-markdown');
+        deleteDocumentSourceData(db, key, 'pdf-text');
+        if (hasChunkXrefsTable(db)) {
+          db.prepare(`DELETE FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
         }
-        db.prepare(`DELETE FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
+        if (hasRagNodesTable(db)) {
+          if (hasRagNodesFtsTable(db)) {
+            db.prepare(
+              `DELETE FROM ${RAG_NODES_FTS_TABLE_NAME}
+               WHERE rowid IN (
+                 SELECT rowid FROM ${RAG_NODES_TABLE_NAME}
+                 WHERE document_key = ? AND source_type != 'note'
+               )`,
+            ).run(key);
+          }
+          db.prepare(`DELETE FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
+        }
+        if (hasRagDocumentsTable(db)) {
+          db.prepare(`DELETE FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
+        }
+        db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(key);
+        db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(key);
       }
-      if (hasRagDocumentsTable(db)) {
-        db.prepare(`DELETE FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
-      }
-      db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(key);
-      db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(key);
       rebuildDocumentVectors(db, key);
     }
     return { removed: indexCount > 0 || chunkCount > 0 || xrefCount > 0 || docMetaCount > 0 || nodeCount > 0 };

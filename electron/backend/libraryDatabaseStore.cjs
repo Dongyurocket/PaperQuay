@@ -2400,9 +2400,16 @@ function setPapersRagEnabled(db, paperIds, enabled) {
   }
 
   const value = enabled ? 1 : 0;
+  const timestamp = Date.now();
   withTransaction(db, () => {
-    const update = db.prepare('UPDATE papers SET rag_enabled = ? WHERE id = ?');
-    for (const id of ids) update.run(value, id);
+    const update = db.prepare(`
+      UPDATE papers
+      SET
+        rag_enabled = ?,
+        updated_at = CASE WHEN COALESCE(rag_enabled, 1) != ? THEN MAX(updated_at + 1, ?) ELSE updated_at END
+      WHERE id = ?
+    `);
+    for (const id of ids) update.run(value, value, timestamp, id);
   });
   return ids.length;
 }

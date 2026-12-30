@@ -1,4 +1,8 @@
 import { invoke } from '../platform/electron/core';
+import { emitRagIndexStatusUpdated } from './ragIndexStatus.ts';
+
+const LIBRARY_PAPERS_DELETED_EVENT = 'paperquay:papers-deleted';
+const NATIVE_PAPER_UPDATED_EVENT = 'paperquay:native-paper-updated';
 
 export interface MissingCitedPaper {
   key: string;
@@ -35,7 +39,7 @@ export async function findDuplicatePapers(titleThreshold?: number) {
 }
 
 export async function mergeDuplicatePapers(request: { primaryPaperId: string; duplicatePaperIds: string[]; deleteMergedFiles?: boolean }) {
-  return invoke<{
+  const result = await invoke<{
     mergedPaperId: string;
     mergedCount: number;
     preservedAttachments: number;
@@ -43,4 +47,37 @@ export async function mergeDuplicatePapers(request: { primaryPaperId: string; du
     preservedQaSessions: number;
     preservedRelations: number;
   }>('library_merge_duplicate_papers', request);
+
+  if (typeof window !== 'undefined') {
+    const primaryId = result?.mergedPaperId || request.primaryPaperId;
+    const duplicateIds = Array.isArray(request.duplicatePaperIds) ? request.duplicatePaperIds : [];
+    if (duplicateIds.length > 0) {
+      const normalized = [...new Set(duplicateIds.map((id) => String(id ?? '').trim()).filter(Boolean))];
+      if (normalized.length > 0 && typeof window.dispatchEvent === 'function') {
+        const workspaceIds = normalized.map((id) =>
+          id.startsWith('native-library:') ? id : `native-library:${id}`,
+        );
+        window.dispatchEvent(
+          new CustomEvent(LIBRARY_PAPERS_DELETED_EVENT, {
+            detail: { paperIds: normalized, workspaceIds },
+          }),
+        );
+      }
+      for (const duplicateId of normalized) {
+        emitRagIndexStatusUpdated({ documentKey: duplicateId });
+      }
+    }
+    if (primaryId) {
+      emitRagIndexStatusUpdated({ documentKey: primaryId });
+      if (typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(
+          new CustomEvent(NATIVE_PAPER_UPDATED_EVENT, {
+            detail: { paperId: primaryId },
+          }),
+        );
+      }
+    }
+  }
+
+  return result;
 }

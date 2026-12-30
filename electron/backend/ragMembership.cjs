@@ -158,7 +158,13 @@ async function setLibraryRagMembership({ store, ragStore, withPaperRagLock }, ar
             console.warn('[paperquay] Failed to discard staged RAG rebuild on exclusion.', error);
           }
         }
-        return { paperId, enabled, removed: false };
+        const updatedPaper = store.getPaper(paperId);
+        return {
+          paperId,
+          enabled,
+          removed: false,
+          ...(updatedPaper?.updatedAt != null ? { updatedAt: updatedPaper.updatedAt } : {}),
+        };
       });
       papers.push(result);
     } catch (error) {

@@ -33,6 +33,11 @@ import {
 import { getReaderQaTabSnapshot } from '../../../stores/useReaderQaStore';
 import { isQaHistoryRestoreReady } from '../readerQaSessionLifecycle';
 import { restorePaperQaHistory } from '../documentReaderHistory';
+import {
+  LIBRARY_PAPERS_DELETED_EVENT,
+  LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT,
+  NATIVE_PAPER_UPDATED_EVENT,
+} from '../../literature/libraryEvents';
 import type { ReaderTabState } from './readerTabContext';
 import {
   applyQaSessionMutationEvent,
@@ -196,6 +201,19 @@ export function useQaSessions(state: ReaderTabState) {
     void currentDocument.workspaceId;
     qaScopeDocumentsRef.current.clear();
   }, [currentDocument.workspaceId, qaScopeDocumentsRef]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const clearScopeCache = () => qaScopeDocumentsRef.current.clear();
+    const events = [
+      NATIVE_PAPER_UPDATED_EVENT,
+      LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT,
+      LIBRARY_PAPERS_DELETED_EVENT,
+      'paperquay:native-mineru-status-updated',
+    ] as const;
+    for (const name of events) window.addEventListener(name, clearScopeCache);
+    return () => { for (const name of events) window.removeEventListener(name, clearScopeCache); };
+  }, [qaScopeDocumentsRef]);
 
   useEffect(() => {
     if (!activeQaSession || qaScopeSessionIdRef.current === activeQaSession.id) return;
@@ -768,22 +786,11 @@ export function useQaSessions(state: ReaderTabState) {
   }, [activateExternalGlobalQaSession, isActive]);
 
   return {
-    findSessionById,
-    handleCreateQaSession,
-    handleDeleteQaMessage,
-    handleDeleteQaSession,
-    handleExportQaSessionMarkdown,
-    handleQaPresetChange,
-    handleRefreshQaSessions,
-    handleRenameQaSession,
-    handleSearchQaSessions,
-    handleSelectQaSession,
-    persistSessionToSqlite,
-    qaScopePaperOptions,
-    removePlaceholderInLocalState,
-    resolvePaperTitleByWorkspaceId,
-    updateQaScope,
-    upsertSessionInLocalState,
+    findSessionById, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession,
+    handleExportQaSessionMarkdown, handleQaPresetChange, handleRefreshQaSessions,
+    handleRenameQaSession, handleSearchQaSessions, handleSelectQaSession,
+    persistSessionToSqlite, qaScopePaperOptions, removePlaceholderInLocalState,
+    resolvePaperTitleByWorkspaceId, updateQaScope, upsertSessionInLocalState,
   };
 }
 

@@ -29,7 +29,11 @@ import {
   resolveEffectiveIndexStatus,
   type AttachmentChangeResultWithRebuild,
 } from '../attachmentChange';
-import { emitNativePaperUpdated } from '../libraryEvents';
+import {
+  emitNativePaperUpdated,
+  LIBRARY_PAPERS_DELETED_EVENT,
+  type LibraryPapersDeletedDetail,
+} from '../libraryEvents';
 import AttachmentChangeDialog from './AttachmentChangeDialog';
 import { ChevronDown, Ellipsis } from 'lucide-react';
 import { Dialog } from '../../../ui/dialog';
@@ -70,10 +74,33 @@ export default function PaperAttachments({ paper, storageDir, disabled, rebuild,
   const [tool, setTool] = useState<'quality' | 'locator'>();
   const [summary, setSummary] = useState({ detachedCount: 0, pendingReviewCount: 0 });
   const [summaryVersion, setSummaryVersion] = useState(0);
+  const deletedPaperIdRef = useRef<string | null>(null);
+  const fetchedSummaryKeyRef = useRef<string | null>(null);
   useEffect(() => {
+    if (deletedPaperIdRef.current && deletedPaperIdRef.current !== paper.id) {
+      deletedPaperIdRef.current = null;
+    }
+    const handlePapersDeleted = (event: Event) => {
+      const detail = (event as CustomEvent<LibraryPapersDeletedDetail>).detail;
+      if (Array.isArray(detail?.paperIds) && detail.paperIds.includes(paper.id)) {
+        deletedPaperIdRef.current = paper.id;
+      }
+    };
+    window.addEventListener(LIBRARY_PAPERS_DELETED_EVENT, handlePapersDeleted);
+    return () => {
+      window.removeEventListener(LIBRARY_PAPERS_DELETED_EVENT, handlePapersDeleted);
+    };
+  }, [paper.id]);
+  useEffect(() => {
+    if (disabled || deletedPaperIdRef.current === paper.id) return;
+    const summaryKey = `${paper.id}:${paper.updatedAt ?? ''}:${summaryVersion}`;
+    if (fetchedSummaryKeyRef.current === summaryKey) return;
     let active = true;
-    if (!disabled) void getAttachmentToolSummary(paper.id).then(next => {
-      if (active && next) setSummary(next);
+    void getAttachmentToolSummary(paper.id).then(next => {
+      if (active && next && deletedPaperIdRef.current !== paper.id) {
+        fetchedSummaryKeyRef.current = summaryKey;
+        setSummary(next);
+      }
     }).catch(() => {});
     return () => { active = false; };
   }, [disabled, paper.id, paper.updatedAt, summaryVersion]);

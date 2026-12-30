@@ -15,6 +15,16 @@ import {
   updateSavedLibraryView,
 } from '../../../services/library';
 import type { SavedLibraryView } from '../../../types/library';
+import { EXTERNAL_LIBRARY_WRITE_EVENT } from '../../../services/externalWrite';
+import { RAG_INDEX_STATUS_UPDATED_EVENT } from '../../../services/ragIndexStatus';
+import {
+  LIBRARY_CATEGORIES_UPDATED_EVENT,
+  LIBRARY_PAPERS_DELETED_EVENT,
+  LIBRARY_PAPERS_IMPORTED_EVENT,
+  LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT,
+  LIBRARY_READING_UPDATED_EVENT,
+  NATIVE_PAPER_UPDATED_EVENT,
+} from '../libraryEvents';
 import { toast } from '../../../ui/toast';
 import type { LiteratureLibraryDemoState } from '../literatureLibraryUtils';
 import {
@@ -92,6 +102,38 @@ export function useSavedLibraryViews({
   const [smartViewCounts, setSmartViewCounts] = useState<Record<string, number>>({});
   const [activeSavedViewId, setActiveSavedViewId] = useState<string | null>(null);
   const [savedViewDialog, setSavedViewDialog] = useState<SavedViewDialogState>(null);
+  const [mutationVersion, setMutationVersion] = useState(0);
+
+  useEffect(() => {
+    if (demoMode || typeof window === 'undefined') return undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const events = [
+      LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT,
+      NATIVE_PAPER_UPDATED_EVENT,
+      LIBRARY_READING_UPDATED_EVENT,
+      LIBRARY_PAPERS_IMPORTED_EVENT,
+      LIBRARY_PAPERS_DELETED_EVENT,
+      LIBRARY_CATEGORIES_UPDATED_EVENT,
+      EXTERNAL_LIBRARY_WRITE_EVENT,
+      RAG_INDEX_STATUS_UPDATED_EVENT,
+    ];
+    const schedule = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        setMutationVersion((value) => value + 1);
+      }, 120);
+    };
+    for (const eventName of events) {
+      window.addEventListener(eventName, schedule);
+    }
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      for (const eventName of events) {
+        window.removeEventListener(eventName, schedule);
+      }
+    };
+  }, [demoMode]);
 
   const builtInSmartViews = useMemo(() => createDefaultSmartViewPresets(l), [l]);
   const allSmartViews = useMemo(
@@ -165,6 +207,7 @@ export function useSavedLibraryViews({
     mergeCountsIfChanged,
     mineruDiscoveryVersion,
     mineruIdKey,
+    mutationVersion,
     papersTotal,
     selectedPaper?.updatedAt,
     smartViewsSignature,

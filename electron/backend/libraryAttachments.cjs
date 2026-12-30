@@ -295,6 +295,8 @@ function createLibraryAttachmentCommands(context) {
         throw error;
       }
 
+      const expectedUpdatedAt = paper.updatedAt;
+      let savedPaper = null;
       await removeTranslatedPdfAttachment({
         paper,
         attachmentId: request.attachmentId,
@@ -302,6 +304,21 @@ function createLibraryAttachmentCommands(context) {
         settings,
         appPaths,
         persist: async () => {
+          if (typeof store.applyPaperChange === 'function') {
+            savedPaper = store.applyPaperChange({
+              paperId: paper.id,
+              expectedUpdatedAt,
+              expectedSourceRevision: before.sourceRevision,
+              change(current) {
+                const freshState = resolvePrimaryPdfState(current);
+                if (freshState.sourceStatus === 'ambiguous') {
+                  throw ambiguousOriginalsError(paper.id, freshState.candidateAttachmentIds);
+                }
+                current.attachments = paper.attachments;
+              },
+            });
+            return;
+          }
           const fresh = store.getPaper(paper.id);
           if (!fresh) throw new Error('Paper does not exist');
           const freshState = resolvePrimaryPdfState(fresh);
@@ -309,11 +326,12 @@ function createLibraryAttachmentCommands(context) {
             throw ambiguousOriginalsError(paper.id, freshState.candidateAttachmentIds);
           }
           store.savePaper(paper);
+          savedPaper = store.getPaper(paper.id) ?? paper;
         },
         listAttachmentsByStoredPath: (storedPath) => store.findAttachmentsByStoredPath(storedPath),
       });
       invalidateAttachmentAvailability();
-      return paper;
+      return savedPaper ?? store.getPaper(paper.id) ?? paper;
     },
 
   };

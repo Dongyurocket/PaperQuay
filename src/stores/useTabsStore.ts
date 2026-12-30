@@ -43,6 +43,8 @@ interface TabsState {
   openNotesTab: () => string;
   openGraphTab: () => string;
   openNoteTab: (noteId: string, title: string) => string;
+  updateReaderTabTitle: (documentId: string, title: string) => void;
+  closeReaderTabsByDocumentIds: (documentIds: readonly string[]) => void;
   updateNoteTabTitle: (noteId: string, title: string) => void;
   setNoteTabExternalUpdate: (noteId: string, externalUpdate: boolean) => void;
   reorderTab: (sourceTabId: string, targetTabId: string, position: 'before' | 'after') => void;
@@ -179,6 +181,62 @@ export const useTabsStore = create<TabsState>()((set, get) => ({
     }));
 
     return nextTab.id;
+  },
+  updateReaderTabTitle: (documentId, title) => {
+    const normalizedDocumentId = documentId.trim();
+    const normalizedTitle = title.trim();
+    if (!normalizedDocumentId || !normalizedTitle) {
+      return;
+    }
+    const tabId = createReaderTabId(normalizedDocumentId);
+
+    set((state) => {
+      const target = state.tabs.find((tab) => tab.id === tabId && tab.type === 'reader');
+      if (!target || target.title === normalizedTitle) {
+        return state;
+      }
+      return {
+        tabs: state.tabs.map((tab) =>
+          tab.id === tabId && tab.type === 'reader' ? { ...tab, title: normalizedTitle } : tab,
+        ),
+      };
+    });
+  },
+  closeReaderTabsByDocumentIds: (documentIds) => {
+    const targetIds = new Set<string>();
+    for (const rawId of documentIds) {
+      if (typeof rawId !== 'string') continue;
+      const trimmed = rawId.trim();
+      if (!trimmed) continue;
+      targetIds.add(createReaderTabId(trimmed));
+      if (!trimmed.startsWith('native-library:')) {
+        targetIds.add(createReaderTabId(`native-library:${trimmed}`));
+      }
+    }
+    if (targetIds.size === 0) {
+      return;
+    }
+
+    const { tabs, activeTabId } = get();
+    const firstClosedIndex = tabs.findIndex(
+      (tab) => tab.type === 'reader' && targetIds.has(tab.id),
+    );
+    if (firstClosedIndex === -1) {
+      return;
+    }
+
+    const nextTabs = tabs.filter((tab) => !(tab.type === 'reader' && targetIds.has(tab.id)));
+    const ensuredTabs = nextTabs.length > 0 ? nextTabs : [createHomeTab()];
+    const activeStillExists = ensuredTabs.some((tab) => tab.id === activeTabId);
+    const fallbackTab =
+      ensuredTabs[Math.min(Math.max(firstClosedIndex - 1, 0), ensuredTabs.length - 1)] ??
+      ensuredTabs.find((tab) => tab.id === HOME_TAB_ID) ??
+      ensuredTabs[0];
+
+    set({
+      tabs: ensuredTabs,
+      activeTabId: activeStillExists ? activeTabId : fallbackTab.id,
+    });
   },
   updateNoteTabTitle: (noteId, title) => {
     const tabId = createNoteTabId(noteId);

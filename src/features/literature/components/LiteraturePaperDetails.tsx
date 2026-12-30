@@ -853,7 +853,7 @@ export default function LiteraturePaperDetails({
             key={`attachments:${paper.id}`}
             paper={paper}
             storageDir={storageDir}
-            disabled={Boolean(demoMode || saving)}
+            disabled={Boolean(demoMode || saving || selectedPaper?.id !== paper.id)}
             rebuild={attachmentRebuild}
             canRebuild={Boolean(ragIndexAvailable && !ragIndexRunning && !ragIndexing && actionState?.status !== 'running')}
             intent={attachmentIntent}

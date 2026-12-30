@@ -975,30 +975,25 @@ async function indexPapersBatch(options) {
         continue;
       }
 
+      const needsEnableRag = paper.ragEnabled === false;
       let ragEnabledChanged = false;
-      if (paper.ragEnabled === false) {
-        if (!enableBeforeIndex) {
-          skipped += 1;
-          results.push({
-            paperId,
-            title: paperTitle,
-            status: 'skipped',
-            ragIndexStatus: 'excluded',
-            sourceType: null,
-            chunkCount: 0,
-            indexedChunkCount: 0,
-            ragEnabledChanged: false,
-            resumedPaused: false,
-            reason: 'RAG_DISABLED',
-            errorCode: null,
-            errorMessage: 'Paper is excluded from RAG (ragEnabled=false). Pass enableBeforeIndex: true to enable and index.',
-          });
-          continue;
-        }
-        libraryStore.setPapersRagEnabled([paperId], true);
-        ragEnabledChanged = true;
-        enabledRagCount += 1;
-        mutatedLibrary = true;
+      if (needsEnableRag && !enableBeforeIndex) {
+        skipped += 1;
+        results.push({
+          paperId,
+          title: paperTitle,
+          status: 'skipped',
+          ragIndexStatus: 'excluded',
+          sourceType: null,
+          chunkCount: 0,
+          indexedChunkCount: 0,
+          ragEnabledChanged: false,
+          resumedPaused: false,
+          reason: 'RAG_DISABLED',
+          errorCode: null,
+          errorMessage: 'Paper is excluded from RAG (ragEnabled=false). Pass enableBeforeIndex: true to enable and index.',
+        });
+        continue;
       }
 
       const sourceRevision = Number.isInteger(paper.sourceRevision) ? Number(paper.sourceRevision) : 0;
@@ -1292,6 +1287,15 @@ async function indexPapersBatch(options) {
             'STALE_SOURCE',
             `Paper source changed during indexing (revision ${sourceRevision} -> ${freshRevision})`,
           );
+        }
+
+        // Only flip rag_enabled=1 after all preflight checks, lease acquisition, content extraction,
+        // and source revision checks succeed so skipped/rejected papers are never mutated.
+        if (needsEnableRag && freshPaper.ragEnabled === false) {
+          libraryStore.setPapersRagEnabled([paperId], true);
+          ragEnabledChanged = true;
+          enabledRagCount += 1;
+          mutatedLibrary = true;
         }
 
         let paperIndexedAnySource = false;

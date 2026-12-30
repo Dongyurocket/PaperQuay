@@ -190,9 +190,10 @@ function createLibraryCommands(context) {
     try { await qaSessionStore.deleteSessionsForPaper(paperId); }
     catch (error) { console.warn(`[PaperQuay] Failed to remove QA sessions for deleted paper ${paperId}.`, error); }
   };
-  // RAG 状态行数百条，按状态筛选时可能被翻页/输入反复读取；2 秒 TTL 足够
-  // 掩盖连续查询，又不会让索引完成后的筛选明显滞后。
-  const ragStatusCache = { at: 0, statuses: null };
+  // 2 秒 TTL 掩盖连续查询，并在所有 RAG/成员/附件/回收写入后主动失效。
+  const ragStatusCache = context.ragStatusCache ?? (context.ragStatusCache = { at: 0, statuses: null });
+  const invalidateRagStatusCache = () => { ragStatusCache.at = 0; ragStatusCache.statuses = null; };
+  if (typeof context.invalidateRagStatusCache !== 'function') context.invalidateRagStatusCache = invalidateRagStatusCache;
 
   const resolveRagEmbeddingModelKey = () => {
     try {
@@ -519,6 +520,7 @@ function createLibraryCommands(context) {
         }
         deleted = store.deletePapers(paperIds);
         invalidateAttachmentAvailability();
+        invalidateRagStatusCache();
         if (ragStore && ragStore.available !== false && typeof ragStore.removeDocumentIndex === 'function') {
           for (const paper of papers) {
             try { await ragStore.removeDocumentIndex({ documentKey: paper.id }); }
@@ -675,7 +677,7 @@ function createLibraryCommands(context) {
           console.warn(`[PaperQuay] Imported file is stored but the original could not be removed: ${sourcePath}`, error);
         });
       }
-      if (results.some((result) => result.status === 'imported')) invalidateAttachmentAvailability();
+      if (results.some((result) => result.status === 'imported')) { invalidateAttachmentAvailability(); invalidateRagStatusCache(); }
       for (const result of results) {
         const paper = result.status === 'imported' ? result.paper : null;
         if (!paper?.id || !paper.doi) {
@@ -760,6 +762,7 @@ function createLibraryCommands(context) {
         }
         store.deletePaper(targetPaperId);
         invalidateAttachmentAvailability();
+        invalidateRagStatusCache();
         if (ragStore && ragStore.available !== false && typeof ragStore.removeDocumentIndex === 'function') {
           await Promise.resolve().then(() => ragStore.removeDocumentIndex({ documentKey: targetPaperId })).catch((error) => {
             console.warn(`[PaperQuay] Failed to remove the RAG index for deleted paper ${targetPaperId}.`, error);

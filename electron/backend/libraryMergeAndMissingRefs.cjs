@@ -211,7 +211,12 @@ function migrateLinks(db, primary, duplicates) {
     }
     preservedRelations++;
   }
-  return { preservedNotes: notes.size, preservedQaSessions: sessions.size, preservedRelations };
+  return {
+    preservedNotes: notes.size,
+    preservedQaSessions: sessions.size,
+    preservedRelations,
+    migratedNoteIds: [...notes],
+  };
 }
 
 function migrateMatrixRows(db, primary, duplicate) {
@@ -375,7 +380,15 @@ function consolidateCopies(db, candidates) {
 }
 
 function createLibraryMergeAndMissingRefs(context) {
-  const { store, appPaths, graphSnapshotCache, withPaperRagLock } = context;
+  const {
+    store,
+    appPaths,
+    graphSnapshotCache,
+    withPaperRagLock,
+    ragStore,
+    noteIndexer,
+    invalidateRagStatusCache,
+  } = context;
   function mergeDuplicatePapers({ primaryPaperId, duplicatePaperIds, deleteMergedFiles = false }) {
     const duplicates = [...new Set(duplicatePaperIds)];
     if (!duplicates.length || duplicates.includes(primaryPaperId)) throw new Error('Select distinct papers');
@@ -385,23 +398,43 @@ function createLibraryMergeAndMissingRefs(context) {
       const db = store.getDatabase();
       db.prepare('ATTACH DATABASE ? AS linked').run(appPaths.notesDatabasePath);
       try {
-        const { result, cleanup } = withTransaction(db, () => {
+        const { result, cleanup, migratedNoteIds } = withTransaction(db, () => {
           for (const id of ids) {
             const existingPaper = store.getPaper(id);
             if (!existingPaper) throw new Error(`Paper does not exist: ${id}`);
             pdfStore.assertNotAmbiguous(db, id, existingPaper);
           }
-          const counts = migrateLinks(db, primaryPaperId, duplicates);
+          const { migratedNoteIds: noteIds, ...counts } = migrateLinks(db, primaryPaperId, duplicates);
           let preservedAttachments = 0;
           for (const id of duplicates) preservedAttachments += movePaper(db, primaryPaperId, id);
           return {
             cleanup: consolidateCopies(db, copies),
+            migratedNoteIds: noteIds,
             result: { mergedPaperId: primaryPaperId, mergedCount: duplicates.length, preservedAttachments, ...counts },
           };
         });
         for (const remove of cleanup) remove();
-        graphSnapshotCache.invalidate();
+        if (ragStore && ragStore.available !== false && typeof ragStore.removeDocumentIndex === 'function') {
+          for (const duplicateId of duplicates) {
+            try {
+              await Promise.resolve(ragStore.removeDocumentIndex({ documentKey: duplicateId }));
+            } catch (error) {
+              console.warn(`[PaperQuay] Failed to remove RAG index for merged duplicate paper ${duplicateId}.`, error);
+            }
+          }
+        }
+        if (noteIndexer && typeof noteIndexer.enqueue === 'function') {
+          for (const noteId of migratedNoteIds) {
+            try {
+              noteIndexer.enqueue({ id: noteId });
+            } catch (error) {
+              console.warn(`[PaperQuay] Failed to enqueue migrated note ${noteId} for re-indexing.`, error);
+            }
+          }
+        }
+        graphSnapshotCache?.invalidate?.();
         invalidateAttachmentAvailability();
+        invalidateRagStatusCache?.();
         return result;
       } finally {
         db.exec('DETACH DATABASE linked');

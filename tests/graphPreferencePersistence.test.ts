@@ -248,6 +248,10 @@ async function loadKnowledgeGraphWorkspace() {
     libraryEvents: `
       export const LIBRARY_READING_UPDATED_EVENT = 'library-reading-updated';
       export const NATIVE_PAPER_UPDATED_EVENT = 'native-paper-updated';
+      export const LIBRARY_CATEGORIES_UPDATED_EVENT = 'library-categories-updated';
+      export const LIBRARY_PAPERS_DELETED_EVENT = 'library-papers-deleted';
+      export const LIBRARY_PAPERS_IMPORTED_EVENT = 'library-papers-imported';
+      export const LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT = 'library-rag-membership-updated';
     `,
     useTabsStore: `
       const store = { openNoteTab() {} };

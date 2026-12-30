@@ -23,6 +23,40 @@ function loadLibraryDomain() {
 }
 
 /**
+ * Best-effort cleanup of in-flight staged RAG rebuild blobs for papers newly excluded
+ * from the local knowledge base (`ragEnabled: false`), matching desktop `ragMembership.cjs`.
+ * Preserves existing committed RAG indexes per ADR-0003.
+ * @param {any} service
+ * @param {string[]} paperIds
+ * @param {string} [contextLabel]
+ */
+function discardStagedRebuildsForExcludedPapers(service, paperIds, contextLabel = 'exclusion') {
+  const uniqueIds = [...new Set((Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean))];
+  if (uniqueIds.length === 0) return;
+  if (!service?.appPaths?.ragDatabasePath || !fs.existsSync(service.appPaths.ragDatabasePath)) return;
+
+  /** @type {any} */
+  let ragStore = null;
+  try {
+    ragStore = loadRagStoreModule().createRagStore(service.appPaths, {
+      skipOrphanStagingCleanup: true,
+      deferVectorBackfill: true,
+    });
+    for (const paperId of uniqueIds) {
+      try {
+        ragStore.discardStagedRebuild({ documentKey: paperId });
+      } catch {}
+    }
+  } catch (error) {
+    console.warn(`[PaperQuay MCP] Failed to discard staged RAG rebuilds after ${contextLabel}:`, error);
+  } finally {
+    try {
+      ragStore?.close();
+    } catch {}
+  }
+}
+
+/**
  * 批量无损切换文献的 RAG 知识库成员资格（仅切 rag_enabled，保留已有向量索引、PDF、MinerU 与笔记）。
  * 单事务原子提交，任一版本冲突整批回滚。
  * @param {any} service
@@ -60,6 +94,10 @@ function setPapersRagEnabled(service, {
     ragEnabled: paper.ragEnabled !== false,
     updatedAt: paper.updatedAt,
   }));
+
+  if (!ragEnabled) {
+    discardStagedRebuildsForExcludedPapers(service, ids, 'set_papers_rag_enabled');
+  }
 
   return {
     updated,
@@ -180,6 +218,13 @@ function batchUpdatePapers(service, {
     ragEnabled: paper.ragEnabled !== false,
     updatedAt: paper.updatedAt,
   }));
+
+  const excludedPaperIds = prepared
+    .filter((entry) => entry.ragEnabled === false)
+    .map((entry) => entry.paperId);
+  if (excludedPaperIds.length > 0) {
+    discardStagedRebuildsForExcludedPapers(service, excludedPaperIds, 'batch_update_papers');
+  }
 
   return {
     updated,
@@ -311,26 +356,8 @@ function setCategoryRagEnabled(service, {
     updatedAt: paper.updatedAt,
   }));
 
-  if (!ragEnabled && service.appPaths?.ragDatabasePath && fs.existsSync(service.appPaths.ragDatabasePath)) {
-    /** @type {any} */
-    let ragStore = null;
-    try {
-      ragStore = loadRagStoreModule().createRagStore(service.appPaths, {
-        skipOrphanStagingCleanup: true,
-        deferVectorBackfill: true,
-      });
-      for (const paperId of scope.paperIds) {
-        try {
-          ragStore.discardStagedRebuild({ documentKey: paperId });
-        } catch {}
-      }
-    } catch (error) {
-      console.warn('[PaperQuay MCP] Failed to discard staged RAG rebuilds after category exclusion:', error);
-    } finally {
-      try {
-        ragStore?.close();
-      } catch {}
-    }
+  if (!ragEnabled) {
+    discardStagedRebuildsForExcludedPapers(service, scope.paperIds, 'category exclusion');
   }
 
   if (updated.length > 0) {
@@ -417,6 +444,7 @@ module.exports = {
   SET_CATEGORY_RAG_ENABLED_SCHEMA,
   SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION,
   batchUpdatePapers,
+  discardStagedRebuildsForExcludedPapers,
   setCategoryRagEnabled,
   setPaperCategories,
   setPapersRagEnabled,

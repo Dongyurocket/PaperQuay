@@ -16,6 +16,7 @@ const {
   SET_CATEGORY_RAG_ENABLED_OPERATION,
   SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION,
   batchUpdatePapers,
+  discardStagedRebuildsForExcludedPapers,
   setCategoryRagEnabled,
   setPaperCategories,
   setPapersRagEnabled,
@@ -321,6 +322,10 @@ function updatePaper(service, { paperId, expectedUpdatedAt, ...patch } = {}) {
       }
       : null,
   });
+
+  if (hasRagEnabled && ragEnabled === false) {
+    discardStagedRebuildsForExcludedPapers(service, [targetId], 'update_paper');
+  }
 
   return {
     paper: {

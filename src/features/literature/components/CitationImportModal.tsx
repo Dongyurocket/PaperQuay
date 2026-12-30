@@ -25,6 +25,7 @@ import {
 export { OPEN_CITATION_IMPORT_MODAL_EVENT };
 import type { LiteratureCategory, LiteraturePaper } from '../../../types/library';
 import * as libraryService from '../../../services/library';
+import { emitLibraryPapersImported, emitNativePaperUpdated } from '../libraryEvents';
 import { lookupLiteratureMetadata } from '../../../services/metadata';
 import { getFileNameFromPath } from '../../../utils/text';
 import { Button, IconButton } from '../../../ui/button';
@@ -250,16 +251,51 @@ function CitationImportDraft({
 
     setApplying(true);
     try {
+      const updatedPapersById = new Map<string, LiteraturePaper>();
+      const importedPaperIds: string[] = [];
+
       const summary = await applyCitationImportBatch({
         matches,
         selectedEntryIds: selectedIds,
         enrichMode,
         targetCategoryId: targetCategoryId || null,
         attachedPdfPathsByEntryId: attachedPdfPaths,
-        updatePaper: libraryService.updateLibraryPaper,
-        assignPaperToCategory: libraryService.assignPaperToLibraryCategory,
-        importPdfs: libraryService.importPdfsToLibrary,
+        updatePaper: async (request: Parameters<typeof libraryService.updateLibraryPaper>[0]) => {
+          const updated = await libraryService.updateLibraryPaper(request);
+          if (updated?.id) {
+            updatedPapersById.set(updated.id, updated);
+          }
+          return updated;
+        },
+        assignPaperToCategory: async (
+          request: Parameters<typeof libraryService.assignPaperToLibraryCategory>[0],
+        ) => {
+          const updated = await libraryService.assignPaperToLibraryCategory(request);
+          if (updated?.id) {
+            updatedPapersById.set(updated.id, updated);
+          }
+          return updated;
+        },
+        importPdfs: async (request: Parameters<typeof libraryService.importPdfsToLibrary>[0]) => {
+          const results = await libraryService.importPdfsToLibrary(request);
+          for (const item of results) {
+            if (item.status === 'imported' && item.paper?.id) {
+              importedPaperIds.push(item.paper.id);
+            }
+          }
+          return results;
+        },
       });
+
+      for (const updatedPaper of updatedPapersById.values()) {
+        emitNativePaperUpdated(updatedPaper);
+      }
+      if (importedPaperIds.length > 0) {
+        emitLibraryPapersImported({
+          paperIds: importedPaperIds,
+          source: 'local',
+        });
+      }
 
       let queuedCount = 0;
       if (summary.queuedEntries.length > 0) {

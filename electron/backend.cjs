@@ -60,6 +60,34 @@ function toErrorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
+const RAG_STATUS_INVALIDATING_COMMANDS = new Set([
+  'app_settings_patch',
+  'backup_import_stage',
+  'library_batch_delete_papers',
+  'library_clear_paper_rag_index',
+  'library_commit_attachment_change',
+  'library_delete_paper',
+  'library_import_pdfs',
+  'library_merge_duplicate_papers',
+  'library_relocate_attachment',
+  'library_set_category_rag_membership',
+  'library_set_rag_membership',
+  'rag_attach_chunk_vectors',
+  'rag_commit_staged_rebuild',
+  'rag_compact_storage',
+  'rag_discard_staged_rebuild',
+  'rag_fail_staged_rebuild',
+  'rag_finalize_document_index',
+  'rag_index_document',
+  'rag_index_document_lexical',
+  'rag_prepare_staged_rebuild',
+  'rag_report_document_index_failure',
+  'rag_stage_embedded_chunks',
+  'rag_stage_reused_chunks',
+  'rag_stamp_extractor_version',
+  'storage_reclaim',
+]);
+
 /**
  * 单一 `paperquay:invoke` 通道的调用包装（D1-14）：先查 handler，再按注册表
  * 校验 args，最后才执行。result 校验默认关闭，只在 PAPERQUAY_VALIDATE_IPC_RESULTS=1
@@ -70,7 +98,8 @@ function createCommandInvoker(commands, context = null) {
     const schema = COMMAND_SCHEMAS[name];
     const invalidateGraph = GRAPH_INVALIDATING_COMMANDS.has(name)
       && (!name.startsWith('notes_') || name.startsWith('notes_folder_') || name === 'notes_vault_sync_now');
-    return [name, { handler, ragLock: schema?.ragLock, invalidateGraph }];
+    const invalidateRagStatus = RAG_STATUS_INVALIDATING_COMMANDS.has(name);
+    return [name, { handler, ragLock: schema?.ragLock, invalidateGraph, invalidateRagStatus }];
   }));
   return async function invoke(command, args, event) {
     const entry = plane.get(command);
@@ -83,12 +112,19 @@ function createCommandInvoker(commands, context = null) {
 
     const execute = () => entry.handler(normalizedArgs, event);
     const key = context && entry.ragLock && ragIndexDocumentKey(normalizedArgs.request);
-    const result = key
-      ? await context.withPaperRagLock(key, () => {
-        if (entry.ragLock === 'index') assertPaperAllowsRagIndex(context.store, normalizedArgs.request);
-        return execute();
-      })
-      : await execute();
+    let result;
+    try {
+      result = key
+        ? await context.withPaperRagLock(key, () => {
+          if (entry.ragLock === 'index') assertPaperAllowsRagIndex(context.store, normalizedArgs.request);
+          return execute();
+        })
+        : await execute();
+    } finally {
+      if (context && entry.invalidateRagStatus) {
+        context.invalidateRagStatusCache?.();
+      }
+    }
     // Note mutations notify the cache through the store listener, including external writes.
     if (context && entry.invalidateGraph) {
       context.graphSnapshotCache.invalidate();
@@ -339,16 +375,23 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
   }
 
   const graphSnapshotCache = createGraphSnapshotCache();
+  const ragStatusCache = { at: 0, statuses: null };
+  const invalidateRagStatusCache = () => {
+    ragStatusCache.at = 0;
+    ragStatusCache.statuses = null;
+  };
   const context = {
     app,
     appPaths,
     appSettings,
     graphSnapshotCache,
+    invalidateRagStatusCache,
     noteStore,
     approvedReadPaths,
     approvedWritePaths,
     pathPolicy,
     qaSessionStore,
+    ragStatusCache,
     ragStore,
     store,
   };
@@ -597,6 +640,9 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
       if (!scope || scope === 'library' || scope === 'notes' || scope === 'graph' || scope === 'rag') {
         graphSnapshotCache.invalidate();
       }
+      if (!scope || scope === 'library' || scope === 'rag' || scope === 'settings') {
+        invalidateRagStatusCache();
+      }
       if (!scope || scope === 'library') {
         invalidateAttachmentAvailability();
       }
@@ -618,4 +664,9 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
   };
 }
 
-module.exports = { createBackend, createCommandInvoker, createUnavailableRagStore };
+module.exports = {
+  RAG_STATUS_INVALIDATING_COMMANDS,
+  createBackend,
+  createCommandInvoker,
+  createUnavailableRagStore,
+};

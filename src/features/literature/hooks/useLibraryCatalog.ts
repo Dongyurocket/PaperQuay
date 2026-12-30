@@ -333,7 +333,20 @@ export function useLibraryCatalog({
   const acceptFullQuery = useCallback((rows: LiteraturePaper[], visible: LiteraturePaper[]) => {
     const full = reconcilePaperQuery(visible, reconcilePaperQuery(allPapersSnapshotRef.current, rows));
     allPapersSnapshotRef.current = full;
-    setPapers(current => reconcilePaperQuery(full, current));
+    if (full.length === 0) return;
+    const fullById = new Map(full.map(paper => [paper.id, paper]));
+    setPapers((current) => {
+      if (current.length === 0) return current;
+      let changed = false;
+      const next = current.map((paper) => {
+        const fresh = fullById.get(paper.id);
+        if (!fresh) return paper;
+        const resolved = newestPaperSnapshot(paper, fresh);
+        if (resolved !== paper) changed = true;
+        return resolved;
+      });
+      return changed ? next : current;
+    });
   }, []);
   const mineruStatusConfigKey = useMemo(
     () => `${mineruCacheDir.trim()}::${autoLoadSiblingJson ? 'auto-sibling' : 'cache-only'}`,

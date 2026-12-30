@@ -316,7 +316,25 @@ export function computeReaderPathHotSync(
 
   const identityChanged = currentDocument.activeAttachmentId !== incomingDocument.activeAttachmentId ||
     currentDocument.sourceRevision !== incomingDocument.sourceRevision;
-  if (!identityChanged && !localChanged && !translatedChanged && !attachmentNameChanged && !variantsDidChange) {
+  const nextTitle = incomingDocument.title !== undefined ? incomingDocument.title : currentDocument.title;
+  const nextCreators = incomingDocument.creators !== undefined ? incomingDocument.creators : currentDocument.creators;
+  const nextYear = incomingDocument.year !== undefined ? incomingDocument.year : currentDocument.year;
+  const nextRagEnabled = incomingDocument.ragEnabled !== undefined ? incomingDocument.ragEnabled : currentDocument.ragEnabled;
+  const nextSourcePaused = incomingDocument.sourcePaused !== undefined ? incomingDocument.sourcePaused : currentDocument.sourcePaused;
+  const metadataChanged =
+    currentDocument.title !== nextTitle ||
+    currentDocument.creators !== nextCreators ||
+    currentDocument.year !== nextYear ||
+    currentDocument.ragEnabled !== nextRagEnabled ||
+    currentDocument.sourcePaused !== nextSourcePaused;
+  if (
+    !identityChanged &&
+    !localChanged &&
+    !translatedChanged &&
+    !attachmentNameChanged &&
+    !variantsDidChange &&
+    !metadataChanged
+  ) {
     return {
       changed: false,
       nextDocument: currentDocument,
@@ -343,6 +361,11 @@ export function computeReaderPathHotSync(
   const mapPath = createExactPathRemapper(pathMap);
   const nextDocument: WorkspaceItem = {
     ...currentDocument,
+    title: nextTitle,
+    creators: nextCreators,
+    year: nextYear,
+    ragEnabled: nextRagEnabled,
+    sourcePaused: nextSourcePaused,
     ...(nextLocal ? { localPdfPath: incomingDocument.localPdfPath } : {}),
     translatedPdfPath: incomingDocument.translatedPdfPath,
     translatedAttachmentId: incomingDocument.translatedAttachmentId,
@@ -359,25 +382,46 @@ export function computeReaderPathHotSync(
       const next = incomingDocument.pdfVariants?.find(entry => entry.attachmentId === previous.attachmentId);
       return !next || next.path !== previous.path || next.contentHash !== previous.contentHash || next.pageCount !== previous.pageCount;
     });
+    const mergedIncoming: WorkspaceItem = {
+      ...incomingDocument,
+      title: nextTitle,
+      creators: nextCreators,
+      year: nextYear,
+      ragEnabled: nextRagEnabled,
+      sourcePaused: nextSourcePaused,
+    };
     if (!filesChanged) {
       return {
-        changed: true, nextDocument: incomingDocument, nextPdfPath: currentPdfPath, nextPdfSource: currentPdfSource,
+        changed: true, nextDocument: mergedIncoming, nextPdfPath: currentPdfPath, nextPdfSource: currentPdfSource,
         nextSummarySourceKey: currentSummarySourceKey, nextScrollPositions: scrollPositions,
         nextReadingHeatmaps: readingHeatmaps, pathMap,
       };
     }
     const history = attachmentHistory({
       document: currentDocument, pdfScrollPositions: scrollPositions, pdfReadingHeatmaps: readingHeatmaps,
-    }, incomingDocument);
+    }, mergedIncoming);
     return {
       changed: true,
-      nextDocument: incomingDocument,
+      nextDocument: mergedIncoming,
       nextPdfPath: nextLocal,
       nextPdfSource: !identityChanged && !localChanged ? currentPdfSource
         : nextLocal ? { kind: 'local-path' as const, path: nextLocal } : null,
       nextSummarySourceKey: identityChanged ? '' : remapPaperSummarySourceKey(currentSummarySourceKey, mapPath),
       nextScrollPositions: history.pdfScrollPositions,
       nextReadingHeatmaps: history.pdfReadingHeatmaps,
+      pathMap,
+    };
+  }
+  const hasPathRemap = Object.keys(pathMap).length > 0;
+  if (!hasPathRemap) {
+    return {
+      changed: true,
+      nextDocument,
+      nextPdfPath: currentPdfPath,
+      nextPdfSource: currentPdfSource,
+      nextSummarySourceKey: currentSummarySourceKey,
+      nextScrollPositions: scrollPositions,
+      nextReadingHeatmaps: readingHeatmaps,
       pathMap,
     };
   }

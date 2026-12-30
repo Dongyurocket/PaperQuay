@@ -4,20 +4,20 @@
 
 此版本适用于 Windows x64。
 
-- **修复 PDF 自动解析与批量解析失效**：全库自动解析、设置页批量解析与批量概览不再局限于已打开阅读标签页；打通本地导入、拖拽与 Zotero 同步的自动解析队列及在途续扫；在文献库多选栏新增「批量 MinerU 解析」并支持即时取消在途解析；修复长文档（>200 页或 >2 MiB）`deliveredByPath: true` 必败与二次 OCR 重试问题；补齐错误与完成状态反馈，后台解析热刷新不切走正在阅读的 RetainPDF 译版。
-- **全仓同类缺陷治理**：修复缓存图片全库修复假成功、设置页 RAG 候选快照冻结、`ragAutoIndexAfterParse` 双向漂移、附件变更预览 4 重缺陷、替换重建漏传 `extractDir`、`mineruReferenceExtractor` `ENOENT`（连带修复对比矩阵抽取）、`preserveOriginalPath` 死开关、笔记 Vault 自动同步被懒挂载阻断，以及外部删除笔记保护未保存脏草稿（支持另存为新笔记/导出草稿/丢弃）。
-- **MCP 全面补齐至 105 工具 + 新增 `pq` CLI 单核心双入口**：抽出共享纯 Node 双阶段全文索引引擎（支持 `auto` 词法+向量、纯本地零费用 `lexical` 与 `hybrid`），MCP 从 65 升级至 **105 工具（52 只读 / 53 写入）** 与 **5 个 Resources/Templates**，覆盖批量全文索引、MinerU 解析、长文档概览、笔记治理/批注/QA 写入、对比矩阵、PDF 书签、存储审计回收、查重合并、引文提取、非密钥设置读写与零密钥加密备份导出；新增共享同一核心的 **`pq` CLI**（`--json` / `--jsonl` 流式进度 / Windows `pq.cmd` 可选加入当前用户 PATH）。
-- **自主并行写开关与两大安全底线**：新增可选 `PAPERQUAY_MCP_ALLOW_PARALLEL=1` / 设置页「允许外部 Agent 直接并行写入」开关与跨进程 SQLite 租约+fencing；全程经 `mcpSecretGuard` 严守零明文密钥读取/暴露/端点外泄与数据库物理安全底线。
-- **安装包内置 Skills 与设置页一键同步**：安装包随附 `resources/paperquay-skills` 与 `pq.cmd`；设置页支持巡检外部客户端配置与 Skills 版本漂移，并提供逐目标原子一键同步（写前自动生成 `.bak` 备份）。
+- **修复重加入知识库后立即建索误报问题**：修复文献移出本地知识库再重新加入后，立即执行单篇或批量建索仍误报“已移出本地知识库”的缺陷；通过事件总线广播、`Reader` 全集合原地同步与索引入口优先读取 SQLite 权威源彻底消除状态滞后。
+- **全栈 25 项状态同步、陈旧缓存与并发一致性修复**：
+  - **前端（13 项）**：修复已打开阅读页热同步、QA 作用域缓存失效、`pageKind` 笔记防误关、7 处跨视图广播补全、智能视图与知识图谱刷新，以及删除文献触发的 `PAPER_NOT_FOUND` 竞态问题。
+  - **后端与 MCP（12 项）**：QA 工具箱以 SQLite 权威源为准、`removeDocumentIndex` 按 `sourceType` 精准清理、`ragStatusCache`/`graphSnapshotCache`/附件可用性缓存失效、查重合并清索引与重排笔记、`setPapersRagEnabled` 推进 `updated_at` 补齐 ADR-0006 乐观锁、`search_papers` 对齐 `sourceBarrier`，以及移出知识库同步清理 staged rebuild。
+- **回归测试与隔离实机验收**：补充 4 个回归测试文件，完成真实隔离 Electron 桌面端 4/4 实机验收（含单篇/批量重加入即建索与删文主进程 0 报错复验）。
 
-> 验证说明：源码与打包门禁（`Run-Checks.ps1`、`mcp-doctor --ci`、3,226 项单测、打包态 `ELECTRON_RUN_AS_NODE=1` 中文 PDF 词法索引与检索冒烟、`verify:desktop` 离线桌面旅程、Windows `win-unpacked` `afterPack` 与 GitHub Actions 安装/升级检查）均已纳入发布验证；安装版交互式真机验收可由用户安装后核对。
+> 验证说明：源码与打包门禁（`version:check`、`mcp:bundle`、`mcp-doctor --ci`、`release:preflight`、隔离 Electron 桌面端实机回归，以及 GitHub Actions 构建、安装/升级检查）均已纳入本次发布验证；安装版交互式真机验收可由用户安装后核对。
 
 ## English
 
 This release applies to Windows x64.
 
-- **Fixed PDF Auto-Parse & Batch Parse**: Full-library auto-parse, settings batch MinerU parse, and batch overview generation no longer scan only open reader tabs; wired local/drag-drop/Zotero import events with in-flight continuation, added multi-select Batch MinerU Parse with real in-flight cancellation, fixed `deliveredByPath: true` for long PDFs (>200 pages or >2 MiB) to stop failed double OCR retries, restored toast/progress error visibility, and preserved active RetainPDF translated views during background cache refresh.
-- **Sibling Defect Sweep**: Fixed cache image repair false success, frozen Settings RAG snapshot, bidirectional `ragAutoIndexAfterParse` drift, 4 stacked bugs in `pdfAttachmentLifecycle` impact preview, missing `extractDir` in attachment rebuild, `mineruReferenceExtractor` `ENOENT` (unblocking Comparison Matrix extraction), dead `preserveOriginalPath` toggle, lazy-mounted Vault auto-sync, and dirty-draft protection when an open note is deleted externally.
-- **105 MCP Tools + Unified `pq` CLI (Single Core, Dual Frontends)**: Extracted a shared pure-Node two-stage indexing engine (`auto` lexical+vector, local zero-cost `lexical`, and `hybrid`), expanded MCP from 65 to **105 tools (52 read-only / 53 write)** and **5 Resources/Templates**, and added the shared-core **`pq` CLI** (`--json`, streaming `--jsonl`, Windows `pq.cmd` with opt-in HKCU PATH).
-- **Opt-In Autonomous Parallel Writes & Dual Safety Floor**: Added `PAPERQUAY_MCP_ALLOW_PARALLEL=1` / `mcpAllowParallelWrite` with cross-process SQLite leases and fencing tokens while strictly enforcing zero plaintext secret access/exfiltration (`mcpSecretGuard`) and database/filesystem physical integrity.
-- **Bundled Skills & One-Click Sync**: Bundled `skills/` and CLI wrappers in the installer, upgraded the MCP settings panel with client/skills drift diagnostics and per-target atomic one-click sync (with `.bak` backups).
+- **Fixed Stale "Excluded from Knowledge Base" Indexing Error**: Resolved the issue where removing a paper from the local knowledge base, re-adding it, and immediately running single or batch indexing still failed with a stale exclusion error—fixed via event-bus broadcasts, in-place `Reader` collection synchronization, and reading authoritative state from SQLite at indexing entry points.
+- **25 Full-Stack State Sync, Stale Cache & Concurrency Fixes**:
+  - **Frontend (13 fixes)**: Hot-sync for already-open reader tabs, QA scope cache invalidation, `pageKind` note tab close protection, 7 cross-view event broadcasts, smart-view and knowledge-graph auto-refresh, and the `PAPER_NOT_FOUND` race when deleting papers.
+  - **Backend & MCP (12 fixes)**: Authoritative SQLite lookup in the QA retrieval toolbox, `sourceType`-scoped cleanup in `removeDocumentIndex`, invalidation of `ragStatusCache`/`graphSnapshotCache`/attachment availability caches, index cleanup and note re-ordering during duplicate merges, `updated_at` advancement in `setPapersRagEnabled` for ADR-0006 optimistic locking, `sourceBarrier` alignment in `search_papers`, and staged-rebuild cleanup when excluding papers from the knowledge base.
+- **Regression Tests & Isolated Desktop Verification**: Added 4 regression test suites and verified 4/4 real isolated Electron desktop scenarios (including immediate single/batch re-indexing after re-inclusion and zero main-process errors on paper deletion).

@@ -75,6 +75,7 @@ const GRAPH_INVALIDATING_COMMANDS = new Set([
   'rag_stage_embedded_chunks',
   'rag_stage_reused_chunks',
   'rag_stamp_extractor_version',
+  'storage_reclaim',
 ]);
 
 /**

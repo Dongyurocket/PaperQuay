@@ -7,6 +7,10 @@ export const LIBRARY_METADATA_ENRICH_REQUEST_EVENT = 'paperquay:library-metadata
 export const NATIVE_PAPER_UPDATED_EVENT = 'paperquay:native-paper-updated';
 export const LIBRARY_READING_UPDATED_EVENT = 'paperquay:library-reading-updated';
 export const LIBRARY_PAPERS_IMPORTED_EVENT = 'paperquay:library-papers-imported';
+export const LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT = 'paperquay:library-rag-membership-updated';
+export const LIBRARY_PAPER_DELETED_EVENT = 'paperquay:paper-deleted';
+export const LIBRARY_PAPERS_DELETED_EVENT = 'paperquay:papers-deleted';
+export const LIBRARY_CATEGORIES_UPDATED_EVENT = 'paperquay:library-categories-updated';
 
 export type LibraryPapersImportSource = 'local' | 'drop' | 'zotero' | 'external' | 'mcp';
 
@@ -163,6 +167,9 @@ export interface ZoteroImportRequestEventDetail {
 }
 
 export function emitLibrarySettingsUpdated(settings: LibrarySettings, source?: string) {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
   window.dispatchEvent(
     new CustomEvent<LibrarySettingsUpdatedEventDetail>(LIBRARY_SETTINGS_UPDATED_EVENT, {
       detail: { settings, source },
@@ -171,6 +178,9 @@ export function emitLibrarySettingsUpdated(settings: LibrarySettings, source?: s
 }
 
 export function emitZoteroImportRequest(dataDir?: string, source?: string) {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
   window.dispatchEvent(
     new CustomEvent<ZoteroImportRequestEventDetail>(ZOTERO_IMPORT_REQUEST_EVENT, {
       detail: { dataDir, source },
@@ -179,7 +189,86 @@ export function emitZoteroImportRequest(dataDir?: string, source?: string) {
 }
 
 export function emitLibraryMetadataEnrichRequest() {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
   window.dispatchEvent(new CustomEvent(LIBRARY_METADATA_ENRICH_REQUEST_EVENT));
+}
+
+export interface LibraryRagMembershipUpdatedEntry {
+  paperId: string;
+  enabled: boolean;
+  updatedAt?: number;
+}
+
+export interface LibraryRagMembershipUpdatedDetail {
+  updates: LibraryRagMembershipUpdatedEntry[];
+}
+
+export function emitLibraryRagMembershipUpdated(
+  updates: readonly LibraryRagMembershipUpdatedEntry[],
+): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
+  const normalized: LibraryRagMembershipUpdatedEntry[] = [];
+  const byPaperId = new Map<string, LibraryRagMembershipUpdatedEntry>();
+  for (const entry of updates) {
+    if (!entry || typeof entry.paperId !== 'string') continue;
+    const paperId = entry.paperId.trim();
+    if (!paperId) continue;
+    byPaperId.set(paperId, {
+      paperId,
+      enabled: Boolean(entry.enabled),
+      ...(typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+        ? { updatedAt: entry.updatedAt }
+        : {}),
+    });
+  }
+  for (const entry of byPaperId.values()) {
+    normalized.push(entry);
+  }
+  if (normalized.length === 0) {
+    return;
+  }
+  window.dispatchEvent(
+    new CustomEvent<LibraryRagMembershipUpdatedDetail>(LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT, {
+      detail: { updates: normalized },
+    }),
+  );
+}
+
+export interface LibraryPapersDeletedDetail {
+  paperIds: string[];
+  workspaceIds: string[];
+}
+
+export function emitLibraryPapersDeleted(paperIds: readonly string[]): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
+  const normalized = normalizeImportedPaperIds(paperIds);
+  if (normalized.length === 0) {
+    return;
+  }
+  const workspaceIds = normalized.map((id) =>
+    id.startsWith('native-library:') ? id : `native-library:${id}`,
+  );
+  window.dispatchEvent(
+    new CustomEvent<LibraryPapersDeletedDetail>(LIBRARY_PAPERS_DELETED_EVENT, {
+      detail: {
+        paperIds: normalized,
+        workspaceIds,
+      },
+    }),
+  );
+}
+
+export function emitLibraryCategoriesUpdated(): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
+  window.dispatchEvent(new CustomEvent(LIBRARY_CATEGORIES_UPDATED_EVENT));
 }
 
 export interface NativePaperUpdatedEventDetail {
@@ -200,6 +289,9 @@ export function emitNativePaperUpdated(
   paper: LiteraturePaper,
   options?: { pathMap?: Record<string, string> },
 ) {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
   window.dispatchEvent(
     new CustomEvent<NativePaperUpdatedEventDetail>(NATIVE_PAPER_UPDATED_EVENT, {
       detail: {

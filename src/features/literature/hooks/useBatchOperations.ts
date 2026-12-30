@@ -292,7 +292,10 @@ export function useBatchOperations({
 
     try {
       // 单事务把目标分类加到全部选中文献。
-      await batchUpdateLibraryPapers({ paperIds, addCategoryId: categoryId });
+      const result = await batchUpdateLibraryPapers({ paperIds, addCategoryId: categoryId });
+      for (const updatedPaper of result.papers ?? []) {
+        emitNativePaperUpdated(updatedPaper);
+      }
       const nextCategories = await listLibraryCategories();
       setCategories(nextCategories);
       await refreshAll();

@@ -77,8 +77,21 @@ export function buildScopedRagLibraryItems(
   return papers.map((paper) => createItem(paper) ?? fallbackItem(paper));
 }
 
+type PaperWithOptionalMineruStatus = LiteraturePaper & {
+  mineruStatus?: string | null;
+};
+
 function cacheKey(item: WorkspaceItem, paper: LiteraturePaper): string {
-  return `${item.workspaceId}::${paper.updatedAt}::${item.localPdfPath ?? ''}`;
+  const mineruStatus = (paper as PaperWithOptionalMineruStatus).mineruStatus ?? '';
+  return [
+    item.workspaceId,
+    paper.updatedAt,
+    item.localPdfPath ?? '',
+    item.ragEnabled === false ? '0' : '1',
+    item.sourceRevision ?? '',
+    item.sourcePaused ? '1' : '0',
+    mineruStatus,
+  ].join('::');
 }
 
 async function loadDocument(

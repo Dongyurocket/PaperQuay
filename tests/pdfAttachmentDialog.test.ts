@@ -437,3 +437,181 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
   assert.deepEqual(batches, [[{ paperId: 'language-paper', attachmentId: 'other', expectedLanguage: ' UNKNOWN ', language: 'zh-CN' }]]);
   window.removeEventListener('paperquay:open-library-paper', onOpen);
 });
+
+test('deleting selected paper never fires stale library_attachment_tool_summary during teardown', async t => {
+  const dom = new JSDOM('<html><body><main></main></body></html>', {
+    url: 'http://localhost/', pretendToBeVisual: true,
+  });
+  for (const name of ['window', 'document', 'HTMLElement', 'Node', 'Element', 'CustomEvent', 'requestAnimationFrame', 'localStorage']) {
+    Object.defineProperty(globalThis, name, { configurable: true, value: Reflect.get(dom.window, name) });
+  }
+  Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
+  const { createRoot } = require('react-dom/client');
+  const { act, createElement } = require('react');
+  const root = createRoot(document.querySelector('main'));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    dom.window.close();
+    stop();
+  });
+
+  const bundle = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      contents: `
+        export { default as LiteraturePaperDetails } from './src/features/literature/components/LiteraturePaperDetails';
+        export { default as PaperAttachments } from './src/features/literature/components/PaperAttachments';
+        export { emitLibraryPapersDeleted } from './src/features/literature/libraryEvents';
+      `,
+    },
+    bundle: true, format: 'cjs', write: false, platform: 'node', packages: 'external', jsx: 'automatic',
+    plugins: [{
+      name: 'isolated-delete-race',
+      setup(builder) {
+        const stubs: Record<string, string> = {
+          '/ui/toast': 'export const toast = Object.assign(() => {}, { error() {}, success() {} });',
+          '/ui/menu': 'export const Menu = () => null;',
+          '/ui/dialog': 'export const Dialog = ({ open, children }) => (open ? children : null);',
+          '/AttachmentPreview': 'export default () => null;',
+          '/appSettingsCache': 'export const getAppSettingsSnapshot = () => null;',
+          '/useWheelScrollDelegate': 'export const useWheelScrollDelegate = () => () => {};',
+          '/paperHistory': 'export const loadPaperHistory = () => null; export const PAPER_READING_HEATMAP_UPDATED_EVENT = "pq-test:hm";',
+          '/PaperEditForm': 'export default () => null;',
+          '/PaperDetailsStatusBar': 'export default () => null;',
+          '/PaperRagPanel': 'export default () => null;',
+          '/MetadataRecognitionDialog': 'export default () => null;',
+          '/usePaperFileLocationMenu': 'export const usePaperFileLocationMenu = () => [];',
+          '/LiteratureReadingTimeChart': 'export default () => null;',
+          '/RetainPdfTranslationPanel': 'export default () => null;',
+          '/CitationExportModal': 'export default () => null;',
+          '/PdfQualityPanel': 'export const PdfQualityPanel = () => null;',
+          '/PdfLocatorPanel': 'export const LocatorDialog = () => null;',
+        };
+        builder.onResolve({ filter: new RegExp(`(${Object.keys(stubs).map(k => k.replace(/\//g, '\\/')).join('|')})$`) }, args => {
+          const hit = Object.keys(stubs).find(k => args.path.endsWith(k));
+          return hit ? { path: hit, namespace: 'stub' } : null;
+        });
+        builder.onLoad({ filter: /.*/, namespace: 'stub' }, args => ({ contents: stubs[args.path] }));
+      },
+    }],
+  });
+  const mod = { exports: { LiteraturePaperDetails: undefined, PaperAttachments: undefined, emitLibraryPapersDeleted: undefined } } as {
+    exports: {
+      LiteraturePaperDetails: unknown;
+      PaperAttachments: unknown;
+      emitLibraryPapersDeleted: (ids: readonly string[]) => void;
+    };
+  };
+  new Function('module', 'exports', 'require', bundle.outputFiles[0].text)(mod, mod.exports, require);
+
+  const summaryCalls: string[] = [];
+  Reflect.set(window, 'paperquay', {
+    async invoke(command: string, args: { paperId?: string }) {
+      if (command === 'library_attachment_tool_summary') {
+        summaryCalls.push(String(args?.paperId ?? ''));
+        return { detachedCount: 0, pendingReviewCount: 0 };
+      }
+      return null;
+    },
+  });
+
+  const makePaper = (id: string, updatedAt: number) => ({
+    id,
+    title: `Paper ${id}`,
+    authors: [],
+    keywords: [],
+    tags: [],
+    categoryIds: [],
+    attachments: [{ id: `${id}-pdf`, paperId: id, kind: 'pdf', fileName: `${id}.pdf`, storedPath: `/lib/${id}.pdf` }],
+    primaryAttachmentId: `${id}-pdf`,
+    updatedAt,
+    importedAt: updatedAt,
+  });
+
+  const baseDetailsProps = {
+    active: true,
+    titleDisplayMode: 'both',
+    categories: [],
+    libraryTags: [],
+    citationKeys: [],
+    attachmentRebuild: { states: {}, run() {}, retry() {} },
+    onOpenPaper() {},
+    onSavePaper: async () => undefined,
+    onRestorePaperSelection() {},
+    onAttachmentIntent() {},
+    onAttachmentRefresh: async () => {},
+  };
+
+  const paperA = makePaper('paper-a', 100);
+  const paperB = makePaper('paper-b', 200);
+
+  // 1. Delete Race in LiteraturePaperDetails: saving=true -> batched selectedPaper=null & saving=false
+  await act(async () => root.render(createElement(mod.exports.LiteraturePaperDetails, {
+    ...baseDetailsProps, selectedPaper: paperA, saving: false,
+  })));
+  assert.deepEqual(summaryCalls, ['paper-a']);
+
+  await act(async () => root.render(createElement(mod.exports.LiteraturePaperDetails, {
+    ...baseDetailsProps, selectedPaper: paperA, saving: true,
+  })));
+  // Batched transition (refreshAll clears selectedPaper + finally sets saving=false):
+  // PaperAttachments must NOT fire a stale summary request for paper-a on the transitional render.
+  await act(async () => root.render(createElement(mod.exports.LiteraturePaperDetails, {
+    ...baseDetailsProps, selectedPaper: null, saving: false,
+  })));
+  assert.deepEqual(summaryCalls, ['paper-a']);
+
+  // 2. Delete Race transitioning to another paper (paperA -> paperB in same commit as saving=false)
+  summaryCalls.length = 0;
+  await act(async () => root.render(createElement(mod.exports.LiteraturePaperDetails, {
+    ...baseDetailsProps, selectedPaper: paperA, saving: false,
+  })));
+  await act(async () => root.render(createElement(mod.exports.LiteraturePaperDetails, {
+    ...baseDetailsProps, selectedPaper: paperA, saving: true,
+  })));
+  await act(async () => root.render(createElement(mod.exports.LiteraturePaperDetails, {
+    ...baseDetailsProps, selectedPaper: paperB, saving: false,
+  })));
+  assert.deepEqual(summaryCalls, ['paper-a', 'paper-b']);
+
+  // 3. Standalone PaperAttachments: LIBRARY_PAPERS_DELETED_EVENT blocks future fetches even if updatedAt/disabled change
+  summaryCalls.length = 0;
+  const paperC = makePaper('paper-c', 300);
+  const baseAttachmentProps = {
+    rebuild: { states: {}, run() {}, retry() {} },
+    canRebuild: false,
+    onHandled() {},
+    onRefresh: async () => {},
+  };
+  await act(async () => root.render(createElement(mod.exports.PaperAttachments, {
+    ...baseAttachmentProps, paper: paperC, disabled: false,
+  })));
+  assert.deepEqual(summaryCalls, ['paper-c']);
+
+  await act(async () => root.render(createElement(mod.exports.PaperAttachments, {
+    ...baseAttachmentProps, paper: paperC, disabled: true,
+  })));
+  mod.exports.emitLibraryPapersDeleted(['paper-c']);
+  await act(async () => root.render(createElement(mod.exports.PaperAttachments, {
+    ...baseAttachmentProps, paper: { ...paperC, updatedAt: 301 }, disabled: false,
+  })));
+  assert.deepEqual(summaryCalls, ['paper-c']);
+
+  // 4. Standalone PaperAttachments: toggling disabled without updatedAt change does not re-fetch; updatedAt change does
+  summaryCalls.length = 0;
+  const paperD = makePaper('paper-d', 400);
+  await act(async () => root.render(createElement(mod.exports.PaperAttachments, {
+    ...baseAttachmentProps, paper: paperD, disabled: false,
+  })));
+  await act(async () => root.render(createElement(mod.exports.PaperAttachments, {
+    ...baseAttachmentProps, paper: paperD, disabled: true,
+  })));
+  await act(async () => root.render(createElement(mod.exports.PaperAttachments, {
+    ...baseAttachmentProps, paper: paperD, disabled: false,
+  })));
+  assert.deepEqual(summaryCalls, ['paper-d']);
+  await act(async () => root.render(createElement(mod.exports.PaperAttachments, {
+    ...baseAttachmentProps, paper: { ...paperD, updatedAt: 401 }, disabled: false,
+  })));
+  assert.deepEqual(summaryCalls, ['paper-d', 'paper-d']);
+});

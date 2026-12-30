@@ -239,6 +239,7 @@ export function useMetadataJobs({
       let failedCount = 0;
       let conflictSkippedCount = 0;
       const updatedPaperIds: string[] = [];
+      const updatedPapers: LiteraturePaper[] = [];
       const failureDetails: BulkMetadataFailureDetail[] = [];
 
       const buildVersionedUpdate = (targetPaper: LiteraturePaper, metadata: MetadataLookupResult) => {
@@ -310,6 +311,9 @@ export function useMetadataJobs({
             }
           }
 
+          if (updatedPaper) {
+            updatedPapers.push(updatedPaper);
+          }
           updatedPaperIds.push(updatedPaper?.id ?? paper.id);
           updatedCount += 1;
         } catch (paperError) {
@@ -328,6 +332,9 @@ export function useMetadataJobs({
       }
 
       setBulkMetadataFailures(failureDetails);
+      for (const updatedPaper of updatedPapers) {
+        emitNativePaperUpdated(updatedPaper);
+      }
       await refreshAll();
 
       const conflictSuffix = conflictSkippedCount > 0
@@ -433,6 +440,7 @@ export function useMetadataJobs({
 
       const updatedPaper = await updateLibraryPaper(updateRequest);
       await reloadAfterPaperUpdate(updatedPaper);
+      emitNativePaperUpdated(updatedPaper);
       void onPdfNamingSync?.([updatedPaper.id], 'metadata');
       setMetadataDialog(null);
       setStatusMessage(

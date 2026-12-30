@@ -198,6 +198,7 @@ export interface ExternalNoteSyncDeps {
     notes: Note[];
     search: string;
     tag: string | null;
+    pageKind?: Note['pageKind'];
     error: string;
     loadNotes: () => Promise<void>;
     refreshTags: () => Promise<void>;
@@ -384,7 +385,9 @@ export function startExternalNoteSyncBridge(deps: ExternalNoteSyncDeps = {}): ()
     mergeNotesIntoMap(previousNotes, notesStateBefore.notes);
 
     const hadBaseline = hasNotesBaseline || previousNotes.size > 0;
-    const hadWorkspaceFilter = Boolean(notesStateBefore.search || notesStateBefore.tag);
+    const hadWorkspaceFilter = Boolean(
+      notesStateBefore.search || notesStateBefore.tag || notesStateBefore.pageKind,
+    );
 
     const [loadFailed, , unfilteredNotes, freshFolders] = await Promise.all([
       notesStateBefore.loadNotes().then(() => false).catch(() => true),
@@ -398,7 +401,9 @@ export function startExternalNoteSyncBridge(deps: ExternalNoteSyncDeps = {}): ()
     let freshNotes: Note[] | null = unfilteredNotes;
     if (freshNotes === null) {
       const notesStateAfter = getNotesState();
-      const filterActiveAfter = Boolean(notesStateAfter.search || notesStateAfter.tag);
+      const filterActiveAfter = Boolean(
+        notesStateAfter.search || notesStateAfter.tag || notesStateAfter.pageKind,
+      );
       const loadErrored = loadFailed || Boolean(notesStateAfter.error);
       if (!loadErrored && !filterActiveAfter) {
         freshNotes = notesStateAfter.notes;

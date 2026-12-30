@@ -1,6 +1,58 @@
 import { invoke } from '../platform/electron/core';
 import { emitRagIndexStatusUpdated } from './ragIndexStatus.ts';
 import { listen } from '../platform/electron/event';
+
+// Keep service-level event broadcasts free of paperHistory.ts top-level window.addEventListener side effects.
+const LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT = 'paperquay:library-rag-membership-updated';
+const LIBRARY_PAPERS_DELETED_EVENT = 'paperquay:papers-deleted';
+
+function dispatchLibraryRagMembershipUpdated(
+  papers: ReadonlyArray<{ paperId: string; enabled: boolean; updatedAt?: number }>,
+): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
+  const byPaperId = new Map<string, { paperId: string; enabled: boolean; updatedAt?: number }>();
+  for (const paper of papers) {
+    if (!paper || typeof paper.paperId !== 'string') continue;
+    const paperId = paper.paperId.trim();
+    if (!paperId) continue;
+    byPaperId.set(paperId, {
+      paperId,
+      enabled: Boolean(paper.enabled),
+      ...(typeof paper.updatedAt === 'number' && Number.isFinite(paper.updatedAt)
+        ? { updatedAt: paper.updatedAt }
+        : {}),
+    });
+  }
+  const updates = [...byPaperId.values()];
+  if (updates.length === 0) return;
+  window.dispatchEvent(
+    new CustomEvent(LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT, { detail: { updates } }),
+  );
+}
+
+function dispatchLibraryPapersDeleted(paperIds: readonly string[]): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawId of paperIds) {
+    if (typeof rawId !== 'string') continue;
+    const trimmed = rawId.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  if (normalized.length === 0) return;
+  const workspaceIds = normalized.map((id) =>
+    id.startsWith('native-library:') ? id : `native-library:${id}`,
+  );
+  window.dispatchEvent(
+    new CustomEvent(LIBRARY_PAPERS_DELETED_EVENT, { detail: { paperIds: normalized, workspaceIds } }),
+  );
+}
 import type {
   AddAttachmentRequest,
   AddAttachmentResult,
@@ -310,6 +362,7 @@ export async function batchDeleteLibraryPapers(request: {
           emitRagIndexStatusUpdated({ documentKey: paperId });
         }
       }
+      dispatchLibraryPapersDeleted(request.paperIds);
     }
     return result;
   } catch (error) {
@@ -440,7 +493,7 @@ export async function updateLibraryPaper(
 }
 
 export interface LibraryRagMembershipResult {
-  papers: Array<{ paperId: string; enabled: boolean; removed: boolean }>;
+  papers: Array<{ paperId: string; enabled: boolean; removed: boolean; updatedAt?: number }>;
   failures: Array<{ paperId: string; error: string }>;
 }
 
@@ -453,10 +506,11 @@ export async function setLibraryRagMembership(
       request: { paperIds, enabled },
     });
 
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && Array.isArray(result.papers) && result.papers.length > 0) {
       for (const paper of result.papers) {
         emitRagIndexStatusUpdated({ documentKey: paper.paperId });
       }
+      dispatchLibraryRagMembershipUpdated(result.papers);
     }
 
     return result;
@@ -472,7 +526,7 @@ export interface CategoryRagMembershipResult {
   totalPapers: number;
   updatedCount: number;
   sharedPaperCount: number;
-  papers: Array<{ paperId: string; enabled: boolean; removed: boolean }>;
+  papers: Array<{ paperId: string; enabled: boolean; removed: boolean; updatedAt?: number }>;
   failures: Array<{ paperId: string; error: string }>;
 }
 
@@ -485,10 +539,11 @@ export async function setCategoryRagMembership(
       request: { categoryId, enabled },
     });
 
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && Array.isArray(result.papers) && result.papers.length > 0) {
       for (const paper of result.papers) {
         emitRagIndexStatusUpdated({ documentKey: paper.paperId });
       }
+      dispatchLibraryRagMembershipUpdated(result.papers);
     }
 
     return result;
@@ -527,6 +582,7 @@ export async function deleteLibraryPaper(
     await invoke('library_delete_paper', { request });
     if (typeof window !== 'undefined' && request?.paperId) {
       emitRagIndexStatusUpdated({ documentKey: request.paperId });
+      dispatchLibraryPapersDeleted([request.paperId]);
     }
   } catch (error) {
     throw new Error(toErrorMessage(error, '删除文献记录失败'));

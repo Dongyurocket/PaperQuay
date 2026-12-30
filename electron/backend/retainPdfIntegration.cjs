@@ -11,6 +11,7 @@ const {
 } = require('./translatedPdfAttachments.cjs');
 const { resolvePrimaryPdfState } = require('./originalPdfAttachments.cjs');
 const { ambiguousOriginalsError } = require('./pdfAttachmentStore.cjs');
+const { invalidateAttachmentAvailability } = require('./libraryAttachmentAvailability.cjs');
 const { cleanString } = require('./utils.cjs');
 const { isPlainObject } = require('../../src/shared/appSettingsContract.cjs');
 
@@ -1414,10 +1415,12 @@ function createRetainPdfIntegration(context) {
           current.attachments = mutatedPaper.attachments;
         },
       });
+      invalidateAttachmentAvailability();
       return;
     }
     assertTranslationSource(record);
     store.savePaper(mutatedPaper);
+    invalidateAttachmentAvailability();
   }
 
   async function attachDownloadedPdf(record) {

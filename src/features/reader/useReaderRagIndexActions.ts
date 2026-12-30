@@ -59,6 +59,94 @@ export interface RagBatchOptions {
   force?: boolean;
 }
 
+export interface IndexableRagEntry {
+  documentKey: string;
+  workspaceId: string;
+  title: string;
+  ragEnabled?: boolean;
+  item: WorkspaceItem;
+}
+
+function toIndexableRagEntry(item: WorkspaceItem): IndexableRagEntry {
+  return {
+    documentKey: item.itemKey,
+    workspaceId: item.workspaceId,
+    title: item.title,
+    ragEnabled: item.ragEnabled,
+    item,
+  };
+}
+
+/**
+ * Resolve the freshest indexable entry for an explicit user-triggered index action.
+ * Prefers a fresh SQLite read (`resolveIndexableItem`) so stale in-memory workspace
+ * snapshots (e.g. `ragEnabled`, `sourceRevision`, `sourcePaused`) never block indexing;
+ * falls back to cached entries only when `resolveIndexableItem` is absent or returns null.
+ */
+export async function resolveFreshIndexableEntry(
+  documentKey: string,
+  cachedEntries: readonly IndexableRagEntry[],
+  resolveIndexableItem?: (documentKey: string) => Promise<WorkspaceItem | null>,
+): Promise<IndexableRagEntry | undefined> {
+  if (resolveIndexableItem) {
+    try {
+      const item = await resolveIndexableItem(documentKey);
+      if (item) {
+        return toIndexableRagEntry(item);
+      }
+    } catch {
+      // Fresh read failed; fall back to cached entry below.
+    }
+  }
+
+  return cachedEntries.find((candidate) => candidate.documentKey === documentKey);
+}
+
+/**
+ * Resolve batch entries for RAG preview/indexing.
+ * When explicit `paperIds` are provided and `resolveIndexableItem` is available,
+ * reads fresh snapshots from SQLite first and falls back to cached entries if unavailable.
+ */
+export async function resolveFreshBatchEntries(
+  paperIds: readonly string[] | undefined,
+  cachedEntries: readonly IndexableRagEntry[],
+  resolveIndexableItem?: (documentKey: string) => Promise<WorkspaceItem | null>,
+): Promise<IndexableRagEntry[]> {
+  if (!paperIds) {
+    return [...cachedEntries];
+  }
+
+  const byDocumentKey = new Map(cachedEntries.map((entry) => [entry.documentKey, entry]));
+  const entries: IndexableRagEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const paperId of [...new Set(paperIds)]) {
+    let entry: IndexableRagEntry | undefined;
+
+    if (resolveIndexableItem) {
+      try {
+        const item = await resolveIndexableItem(paperId);
+        if (item) {
+          entry = toIndexableRagEntry(item);
+        }
+      } catch {
+        // 解析失败回退到缓存条目。
+      }
+    }
+
+    if (!entry) {
+      entry = byDocumentKey.get(paperId);
+    }
+
+    if (entry && !seen.has(entry.documentKey)) {
+      seen.add(entry.documentKey);
+      entries.push(entry);
+    }
+  }
+
+  return entries;
+}
+
 export interface UseReaderRagIndexActionsResult {
   ragIndexAvailable: boolean;
   /** documentKey（native-library 即 paper id）→ 聚合角标状态 */
@@ -187,29 +275,14 @@ export function useReaderRagIndexActions({
   );
 
   const indexableItems = useMemo(() => {
-    const byDocumentKey = new Map<
-      string,
-      {
-        documentKey: string;
-        workspaceId: string;
-        title: string;
-        ragEnabled?: boolean;
-        item: WorkspaceItem;
-      }
-    >();
+    const byDocumentKey = new Map<string, IndexableRagEntry>();
 
     for (const item of [...allKnownItems, ...(libraryItems ?? [])]) {
       if (item.source !== 'native-library' || byDocumentKey.has(item.itemKey)) {
         continue;
       }
 
-      byDocumentKey.set(item.itemKey, {
-        documentKey: item.itemKey,
-        workspaceId: item.workspaceId,
-        title: item.title,
-        ragEnabled: item.ragEnabled,
-        item,
-      });
+      byDocumentKey.set(item.itemKey, toIndexableRagEntry(item));
     }
 
     return Array.from(byDocumentKey.values());
@@ -270,43 +343,11 @@ export function useReaderRagIndexActions({
     [embeddingApiKey, findExistingMineruJson, l, settings],
   );
 
-  const resolveBatchEntries = useCallback(async (paperIds?: string[]) => {
-    if (!paperIds) {
-      return indexableItems;
-    }
-
-    const byDocumentKey = new Map(indexableItems.map((entry) => [entry.documentKey, entry]));
-    const entries: typeof indexableItems = [];
-    const seen = new Set<string>();
-
-    for (const paperId of [...new Set(paperIds)]) {
-      let entry = byDocumentKey.get(paperId);
-
-      if (!entry && resolveIndexableItem) {
-        try {
-          const item = await resolveIndexableItem(paperId);
-          if (item) {
-            entry = {
-              documentKey: item.itemKey,
-              workspaceId: item.workspaceId,
-              title: item.title,
-              ragEnabled: item.ragEnabled,
-              item,
-            };
-          }
-        } catch {
-          // 解析失败按未找到处理，批量结果里体现为跳过。
-        }
-      }
-
-      if (entry && !seen.has(entry.documentKey)) {
-        seen.add(entry.documentKey);
-        entries.push(entry);
-      }
-    }
-
-    return entries;
-  }, [indexableItems, resolveIndexableItem]);
+  const resolveBatchEntries = useCallback(
+    (paperIds?: string[]) =>
+      resolveFreshBatchEntries(paperIds, indexableItems, resolveIndexableItem),
+    [indexableItems, resolveIndexableItem],
+  );
 
   const buildBatchSelection = useCallback((entries: typeof indexableItems, mode: RagBatchMode) => {
     const selection = selectRagBatchTargets(entries.map((entry) => ({
@@ -714,25 +755,11 @@ export function useReaderRagIndexActions({
         return;
       }
 
-      let entry = indexableItems.find((candidate) => candidate.documentKey === documentKey);
-
-      if (!entry && resolveIndexableItem) {
-        try {
-          const item = await resolveIndexableItem(documentKey);
-
-          if (item) {
-            entry = {
-              documentKey: item.itemKey,
-              workspaceId: item.workspaceId,
-              title: item.title,
-              ragEnabled: item.ragEnabled,
-              item,
-            };
-          }
-        } catch {
-          // 解析失败按未找到处理，状态栏给出提示。
-        }
-      }
+      const entry = await resolveFreshIndexableEntry(
+        documentKey,
+        indexableItems,
+        resolveIndexableItem,
+      );
 
       if (!entry) {
         setStatusMessage(

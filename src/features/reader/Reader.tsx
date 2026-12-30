@@ -77,8 +77,13 @@ import { createPaperSnapshotReads, newestPaperSnapshot, subscribeNativePaperSnap
 import {
   emitLibraryMetadataEnrichRequest,
   emitNativePaperUpdated,
+  LIBRARY_CATEGORIES_UPDATED_EVENT,
+  LIBRARY_PAPERS_DELETED_EVENT,
   LIBRARY_PAPERS_IMPORTED_EVENT,
+  LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT,
   NATIVE_PAPER_UPDATED_EVENT,
+  type LibraryPapersDeletedDetail,
+  type LibraryRagMembershipUpdatedDetail,
 } from '../literature/libraryEvents';
 import { readPdfPageCount } from '../literature/pdfPageCount';
 import ReaderPreferencesWindow from './ReaderPreferencesWindow';
@@ -640,7 +645,10 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   const repairingMineruImagesRef = useRef(false);
   const [ragStorageInfo, setRagStorageInfo] = useState<RagStorageStats | null>(null);
   const [ragCompacting, setRagCompacting] = useState(false);
-  const notePaperCandidatesRequestedRef = useRef(false);
+  const notePaperCandidatesDirtyRef = useRef(true);
+  const notePaperCandidatesGenerationRef = useRef(0);
+  const [notePaperCandidatesRefreshVersion, setNotePaperCandidatesRefreshVersion] = useState(0);
+  const showReaderAssistantSidebarRef = useRef(false);
   const resolvedLibraryPaperIdsRef = useRef<Set<string>>(new Set());
   const [attachmentRequest, setAttachmentRequest] = useState<{ paperId: string; attachmentId?: string }>();
   const [pendingNoteAnchorJump, setPendingNoteAnchorJump] =
@@ -707,6 +715,8 @@ function Reader({ workspaceActive = true }: ReaderProps) {
 
     window.addEventListener(LIBRARY_PAPERS_IMPORTED_EVENT, scheduleDirtyRefresh);
     window.addEventListener(NATIVE_PAPER_UPDATED_EVENT, scheduleDirtyRefresh);
+    window.addEventListener(LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT, scheduleDirtyRefresh);
+    window.addEventListener(LIBRARY_PAPERS_DELETED_EVENT, scheduleDirtyRefresh);
     window.addEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, scheduleDirtyRefresh);
     window.addEventListener(EXTERNAL_RAG_WRITE_EVENT, scheduleDirtyRefresh);
     window.addEventListener(NATIVE_MINERU_STATUS_UPDATED_EVENT, handleNativeMineruStatusUpdated);
@@ -715,6 +725,8 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       window.clearTimeout(debounceTimer);
       window.removeEventListener(LIBRARY_PAPERS_IMPORTED_EVENT, scheduleDirtyRefresh);
       window.removeEventListener(NATIVE_PAPER_UPDATED_EVENT, scheduleDirtyRefresh);
+      window.removeEventListener(LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT, scheduleDirtyRefresh);
+      window.removeEventListener(LIBRARY_PAPERS_DELETED_EVENT, scheduleDirtyRefresh);
       window.removeEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, scheduleDirtyRefresh);
       window.removeEventListener(EXTERNAL_RAG_WRITE_EVENT, scheduleDirtyRefresh);
       window.removeEventListener(NATIVE_MINERU_STATUS_UPDATED_EVENT, handleNativeMineruStatusUpdated);
@@ -995,6 +1007,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   );
   // 浮窗脱离时保持右侧栏挂载，避免卸载摘录/翻译/信息面板并阻断跨文献候选加载。
   const showReaderAssistantSidebar = shouldRenderAssistantSidebar(hasActiveAssistantSidebar);
+  showReaderAssistantSidebarRef.current = showReaderAssistantSidebar;
 
   const {
     findExistingMineruJson,
@@ -1392,25 +1405,63 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     }
   }, [configHydrated, librarySettings?.storageDir, readPaperById, readerTabs, rememberPaper, workspaceItemMap]);
 
-  // 问答范围/笔记引用候选按需加载：不以浮窗脱离为门控，右侧栏打开或浮窗脱离时均可拉取。
+  // 问答范围/笔记引用候选按需加载与变更置脏刷新：不以浮窗脱离为门控，右侧栏打开或浮窗脱离时均可拉取。
   useEffect(() => {
-    if (!showReaderAssistantSidebar || notePaperCandidatesRequestedRef.current) {
-      return;
+    let debounceTimer: number | undefined;
+    const markNoteCandidatesDirty = () => {
+      notePaperCandidatesDirtyRef.current = true;
+      if (!showReaderAssistantSidebarRef.current) {
+        return;
+      }
+      window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        setNotePaperCandidatesRefreshVersion((version) => version + 1);
+      }, 200);
+    };
+
+    window.addEventListener(LIBRARY_PAPERS_IMPORTED_EVENT, markNoteCandidatesDirty);
+    window.addEventListener(LIBRARY_PAPERS_DELETED_EVENT, markNoteCandidatesDirty);
+    window.addEventListener(LIBRARY_CATEGORIES_UPDATED_EVENT, markNoteCandidatesDirty);
+    window.addEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, markNoteCandidatesDirty);
+    window.addEventListener(LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT, markNoteCandidatesDirty);
+
+    return () => {
+      window.clearTimeout(debounceTimer);
+      window.removeEventListener(LIBRARY_PAPERS_IMPORTED_EVENT, markNoteCandidatesDirty);
+      window.removeEventListener(LIBRARY_PAPERS_DELETED_EVENT, markNoteCandidatesDirty);
+      window.removeEventListener(LIBRARY_CATEGORIES_UPDATED_EVENT, markNoteCandidatesDirty);
+      window.removeEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, markNoteCandidatesDirty);
+      window.removeEventListener(LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT, markNoteCandidatesDirty);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showReaderAssistantSidebar || !notePaperCandidatesDirtyRef.current) {
+      return undefined;
     }
 
-    notePaperCandidatesRequestedRef.current = true;
+    const generation = ++notePaperCandidatesGenerationRef.current;
+    notePaperCandidatesDirtyRef.current = false;
+    let cancelled = false;
     void Promise.all([
       listAllLibraryPapers({ sortBy: 'updatedAt', sortDirection: 'desc' }),
       listLibraryCategories().catch(() => [] as LiteratureCategory[]),
     ])
       .then(([papers, categories]) => {
+        if (cancelled || generation !== notePaperCandidatesGenerationRef.current) return;
         setNotePaperCandidates(papers.map(paper => newestPaperSnapshot(latestPapers.current[paper.id], paper)));
         setLibraryCategories(categories);
       })
       .catch(() => {
-        notePaperCandidatesRequestedRef.current = false;
+        if (!cancelled && generation === notePaperCandidatesGenerationRef.current) {
+          notePaperCandidatesDirtyRef.current = true;
+        }
       });
-  }, [showReaderAssistantSidebar]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [notePaperCandidatesRefreshVersion, showReaderAssistantSidebar]);
 
   const {
     handleDetectLocalZotero,
@@ -1729,13 +1780,165 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         });
       }
       const isOpen = useTabsStore.getState().tabs.some(tab => tab.type === 'reader' && tab.documentId === workspaceId);
+      if (isOpen && paper.title) {
+        useTabsStore.getState().updateReaderTabTitle(workspaceId, paper.title);
+      }
       setNativeLibraryItems(current => {
         if (!isOpen && !current.some(item => item.workspaceId === workspaceId)) return current;
         const others = current.filter(item => item.workspaceId !== workspaceId);
         return refreshedItem ? [refreshedItem, ...others] : others;
       });
+      setRagLibraryItems(current => {
+        if (!current.some(item => item.workspaceId === workspaceId)) return current;
+        if (!refreshedItem) {
+          return current.filter(item => item.workspaceId !== workspaceId);
+        }
+        return current.map(item => (item.workspaceId === workspaceId ? refreshedItem : item));
+      });
       return true;
     }, (id, paths) => remapPaperHistoryPaths(paths, [`native-library:${id}`]));
+
+    const handleRagMembershipUpdated = (event: Event) => {
+      const updates = (event as CustomEvent<LibraryRagMembershipUpdatedDetail>).detail?.updates;
+      if (!Array.isArray(updates) || updates.length === 0) return;
+
+      const byPaperId = new Map<string, { enabled: boolean; updatedAt?: number }>();
+      for (const update of updates) {
+        const paperId = typeof update?.paperId === 'string' ? update.paperId.trim() : '';
+        if (!paperId || typeof update.enabled !== 'boolean') continue;
+        byPaperId.set(paperId, {
+          enabled: update.enabled,
+          updatedAt: typeof update.updatedAt === 'number' && Number.isFinite(update.updatedAt)
+            ? update.updatedAt
+            : undefined,
+        });
+      }
+      if (byPaperId.size === 0) return;
+
+      ragLibraryDirtyRef.current = true;
+
+      let resolvedChanged = false;
+      const nextResolved = { ...latestPapers.current };
+      for (const [paperId, update] of byPaperId) {
+        const existing = nextResolved[paperId];
+        if (!existing) continue;
+        const nextUpdatedAt = update.updatedAt !== undefined
+          ? Math.max(existing.updatedAt, update.updatedAt)
+          : existing.updatedAt;
+        if (existing.ragEnabled === update.enabled && existing.updatedAt === nextUpdatedAt) continue;
+        nextResolved[paperId] = {
+          ...existing,
+          ragEnabled: update.enabled,
+          updatedAt: nextUpdatedAt,
+        };
+        resolvedChanged = true;
+      }
+      if (resolvedChanged) {
+        latestPapers.current = nextResolved;
+        setResolvedLibraryPapers(nextResolved);
+      }
+
+      const patchWorkspaceItems = (current: WorkspaceItem[]) => {
+        let changed = false;
+        const next = current.map((item) => {
+          if (item.source !== 'native-library') return item;
+          const update = byPaperId.get(item.itemKey);
+          if (!update || item.ragEnabled === update.enabled) return item;
+          changed = true;
+          return { ...item, ragEnabled: update.enabled };
+        });
+        return changed ? next : current;
+      };
+
+      setNativeLibraryItems(patchWorkspaceItems);
+      setRagLibraryItems(patchWorkspaceItems);
+      setNotePaperCandidates((current) => {
+        let changed = false;
+        const next = current.map((row) => {
+          const update = byPaperId.get(row.id);
+          if (!update) return row;
+          const nextUpdatedAt = update.updatedAt !== undefined
+            ? Math.max(row.updatedAt, update.updatedAt)
+            : row.updatedAt;
+          if (row.ragEnabled === update.enabled && row.updatedAt === nextUpdatedAt) return row;
+          changed = true;
+          return { ...row, ragEnabled: update.enabled, updatedAt: nextUpdatedAt };
+        });
+        return changed ? next : current;
+      });
+    };
+
+    const handleLibraryPapersDeleted = (event: Event) => {
+      const rawIds = (event as CustomEvent<LibraryPapersDeletedDetail>).detail?.paperIds;
+      if (!Array.isArray(rawIds) || rawIds.length === 0) return;
+
+      const deletedIds = new Set<string>();
+      for (const rawId of rawIds) {
+        const id = typeof rawId === 'string' ? rawId.trim().replace(/^native-library:/, '') : '';
+        if (id) deletedIds.add(id);
+      }
+      if (deletedIds.size === 0) return;
+
+      const deletedWorkspaceIds = Array.from(deletedIds, (id) => `native-library:${id}`);
+      const deletedWorkspaceIdSet = new Set(deletedWorkspaceIds);
+
+      ragLibraryDirtyRef.current = true;
+      for (const workspaceId of deletedWorkspaceIds) {
+        resolvedLibraryPaperIdsRef.current.delete(workspaceId);
+      }
+
+      let resolvedChanged = false;
+      const nextResolved = { ...latestPapers.current };
+      for (const id of deletedIds) {
+        if (id in nextResolved) {
+          delete nextResolved[id];
+          resolvedChanged = true;
+        }
+      }
+      if (resolvedChanged) {
+        latestPapers.current = nextResolved;
+        setResolvedLibraryPapers(nextResolved);
+      }
+
+      setNativeLibraryItems((current) => {
+        const next = current.filter((item) => !deletedWorkspaceIdSet.has(item.workspaceId));
+        return next.length === current.length ? current : next;
+      });
+      setRagLibraryItems((current) => {
+        const next = current.filter((item) => !deletedWorkspaceIdSet.has(item.workspaceId));
+        return next.length === current.length ? current : next;
+      });
+      setNotePaperCandidates((current) => {
+        const next = current.filter((row) => !deletedIds.has(row.id));
+        return next.length === current.length ? current : next;
+      });
+      setLibraryPreviewStates((current) => {
+        let changed = false;
+        const next = { ...current };
+        for (const workspaceId of deletedWorkspaceIds) {
+          if (workspaceId in next) {
+            delete next[workspaceId];
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+      setLibraryTranslationSnapshots((current) => {
+        let changed = false;
+        const next = { ...current };
+        for (const workspaceId of deletedWorkspaceIds) {
+          if (workspaceId in next) {
+            delete next[workspaceId];
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+      setSelectedLibraryItemId((current) =>
+        current && deletedWorkspaceIdSet.has(current) ? null : current,
+      );
+      useTabsStore.getState().closeReaderTabsByDocumentIds(deletedWorkspaceIds);
+    };
 
     const refreshOpenPapers = () => {
       const ids = new Set(useTabsStore.getState().tabs.flatMap(tab =>
@@ -1746,8 +1949,12 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         }).catch(() => undefined);
       }
     };
+    window.addEventListener(LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT, handleRagMembershipUpdated);
+    window.addEventListener(LIBRARY_PAPERS_DELETED_EVENT, handleLibraryPapersDeleted);
     window.addEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, refreshOpenPapers);
     return () => {
+      window.removeEventListener(LIBRARY_RAG_MEMBERSHIP_UPDATED_EVENT, handleRagMembershipUpdated);
+      window.removeEventListener(LIBRARY_PAPERS_DELETED_EVENT, handleLibraryPapersDeleted);
       window.removeEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, refreshOpenPapers);
       unsubscribePapers();
     };

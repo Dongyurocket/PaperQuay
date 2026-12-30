@@ -1,6 +1,7 @@
 import { invoke } from '../platform/electron/core.ts';
 import { cleanupLegacyPaperHistoryQaStorage } from '../utils/paperHistory.ts';
 import type { AppDefaultPaths } from './desktop.ts';
+import { RAG_INDEX_STATUS_UPDATED_EVENT } from './ragIndexStatus.ts';
 
 export interface StorageAuditSummaryRequest {
   topN?: number;
@@ -440,14 +441,37 @@ export async function getStorageAuditSummary(
   }
 }
 
+const RAG_RECLAIM_ACTION_KEYS: readonly StorageReclaimActionKey[] = [
+  'orphanRag',
+  'supersededPdfText',
+  'compactRag',
+  'quantizeInt8',
+];
+
 export async function runStorageReclaim(
   request: StorageReclaimRequest,
 ): Promise<StorageReclaimResult> {
   try {
-    return await invoke<StorageReclaimResult>('storage_reclaim', {
+    const result = await invoke<StorageReclaimResult>('storage_reclaim', {
       dryRun: request.dryRun ?? true,
       actions: { ...request.actions },
     });
+    const isDryRun = result?.dryRun ?? (request.dryRun ?? true);
+    if (!isDryRun && typeof window !== 'undefined') {
+      const ragActionExecuted = RAG_RECLAIM_ACTION_KEYS.some((key) => {
+        const outcome = result?.actions?.[key];
+        if (outcome) {
+          return outcome.executed && !outcome.skipped;
+        }
+        return Boolean(request.actions[key]);
+      });
+      if (ragActionExecuted && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(
+          new CustomEvent(RAG_INDEX_STATUS_UPDATED_EVENT, { detail: {} }),
+        );
+      }
+    }
+    return result;
   } catch (error) {
     throw new Error(toErrorMessage(error, '执行存储空间回收失败'));
   }

@@ -4,6 +4,14 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.14.2] - 2026-12-30
+
+- **修复重加入知识库后立即建索误报问题**：修复文献移出本地知识库并重新加入后，立即触发单篇或批量建索仍误报“已移出本地知识库”的缺陷；打通知识库成员变更事件总线广播、`Reader` 全集合原地同步，并在索引入口优先以 SQLite 权威状态为准。
+- **全栈 25 项状态同步、陈旧缓存与并发一致性修复**：
+  - **前端与桌面交互（13 项）**：补齐已打开阅读页元数据/路径/知识库状态热同步、QA 作用域与会话缓存失效、`pageKind` 笔记标签防误关、7 处跨视图广播事件（分类、批量操作、元数据作业、引用导入、附件、存储治理与已保存视图）、智能视图与知识图谱自动刷新，以及删除文献与标签关闭之间的 `PAPER_NOT_FOUND` 竞态修复。
+  - **后端与 MCP（12 项）**：QA 检索工具箱改为以 SQLite 权威源为准、`removeDocumentIndex` 按 `sourceType` 精准清理、`ragStatusCache`/`graphSnapshotCache`/附件可用性缓存精准失效、查重合并同步清理旧索引并重排笔记、`setPapersRagEnabled` 推进 `updated_at` 补齐 ADR-0006 乐观锁校验、`search_papers` 对齐 `sourceBarrier` 来源屏障，以及移出知识库时同步清理 staged rebuild。
+- **测试与实机验证**：补充 4 组回归测试（`tests/ragMembershipReaderSync.test.ts`、`tests/librarySyncEvents.test.ts`、`tests/backendStateSyncAudit.test.ts`、`tests/mcpRagStateSync.test.ts`），并完成真实隔离 Electron 桌面端 4/4 实机验收（含单篇/批量重加入即建索与删文主进程 0 报错复验）。
+
 ## [0.14.1] - 2026-12-30
 
 本版是 0.14 系列首个 Windows x64 正式版（完整 0.14 功能更新见下方 0.14.0 条目）。新增 `.gitattributes` 强制锁定 `packaging/wrappers/pq` 为 LF、`packaging/wrappers/pq.cmd` 为 CRLF，修复 Windows CI 检出换行符导致包装脚本测试失败的问题。
