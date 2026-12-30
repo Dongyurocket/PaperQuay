@@ -1,12 +1,93 @@
-import { Button } from '../../ui/button';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 
 import { invoke } from '../../platform/electron/core';
+import { Button } from '../../ui/button';
+import { patchAppSettingsAndSync } from './appSettingsCache';
 import { describeMcpRuntimeNotice, type McpRuntimeInfo } from './mcpRuntimeNotice';
-import { SettingsField, SettingsOptionGroup, SettingsSelect } from './settingsPrimitives';
+import { SettingsField, SettingsOptionGroup, SettingsSelect, ToggleRow } from './settingsPrimitives';
 import type { ReaderPreferencesLocalizer } from './settingsTypes';
+import { useAppSettingsSnapshot } from './useAppSettings';
 
 type McpSnippetClient = 'proma' | 'claude' | 'codex';
+
+const MCP_SYNC_CLIENT_CONFIGS_IPC = 'mcp_sync_client_configs';
+const MCP_SYNC_BUNDLED_SKILLS_IPC = 'mcp_sync_bundled_skills';
+
+export interface McpCliStatus {
+  installed: boolean;
+  available: boolean;
+  entry: string;
+  wrapperPath: string;
+  wrapperExists: boolean;
+  onPath: boolean;
+  resolvedPathCommand?: string;
+  pathCandidate?: string;
+}
+
+export interface DetectedMcpClientInfo {
+  id: string;
+  clientType: string;
+  label: string;
+  configPath: string;
+  format: 'proma-json' | 'mcpServers-json' | 'codex-toml';
+  exists: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  installedVersion: string | null;
+  installedToolCount: number | null;
+  installedToolNamesHash: string | null;
+  hasRunAsNode: boolean;
+  hasParallelWrite: boolean;
+  descriptionStale: boolean;
+  stalePath: boolean;
+  health: 'healthy' | 'warning' | 'error';
+  needsSync: boolean;
+  issues: string[];
+  warnings: string[];
+  notes: string[];
+}
+
+export interface SkillsTargetStatus {
+  targetDir: string;
+  exists: boolean;
+  inSync: boolean;
+  strictInSync: boolean;
+  missing: string[];
+  changed: string[];
+  missingMeta: string[];
+  staleMeta: string[];
+  orphaned: string[];
+  needsSync: boolean;
+}
+
+export interface McpSkillsStatus {
+  sourceDir: string;
+  sourceExists: boolean;
+  version: string;
+  sourceSkillNames: string[];
+  targets: SkillsTargetStatus[];
+  allInSync: boolean;
+  anyNeedsSync: boolean;
+}
+
+export interface AtomicSyncResultItem {
+  target: string;
+  label?: string;
+  status: 'updated' | 'up-to-date' | 'failed';
+  backupPath: string | null;
+  error: string | null;
+  syncedSkills?: string[];
+}
+
+export interface AtomicSyncReport {
+  ok: boolean;
+  updatedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  results: AtomicSyncResultItem[];
+}
 
 interface McpClientConfig {
   mode: 'installed' | 'development';
@@ -15,6 +96,7 @@ interface McpClientConfig {
   command: string;
   args: string[];
   env: Record<string, string>;
+  mcpAllowParallelWrite?: boolean;
   dataDir: string;
   nodeVersion: string;
   embeddedNodeSatisfiesSqlite: boolean;
@@ -26,6 +108,40 @@ interface McpClientConfig {
   envFreeSnippets?: Record<McpSnippetClient, string>;
   /** AppImage 挂载/稳定目录状态；旧版后端可能不返回。 */
   mcpRuntime?: McpRuntimeInfo;
+  bundleVersion?: string | null;
+  toolCount?: number;
+  toolNamesHash?: string;
+  bundleProblems?: string[];
+  cliStatus?: McpCliStatus;
+  detectedClients?: DetectedMcpClientInfo[];
+  skillsStatus?: McpSkillsStatus;
+}
+
+function formatSyncError(error: unknown, l: ReaderPreferencesLocalizer): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/Unsupported Electron command/i.test(message)) {
+    return l(
+      '当前后端尚未启用一键同步通道，请升级应用或在终端运行 sync 脚本。',
+      'One-click sync IPC is not enabled in this backend build yet. Update the app or run the CLI sync script.',
+    );
+  }
+  return message;
+}
+
+function healthBadgeClass(health: 'healthy' | 'warning' | 'error'): string {
+  if (health === 'error') {
+    return 'border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)]';
+  }
+  if (health === 'warning') {
+    return 'border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]';
+  }
+  return 'border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] text-[var(--pq-success)]';
+}
+
+function syncItemBadgeClass(status: AtomicSyncResultItem['status']): string {
+  if (status === 'failed') return healthBadgeClass('error');
+  if (status === 'updated') return healthBadgeClass('healthy');
+  return 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)]';
 }
 
 export function McpSettingsSection({
@@ -35,30 +151,50 @@ export function McpSettingsSection({
   active: boolean;
   l: ReaderPreferencesLocalizer;
 }) {
+  const appSettingsSnapshot = useAppSettingsSnapshot();
   const [config, setConfig] = useState<McpClientConfig | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [client, setClient] = useState<McpSnippetClient>('proma');
   const [launchMode, setLaunchMode] = useState<'standard' | 'env-free'>('standard');
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState('');
+  const [savingParallel, setSavingParallel] = useState(false);
+  const [parallelError, setParallelError] = useState('');
+  const [selectedClientPaths, setSelectedClientPaths] = useState<string[]>([]);
+  const [syncingClients, setSyncingClients] = useState(false);
+  const [clientSyncReport, setClientSyncReport] = useState<AtomicSyncReport | null>(null);
+  const [clientSyncError, setClientSyncError] = useState('');
+  const [syncingSkills, setSyncingSkills] = useState(false);
+  const [skillsSyncReport, setSkillsSyncReport] = useState<AtomicSyncReport | null>(null);
+  const [skillsSyncError, setSkillsSyncError] = useState('');
+
+  const loadConfig = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const next = await invoke<McpClientConfig>('mcp_get_client_config');
+      setConfig(next);
+      const detected = next.detectedClients ?? [];
+      setSelectedClientPaths((prev) => {
+        if (detected.length === 0) return [];
+        const available = new Set(detected.map((item) => item.configPath));
+        const kept = prev.filter((item) => available.has(item));
+        if (kept.length > 0) return kept;
+        const needingSync = detected.filter((item) => item.needsSync).map((item) => item.configPath);
+        return needingSync.length > 0 ? needingSync : detected.map((item) => item.configPath);
+      });
+    } catch (invokeError: unknown) {
+      setError(invokeError instanceof Error ? invokeError.message : String(invokeError));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (!active) return undefined;
-    let cancelled = false;
-    setError('');
-    invoke<McpClientConfig>('mcp_get_client_config')
-      .then((next) => {
-        if (!cancelled) setConfig(next);
-      })
-      .catch((invokeError: unknown) => {
-        if (!cancelled) {
-          setError(invokeError instanceof Error ? invokeError.message : String(invokeError));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [active]);
+    if (!active) return;
+    void loadConfig();
+  }, [active, loadConfig]);
 
   if (!active) return null;
 
@@ -69,6 +205,14 @@ export function McpSettingsSection({
     : (config?.snippets[client] ?? '');
   const installed = config?.mode === 'installed';
   const runtimeNotice = config ? describeMcpRuntimeNotice(config.mcpRuntime, l) : null;
+  const bundleProblems = config?.bundleProblems ?? [];
+  const bundleHealthy = Boolean(config?.entryExists) && bundleProblems.length === 0;
+  const detectedClients = config?.detectedClients ?? [];
+  const skillsStatus = config?.skillsStatus;
+  const cliStatus = config?.cliStatus;
+  const allowParallelWrite = appSettingsSnapshot?.settings.mcpAllowParallelWrite
+    ?? config?.mcpAllowParallelWrite
+    ?? false;
 
   async function copySnippet() {
     if (!snippet) return;
@@ -82,63 +226,505 @@ export function McpSettingsSection({
     }
   }
 
+  async function handleToggleParallelWrite(nextChecked: boolean) {
+    if (savingParallel) return;
+    setSavingParallel(true);
+    setParallelError('');
+    try {
+      const outcome = await patchAppSettingsAndSync({ mcpAllowParallelWrite: nextChecked });
+      if (!outcome.ok) {
+        setParallelError(
+          l('保存并行写入设置失败，请重试。', 'Failed to save the parallel write setting. Please try again.'),
+        );
+      } else {
+        await loadConfig();
+      }
+    } catch (patchError: unknown) {
+      setParallelError(patchError instanceof Error ? patchError.message : String(patchError));
+    } finally {
+      setSavingParallel(false);
+    }
+  }
+
+  function toggleClientSelection(configPath: string) {
+    setSelectedClientPaths((prev) =>
+      prev.includes(configPath)
+        ? prev.filter((item) => item !== configPath)
+        : [...prev, configPath],
+    );
+  }
+
+  async function handleSyncSelectedClients() {
+    if (syncingClients || selectedClientPaths.length === 0) return;
+    setSyncingClients(true);
+    setClientSyncError('');
+    setClientSyncReport(null);
+    try {
+      const targets = detectedClients
+        .filter((item) => selectedClientPaths.includes(item.configPath))
+        .map((item) => ({
+          configPath: item.configPath,
+          label: item.label,
+          format: item.format,
+        }));
+      const report = await invoke<AtomicSyncReport>(MCP_SYNC_CLIENT_CONFIGS_IPC, {
+        targets,
+        launchMode: selectedLaunchMode,
+        allowParallelWrite,
+      });
+      setClientSyncReport(report);
+      await loadConfig();
+    } catch (syncError: unknown) {
+      setClientSyncError(formatSyncError(syncError, l));
+    } finally {
+      setSyncingClients(false);
+    }
+  }
+
+  async function handleSyncBundledSkills() {
+    if (syncingSkills) return;
+    setSyncingSkills(true);
+    setSkillsSyncError('');
+    setSkillsSyncReport(null);
+    try {
+      const targetDirs = (skillsStatus?.targets ?? []).map((item) => item.targetDir);
+      const report = await invoke<AtomicSyncReport>(MCP_SYNC_BUNDLED_SKILLS_IPC, {
+        targetDirs: targetDirs.length > 0 ? targetDirs : undefined,
+      });
+      setSkillsSyncReport(report);
+      await loadConfig();
+    } catch (syncError: unknown) {
+      setSkillsSyncError(formatSyncError(syncError, l));
+    } finally {
+      setSyncingSkills(false);
+    }
+  }
+
   return (
     <SettingsField
-      label={l('MCP 服务', 'MCP Service')}
+      label={l('MCP 服务与 CLI', 'MCP Service & CLI')}
       description={l(
-        '把随安装包发布的知识库服务接给外部 Agent。安装版用应用自带的 Electron 作为 Node 启动，不需要另装 Node.js。',
-        'Connect the packaged knowledge service to an external agent. Installed builds launch it with the app Electron binary, so a separate Node.js install is not required.',
+        '把随安装包发布的知识库服务与内置 Skills 接给外部 Agent。安装版用应用自带的 Electron 作为 Node 启动，不需要另装 Node.js。',
+        'Connect the packaged knowledge service and bundled skills to external agents. Installed builds launch it with the app Electron binary, so a separate Node.js install is not required.',
       )}
     >
       {error ? (
-        <div className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-danger)]">
+        <div
+          role="alert"
+          className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-danger)]"
+        >
           {error}
         </div>
       ) : null}
 
-      <details open={config && !config.entryExists ? true : undefined}>
-        <summary className="cursor-pointer text-sm">{l('运行环境详情', 'Runtime details')}</summary>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+          {l('打包状态与本机巡检', 'Bundle status & local diagnostics')}
+        </div>
+        <Button
+          size="sm"
+          onClick={() => { void loadConfig(); }}
+          disabled={loading}
+        >
+          <RefreshCw
+            className={loading ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'}
+            strokeWidth={1.8}
+          />
+          {loading ? l('巡检中...', 'Checking...') : l('重新巡检', 'Refresh')}
+        </Button>
+      </div>
+
       <div className="grid gap-3 md:grid-cols-2">
-        <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-text-muted)]">
-          <div className="font-medium text-[var(--pq-text)]">
-            {installed ? l('已安装桌面版', 'Installed app') : l('开发模式', 'Development')}
+        <div className="min-w-0 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-text-muted)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-[var(--pq-text)]">
+              {l('打包 MCP 能力', 'Packaged MCP Bundle')}
+            </span>
+            <span
+              className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${healthBadgeClass(
+                !config ? 'warning' : bundleHealthy ? 'healthy' : 'error',
+              )}`}
+            >
+              {!config
+                ? l('读取中', 'Loading')
+                : bundleHealthy
+                  ? l('完整性正常', 'Integrity OK')
+                  : l('存在异常', 'Issues found')}
+            </span>
           </div>
-          <div className="mt-1 break-all font-mono text-[11px]">{config?.entry || l('正在读取服务路径', 'Reading the service path')}</div>
-          {config && !config.entryExists ? (
-            <div className="mt-1.5 text-[var(--pq-warning)]">
-              {installed
-                ? l('安装包缺少 MCP 入口文件，请检查安装包或重新安装。', 'The installed package is missing the MCP entry. Check the package or reinstall.')
-                : l('开发目录缺少 MCP 入口文件，请检查源码目录。', 'The MCP entry is missing from the development directory. Check the source checkout.')}
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <div className="min-w-0">
+              <div className="text-[11px] text-[var(--pq-text-faint)]">{l('版本', 'Version')}</div>
+              <div className="font-mono text-xs font-semibold text-[var(--pq-text)]">
+                {config?.bundleVersion ? `v${config.bundleVersion}` : '—'}
+              </div>
+            </div>
+            <div className="min-w-0">
+              <div className="text-[11px] text-[var(--pq-text-faint)]">{l('工具数', 'Tools')}</div>
+              <div className="font-mono text-xs font-semibold text-[var(--pq-text)]">
+                {typeof config?.toolCount === 'number' ? config.toolCount : '—'}
+              </div>
+            </div>
+          </div>
+          {config?.toolNamesHash ? (
+            <div className="mt-1.5 truncate font-mono text-[11px] text-[var(--pq-text-faint)]">
+              {l('工具集哈希', 'Tool hash')}: {config.toolNamesHash.slice(0, 12)}
             </div>
           ) : null}
+          {bundleProblems.length > 0 ? (
+            <ul className="mt-2 list-disc space-y-0.5 pl-4 text-[11px] text-[var(--pq-danger)]">
+              {bundleProblems.slice(0, 4).map((problem) => (
+                <li key={problem} className="break-words">{problem}</li>
+              ))}
+            </ul>
+          ) : null}
         </div>
-        <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-text-muted)]">
-          <div>
-            <span className="font-medium text-[var(--pq-text)]">{l('内嵌 Node', 'Embedded Node')}:</span>{' '}
-            {config?.nodeVersion || '—'}
-            {config ? ` · ${config.embeddedNodeSatisfiesSqlite ? l('兼容', 'Compatible') : l('低于 22.13', 'below 22.13')}` : ''}
+
+        <div className="min-w-0 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-text-muted)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-[var(--pq-text)]">
+              {l('pq CLI 状态', 'pq CLI Status')}
+            </span>
+            <span
+              className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${healthBadgeClass(
+                cliStatus?.available ? 'healthy' : 'warning',
+              )}`}
+            >
+              {cliStatus?.available
+                ? l('已就绪', 'Available')
+                : l('未检测到 CLI 包', 'Not installed')}
+            </span>
           </div>
-          <div className="mt-1">
-            <span className="font-medium text-[var(--pq-text)]">{l('系统 Node', 'System Node')}:</span>{' '}
-            {config?.systemNodeVersion || l('未检测到', 'Not detected')}
-            {config?.systemNodeVersion
-              ? ` · ${config.systemNodeSatisfiesSqlite ? l('兼容', 'Compatible') : l('需要 22.13 或更高', '22.13 or newer required')}`
-              : ''}
-          </div>
-          <div className="mt-1.5 text-[11px] text-[var(--pq-text-faint)]">
-            {installed
-              ? l(
-                '安装版使用应用自带的 Electron 作为 Node 启动，不需要另装 Node.js。',
-                'The installed app launches this service with its Electron binary. A separate Node.js install is not required.',
-              )
-              : l(
-                '开发模式使用系统 Node。node:sqlite 需要 Node.js 22.13 或更高版本。',
-                'Development mode uses system Node. node:sqlite requires Node.js 22.13 or newer.',
-              )}
+          <div className="mt-2 space-y-1 text-[11px]">
+            <div>
+              <span className="font-medium text-[var(--pq-text)]">{l('PATH 注册', 'PATH status')}:</span>{' '}
+              {cliStatus?.onPath
+                ? l('已在当前 PATH 中可用', 'Available on PATH')
+                : l('未加入 PATH', 'Not on PATH')}
+            </div>
+            {cliStatus?.entry ? (
+              <div className="break-all font-mono text-[var(--pq-text-faint)]">
+                {cliStatus.entry}
+              </div>
+            ) : null}
+            {!cliStatus?.available ? (
+              <div className="text-[var(--pq-text-faint)]">
+                {l(
+                  '安装包含 cli.cjs 的正式版本后，可直接通过 pq 命令执行批量索引与检索。',
+                  'Once a build with cli.cjs is installed, use the pq command for batch indexing and search.',
+                )}
+              </div>
+            ) : null}
           </div>
         </div>
       </div>
 
+      <div className="space-y-2 border-t border-[var(--pq-border-soft)] pt-3.5">
+        <ToggleRow
+          title={l('允许外部 Agent 在桌面端运行时直接写入', 'Allow external agents to write directly while the desktop app is running')}
+          description={l(
+            '开启后生成的配置与同步结果会带上 PAPERQUAY_MCP_ALLOW_PARALLEL=1，放开桌面端运行时的自主并行写入协调。',
+            'When enabled, generated configs and synced clients include PAPERQUAY_MCP_ALLOW_PARALLEL=1 for parallel write coordination while the desktop app is open.',
+          )}
+          checked={allowParallelWrite}
+          onChange={(checked) => { void handleToggleParallelWrite(checked); }}
+        />
+        <div
+          role="note"
+          className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-info)_28%,transparent)] bg-[var(--pq-info-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-info)]"
+        >
+          {l(
+            '安全提示：无论是否开启，仍严守零明文密钥（绝不读取/写入 API Key 或带凭证端点）与备份冷恢复期间禁写，笔记锚点与数据库外键完整性始终受保护。',
+            'Security boundary: zero plaintext secret access (no API key or credential-endpoint reads/writes) and write blocking during cold backup restore always remain enforced, along with note anchor and SQLite foreign-key integrity.',
+          )}
+        </div>
+        {parallelError ? (
+          <div role="alert" className="text-xs text-[var(--pq-danger)]">{parallelError}</div>
+        ) : null}
+      </div>
+
+      <div className="space-y-2.5 border-t border-[var(--pq-border-soft)] pt-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium text-[var(--pq-text)]">
+              {l('探测到的外部 MCP 客户端', 'Detected External MCP Clients')}
+            </div>
+            <div className="text-xs text-[var(--pq-text-muted)]">
+              {l(
+                '检查 Antigravity、Claude Code、Claude Desktop、Codex、Cursor 与 Proma 的路径、版本与环境漂移。',
+                'Inspects Antigravity, Claude Code, Claude Desktop, Codex, Cursor, and Proma for path, version, and env drift.',
+              )}
+            </div>
+          </div>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={syncingClients || selectedClientPaths.length === 0}
+            onClick={() => { void handleSyncSelectedClients(); }}
+          >
+            {syncingClients
+              ? l('更新中...', 'Updating...')
+              : l('一键更新选中客户端配置（写前留 .bak）', 'Update selected client configs (creates .bak backup)')}
+          </Button>
+        </div>
+
+        {detectedClients.length === 0 ? (
+          <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-2.5 text-xs text-[var(--pq-text-muted)]">
+            {l(
+              '暂未在本机探测到已配置 paperquay 的外部 Agent 客户端，可使用下方配置片段手动接入。',
+              'No external agent client configured with paperquay was detected on this machine. Use the snippets below for initial setup.',
+            )}
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {detectedClients.map((item) => {
+              const checked = selectedClientPaths.includes(item.configPath);
+              const detailMessages = [...item.issues, ...item.warnings];
+              return (
+                <label
+                  key={item.id}
+                  className="flex cursor-pointer items-start gap-2.5 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2.5 text-xs leading-5"
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleClientSelection(item.configPath)}
+                    className="mt-1 h-3.5 w-3.5 shrink-0 accent-[var(--pq-accent)]"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-[var(--pq-text)]">{item.label}</span>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${healthBadgeClass(item.health)}`}
+                      >
+                        {item.health === 'healthy'
+                          ? l('健康', 'Healthy')
+                          : item.health === 'error'
+                            ? l('异常', 'Error')
+                            : l('需同步', 'Needs sync')}
+                      </span>
+                      {item.hasParallelWrite ? (
+                        <span className="rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-accent)]">
+                          {l('并行写已开启', 'Parallel write on')}
+                        </span>
+                      ) : null}
+                      {item.installedVersion ? (
+                        <span className="font-mono text-[11px] text-[var(--pq-text-faint)]">
+                          v{item.installedVersion}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="mt-0.5 break-all font-mono text-[11px] text-[var(--pq-text-faint)]">
+                      {item.configPath}
+                    </div>
+                    {detailMessages.length > 0 ? (
+                      <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-[var(--pq-text-muted)]">
+                        {detailMessages.slice(0, 3).map((msg) => (
+                          <li key={msg} className="break-words">{msg}</li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+        )}
+
+        {clientSyncError ? (
+          <div role="alert" className="text-xs text-[var(--pq-danger)]">{clientSyncError}</div>
+        ) : null}
+
+        {clientSyncReport ? (
+          <div
+            role="status"
+            className="space-y-1.5 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2.5 text-xs"
+          >
+            <div className="font-medium text-[var(--pq-text)]">
+              {l(
+                `客户端同步完成：更新 ${clientSyncReport.updatedCount}、已是最新 ${clientSyncReport.skippedCount}、失败 ${clientSyncReport.failedCount}`,
+                `Client sync finished: ${clientSyncReport.updatedCount} updated, ${clientSyncReport.skippedCount} up to date, ${clientSyncReport.failedCount} failed`,
+              )}
+            </div>
+            <div className="space-y-1">
+              {clientSyncReport.results.map((result) => (
+                <div key={result.target} className="flex flex-wrap items-start justify-between gap-2 text-[11px]">
+                  <div className="min-w-0 flex-1 break-all font-mono text-[var(--pq-text-muted)]">
+                    {result.label || result.target}
+                    {result.backupPath ? (
+                      <span className="ml-1.5 text-[var(--pq-text-faint)]">
+                        ({l('备份', 'backup')}: {result.backupPath})
+                      </span>
+                    ) : null}
+                    {result.error ? (
+                      <span className="ml-1.5 text-[var(--pq-danger)]">· {result.error}</span>
+                    ) : null}
+                  </div>
+                  <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${syncItemBadgeClass(result.status)}`}>
+                    {result.status === 'updated'
+                      ? l('已更新', 'Updated')
+                      : result.status === 'failed'
+                        ? l('失败', 'Failed')
+                        : l('已是最新', 'Up to date')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="space-y-2.5 border-t border-[var(--pq-border-soft)] pt-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium text-[var(--pq-text)]">
+              {l('内置 Skills 同步状态', 'Bundled Skills Sync')}
+            </div>
+            <div className="text-xs text-[var(--pq-text-muted)]">
+              {skillsStatus?.sourceExists
+                ? l(
+                  `内置 ${skillsStatus.sourceSkillNames.length} 套 PaperQuay Skills（v${skillsStatus.version}），支持逐目标原子同步。`,
+                  `${skillsStatus.sourceSkillNames.length} bundled PaperQuay skills (v${skillsStatus.version}) ready for atomic per-target sync.`,
+                )
+                : l(
+                  '当前构建未附带内置 Skills 源目录。',
+                  'No bundled skills source directory was found in this build.',
+                )}
+            </div>
+          </div>
+          <Button
+            size="sm"
+            disabled={syncingSkills || !skillsStatus?.sourceExists || (skillsStatus?.targets.length ?? 0) === 0}
+            onClick={() => { void handleSyncBundledSkills(); }}
+          >
+            {syncingSkills
+              ? l('同步中...', 'Syncing...')
+              : l('一键同步内置 Skills（写前留 .bak）', 'Sync bundled Skills (creates .bak backup)')}
+          </Button>
+        </div>
+
+        {skillsStatus && skillsStatus.targets.length > 0 ? (
+          <div className="space-y-1.5">
+            {skillsStatus.targets.map((target) => (
+              <div
+                key={target.targetDir}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="break-all font-mono text-[11px] text-[var(--pq-text)]">{target.targetDir}</div>
+                  {target.needsSync ? (
+                    <div className="mt-0.5 text-[11px] text-[var(--pq-text-muted)]">
+                      {l(
+                        `缺失 ${target.missing.length} · 内容差异 ${target.changed.length} · 版本过期 ${target.staleMeta.length + target.missingMeta.length} · 多余 ${target.orphaned.length}`,
+                        `Missing ${target.missing.length} · Changed ${target.changed.length} · Version drift ${target.staleMeta.length + target.missingMeta.length} · Orphaned ${target.orphaned.length}`,
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+                <span
+                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${healthBadgeClass(
+                    target.strictInSync ? 'healthy' : 'warning',
+                  )}`}
+                >
+                  {target.strictInSync ? l('已同步', 'In sync') : l('待同步', 'Needs sync')}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-2.5 text-xs text-[var(--pq-text-muted)]">
+            {l(
+              '未探测到本机 Skills 目标目录（如 ~/.agent-skills-canonical 或 ~/.claude/skills）。',
+              'No local skills target directory (such as ~/.agent-skills-canonical or ~/.claude/skills) was detected.',
+            )}
+          </div>
+        )}
+
+        {skillsSyncError ? (
+          <div role="alert" className="text-xs text-[var(--pq-danger)]">{skillsSyncError}</div>
+        ) : null}
+
+        {skillsSyncReport ? (
+          <div
+            role="status"
+            className="space-y-1.5 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2.5 text-xs"
+          >
+            <div className="font-medium text-[var(--pq-text)]">
+              {l(
+                `Skills 同步完成：更新 ${skillsSyncReport.updatedCount}、已是最新 ${skillsSyncReport.skippedCount}、失败 ${skillsSyncReport.failedCount}`,
+                `Skills sync finished: ${skillsSyncReport.updatedCount} updated, ${skillsSyncReport.skippedCount} up to date, ${skillsSyncReport.failedCount} failed`,
+              )}
+            </div>
+            <div className="space-y-1">
+              {skillsSyncReport.results.map((result) => (
+                <div key={result.target} className="flex flex-wrap items-start justify-between gap-2 text-[11px]">
+                  <div className="min-w-0 flex-1 break-all font-mono text-[var(--pq-text-muted)]">
+                    {result.target}
+                    {result.backupPath ? (
+                      <span className="ml-1.5 text-[var(--pq-text-faint)]">
+                        ({l('备份', 'backup')}: {result.backupPath})
+                      </span>
+                    ) : null}
+                    {result.error ? (
+                      <span className="ml-1.5 text-[var(--pq-danger)]">· {result.error}</span>
+                    ) : null}
+                  </div>
+                  <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${syncItemBadgeClass(result.status)}`}>
+                    {result.status === 'updated'
+                      ? l('已同步', 'Synced')
+                      : result.status === 'failed'
+                        ? l('失败', 'Failed')
+                        : l('已是最新', 'Up to date')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <details open={config && !config.entryExists ? true : undefined}>
+        <summary className="cursor-pointer text-sm">{l('运行环境详情', 'Runtime details')}</summary>
+        <div className="mt-2 grid gap-3 md:grid-cols-2">
+          <div className="min-w-0 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-text-muted)]">
+            <div className="font-medium text-[var(--pq-text)]">
+              {installed ? l('已安装桌面版', 'Installed app') : l('开发模式', 'Development')}
+            </div>
+            <div className="mt-1 break-all font-mono text-[11px]">{config?.entry || l('正在读取服务路径', 'Reading the service path')}</div>
+            {config && !config.entryExists ? (
+              <div className="mt-1.5 text-[var(--pq-warning)]">
+                {installed
+                  ? l('安装包缺少 MCP 入口文件，请检查安装包或重新安装。', 'The installed package is missing the MCP entry. Check the package or reinstall.')
+                  : l('开发目录缺少 MCP 入口文件，请检查源码目录。', 'The MCP entry is missing from the development directory. Check the source checkout.')}
+              </div>
+            ) : null}
+          </div>
+          <div className="min-w-0 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-text-muted)]">
+            <div>
+              <span className="font-medium text-[var(--pq-text)]">{l('内嵌 Node', 'Embedded Node')}:</span>{' '}
+              {config?.nodeVersion || '—'}
+              {config ? ` · ${config.embeddedNodeSatisfiesSqlite ? l('兼容', 'Compatible') : l('低于 22.13', 'below 22.13')}` : ''}
+            </div>
+            <div className="mt-1">
+              <span className="font-medium text-[var(--pq-text)]">{l('系统 Node', 'System Node')}:</span>{' '}
+              {config?.systemNodeVersion || l('未检测到', 'Not detected')}
+              {config?.systemNodeVersion
+                ? ` · ${config.systemNodeSatisfiesSqlite ? l('兼容', 'Compatible') : l('需要 22.13 或更高', '22.13 or newer required')}`
+                : ''}
+            </div>
+            <div className="mt-1.5 text-[11px] text-[var(--pq-text-faint)]">
+              {installed
+                ? l(
+                  '安装版使用应用自带的 Electron 作为 Node 启动，不需要另装 Node.js。',
+                  'The installed app launches this service with its Electron binary. A separate Node.js install is not required.',
+                )
+                : l(
+                  '开发模式使用系统 Node。node:sqlite 需要 Node.js 22.13 或更高版本。',
+                  'Development mode uses system Node. node:sqlite requires Node.js 22.13 or newer.',
+                )}
+            </div>
+          </div>
+        </div>
       </details>
 
       {runtimeNotice ? (

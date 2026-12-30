@@ -2,15 +2,33 @@ const fs = require('node:fs');
 const path = require('node:path');
 const esbuild = require('esbuild');
 const {
+  MCP_BUNDLE_CLI_OUT_FILE,
   MCP_BUNDLE_OUT_FILE,
   MCP_BUNDLE_WORKER_OUT_FILE,
   createMcpBundleOptions,
+  createMcpCliBundleOptions,
   createMcpWorkerBundleOptions,
+  hasMcpCliEntry,
   resolveMcpBundlePaths,
 } = require('./bundleMcpConfig.cjs');
 const { collectSourceFilesFromMetafiles, writeMcpBundleManifest } = require('../electron/mcpBundleManifest.cjs');
 
 const projectRoot = resolveMcpBundlePaths().root;
+
+/**
+ * Ensure esbuild never statically inlines pdfjs-dist into server.cjs / ragWorker.cjs / cli.cjs.
+ * @param {string} label
+ * @param {{ inputs?: Record<string, unknown> } | undefined} metafile
+ */
+function assertNoPdfJsInlined(label, metafile) {
+  const inputs = Object.keys(metafile?.inputs ?? {});
+  const inlined = inputs.filter((input) => /(?:^|[\\/])node_modules[\\/]pdfjs-dist(?:[\\/]|$)/i.test(input));
+  if (inlined.length > 0) {
+    throw new Error(
+      `Forbidden static pdfjs-dist inline detected in ${label}: ${inlined.slice(0, 5).join(', ')}`,
+    );
+  }
+}
 
 function copyIfExists(source, target) {
   if (!fs.existsSync(source)) return false;
@@ -41,9 +59,21 @@ async function bundleMcp({ outDir } = {}) {
   fs.mkdirSync(targetOutDir, { recursive: true });
 
   const mainResult = await esbuild.build(createMcpBundleOptions({ outDir: targetOutDir }));
+  assertNoPdfJsInlined(MCP_BUNDLE_OUT_FILE, mainResult.metafile);
   // D3-2：MCP 的 ragWorkerHost 以 __dirname/ragWorker.cjs 启动 worker；
   // 安装版必须把 worker 与 server.cjs 放在同一目录，并让它自带依赖闭包。
   const workerResult = await esbuild.build(createMcpWorkerBundleOptions({ outDir: targetOutDir }));
+  assertNoPdfJsInlined(MCP_BUNDLE_WORKER_OUT_FILE, workerResult.metafile);
+
+  /** @type {Array<{ inputs: Record<string, unknown> } | undefined>} */
+  const metafiles = [mainResult.metafile, workerResult.metafile];
+  let cliEntryPath = null;
+  if (hasMcpCliEntry(projectRoot)) {
+    const cliResult = await esbuild.build(createMcpCliBundleOptions({ outDir: targetOutDir }));
+    assertNoPdfJsInlined(MCP_BUNDLE_CLI_OUT_FILE, cliResult.metafile);
+    metafiles.push(cliResult.metafile);
+    cliEntryPath = path.join(targetOutDir, MCP_BUNDLE_CLI_OUT_FILE);
+  }
 
   const sqlitePackages = copySqliteVec(path.join(targetOutDir, 'node_modules'));
   if (!sqlitePackages.includes('sqlite-vec')) {
@@ -77,13 +107,14 @@ async function bundleMcp({ outDir } = {}) {
   }
 
   // D3-13：记录源入口/产物 hash 与工具数，afterPack 校验 stale bundle。
-  const sourceFiles = collectSourceFilesFromMetafiles(projectRoot, [mainResult.metafile, workerResult.metafile]);
+  const sourceFiles = collectSourceFilesFromMetafiles(projectRoot, metafiles);
   const manifest = writeMcpBundleManifest({ root: projectRoot, outDir: targetOutDir, sourceFiles });
 
   return {
     outDir: targetOutDir,
     entry: path.join(targetOutDir, MCP_BUNDLE_OUT_FILE),
     workerEntry: path.join(targetOutDir, MCP_BUNDLE_WORKER_OUT_FILE),
+    ...(cliEntryPath ? { cliEntry: cliEntryPath } : {}),
     manifest,
     sqlitePackages,
   };
@@ -93,6 +124,9 @@ if (require.main === module) {
   bundleMcp()
     .then((result) => {
       console.log(`PaperQuay MCP bundle: ${result.entry}`);
+      if (result.cliEntry) {
+        console.log(`PaperQuay CLI bundle: ${result.cliEntry}`);
+      }
       console.log(`sqlite-vec packages: ${result.sqlitePackages.join(', ')}`);
     })
     .catch((error) => {

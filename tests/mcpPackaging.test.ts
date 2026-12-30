@@ -56,6 +56,8 @@ test('installed MCP extraResources copies sqlite-vec outside the filtered node_m
     [
       { from: 'packaging/mcp', to: 'paperquay-mcp' },
       { from: 'packaging/mcp/node_modules', to: 'paperquay-mcp/node_modules' },
+      { from: 'packaging/wrappers', to: 'paperquay-mcp' },
+      { from: 'skills', to: 'paperquay-skills' },
       { from: 'node_modules/pdfjs-dist/cmaps', to: 'pdfjs/cmaps' },
       { from: 'node_modules/pdfjs-dist/standard_fonts', to: 'pdfjs/standard_fonts' },
       { from: 'node_modules/pdfjs-dist/image_decoders', to: 'pdfjs/image_decoders' },

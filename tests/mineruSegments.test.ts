@@ -21,9 +21,17 @@ test('OCR fallback selects the first source with meaningful content and uses the
   const desktopMockUrl = `data:text/javascript;base64,${Buffer.from(`
     export const calls = [];
     export const responses = [];
+    export const diskFiles = new Map();
+    export const readCalls = [];
     export async function runMineruCloudParse(options) {
       calls.push(options);
-      return responses.shift();
+      const next = responses.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    }
+    export async function readLocalTextFileIfExists(filePath) {
+      readCalls.push(filePath);
+      return diskFiles.has(filePath) ? diskFiles.get(filePath) : null;
     }
   `).toString('base64')}`;
   const sourceUrl = new URL('../src/features/reader/mineruOcrFallback.ts', import.meta.url);
@@ -129,6 +137,133 @@ test('OCR fallback selects the first source with meaningful content and uses the
   assert.equal(documentRetryCount, 1);
   assert.equal(withRetry.resolvedLanguage, 'en');
   assert.deepEqual(mock.calls.slice(-2).map((call: { isOcr: boolean }) => call.isOcr), [false, true]);
+
+  // R4: deliveredByPath === true reads authorized cache artifact via readLocalTextFileIfExists without triggering OCR retry.
+  const cacheRoot = 'C:/paperquay-cache/doc-1';
+  const diskJsonPath = `${cacheRoot}/content_list_v2.json`;
+  mock.diskFiles.set(diskJsonPath, content);
+  const callsBeforePathDelivery = mock.calls.length;
+  mock.responses.push({
+    deliveredByPath: true,
+    contentJsonText: null,
+    middleJsonText: null,
+    markdownText: null,
+    contentJsonPath: diskJsonPath,
+    middleJsonPath: null,
+    markdownPath: `${cacheRoot}/full.md`,
+    assetRootDir: cacheRoot,
+  });
+  let pathRetries = 0;
+  const delivered = await api.runDocumentParseWithFallback(
+    {
+      pdfPath: 'paper.pdf',
+      extractDir: cacheRoot,
+      mineruApiToken: 'test',
+      language: 'en',
+      ocrMode: 'auto',
+    },
+    () => { pathRetries += 1; },
+  );
+  assert.equal(delivered.deliveredByPath, true);
+  assert.equal(delivered.jsonText, content);
+  assert.equal(delivered.blockCount, 1);
+  assert.equal(pathRetries, 0, 'valid deliveredByPath artifact must NOT trigger OCR retry');
+  assert.equal(mock.calls.length, callsBeforePathDelivery + 1);
+
+  // R4: buildMineruCacheWritePayload skips giant JSON write when artifact already resides in target cache dir.
+  const writePayload = api.buildMineruCacheWritePayload(
+    {
+      deliveredByPath: false,
+      contentJsonText: content,
+      middleJsonText: null,
+      markdownText: '# md',
+      contentJsonPath: diskJsonPath,
+      middleJsonPath: null,
+      markdownPath: `${cacheRoot}/full.md`,
+    },
+    cacheRoot,
+  );
+  assert.equal(writePayload.contentJsonText, null);
+  assert.equal(writePayload.markdownText, null);
+  assert.equal(writePayload.skippedAlreadyCached, true);
+
+  // R4: missing artifact on disk throws DELIVERED_ARTIFACT_MISSING and MUST NOT trigger a second paid OCR retry.
+  const callsBeforeMissing = mock.calls.length;
+  mock.responses.push({
+    deliveredByPath: true,
+    contentJsonText: null,
+    middleJsonText: null,
+    markdownText: null,
+    contentJsonPath: `${cacheRoot}/missing_content_list_v2.json`,
+    middleJsonPath: null,
+    markdownPath: null,
+    assetRootDir: cacheRoot,
+  });
+  let missingRetries = 0;
+  await assert.rejects(
+    api.runDocumentParseWithFallback(
+      {
+        pdfPath: 'paper.pdf',
+        extractDir: cacheRoot,
+        mineruApiToken: 'test',
+        language: 'en',
+        ocrMode: 'auto',
+      },
+      () => { missingRetries += 1; },
+    ),
+    (err: Error & { code?: string }) =>
+      err.code === 'DELIVERED_ARTIFACT_MISSING' && err.message.includes('DELIVERED_ARTIFACT_MISSING'),
+  );
+  assert.equal(missingRetries, 0, 'DELIVERED_ARTIFACT_MISSING must NEVER retry with OCR');
+  assert.equal(mock.calls.length, callsBeforeMissing + 1);
+
+  // R4: path traversal ("..") and escape outside authorized cache root are rejected without OCR retry.
+  for (const unsafePath of [
+    `${cacheRoot}/../secret/content_list_v2.json`,
+    'C:/Windows/System32/drivers/etc/hosts',
+  ]) {
+    const callsBeforeUnsafe = mock.calls.length;
+    mock.responses.push({
+      deliveredByPath: true,
+      contentJsonText: null,
+      middleJsonText: null,
+      markdownText: null,
+      contentJsonPath: unsafePath,
+      middleJsonPath: null,
+      markdownPath: null,
+      assetRootDir: cacheRoot,
+    });
+    await assert.rejects(
+      api.runDocumentParseWithFallback({
+        pdfPath: 'paper.pdf',
+        extractDir: cacheRoot,
+        mineruApiToken: 'test',
+        language: 'en',
+        ocrMode: 'auto',
+      }),
+      (err: Error & { code?: string }) => err.code === 'DELIVERED_ARTIFACT_PATH_UNSAFE',
+    );
+    assert.equal(mock.calls.length, callsBeforeUnsafe + 1, 'unsafe path must NOT trigger OCR retry');
+  }
+
+  // R6: AbortError / MINERU_PARSE_CANCELLED must NOT trigger OCR retry.
+  const callsBeforeAbort = mock.calls.length;
+  const abortError = new Error('MinerU parse cancelled: req-1') as Error & { code: string };
+  abortError.name = 'AbortError';
+  abortError.code = 'MINERU_PARSE_CANCELLED';
+  mock.responses.push(abortError);
+  await assert.rejects(
+    api.runDocumentParseWithFallback({
+      requestId: 'req-1',
+      pdfPath: 'paper.pdf',
+      extractDir: cacheRoot,
+      mineruApiToken: 'test',
+      language: 'en',
+      ocrMode: 'auto',
+    }),
+    /cancelled/i,
+  );
+  assert.equal(mock.calls.length, callsBeforeAbort + 1, 'aborted parse must NOT trigger OCR retry');
 });
 
 function createMockPages(pageCount: number, blocksPerPage: number): MineruPage[] {

@@ -14,7 +14,9 @@ import {
 } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
 import type { Editor } from '@tiptap/core';
-import { NOTE_CHANGED_EVENT, type NoteChangedEventDetail } from '../../app/appEvents';
+import { getNote, type NoteMutationOptions } from '../../services/notes';
+import { NoteExternalDeleteBanner, useNoteExternalDelete } from './NoteExternalDeleteBanner';
+import { useNoteExternalUpdateSync } from './editor/externalSync';
 import { useAppLocale, useLocaleText } from '../../i18n/uiLanguage';
 import type { LiteraturePaper } from '../../types/library';
 import type {
@@ -51,7 +53,6 @@ import {
   getAppSettingsSnapshot,
   subscribeAppSettings,
 } from '../../app/settings/appSettingsCache';
-import { getNote, type NoteMutationOptions } from '../../services/notes';
 import {
   clampDocPosition,
   getBlockLabelFromNode,
@@ -543,91 +544,64 @@ export function NoteEditor({
     }
   }, [note?.id, onExternalUpdateChange]);
 
-  useEffect(() => {
-    if (!note) {
-      setExternalUpdateState(false, loadedNoteIdRef.current ?? undefined);
-      appliedUpdatedAtRef.current = null;
-      return;
-    }
+  const {
+    externalDeleteDraft,
+    externalDeleteBusy,
+    handleSaveExternalDeletedAsNew,
+    handleExportExternalDeletedDraft,
+    handleDiscardExternalDeletedDraft,
+  } = useNoteExternalDelete({
+    note,
+    l,
+    title,
+    tagText,
+    color,
+    pageKind,
+    dirtyRef,
+    metadataDraftRef,
+    snapshotTrackerRef,
+    editorSourceIdRef,
+    pendingAnchorsRef,
+    flushSnapshot,
+    setExternalUpdateAvailable,
+    setExternalUpdateState,
+    setLiveDirty,
+    onExternalUpdateChange,
+    onOpenNote,
+  });
 
-    const handleNoteChanged = (event: Event) => {
-      const detail = (event as CustomEvent<NoteChangedEventDetail>).detail;
-      if (!detail || detail.noteId !== note.id) return;
-      if (detail.sourceId && detail.sourceId === editorSourceIdRef.current) return;
-      if (detail.action === 'deleted') return;
-
-      const nextUpdatedAt = detail.updatedAt ?? (detail.note as Note | undefined)?.updatedAt ?? 0;
-      const appliedUpdatedAt = appliedUpdatedAtRef.current ?? 0;
-
-      if (isNoteRecord(detail.note, note.id)) {
-        const incomingNote = detail.note;
-        const incomingSnapshot = snapshotFromNote(incomingNote);
-        const incomingSignature = fastSignature({
-          title: normalizeEditableNoteTitle(incomingNote.title),
-          tagText: incomingNote.tags.join(', '),
-          color: incomingNote.color ?? '#fef3c7',
-          pageKind: incomingNote.pageKind,
-          contentJson: incomingSnapshot.contentJson,
-          contentText: incomingSnapshot.contentText,
-        });
-        const localContent = flushContentSnapshot();
-        const localSignature = fastSignature({
-          title,
-          tagText,
-          color,
-          pageKind,
-          contentJson: localContent.contentJson,
-          contentText: localContent.contentText,
-        });
-
-        if (incomingSignature === localSignature) {
-          if (nextUpdatedAt > appliedUpdatedAt) {
-            appliedUpdatedAtRef.current = nextUpdatedAt;
-          }
-          return;
-        }
-
-        externalNoteRef.current = incomingNote;
-        setExternalUpdateState(true, note.id);
-        return;
-      }
-
-      if (nextUpdatedAt && nextUpdatedAt <= appliedUpdatedAt) return;
-      setExternalUpdateState(true, note.id);
-    };
-
-    window.addEventListener(NOTE_CHANGED_EVENT, handleNoteChanged);
-    return () => window.removeEventListener(NOTE_CHANGED_EVENT, handleNoteChanged);
-  }, [color, flushContentSnapshot, note, pageKind, setExternalUpdateState, tagText, title]);
-
-  useEffect(() => {
-    if (!note || !isNoteRecord(externalUpdateNote, note.id)) return;
-
-    const incomingSnapshot = snapshotFromNote(externalUpdateNote);
-    const incomingSignature = fastSignature({
-      title: normalizeEditableNoteTitle(externalUpdateNote.title),
-      tagText: externalUpdateNote.tags.join(', '),
-      color: externalUpdateNote.color ?? '#fef3c7',
-      pageKind: externalUpdateNote.pageKind,
-      contentJson: incomingSnapshot.contentJson,
-      contentText: incomingSnapshot.contentText,
-    });
-    const localContent = flushContentSnapshot();
-    const localSignature = fastSignature({
-      title: metadataDraftRef.current.title,
-      tagText: metadataDraftRef.current.tagText,
-      color: metadataDraftRef.current.color,
-      pageKind: metadataDraftRef.current.pageKind,
-      contentJson: localContent.contentJson,
-      contentText: localContent.contentText,
-    });
-    const appliedUpdatedAt = appliedUpdatedAtRef.current ?? 0;
-
-    if (incomingSignature !== localSignature && (!externalUpdateNote.updatedAt || externalUpdateNote.updatedAt >= appliedUpdatedAt)) {
-      externalNoteRef.current = externalUpdateNote;
-      setExternalUpdateState(true, note.id);
-    }
-  }, [color, externalUpdateNote, flushContentSnapshot, note, setExternalUpdateState, tagText, title]);
+  const { refreshFromExternalUpdate } = useNoteExternalUpdateSync({
+    note,
+    editor,
+    l,
+    dirty,
+    title,
+    tagText,
+    color,
+    pageKind,
+    externalUpdateNote,
+    metadataDraftRef,
+    editorSourceIdRef,
+    loadedNoteIdRef,
+    appliedUpdatedAtRef,
+    lastSavedSignatureRef,
+    externalNoteRef,
+    snapshotRef,
+    contentRef,
+    editRevisionRef,
+    pendingAnchorsRef,
+    flushContentSnapshot,
+    clearPendingDraftSync,
+    setExternalUpdateState,
+    setTitle,
+    setTagText,
+    setColor,
+    setPageKind,
+    setPendingAnchors,
+    setLiveDirty,
+    setRevision,
+    onExternalUpdateApply,
+  });
 
   useEffect(() => {
     const {
@@ -887,6 +861,7 @@ export function NoteEditor({
   const lastAttempt = useRef<string | null>(null);
   const save = useCallback(async (automatic = false, removedLocation?: string) => {
     if (!note || saving || inFlight.current) return;
+    if (externalDeleteDraft) return;
     if (automatic && (externalUpdateAvailableRef.current || editorRef.current?.view.composing)) return;
     const overwritingExternal = externalUpdateAvailableRef.current;
     if (overwritingExternal && !(await confirmAction({
@@ -991,12 +966,12 @@ export function NoteEditor({
       setLiveDirty(false);
     }
     setRevision((value) => value + 1);
-  }, [color, flushSnapshot, l, note, onUpdate, pageKind, saving, setExternalUpdateState, tagText, title]);
+  }, [color, externalDeleteDraft, flushSnapshot, l, note, onUpdate, pageKind, saving, setExternalUpdateState, tagText, title]);
 
   const saveRef = useRef(save);
   saveRef.current = save;
   useEffect(() => {
-    if (!dirty || composing || externalUpdateAvailable || saving || !editor || !note?.id) return;
+    if (!dirty || composing || externalUpdateAvailable || externalDeleteDraft || saving || !editor || !note?.id) return;
     if (lastAttempt.current === currentSignature) return;
     const edit = editRevisionRef.current;
     const timer = window.setTimeout(() => {
@@ -1005,7 +980,7 @@ export function NoteEditor({
       }
     }, 1500);
     return () => window.clearTimeout(timer);
-  }, [composing, currentSignature, dirty, editor, externalUpdateAvailable, note?.id, revision, saving]);
+  }, [composing, currentSignature, dirty, editor, externalDeleteDraft, externalUpdateAvailable, note?.id, revision, saving]);
 
   useEffect(() => {
     if (!removeLocationRef || !editor || !note) return;
@@ -1019,57 +994,6 @@ export function NoteEditor({
     };
     return () => { removeLocationRef.current = null; };
   }, [editor, l, note, removeLocationRef, saving]);
-
-  const refreshFromExternalUpdate = useCallback(async (restored?: Note) => {
-    if (!restored && dirty && !(await confirmAction({
-      title: l('丢弃未保存的编辑？', 'Discard unsaved edits?'),
-      description: l('刷新会丢弃当前未保存的编辑，确定继续？', 'Refreshing will discard your unsaved edits. Continue?'),
-      danger: true,
-    }))) return;
-    const incomingNote = restored ?? (
-      note && isNoteRecord(externalUpdateNote, note.id)
-        ? externalUpdateNote
-        : externalNoteRef.current ?? note);
-    if (!incomingNote) return;
-
-    const incomingSnapshot = snapshotFromNote(incomingNote);
-    const nextTitle = normalizeEditableNoteTitle(incomingNote.title);
-    const nextTagText = incomingNote.tags.join(', ');
-    const nextColor = incomingNote.color ?? '#fef3c7';
-
-    setTitle(nextTitle);
-    setTagText(nextTagText);
-    setColor(nextColor);
-    setPageKind(incomingNote.pageKind);
-    if (editor && !editor.isDestroyed) {
-      editor.commands.setContent(incomingSnapshot.contentJson, { emitUpdate: false });
-    }
-    clearPendingDraftSync();
-    snapshotRef.current = incomingSnapshot;
-    contentRef.current = {
-      contentJson: incomingSnapshot.contentJson,
-      contentText: incomingSnapshot.contentText,
-    };
-    loadedNoteIdRef.current = incomingNote.id;
-    appliedUpdatedAtRef.current = incomingNote.updatedAt ?? null;
-    lastSavedSignatureRef.current = fastSignature({
-      title: nextTitle,
-      tagText: nextTagText,
-      color: nextColor,
-      pageKind: incomingNote.pageKind,
-      contentJson: incomingSnapshot.contentJson,
-      contentText: incomingSnapshot.contentText,
-    });
-    editRevisionRef.current += 1;
-    pendingAnchorsRef.current.clear();
-    setPendingAnchors([]);
-    externalNoteRef.current = null;
-    clearNoteEditorDraft(editorSourceIdRef.current, incomingNote.id);
-    setExternalUpdateState(false, incomingNote.id);
-    onExternalUpdateApply?.(incomingNote);
-    setLiveDirty(false);
-    setRevision((value) => value + 1);
-  }, [clearPendingDraftSync, dirty, editor, externalUpdateNote, l, note, onExternalUpdateApply, setExternalUpdateState]);
 
   const handleEditorKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposing(event)) return;
@@ -1115,7 +1039,7 @@ export function NoteEditor({
         onTitleChange={handleTitleChange}
         saving={saving}
         dirty={dirty}
-        externalUpdateAvailable={externalUpdateAvailable}
+        externalUpdateAvailable={externalUpdateAvailable && !externalDeleteDraft}
         onRefresh={() => void refreshFromExternalUpdate()}
         tagText={tagText}
         onTagTextChange={handleTagTextChange}
@@ -1125,6 +1049,16 @@ export function NoteEditor({
         currentTags={currentTags}
         tags={tags}
       />
+
+      {externalDeleteDraft ? (
+        <NoteExternalDeleteBanner
+          l={l}
+          busy={externalDeleteBusy}
+          onSaveAsNew={() => void handleSaveExternalDeletedAsNew()}
+          onExportDraft={() => void handleExportExternalDeletedDraft()}
+          onDiscard={() => void handleDiscardExternalDeletedDraft()}
+        />
+      ) : null}
 
       <NoteEditorToolbar
         editor={editor}

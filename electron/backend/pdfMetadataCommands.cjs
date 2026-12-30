@@ -12,7 +12,6 @@
  * 真实 `.pdf`，拒绝 UNC、设备路径、非 PDF、缺失文件与超大文件。
  */
 
-const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -23,7 +22,11 @@ const {
   isUncPath,
 } = require('./pathPolicy.cjs');
 const { safeRealpathSync } = require('../shared/pathUtils.cjs');
-const { resolvePdfJsAssetRoot } = require('../pdfJsAssets.cjs');
+const {
+  formatPdfJsAssetDirUrl,
+  resolvePdfJsModulePath: resolvePdfJsModulePathFromAssets,
+  resolvePdfJsRuntime: resolvePdfJsRuntimeFromAssets,
+} = require('../pdfJsAssets.cjs');
 const { dehyphenateLineBreaks } = require('../../src/shared/typographyNormalize.cjs');
 
 /** 首页预览只需解析第一页；上限防止误把超大扫描件整份读入内存。 */
@@ -39,82 +42,54 @@ const MIN_HEALTH_PROBE_SAMPLE_PAGES = 1;
 const MAX_HEALTH_PROBE_SAMPLE_PAGES = 20;
 const HEALTH_PROBE_TEXT_PREVIEW_MAX_CHARS = 8000;
 
-let pdfJsModulePromise = null;
+/** @type {Map<string, Promise<any>>} */
+const pdfJsModulePromises = new Map();
 
-function isExistingFile(candidate) {
-  try {
-    return fs.statSync(candidate).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function resolvePdfJsModulePath() {
-  const candidates = [];
-
-  try {
-    candidates.push(require.resolve('pdfjs-dist/legacy/build/pdf.mjs'));
-  } catch {
-    // 开发/测试态通常安装依赖；打包态 pdfjs-dist 不在 asar 内。
-  }
-
-  // electron/backend -> electron -> 仓库根目录
-  candidates.push(path.join(__dirname, '..', '..', 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs'));
-
-  // 打包态：若构建把 legacy 构建复制到 resources/pdfjs，则从 extraResources 读取。
-  try {
-    if (process.resourcesPath) {
-      candidates.push(path.join(process.resourcesPath, 'pdfjs', 'legacy', 'build', 'pdf.mjs'));
-      candidates.push(path.join(process.resourcesPath, 'pdfjs', 'build', 'pdf.mjs'));
-      candidates.push(path.join(process.resourcesPath, 'pdfjs', 'pdf.mjs'));
-    }
-  } catch {
-    // process.resourcesPath 在纯 Node 测试环境可能不存在。
-  }
-
-  return candidates.find(isExistingFile) ?? null;
-}
-
-function loadPdfJs() {
-  if (!pdfJsModulePromise) {
-    const modulePath = resolvePdfJsModulePath();
-
-    if (!modulePath) {
-      return Promise.reject(new Error(
-        'PDF parsing support is unavailable: pdfjs-dist legacy build was not found.',
-      ));
-    }
-
-    pdfJsModulePromise = import(pathToFileURL(modulePath).href).catch((error) => {
-      pdfJsModulePromise = null;
-      throw error;
-    });
-  }
-
-  return pdfJsModulePromise;
-}
-
-const { getElectronModule } = require('../shared/electronRuntime.cjs');
-
-function resolveAssetRootAtRuntime() {
-  const isPackaged = Boolean(getElectronModule()?.app?.isPackaged);
-
-  return resolvePdfJsAssetRoot({
-    isPackaged,
-    resourcesPath: process.resourcesPath,
+/**
+ * @param {{ dataDir?: string | null }} [options]
+ */
+function resolvePdfJsRuntime(options = {}) {
+  return resolvePdfJsRuntimeFromAssets({
+    baseDir: __dirname,
     appDir: path.join(__dirname, '..'),
+    dataDir: options.dataDir ?? null,
   });
 }
 
-function optionalAssetDir(root, name) {
-  if (!root) return undefined;
-  const directory = path.join(root, name);
+/**
+ * @param {{ dataDir?: string | null }} [options]
+ */
+function resolvePdfJsModulePath(options = {}) {
+  return resolvePdfJsModulePathFromAssets({
+    baseDir: __dirname,
+    appDir: path.join(__dirname, '..'),
+    dataDir: options.dataDir ?? null,
+  });
+}
 
-  try {
-    return fs.statSync(directory).isDirectory() ? `${directory}${path.sep}` : undefined;
-  } catch {
-    return undefined;
+/**
+ * @param {{ dataDir?: string | null }} [options]
+ */
+function loadPdfJs(options = {}) {
+  const runtime = resolvePdfJsRuntime(options);
+  const modulePath = runtime.pdfModulePath;
+
+  if (!modulePath) {
+    return Promise.reject(new Error(
+      'PDF parsing support is unavailable: pdfjs-dist legacy build was not found.',
+    ));
   }
+
+  let pending = pdfJsModulePromises.get(modulePath);
+  if (!pending) {
+    pending = import(pathToFileURL(modulePath).href).catch((error) => {
+      pdfJsModulePromises.delete(modulePath);
+      throw error;
+    });
+    pdfJsModulePromises.set(modulePath, pending);
+  }
+
+  return pending;
 }
 
 function normalizeWhitespace(value) {
@@ -722,8 +697,8 @@ function createPdfReader(context = {}) {
         );
       }
 
-      const pdfjs = await loadPdfJs();
-      const assetRoot = resolveAssetRootAtRuntime();
+      const runtime = resolvePdfJsRuntime({ dataDir: appPaths?.dataDir });
+      const pdfjs = await loadPdfJs({ dataDir: appPaths?.dataDir });
       transport = createFileHandleRangeTransport(pdfjs, fileHandle, stat.size, {
         chunkSize: rangeChunkSize,
         onRangeRead: context.onRangeRead,
@@ -736,8 +711,8 @@ function createPdfReader(context = {}) {
         disableStream: true,
         disableRange: false,
         cMapPacked: true,
-        cMapUrl: optionalAssetDir(assetRoot, 'cmaps'),
-        standardFontDataUrl: optionalAssetDir(assetRoot, 'standard_fonts'),
+        cMapUrl: formatPdfJsAssetDirUrl(runtime.cmapsDir),
+        standardFontDataUrl: formatPdfJsAssetDirUrl(runtime.standardFontsDir),
         useSystemFonts: true,
         stopAtErrors: false,
         fontExtraProperties: true,
@@ -1006,15 +981,15 @@ function normalizePdfRotation(value) {
     }
 
     const data = await fsp.readFile(absolutePath);
-    const pdfjs = await loadPdfJs();
-    const assetRoot = resolveAssetRootAtRuntime();
+    const runtime = resolvePdfJsRuntime({ dataDir: appPaths?.dataDir });
+    const pdfjs = await loadPdfJs({ dataDir: appPaths?.dataDir });
     const loadingTask = pdfjs.getDocument({
       data: new Uint8Array(data),
       // Mirror the renderer's PDF.js compatibility options so text geometry
       // (and therefore the title/author/DOI heuristics) stays the same.
       cMapPacked: true,
-      cMapUrl: optionalAssetDir(assetRoot, 'cmaps'),
-      standardFontDataUrl: optionalAssetDir(assetRoot, 'standard_fonts'),
+      cMapUrl: formatPdfJsAssetDirUrl(runtime.cmapsDir),
+      standardFontDataUrl: formatPdfJsAssetDirUrl(runtime.standardFontsDir),
       useSystemFonts: true,
       stopAtErrors: false,
       fontExtraProperties: true,
@@ -1115,6 +1090,8 @@ module.exports = {
   createFileHandleRangeTransport,
   createPdfMetadataCommands,
   createPdfReader,
+  resolvePdfJsModulePath,
+  resolvePdfJsRuntime,
   resolvePdfOutlineTree,
   selectHealthProbePageNumbers,
   // 导出纯函数便于单测校验与渲染层一致的行切分行为。

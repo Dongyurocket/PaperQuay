@@ -1,3 +1,5 @@
+const crypto = require('node:crypto');
+const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
@@ -7,9 +9,10 @@ const asar = require('@electron/asar');
 const { FuseV1Options, FuseVersion, getCurrentFuseWire } = require('@electron/fuses');
 const { FuseState } = require('@electron/fuses/dist/constants');
 const { NtExecutable, NtExecutableResource } = require('resedit');
-const { assertPdfJsAssets, assertPdfJsRuntime } = require('./pdfJsAssets.cjs');
+const { assertPdfJsAssets, assertPdfJsRuntime, resolvePdfJsRuntime } = require('./pdfJsAssets.cjs');
 const { auditPackagingDependencies } = require('./packagingDependencies.cjs');
-const { auditMcpBundle } = require('./mcpBundleManifest.cjs');
+const { auditMcpBundle, readMcpBundleManifest, verifyInstalledMcpBundle } = require('./mcpBundleManifest.cjs');
+const { compareSkillsDirs, inspectMcpBundleManifest, listSkillNames } = require('./shared/mcpClientDiagnostics.cjs');
 
 const execFileAsync = promisify(execFile);
 
@@ -124,7 +127,65 @@ async function assertMcpSqliteVec(context) {
 async function assertMcpBundle(context) {
   const resourcesDir = context.packager.getResourcesDir(context.appOutDir);
   const mcpDir = path.join(resourcesDir, 'paperquay-mcp');
-  const problems = auditMcpBundle({ root: context.packager.projectDir, outDir: mcpDir });
+  const projectDir = context.packager.projectDir;
+  const problems = [
+    ...auditMcpBundle({ root: projectDir, outDir: mcpDir }),
+    ...verifyInstalledMcpBundle({ bundleDir: mcpDir }),
+  ];
+
+  /** @type {Record<string, any> | null} */
+  let manifest = null;
+  try {
+    manifest = readMcpBundleManifest({ outDir: mcpDir });
+  } catch {
+    manifest = null;
+  }
+
+  let pkgVersion = '';
+  try {
+    const pkg = JSON.parse(await fs.readFile(path.join(projectDir, 'package.json'), 'utf8'));
+    pkgVersion = String(pkg?.version || '');
+  } catch {
+    pkgVersion = '';
+  }
+
+  const inspection = inspectMcpBundleManifest({
+    bundleDir: mcpDir,
+    expectedVersion: pkgVersion,
+    verifyFiles: false,
+  });
+  for (const finding of [...inspection.problems, ...inspection.warnings]) {
+    if (!problems.includes(finding)) problems.push(finding);
+  }
+
+  // Optional cli.cjs verification: validate whenever cli.cjs or manifest.cliSha256 is present,
+  // without blocking builds before Wave 2-D introduces cli.cjs.
+  const cliPath = path.join(mcpDir, 'cli.cjs');
+  const cliExists = fsSync.existsSync(cliPath);
+  const manifestExpectsCli = Boolean(manifest?.cliEntry || manifest?.cliSha256);
+  if (cliExists || manifestExpectsCli) {
+    if (!cliExists) {
+      problems.push(`manifest declares cli.cjs but file is missing: ${cliPath}`);
+    } else {
+      const cliBuffer = await fs.readFile(cliPath);
+      if (cliBuffer.length === 0) {
+        problems.push(`bundled cli.cjs is empty: ${cliPath}`);
+      }
+      if (typeof manifest?.cliSha256 === 'string' && manifest.cliSha256) {
+        const actualSha = crypto.createHash('sha256').update(cliBuffer).digest('hex');
+        if (actualSha !== manifest.cliSha256) {
+          problems.push('cli.cjs does not match bundle-manifest.json cliSha256');
+        }
+      }
+      const cliText = cliBuffer.toString('utf8');
+      for (const marker of ['node_modules/electron/index.js', 'Downloading Electron binary']) {
+        if (cliText.includes(marker)) {
+          problems.push(`cli.cjs embeds forbidden electron wrapper marker "${marker}"`);
+        }
+      }
+    }
+  }
+
   if (problems.length > 0) {
     throw new Error(`MCP bundle audit failed:\n${problems.join('\n')}`);
   }
@@ -132,7 +193,70 @@ async function assertMcpBundle(context) {
     const launcher = context.electronPlatformName === 'win32' ? 'paperquay-mcp.cmd' : 'paperquay-mcp.sh';
     await assertFile(path.join(mcpDir, launcher), `PaperQuay MCP ${context.electronPlatformName} launcher`);
   }
-  console.log('[afterPack] verified MCP bundle manifest (entry hash, tool count, worker)');
+  console.log(
+    `[afterPack] verified MCP bundle manifest (server.cjs, ragWorker.cjs${cliExists ? ', cli.cjs' : ''}, version=${manifest?.version || '?'}, tools=${manifest?.toolCount ?? '?'})`,
+  );
+}
+
+/**
+ * 校验打包后的 `resources/paperquay-skills` 与源码 `skills/` 内容和版本一致。
+ * 若源码 `skills/` 目录不存在则跳过；若 `extraResources` 已配置 `paperquay-skills` 或打包产物已存在则严格校验。
+ */
+async function assertPackagedSkills(context, { requirePackagedDir = false } = {}) {
+  const projectDir = context.packager.projectDir;
+  const sourceSkillsDir = path.join(projectDir, 'skills');
+  if (!fsSync.existsSync(sourceSkillsDir)) {
+    return;
+  }
+  const sourceSkillNames = listSkillNames(sourceSkillsDir);
+  if (sourceSkillNames.length === 0) {
+    return;
+  }
+
+  const resourcesDir = context.packager.getResourcesDir(context.appOutDir);
+  const packagedSkillsDir = path.join(resourcesDir, 'paperquay-skills');
+  const extraResources = Array.isArray(context.packager?.config?.extraResources)
+    ? context.packager.config.extraResources
+    : [];
+  const configuredInExtraResources = extraResources.some(
+    (entry) => entry && typeof entry === 'object' && String(entry.to || '').replace(/\\/g, '/') === 'paperquay-skills',
+  );
+  const packagedExists = fsSync.existsSync(packagedSkillsDir);
+
+  if (!packagedExists && !configuredInExtraResources && !requirePackagedDir) {
+    console.log('[afterPack] resources/paperquay-skills not configured in extraResources yet; skipping skills check');
+    return;
+  }
+
+  if (!packagedExists) {
+    throw new Error(`Packaged skills directory not found: ${packagedSkillsDir}`);
+  }
+
+  let pkgVersion = '';
+  try {
+    const pkg = JSON.parse(await fs.readFile(path.join(projectDir, 'package.json'), 'utf8'));
+    pkgVersion = String(pkg?.version || '');
+  } catch {
+    pkgVersion = '';
+  }
+
+  const diff = compareSkillsDirs({
+    sourceDir: sourceSkillsDir,
+    targetDir: packagedSkillsDir,
+    version: pkgVersion,
+  });
+
+  const problems = [];
+  if (diff.missing.length > 0) problems.push(`missing skills: ${diff.missing.join(', ')}`);
+  if (diff.changed.length > 0) problems.push(`changed skills: ${diff.changed.join(', ')}`);
+  if (diff.orphaned.length > 0) problems.push(`orphaned skills: ${diff.orphaned.join(', ')}`);
+  if (diff.staleMeta.length > 0) problems.push(`stale version metadata: ${diff.staleMeta.join(', ')}`);
+
+  if (problems.length > 0) {
+    throw new Error(`Packaged skills verification failed (${packagedSkillsDir}):\n${problems.join('\n')}`);
+  }
+
+  console.log(`[afterPack] verified ${sourceSkillNames.length} packaged skills in resources/paperquay-skills`);
 }
 
 async function assertPackagedPdfJsAssets(context) {
@@ -140,6 +264,16 @@ async function assertPackagedPdfJsAssets(context) {
   const sourceRoot = path.join(context.packager.projectDir, 'node_modules', 'pdfjs-dist');
   const counts = await assertPdfJsAssets(resourcesDir, sourceRoot);
   await assertPdfJsRuntime(resourcesDir);
+  const resolved = resolvePdfJsRuntime({
+    isPackaged: true,
+    resourcesPath: resourcesDir,
+    disableDevFallback: true,
+  });
+  if (!resolved.pdfModulePath || !resolved.cmapsDir || !resolved.standardFontsDir || !resolved.imageDecodersDir) {
+    throw new Error(
+      `Packaged PDF.js runtime resolution incomplete under ${resourcesDir}: ${JSON.stringify(resolved)}`,
+    );
+  }
   console.log(
     `[afterPack] verified PDF.js assets: ${Object.entries(counts)
       .map(([dir, count]) => `${dir}=${count}`)
@@ -408,6 +542,7 @@ async function afterPack(context) {
   await adHocSignMacApp(context);
   await assertMcpSqliteVec(context);
   await assertMcpBundle(context);
+  await assertPackagedSkills(context);
   await assertPackagedPdfJsAssets(context);
   await assertPackagedRuntimeDependencies(context);
 }
@@ -416,6 +551,7 @@ exports.default = afterPack;
 exports.sqliteVecPlatformPackage = sqliteVecPlatformPackage;
 exports.assertMcpSqliteVec = assertMcpSqliteVec;
 exports.assertMcpBundle = assertMcpBundle;
+exports.assertPackagedSkills = assertPackagedSkills;
 exports.assertPackagedPdfJsAssets = assertPackagedPdfJsAssets;
 exports.assertPackagedRuntimeDependencies = assertPackagedRuntimeDependencies;
 exports.assertPackagedElectronFuses = assertPackagedElectronFuses;

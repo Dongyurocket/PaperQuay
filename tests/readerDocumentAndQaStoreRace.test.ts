@@ -456,6 +456,8 @@ const u3HarnessBundle = build({
               return {
                 loader: 'js',
                 contents: `
+                  export async function ensurePreparedSourceIndexed() { return { indexed: false }; }
+                  export async function extractLocalPdfDocumentText() { return ''; }
                   export async function resolveLocalRag() { return { kind: 'disabled' }; }
                   export async function resolveScopedLocalRag() { return { resolution: { kind: 'disabled' }, skippedDocuments: [] }; }
                 `,
@@ -466,6 +468,9 @@ const u3HarnessBundle = build({
                 contents: `
                   export async function downloadRemoteFileToPath() {}
                   export async function finishMineruCacheReparse() {}
+                  export async function getRagDocumentOutlineTree() { return null; }
+                  export function isDesktopBridgeAvailable() { return false; }
+                  export function listenQaSynthesisChapterProgress() { return () => {}; }
                   export async function loadPdfBinary(source) { return globalThis.__u3DocControl.loadPdfBinaryHandler(source); }
                   export async function listLocalDirectoryFiles() { return []; }
                   export async function localPathExists() { return true; }
@@ -476,6 +481,7 @@ const u3HarnessBundle = build({
                     globalThis.__u3DocControl.readTextIfExistsCalls.push(path);
                     return globalThis.__u3DocControl.readTextIfExistsHandler(path);
                   }
+                  export async function readMineruParseEdits() { return null; }
                   export async function readMineruRepairPatch(dir, pdfPath) {
                     return globalThis.__u3DocControl.readRepairPatchHandler(dir, pdfPath);
                   }
@@ -506,7 +512,14 @@ const u3HarnessBundle = build({
             case 'retainpdf-fixture':
               return { loader: 'js', contents: `export async function startRetainPdfTranslationOnce() {}` };
             case 'parse-edits-fixture':
-              return { loader: 'js', contents: `export function applyMineruOutlineEdits(outline) { return outline; }` };
+              return {
+                loader: 'js',
+                contents: `
+                  export function applyMineruBlockEdits(blocks) { return blocks; }
+                  export function applyMineruOutlineEdits(outline) { return outline; }
+                  export function sanitizeMineruBlockEdits(edits) { return edits ?? {}; }
+                `,
+              };
             case 'mineru-worker-fixture':
               return {
                 loader: 'js',
@@ -533,6 +546,7 @@ const u3HarnessBundle = build({
                 loader: 'js',
                 contents: `
                   export const PARSE_ENGINE_LABEL = 'MinerU';
+                  export function buildMineruCacheWritePayload() { return { pages: [], markdown: '', rawJson: '[]' }; }
                   export function getMissingMineruCredentialMessage() { return ''; }
                   export async function runDocumentParseWithFallback() { throw new Error('unused'); }
                 `,

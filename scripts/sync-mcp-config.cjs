@@ -20,6 +20,14 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const PKG = require(path.join(REPO_ROOT, 'package.json'));
 const { TOOLS } = require(path.join(REPO_ROOT, 'electron/mcp/mcpTools.cjs'));
 const { resolveAppPaths } = require(path.join(REPO_ROOT, 'electron/mcp/knowledgeMcpService.cjs'));
+const {
+  createVerifiedFileBackup,
+  detectExternalMcpClients,
+  diagnoseMcpClientEntry,
+  readPaperQuayConfigEntry,
+  syncMcpClientConfigsAtomic,
+  writeFileAtomically,
+} = require(path.join(REPO_ROOT, 'electron/shared/mcpClientDiagnostics.cjs'));
 
 function isExistingFile(filePath) {
   try {
@@ -33,6 +41,9 @@ function parseArgs(argv) {
   const options = {
     check: false,
     promaAll: false,
+    allClients: false,
+    repairPaths: false,
+    parallelWrite: false,
     configs: [],
     initProma: '',
     initPromaProvided: false,
@@ -46,6 +57,9 @@ function parseArgs(argv) {
     const arg = argv[index];
     if (arg === '--check') options.check = true;
     else if (arg === '--proma-all') options.promaAll = true;
+    else if (arg === '--all-clients') options.allClients = true;
+    else if (arg === '--repair-paths' || arg === '--fix-paths') options.repairPaths = true;
+    else if (arg === '--parallel-write') options.parallelWrite = true;
     else if (arg === '--env-free') options.envFree = true;
     else if (arg === '--init-proma' && argv[index + 1] && !argv[index + 1].startsWith('--')) {
       options.initProma = argv[index + 1];
@@ -250,12 +264,11 @@ function initPromaWorkspaceMcpConfig({
 
   let backupPath = null;
   if (hadExistingConfig) {
-    const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
-    backupPath = `${configPath}.bak-${stamp}`;
-    fs.copyFileSync(configPath, backupPath);
+    const backup = createVerifiedFileBackup(configPath, { now });
+    backupPath = backup.backupPath;
   }
   config.servers.paperquay = entry;
-  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  writeFileAtomically(configPath, `${JSON.stringify(config, null, 2)}\n`);
   return { configPath, backupPath, entry: config.servers.paperquay };
 }
 
@@ -279,41 +292,88 @@ function discoverPromaConfigs(homeDir = os.homedir()) {
   return results.sort();
 }
 
-function syncOneConfig(configPath, { check = false, description = buildDescription() } = {}) {
+function syncOneConfig(configPath, {
+  check = false,
+  description = buildDescription(),
+  repairPaths = false,
+  desiredConfig = null,
+  allowParallelWrite = undefined,
+  now = new Date(),
+  expectedVersion = PKG.version,
+  expectedToolCount = TOOLS.length,
+} = {}) {
   if (!fs.existsSync(configPath)) {
     return { status: 'missing', configPath, message: `MCP config not found: ${configPath}` };
   }
 
-  let config;
-  try {
-    config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-  } catch (error) {
-    return { status: 'error', configPath, message: `Cannot parse ${configPath}: ${error.message}` };
+  const parsedEntry = readPaperQuayConfigEntry(configPath);
+  if (!parsedEntry) {
+    const isJson = !configPath.toLowerCase().endsWith('.toml');
+    if (isJson) {
+      try {
+        JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      } catch (error) {
+        return { status: 'error', configPath, message: `Cannot parse ${configPath}: ${error.message}` };
+      }
+    }
+    return { status: 'missing-entry', configPath, message: `No paperquay entry in ${configPath}; nothing changed.` };
   }
 
-  const entry = config?.servers?.paperquay;
-  if (!entry) {
-    return { status: 'missing-entry', configPath, message: `No servers.paperquay entry in ${configPath}; nothing changed.` };
-  }
+  const expectedEntry = desiredConfig
+    ? (desiredConfig.args?.[0] || desiredConfig.command || '')
+    : '';
+  const diagnosis = diagnoseMcpClientEntry({
+    label: path.basename(configPath),
+    configPath,
+    entry: parsedEntry,
+    expectedVersion,
+    expectedToolCount,
+    expectedEntry: repairPaths ? expectedEntry : '',
+    expectedCommand: repairPaths && desiredConfig ? desiredConfig.command : '',
+    expectedParallelWrite: allowParallelWrite,
+  });
 
-  if (entry.description === description) {
+  const descriptionStale = parsedEntry.format === 'proma-json' && parsedEntry.description !== description;
+  const pathNeedsRepair = repairPaths && Boolean(desiredConfig) && (diagnosis.stalePath || diagnosis.needsSync);
+
+  if (!descriptionStale && !pathNeedsRepair) {
     return { status: 'up-to-date', configPath, description };
   }
 
   if (check) {
+    const reasons = [];
+    if (descriptionStale) reasons.push(`description stale (current=${parsedEntry.description ?? '(none)'})`);
+    if (pathNeedsRepair) reasons.push(...diagnosis.issues, ...diagnosis.warnings);
     return {
       status: 'stale',
       configPath,
-      current: entry.description ?? '(none)',
+      current: parsedEntry.description ?? '(none)',
       expected: description,
+      stalePath: diagnosis.stalePath,
+      reasons,
     };
   }
 
-  const backupPath = `${configPath}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-  fs.copyFileSync(configPath, backupPath);
-  entry.description = description;
-  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
-  return { status: 'updated', configPath, backupPath, description };
+  const syncOutcome = syncMcpClientConfigsAtomic({
+    targets: [{ configPath, format: parsedEntry.format }],
+    desiredConfig: desiredConfig || {
+      command: parsedEntry.command,
+      args: parsedEntry.args,
+      env: parsedEntry.env,
+    },
+    description,
+    allowParallelWrite,
+    now,
+    descriptionOnly: !pathNeedsRepair && parsedEntry.format === 'proma-json',
+  });
+  const item = syncOutcome.results[0];
+  if (!item || item.status === 'failed') {
+    return { status: 'error', configPath, message: item?.error || `Failed to update ${configPath}` };
+  }
+  if (item.status === 'up-to-date') {
+    return { status: 'up-to-date', configPath, description };
+  }
+  return { status: 'updated', configPath, backupPath: item.backupPath, description };
 }
 
 function main() {
@@ -338,31 +398,58 @@ function main() {
   const description = buildDescription();
   const targets = args.configs.length > 0
     ? [...new Set(args.configs.map((item) => path.resolve(item)))]
-    : args.promaAll
-      ? discoverPromaConfigs()
-      : [path.resolve(REPO_ROOT, '..', 'mcp.json')];
+    : args.allClients
+      ? detectExternalMcpClients({ repoRoot: REPO_ROOT, includeWorkspaceMcp: true }).map((c) => c.configPath)
+      : args.promaAll
+        ? discoverPromaConfigs()
+        : [path.resolve(REPO_ROOT, '..', 'mcp.json')];
 
   if (targets.length === 0) {
-    console.error('No Proma mcp.json with servers.paperquay found.');
+    console.error('No MCP config with a paperquay entry found.');
     process.exit(2);
+  }
+
+  let desiredConfig = null;
+  if (args.repairPaths || args.bundleDirProvided || args.envFree) {
+    try {
+      desiredConfig = buildPaperQuayServerConfig({
+        envFree: args.envFree,
+        bundleDir: args.bundleDir,
+        bundleDirProvided: args.bundleDirProvided,
+        dataDir: args.dataDirProvided ? args.dataDir : undefined,
+      });
+    } catch (error) {
+      console.error(error.message);
+      process.exit(2);
+    }
   }
 
   let hasStale = false;
   let hasError = false;
 
   for (const configPath of targets) {
-    const result = syncOneConfig(configPath, { check: args.check, description });
+    const result = syncOneConfig(configPath, {
+      check: args.check,
+      description,
+      repairPaths: args.repairPaths || args.bundleDirProvided || args.allClients,
+      desiredConfig,
+      allowParallelWrite: args.parallelWrite ? true : undefined,
+    });
     if (result.status === 'up-to-date') {
       console.log(`Up to date (${configPath}): ${result.description}`);
     } else if (result.status === 'updated') {
       console.log(`Updated ${result.configPath}`);
-      console.log(`  Backup: ${result.backupPath}`);
+      if (result.backupPath) console.log(`  Backup: ${result.backupPath}`);
       console.log(`  ${result.description}`);
     } else if (result.status === 'stale') {
       hasStale = true;
-      console.error(`Description is stale in ${result.configPath}`);
-      console.error(`  current:  ${result.current}`);
-      console.error(`  expected: ${result.expected}`);
+      console.error(`Config is stale in ${result.configPath}`);
+      if (Array.isArray(result.reasons) && result.reasons.length > 0) {
+        for (const reason of result.reasons) console.error(`  - ${reason}`);
+      } else {
+        console.error(`  current:  ${result.current}`);
+        console.error(`  expected: ${result.expected}`);
+      }
     } else {
       hasError = true;
       console.error(result.message);

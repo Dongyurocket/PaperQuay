@@ -41,6 +41,7 @@ export interface RagActionItem {
 export function ragStatusLabel(status: LiteraturePaperRagStatus, l: LocaleText): string {
   return ({
     ready: l('已索引', 'Indexed'),
+    'lexical-only': l('仅词法索引', 'Lexical only'),
     stale: l('待更新', 'Update needed'),
     pending: l('待索引', 'Pending'),
     failed: l('索引失败', 'Index failed'),
@@ -52,6 +53,7 @@ export function ragStatusLabel(status: LiteraturePaperRagStatus, l: LocaleText):
 export function ragStatusDescription(status: LiteraturePaperRagStatus, l: LocaleText): string {
   return ({
     ready: l('本地知识库可直接检索这篇文献。', 'This paper is searchable in the local knowledge base.'),
+    'lexical-only': l('已建立纯本地全文词法索引，可立即进行关键词检索；配置 Embedding 后可升级补全语义向量。', 'Local full-text lexical index is ready for keyword search; configure an Embedding service to upgrade with semantic vectors.'),
     stale: l('索引仍可检索，但抽取器或 embedding 模型已变化，建议更新。', 'The index still works, but the extractor or embedding model changed; update it when convenient.'),
     pending: l('索引正在建立或尚未完成，完成后会自动刷新。', 'Indexing is queued or in progress; the status refreshes when it finishes.'),
     failed: l('最近一次索引失败，可查看原因后重试。', 'The last indexing attempt failed. Check the reason and retry.'),
@@ -98,6 +100,18 @@ export function buildRagActionItems(
       }];
     case 'ready':
       return [{
+        id: 'rebuild',
+        action: 'rebuild',
+        label: l('重建索引', 'Rebuild index'),
+        disabled: blocked || unavailable,
+      }, openDetails, exclude];
+    case 'lexical-only':
+      return [{
+        id: 'update',
+        action: 'update',
+        label: l('升级向量索引', 'Upgrade with vectors'),
+        disabled: blocked || unavailable,
+      }, {
         id: 'rebuild',
         action: 'rebuild',
         label: l('重建索引', 'Rebuild index'),

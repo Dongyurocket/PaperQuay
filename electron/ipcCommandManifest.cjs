@@ -122,6 +122,10 @@ const COMMAND_SCHEMAS = {
   library_count_papers: { args: objectSchema({ request: record }) },
   library_create_category: { args: requestSchema({ name: string, parentId: optionalString }, ['name']) },
   library_delete_category: { args: fields({ categoryId: string }) },
+  library_cancel_fetch_all_references: {
+    args: objectSchema(),
+    result: objectSchema({ ok: bool, cancelled: bool }, { required: ['ok', 'cancelled'] }),
+  },
   library_fetch_all_references: { args: objectSchema({ force: bool }) },
   library_fetch_paper_references: { args: fields({ paperId: string, force: bool }, ['paperId']) },
   library_get_paper: { args: fields({ paperId: string }) },
@@ -280,6 +284,38 @@ const COMMAND_SCHEMAS = {
   list_openai_compatible_models: { args: fields({ options: record }) },
   lookup_literature_metadata: { args: requestSchema() },
   mcp_get_client_config: { args: objectSchema() },
+  mcp_sync_client_configs: {
+    args: objectSchema({
+      targets: { type: 'array', items: { type: ['string', 'object'] } },
+      launchMode: { type: 'string', enum: ['standard', 'env-free'] },
+      allowParallelWrite: bool,
+    }),
+    result: objectSchema(
+      {
+        ok: bool,
+        updatedCount: count,
+        skippedCount: count,
+        failedCount: count,
+        results: { type: 'array', items: record },
+      },
+      { required: ['ok', 'updatedCount', 'skippedCount', 'failedCount', 'results'], additionalProperties: true },
+    ),
+  },
+  mcp_sync_bundled_skills: {
+    args: objectSchema({
+      targetDirs: stringArraySchema(),
+    }),
+    result: objectSchema(
+      {
+        ok: bool,
+        updatedCount: count,
+        skippedCount: count,
+        failedCount: count,
+        results: { type: 'array', items: record },
+      },
+      { required: ['ok', 'updatedCount', 'skippedCount', 'failedCount', 'results'], additionalProperties: true },
+    ),
+  },
   notes_backlinks: { args: fields({ noteId: string }) },
   notes_folder_create: { args: requestSchema({ name: string }) },
   notes_folder_delete: { args: fields({ id: string }) },
@@ -1181,6 +1217,10 @@ const COMMAND_SCHEMAS = {
     args: objectSchema({ viewId: { type: 'string' } }, { required: ['viewId'] }),
     result: objectSchema({ deleted: { type: 'boolean' } }, { required: ['deleted'] }),
   },
+  library_cancel_backfill_author_affiliations: {
+    args: objectSchema(),
+    result: objectSchema({ ok: bool, cancelled: bool }, { required: ['ok', 'cancelled'] }),
+  },
   library_backfill_author_affiliations: {
     args: objectSchema({
       paperIds: stringArraySchema(),
@@ -1917,12 +1957,24 @@ const COMMAND_SCHEMAS = {
     ),
     result: { type: 'object' },
   },
+  cancel_mineru_cloud_parse: {
+    args: objectSchema({ requestId: string }, { required: ['requestId'] }),
+    result: objectSchema(
+      {
+        ok: bool,
+        cancelled: bool,
+        requestId: string,
+      },
+      { required: ['ok', 'cancelled', 'requestId'] },
+    ),
+  },
   run_mineru_cloud_parse: {
     args: objectSchema(
       {
         options: objectSchema(
           {
             pdfPath: { type: 'string' },
+            requestId: optionalString,
             apiToken: optionalString,
             apiTokens: { type: ['array', 'null'], items: { type: 'string' } },
             apiBaseUrl: optionalString,

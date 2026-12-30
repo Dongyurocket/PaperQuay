@@ -632,6 +632,7 @@ test('run_mineru_cloud_parse split merge honors inlineIpcMaxBytes and returns di
     assert.equal(result.contentJsonText, null);
     assert.equal(result.middleJsonText, null);
     assert.equal(result.markdownText, null);
+    assert.equal('usedToken' in result, false, 'split-merged MinerU result must never expose usedToken');
     assert.equal(result.pageCount, 4);
     assert.equal(result.blockCount, 4);
     assert.ok(result.mergedContentBytes > 512);
@@ -643,6 +644,47 @@ test('run_mineru_cloud_parse split merge honors inlineIpcMaxBytes and returns di
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('libraryRagIndexing scheduleLibraryItemRagIndexing enforces ragAutoIndexAfterParse, canUseOriginal, and ragEnabled (S5)', async () => {
+  const cjsMod = await loadLibraryRagIndexingCjs();
+  const baseItem = makeWorkspaceItem('s5-gate');
+  const baseSettings = {
+    localRagEnabled: true,
+    ragSourceMode: 'mineru-markdown',
+    ragAutoIndexAfterParse: true,
+    embeddingBaseUrl: '',
+    embeddingModel: '',
+    embeddingDimensions: null,
+    embeddingRequestTimeoutSeconds: 30,
+    embeddingBatchSize: 16,
+    mineruCacheDir: '',
+  };
+
+  assert.equal(cjsMod.canAutoIndexParsedLibraryItem(baseItem, { ragAutoIndexAfterParse: true }), true);
+  assert.equal(cjsMod.canAutoIndexParsedLibraryItem(baseItem, { ragAutoIndexAfterParse: false }), false);
+  assert.equal(
+    cjsMod.canAutoIndexParsedLibraryItem({ ...baseItem, ragEnabled: false }, { ragAutoIndexAfterParse: true }),
+    false,
+  );
+  assert.equal(
+    cjsMod.canAutoIndexParsedLibraryItem(
+      { ...baseItem, primaryAttachmentId: 'orig-1', activeAttachmentId: 'trans-1' },
+      { ragAutoIndexAfterParse: true },
+    ),
+    false,
+  );
+
+  // When ragAutoIndexAfterParse === false, scheduleLibraryItemRagIndexing returns null without running indexing.
+  const skippedPromise = cjsMod.scheduleLibraryItemRagIndexing({
+    item: baseItem,
+    settings: { ...baseSettings, ragAutoIndexAfterParse: false },
+    embeddingApiKey: '',
+    blocks: [],
+    mineruPath: '',
+    l: pickEn,
+  });
+  assert.equal(skippedPromise, null);
 });
 
 test('libraryRagIndexing delegates MinerU JSON parsing to Worker when available and falls back cleanly in Node env (including disk-path delivery)', async () => {

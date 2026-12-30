@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const { resolveReaderConfigSecrets } = require('./secretStorage.cjs');
+const { SECRET_KEYS } = require('../../src/shared/appSettingsContract.cjs');
 const { hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
@@ -176,6 +177,7 @@ function normalizeOptions(options = {}) {
   const compressionLevel = ['fast', 'standard', 'none'].includes(options.compressionLevel)
     ? options.compressionLevel
     : 'standard';
+  const excludeSecretsForAgent = options.excludeSecretsForAgent === true;
   return {
     preset,
     includeRag: options.includeRag ?? preset === 'migration',
@@ -184,7 +186,8 @@ function normalizeOptions(options = {}) {
     includeDerived: options.includeDerived ?? preset === 'migration',
     includeVault: options.includeVault !== false,
     includePdfs: options.includePdfs !== false,
-    includeRendererState: options.includeRendererState !== false,
+    includeRendererState: excludeSecretsForAgent ? false : options.includeRendererState !== false,
+    excludeSecretsForAgent,
     compressionLevel,
     verifyAfterExport: options.selfVerify ?? options.verifyAfterExport ?? true,
   };
@@ -545,26 +548,43 @@ async function collectBackupSources(context, {
   }
 
   const normalizedConfig = { ...config };
-  const localSettings = parseJsonString(rendererState?.['paper-reader-settings-v3']);
-  const legacySecrets = parseJsonString(rendererState?.['paper-reader-secrets-v1']);
   normalizedConfig.version = Number(normalizedConfig.version) || 1;
-  normalizedConfig.settings = {
-    ...(normalizedConfig.settings && typeof normalizedConfig.settings === 'object' ? normalizedConfig.settings : {}),
-    ...(localSettings && typeof localSettings === 'object' ? localSettings : {}),
-  };
-  const configSecrets = resolveReaderConfigSecrets(config, context.appPaths) ?? {};
-  normalizedConfig.secrets = {
-    ...(legacySecrets && typeof legacySecrets === 'object' ? legacySecrets : {}),
-    ...(normalizedConfig.secrets && typeof normalizedConfig.secrets === 'object' ? normalizedConfig.secrets : {}),
-    ...configSecrets,
-  };
-  // 备份容器本身有密码加密；把 secrets 以明文写入备份，才能跨机器恢复。
-  delete normalizedConfig.secretsEncrypted;
+  if (options.excludeSecretsForAgent === true) {
+    // Agent 备份安全红线：在调用 resolveReaderConfigSecrets() 之前分叉，
+    // 强制清空 secrets、移除 secretsEncrypted、剔除 settings 内全部 SECRET_KEYS，
+    // 且绝不读取或写入 renderer/local-storage.json。
+    normalizedConfig.settings = {
+      ...(normalizedConfig.settings && typeof normalizedConfig.settings === 'object' ? normalizedConfig.settings : {}),
+    };
+    for (const secretKey of SECRET_KEYS) {
+      delete normalizedConfig.settings[secretKey];
+    }
+    normalizedConfig.secrets = {};
+    delete normalizedConfig.secretsEncrypted;
+  } else {
+    const localSettings = parseJsonString(rendererState?.['paper-reader-settings-v3']);
+    const legacySecrets = parseJsonString(rendererState?.['paper-reader-secrets-v1']);
+    normalizedConfig.settings = {
+      ...(normalizedConfig.settings && typeof normalizedConfig.settings === 'object' ? normalizedConfig.settings : {}),
+      ...(localSettings && typeof localSettings === 'object' ? localSettings : {}),
+    };
+    const secretResolver = typeof context.resolveReaderConfigSecrets === 'function'
+      ? context.resolveReaderConfigSecrets
+      : resolveReaderConfigSecrets;
+    const configSecrets = secretResolver(config, context.appPaths) ?? {};
+    normalizedConfig.secrets = {
+      ...(legacySecrets && typeof legacySecrets === 'object' ? legacySecrets : {}),
+      ...(normalizedConfig.secrets && typeof normalizedConfig.secrets === 'object' ? normalizedConfig.secrets : {}),
+      ...configSecrets,
+    };
+    // 备份容器本身有密码加密；把 secrets 以明文写入备份，才能跨机器恢复。
+    delete normalizedConfig.secretsEncrypted;
+  }
   normalizedConfig.zoteroLocalDataDir = cleanString(normalizedConfig.zoteroLocalDataDir);
   normalizedConfig.settings.mineruCacheDir = sourceRoots.mineruCacheDir;
   normalizedConfig.settings.remotePdfDownloadDir = sourceRoots.remotePdfDownloadDir;
   await addMemoryEntry('config', 'dataDir', '.settings/paperquay.config.json', 'config/paperquay.config.json', Buffer.from(JSON.stringify(normalizedConfig, null, 2)), { encoding: 'utf8' });
-  if (options.includeRendererState) {
+  if (!options.excludeSecretsForAgent && options.includeRendererState) {
     await addMemoryEntry('renderer-local-storage', 'dataDir', 'renderer-local-storage.json', 'renderer/local-storage.json', Buffer.from(JSON.stringify(rendererState || {})), { encoding: 'utf8' });
   }
 

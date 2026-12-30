@@ -9,6 +9,12 @@ const {
   isVersionRequiredWrite,
   readExpectedVersions,
 } = require('./shared.cjs');
+const {
+  ZOTERO_LIST_RELATED_NOTES_SCHEMA,
+  ZOTERO_OPERATION_DEFINITIONS,
+  ZOTERO_TOOL_DEFINITIONS,
+  zoteroListRelatedNotes,
+} = require('./zoteroRelatedNotes.cjs');
 
 /** @type {Set<string>} */
 const activeMcpZoteroSyncDirs = new Set();
@@ -676,8 +682,12 @@ async function paperquaySyncFromZotero(service, {
 }
 
 module.exports = {
+  ZOTERO_LIST_RELATED_NOTES_SCHEMA,
+  ZOTERO_OPERATION_DEFINITIONS,
+  ZOTERO_TOOL_DEFINITIONS,
   paperquaySyncFromZotero,
   zoteroListCollections,
+  zoteroListRelatedNotes,
   zoteroPreviewSync,
   zoteroSearchItems,
 };

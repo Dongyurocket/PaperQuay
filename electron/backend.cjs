@@ -1,3 +1,4 @@
+const path = require('node:path');
 const { createAiCommands } = require('./backend/aiCommands.cjs');
 const { createAppSettingsCommands } = require('./backend/appSettingsCommands.cjs');
 const { createAppSettingsStore, migrateLegacyOpenAlexApiKey } = require('./backend/appSettings.cjs');
@@ -10,7 +11,15 @@ const { createKnowledgeGraphCommands } = require('./backend/knowledgeGraphComman
 const { createGraphSnapshotCache, GRAPH_INVALIDATING_COMMANDS } = require('./backend/graphSnapshotCache.cjs');
 const { invalidateAttachmentAvailability } = require('./backend/libraryAttachmentAvailability.cjs');
 const { createLibraryCommands } = require('./backend/libraryCommands.cjs');
-const { createMcpClientConfigCommands } = require('./backend/mcpClientConfig.cjs');
+const {
+  cancelLibraryBackfillAuthorAffiliations,
+  cancelLibraryFetchAllReferences,
+} = require('./backend/libraryMetadata.cjs');
+const {
+  createMcpClientConfigCommands,
+  syncBundledSkills,
+  syncMcpClientConfigs,
+} = require('./backend/mcpClientConfig.cjs');
 const {
   calibrateMineruProcessingStatuses,
   createMineruCacheCommands,
@@ -533,6 +542,45 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     ragStore,
     withPaperRagLock: paperRagLock.withPaperRagLock,
   }, args);
+  commands.library_cancel_fetch_all_references = () => cancelLibraryFetchAllReferences();
+  commands.library_cancel_backfill_author_affiliations = () => cancelLibraryBackfillAuthorAffiliations();
+  commands.mcp_sync_client_configs = (args = {}) => {
+    const publicSettings = typeof appSettings?.getPublic === 'function'
+      ? appSettings.getPublic()
+      : null;
+    const defaultAllowParallel = Boolean(publicSettings?.settings?.mcpAllowParallelWrite === true);
+    const appPath = typeof app?.getAppPath === 'function'
+      ? app.getAppPath()
+      : path.resolve(__dirname, '..');
+    return syncMcpClientConfigs({
+      targets: args?.targets,
+      launchMode: args?.launchMode,
+      allowParallelWrite: typeof args?.allowParallelWrite === 'boolean'
+        ? args.allowParallelWrite
+        : defaultAllowParallel,
+      isPackaged: Boolean(app?.isPackaged),
+      execPath: process.execPath,
+      resourcesPath: process.resourcesPath,
+      appPath,
+      dataDir: appPaths?.dataDir || '',
+      env: process.env,
+      platform: process.platform,
+    });
+  };
+  commands.mcp_sync_bundled_skills = (args = {}) => {
+    const appPath = typeof app?.getAppPath === 'function'
+      ? app.getAppPath()
+      : path.resolve(__dirname, '..');
+    const version = typeof app?.getVersion === 'function' ? app.getVersion() : '';
+    return syncBundledSkills({
+      targetDirs: args?.targetDirs,
+      isPackaged: Boolean(app?.isPackaged),
+      resourcesPath: process.resourcesPath,
+      appPath,
+      version: version || undefined,
+      env: process.env,
+    });
+  };
 
   return {
     appPaths,
@@ -545,11 +593,23 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
       pathPolicy.approveReadFilesOnly(filePaths);
     },
     handleExternalWrite(payload) {
-      const scope = payload?.scope;
-      graphSnapshotCache.invalidate();
+      const scope = typeof payload?.scope === 'string' ? payload.scope : null;
+      if (!scope || scope === 'library' || scope === 'notes' || scope === 'graph' || scope === 'rag') {
+        graphSnapshotCache.invalidate();
+      }
       if (!scope || scope === 'library') {
         invalidateAttachmentAvailability();
       }
+      if (scope === 'settings' && typeof appSettings?.getPublic === 'function') {
+        try {
+          appSettings.getPublic();
+        } catch {}
+      }
+      return {
+        scope: scope ?? 'all',
+        handled: true,
+        revisions: externalWriteRevisions(readExternalWriteMarker(appPaths.dataDir).state),
+      };
     },
     close: closeBackend,
     shutdown,

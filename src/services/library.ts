@@ -303,7 +303,15 @@ export async function batchDeleteLibraryPapers(request: {
   deleteFiles?: boolean;
 }): Promise<BatchDeletePapersResult> {
   try {
-    return await invoke<BatchDeletePapersResult>('library_batch_delete_papers', { request });
+    const result = await invoke<BatchDeletePapersResult>('library_batch_delete_papers', { request });
+    if (typeof window !== 'undefined' && Array.isArray(request.paperIds)) {
+      for (const paperId of request.paperIds) {
+        if (paperId) {
+          emitRagIndexStatusUpdated({ documentKey: paperId });
+        }
+      }
+    }
+    return result;
   } catch (error) {
     throw new Error(toErrorMessage(error, '批量删除文献失败'));
   }
@@ -517,6 +525,9 @@ export async function deleteLibraryPaper(
 ): Promise<void> {
   try {
     await invoke('library_delete_paper', { request });
+    if (typeof window !== 'undefined' && request?.paperId) {
+      emitRagIndexStatusUpdated({ documentKey: request.paperId });
+    }
   } catch (error) {
     throw new Error(toErrorMessage(error, '删除文献记录失败'));
   }
@@ -578,7 +589,14 @@ export async function commitLibraryAttachmentChange(
   request: AttachmentChangeCommitRequest,
 ): Promise<AttachmentChangeResult> {
   try {
-    return await invoke<AttachmentChangeResult>('library_commit_attachment_change', { request });
+    const result = await invoke<AttachmentChangeResult>('library_commit_attachment_change', { request });
+    if (typeof window !== 'undefined') {
+      const paperId = result?.paperId || request?.paperId;
+      if (paperId) {
+        emitRagIndexStatusUpdated({ documentKey: paperId });
+      }
+    }
+    return result;
   } catch (error) {
     throw new Error(toErrorMessage(error, '提交 PDF 附件操作失败'));
   }

@@ -17,7 +17,7 @@ const MARKER_FILE = '.paperquay-external-writes.sqlite';
 const LEGACY_MARKER_FILE = '.paperquay-external-writes.json';
 const MARKER_VERSION = 1;
 
-const WRITE_SCOPES = ['library', 'notes', 'graph'];
+const WRITE_SCOPES = ['library', 'notes', 'graph', 'rag', 'settings'];
 
 function externalWriteMarkerPath(dataDir) {
   return path.join(dataDir, MARKER_FILE);
@@ -33,7 +33,21 @@ function emptyState() {
     library: { revision: 0, updatedAt: null, source: null },
     notes: { revision: 0, updatedAt: null, source: null },
     graph: { revision: 0, updatedAt: null, source: null },
+    rag: { revision: 0, updatedAt: null, source: null },
+    settings: { revision: 0, updatedAt: null, source: null },
   };
+}
+
+function stateFromPayload(payload) {
+  const state = emptyState();
+  for (const scope of WRITE_SCOPES) {
+    state[scope] = normalizeScope(payload?.[scope]);
+  }
+  return state;
+}
+
+function hasAnyRevision(state) {
+  return WRITE_SCOPES.some((scope) => (Number(state?.[scope]?.revision) || 0) > 0);
 }
 
 function normalizeScope(value) {
@@ -80,12 +94,7 @@ function readLegacyState(dataDir) {
   try {
     const payload = JSON.parse(raw);
     if (!payload || typeof payload !== 'object') return null;
-    return {
-      version: MARKER_VERSION,
-      library: normalizeScope(payload.library),
-      notes: normalizeScope(payload.notes),
-      graph: normalizeScope(payload.graph),
-    };
+    return stateFromPayload(payload);
   } catch {
     return null;
   }
@@ -100,9 +109,9 @@ function readExternalWriteMarker(dataDir) {
       db = new DatabaseSync(filePath, { readOnly: true, timeout: 5000 });
       const state = readStateFromDb(db);
       // 事务提交前崩溃可能留下空库（尚未播种旧 JSON）：此时仍以旧基线为准。
-      if (state.library.revision === 0 && state.notes.revision === 0 && state.graph.revision === 0) {
+      if (!hasAnyRevision(state)) {
         const legacyState = readLegacyState(dataDir);
-        if (legacyState && (legacyState.library.revision > 0 || legacyState.notes.revision > 0 || legacyState.graph.revision > 0)) {
+        if (legacyState && hasAnyRevision(legacyState)) {
           return { status: 'known', filePath, state: legacyState };
         }
       }
@@ -134,12 +143,7 @@ function readExternalWriteMarker(dataDir) {
     return {
       status: 'known',
       filePath,
-      state: {
-        version: MARKER_VERSION,
-        library: normalizeScope(payload.library),
-        notes: normalizeScope(payload.notes),
-        graph: normalizeScope(payload.graph),
-      },
+      state: stateFromPayload(payload),
     };
   } catch {
     return { status: 'unknown', filePath, state: emptyState() };
@@ -214,6 +218,8 @@ function externalWriteRevisions(state) {
     library: Number(state?.library?.revision) || 0,
     notes: Number(state?.notes?.revision) || 0,
     graph: Number(state?.graph?.revision) || 0,
+    rag: Number(state?.rag?.revision) || 0,
+    settings: Number(state?.settings?.revision) || 0,
   };
 }
 
@@ -221,6 +227,7 @@ module.exports = {
   MARKER_FILE,
   LEGACY_MARKER_FILE,
   WRITE_SCOPES,
+  emptyState,
   externalWriteMarkerPath,
   externalWriteRevisions,
   readExternalWriteMarker,

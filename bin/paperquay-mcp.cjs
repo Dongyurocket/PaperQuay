@@ -148,6 +148,7 @@ function main() {
 
   const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
   const { SERVER_VERSION, TOOL_ANNOTATIONS, handleMessage } = require('../electron/mcp/mcpTools.cjs');
+  const { drainBackgroundWork: drainIndexJobs } = require('../electron/mcp/domains/indexJobs.cjs');
 
   // ELECTRON_RUN_AS_NODE 模式下本进程的映像名仍是 PaperQuay.exe。改写进程标题让
   // Linux/macOS 的 pgrep -x PaperQuay 不匹配本服务进程（写护栏自误报防护的一环；
@@ -246,13 +247,23 @@ function main() {
       if (inFlightResult.timedOut) {
         console.error(`[PaperQuay MCP] Shutdown timed out waiting for ${inFlightResult.remaining} in-flight request(s).`);
       }
+      const drainTasks = [
+        Promise.resolve()
+          .then(() => drainIndexJobs(service, { timeoutMs: backgroundTimeoutMs }))
+          .catch((error) => {
+            console.error('[PaperQuay MCP] Failed to drain background index jobs:', error?.message || error);
+          }),
+      ];
       if (typeof service.drainBackgroundWork === 'function') {
-        try {
-          await service.drainBackgroundWork({ timeoutMs: backgroundTimeoutMs });
-        } catch (error) {
-          console.error('[PaperQuay MCP] Failed to drain background work:', error?.message || error);
-        }
+        drainTasks.push(
+          Promise.resolve()
+            .then(() => service.drainBackgroundWork({ timeoutMs: backgroundTimeoutMs }))
+            .catch((error) => {
+              console.error('[PaperQuay MCP] Failed to drain background work:', error?.message || error);
+            }),
+        );
       }
+      await waitWithTimeout(Promise.allSettled(drainTasks), backgroundTimeoutMs);
       closeService();
       await flushStdout();
       process.exit(0);

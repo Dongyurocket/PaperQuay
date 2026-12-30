@@ -21,9 +21,66 @@ const { DEFAULT_DOWNLOAD_MAX_BYTES, assertSafeRemoteUrl, downloadUrlToFile } = r
 const { getPdfPageCount, planPdfSplits, splitPdfFiles } = require('./pdfSplitter.cjs');
 const {
   INLINE_IPC_JSON_MAX_BYTES,
+  applyMineruIpcDeliveryPolicy,
   mergeMineruParseResults,
 } = require('./mineruMerge.cjs');
+const { stripSensitiveMineruFields } = require('../shared/mcpSecretGuard.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
+
+/** @type {Map<string, AbortController>} */
+const activeMineruControllers = new Map();
+
+/**
+ * 取消正在进行的 MinerU 云端/本地解析请求。
+ * @param {string | { requestId?: string }} args
+ * @returns {{ ok: boolean; cancelled: boolean; requestId: string }}
+ */
+function cancelMineruCloudParse(args) {
+  const requestId = cleanString(typeof args === 'string' ? args : args?.requestId);
+  if (!requestId) {
+    return { ok: false, cancelled: false, requestId: '' };
+  }
+  const controller = activeMineruControllers.get(requestId);
+  if (!controller) {
+    return { ok: true, cancelled: false, requestId };
+  }
+  if (!controller.signal.aborted) {
+    /** @type {Error & { code?: string }} */
+    const abortErr = new Error(`MinerU parse cancelled: ${requestId}`);
+    abortErr.name = 'AbortError';
+    abortErr.code = 'MINERU_PARSE_CANCELLED';
+    controller.abort(abortErr);
+  }
+  return { ok: true, cancelled: true, requestId };
+}
+
+/**
+ * 对所有对外返回的 MinerU 解析结果统一应用：
+ * 1. >2 MiB（或 inlineIpcMaxBytes）路径交付策略；
+ * 2. 经 mcpSecretGuard.stripSensitiveMineruFields 彻底移除 usedToken 及凭据元数据（保留正文文本不被误改）。
+ *
+ * @template {Record<string, any>} T
+ * @param {T} rawResult
+ * @param {{ inlineIpcMaxBytes?: number; requestId?: string }} [options]
+ */
+function finalizeMineruParseOutput(rawResult, options = {}) {
+  const requestId = cleanString(options?.requestId);
+  const withPolicy = applyMineruIpcDeliveryPolicy(
+    {
+      ...rawResult,
+      ...(requestId ? { requestId } : {}),
+    },
+    { maxInlineBytes: options?.inlineIpcMaxBytes },
+  );
+  const { contentJsonText, middleJsonText, markdownText, ...metadata } = withPolicy;
+  const sanitizedMetadata = stripSensitiveMineruFields(metadata);
+  return {
+    ...sanitizedMetadata,
+    contentJsonText: contentJsonText ?? null,
+    middleJsonText: middleJsonText ?? null,
+    markdownText: markdownText ?? null,
+  };
+}
 
 let globalMineruKeyIndex = 0;
 
@@ -602,11 +659,6 @@ function planMineruCloudSplits({
   }
 
   return planPdfSplits(safePages, pagesPerPart);
-}
-
-function maskToken(token) {
-  if (!token || token.length < 8) return '***';
-  return `${token.slice(0, 4)}...${token.slice(-4)}`;
 }
 
 function createHttpStatusError(label, status, bodyText) {
@@ -1197,7 +1249,7 @@ async function runSingleMineruParse({
         throw error;
       }
       const message = error instanceof Error ? error.message : String(error);
-      keyAttemptErrors.push(`Key[${maskToken(candidateToken)}]: ${message}`);
+      keyAttemptErrors.push(`Key #${attempt + 1}: ${message}`);
       if (attempt + 1 < tokens.length) {
         continue;
       }
@@ -1358,7 +1410,6 @@ async function runSingleMineruParse({
     fileName,
     state: finalResult.state,
     fullZipUrl: finalResult.full_zip_url,
-    usedToken: maskToken(activeToken),
     ...extracted,
   };
 }
@@ -1459,6 +1510,10 @@ function createMineruCommands(context) {
   const { appPaths, appSettings, pathPolicy, fetchImpl, downloadUrlToFileImpl, dnsLookup } = context;
 
   return {
+    cancel_mineru_cloud_parse(args) {
+      return cancelMineruCloudParse(args);
+    },
+
     async run_mineru_cloud_parse({ options }) {
       const apiBaseUrl = normalizeEndpoint(options.apiBaseUrl) || MINERU_API_BASE;
 
@@ -1483,155 +1538,108 @@ function createMineruCommands(context) {
       pathPolicy.assertReadAllowed(pdfPath);
       await ensureFile(pdfPath);
 
-      const fileName = fileNameFromPath(pdfPath);
-      const dataId = `paper_reader_${now()}`;
-      const fallbackExtractName = `${safeFileName(path.basename(fileName, '.pdf'))}-${hashBytes(Buffer.from(dataId)).slice(0, 8)}`;
-
-      if (!usesV4BatchApi) {
-        const localExtractDir = resolveExtractDir(
-          appPaths,
-          options.extractDir,
-          fallbackExtractName,
-          pathPolicy,
-          appSettings,
-        );
-        return await runLocalMineruParse({
-          pdfPath,
-          fileName,
-          dataId,
-          apiBaseUrl,
-          options,
-          extractDir: localExtractDir,
-          fetchImpl,
-          dnsLookup,
-        });
-      }
-
-      // 1. 读取页数与文件体积，仅官方云端判断是否触发 >200 页或 >200 MB 自动拆分
-      let totalPageCount = 0;
-      try {
-        totalPageCount = await getPdfPageCount(pdfPath);
-      } catch (err) {
-        console.warn(`[MinerU] Failed to read page count for ${fileName}:`, err);
-      }
-
-      let fileSizeBytes = 0;
-      let fileMtimeMs = 0;
-      try {
-        const stat = await fsp.stat(pdfPath);
-        fileSizeBytes = stat.size;
-        fileMtimeMs = stat.mtimeMs;
-      } catch {}
-
-      const isOfficialCloud = isOfficialMineruCloudEndpoint(apiBaseUrl);
-      const maxPagesPerBatch =
-        typeof options.maxPagesPerBatch === 'number' && options.maxPagesPerBatch > 0
-          ? Math.floor(options.maxPagesPerBatch)
-          : MAX_CLOUD_PAGES_PER_BATCH;
-      const maxFileSizeBytes =
-        typeof options.maxFileSizeBytes === 'number' && options.maxFileSizeBytes > 0
-          ? Math.floor(options.maxFileSizeBytes)
-          : MAX_CLOUD_FILE_SIZE_BYTES;
-      const splitChunkPages =
-        typeof options.splitChunkPages === 'number' && options.splitChunkPages > 0
-          ? Math.floor(options.splitChunkPages)
-          : DEFAULT_SPLIT_CHUNK_PAGES;
-
-      const splitPlans = planMineruCloudSplits({
-        totalPageCount,
-        fileSizeBytes,
-        isOfficialCloud,
-        maxPagesPerBatch,
-        maxFileSizeBytes,
-        defaultSplitChunkPages: splitChunkPages,
-      });
-
-      if (Array.isArray(splitPlans) && splitPlans.length === 0) {
-        throw new Error(
-          `PDF 文件体积（${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MB）超过 MinerU 云端单次 200 MB 限制且无法继续按页拆分，请压缩 PDF 或配置本地自建 MinerU 服务。`,
-        );
-      }
-
-      // 本地端点或未超限，走原生单卷解析
-      if (!splitPlans || splitPlans.length <= 1) {
-        const singleExtractDir = resolveExtractDir(
-          appPaths,
-          options.extractDir,
-          fallbackExtractName,
-          pathPolicy,
-          appSettings,
-        );
-        return await runSingleMineruParse({
-          pdfPath,
-          fileName,
-          dataId,
-          tokens,
-          apiBaseUrl,
-          options,
-          extractDir: singleExtractDir,
-          fetchImpl,
-          downloadUrlToFileImpl,
-          dnsLookup,
-        });
-      }
-
-      // 2. 官方云端超限（>200 页或 >200 MB）：持久化分片断点目录与 split_manifest.json，
-      //    单分片失败保留已完成分片，重跑时校验落盘产物并仅续传未完成/失败分片；
-      //    最终合并成功后再清理分片目录，同时机会式清理超期（默认 7 天）废弃目录。
-      const splitFingerprint = computeSplitPdfFingerprint({
-        pdfPath,
-        fileSizeBytes,
-        mtimeMs: fileMtimeMs,
-        totalPageCount,
-        splitPlans,
-        parseOptions: {
-          enableFormula: options.enableFormula,
-          enableTable: options.enableTable,
-          language: options.language,
-          modelVersion: options.modelVersion,
-          isOcr: options.isOcr,
-        },
-      });
-      const splitWorkDir = buildSplitCheckpointDir(
-        appPaths.mineruCacheDir,
-        fileName,
-        splitFingerprint,
-      );
-      const manifestPath = path.join(splitWorkDir, SPLIT_MANIFEST_FILE_NAME);
-
-      await pruneExpiredSplitCheckpoints(appPaths.mineruCacheDir, {
-        maxAgeMs: options.splitCheckpointMaxAgeMs,
-        excludeDir: splitWorkDir,
-      }).catch(() => {});
-
-      const existingManifest = await loadSplitManifest(manifestPath, splitFingerprint, splitPlans);
-      let splitPdfResults = [];
-      let allSplitPdfsPresent = false;
-      if (existingManifest) {
-        allSplitPdfsPresent = true;
-        for (const entry of existingManifest.parts) {
-          const validPdf = await isNonEmptyRegularFileWithin(entry.pdfPath, splitWorkDir);
-          if (!validPdf) {
-            allSplitPdfsPresent = false;
-            break;
-          }
+      const requestId = cleanString(options?.requestId);
+      const requestController = new AbortController();
+      if (requestId) {
+        const previousController = activeMineruControllers.get(requestId);
+        if (previousController && !previousController.signal.aborted) {
+          previousController.abort(createAbortError(requestController.signal));
         }
-        if (allSplitPdfsPresent) {
-          splitPdfResults = splitPlans.map((plan, idx) => ({
-            ...plan,
-            path: existingManifest.parts[idx].pdfPath,
-          }));
+        activeMineruControllers.set(requestId, requestController);
+      }
+
+      const outerSignal = options?.signal;
+      const onOuterAbort = () => {
+        requestController.abort(outerSignal?.reason);
+      };
+      if (outerSignal) {
+        if (outerSignal.aborted) {
+          requestController.abort(outerSignal.reason);
+        } else {
+          outerSignal.addEventListener('abort', onOuterAbort, { once: true });
         }
       }
 
-      if (!allSplitPdfsPresent) {
+      const finalizeOptions = {
+        inlineIpcMaxBytes: options.inlineIpcMaxBytes,
+        requestId,
+      };
+
+      try {
+        throwIfAborted(requestController.signal);
+        const fileName = fileNameFromPath(pdfPath);
+        const dataId = `paper_reader_${now()}`;
+        const fallbackExtractName = `${safeFileName(path.basename(fileName, '.pdf'))}-${hashBytes(Buffer.from(dataId)).slice(0, 8)}`;
+
+        if (!usesV4BatchApi) {
+          const localExtractDir = resolveExtractDir(
+            appPaths,
+            options.extractDir,
+            fallbackExtractName,
+            pathPolicy,
+            appSettings,
+          );
+          const localResult = await runLocalMineruParse({
+            pdfPath,
+            fileName,
+            dataId,
+            apiBaseUrl,
+            options,
+            extractDir: localExtractDir,
+            fetchImpl,
+            dnsLookup,
+            signal: requestController.signal,
+          });
+          return finalizeMineruParseOutput(localResult, finalizeOptions);
+        }
+
+        // 1. 读取页数与文件体积，仅官方云端判断是否触发 >200 页或 >200 MB 自动拆分
+        let totalPageCount = 0;
         try {
-          splitPdfResults = await splitPdfFiles(pdfPath, splitPlans, splitWorkDir);
-        } catch (splitErr) {
-          if (!existingManifest) {
-            await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});
-          }
-          console.warn(`[MinerU] Failed to split PDF for ${fileName}, falling back to direct parse:`, splitErr);
+          totalPageCount = await getPdfPageCount(pdfPath);
+        } catch (err) {
+          console.warn(`[MinerU] Failed to read page count for ${fileName}:`, err);
+        }
+
+        let fileSizeBytes = 0;
+        let fileMtimeMs = 0;
+        try {
+          const stat = await fsp.stat(pdfPath);
+          fileSizeBytes = stat.size;
+          fileMtimeMs = stat.mtimeMs;
+        } catch {}
+
+        const isOfficialCloud = isOfficialMineruCloudEndpoint(apiBaseUrl);
+        const maxPagesPerBatch =
+          typeof options.maxPagesPerBatch === 'number' && options.maxPagesPerBatch > 0
+            ? Math.floor(options.maxPagesPerBatch)
+            : MAX_CLOUD_PAGES_PER_BATCH;
+        const maxFileSizeBytes =
+          typeof options.maxFileSizeBytes === 'number' && options.maxFileSizeBytes > 0
+            ? Math.floor(options.maxFileSizeBytes)
+            : MAX_CLOUD_FILE_SIZE_BYTES;
+        const splitChunkPages =
+          typeof options.splitChunkPages === 'number' && options.splitChunkPages > 0
+            ? Math.floor(options.splitChunkPages)
+            : DEFAULT_SPLIT_CHUNK_PAGES;
+
+        const splitPlans = planMineruCloudSplits({
+          totalPageCount,
+          fileSizeBytes,
+          isOfficialCloud,
+          maxPagesPerBatch,
+          maxFileSizeBytes,
+          defaultSplitChunkPages: splitChunkPages,
+        });
+
+        if (Array.isArray(splitPlans) && splitPlans.length === 0) {
+          throw new Error(
+            `PDF 文件体积（${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MB）超过 MinerU 云端单次 200 MB 限制且无法继续按页拆分，请压缩 PDF 或配置本地自建 MinerU 服务。`,
+          );
+        }
+
+        // 本地端点或未超限，走原生单卷解析
+        if (!splitPlans || splitPlans.length <= 1) {
           const singleExtractDir = resolveExtractDir(
             appPaths,
             options.extractDir,
@@ -1639,7 +1647,7 @@ function createMineruCommands(context) {
             pathPolicy,
             appSettings,
           );
-          return await runSingleMineruParse({
+          const singleResult = await runSingleMineruParse({
             pdfPath,
             fileName,
             dataId,
@@ -1650,266 +1658,348 @@ function createMineruCommands(context) {
             fetchImpl,
             downloadUrlToFileImpl,
             dnsLookup,
+            signal: requestController.signal,
           });
+          return finalizeMineruParseOutput(singleResult, finalizeOptions);
         }
-      }
 
-      const initTimestamp = new Date().toISOString();
-      const canonicalSourcePdfPath = canonicalizeExistingAncestor(pdfPath);
-      const manifest = {
-        version: 1,
-        fingerprint: splitFingerprint,
-        sourcePdfPath: canonicalSourcePdfPath,
-        fileName,
-        fileSizeBytes,
-        mtimeMs: Math.floor(fileMtimeMs),
-        totalPageCount,
-        createdAt: existingManifest?.createdAt || initTimestamp,
-        updatedAt: initTimestamp,
-        parts: splitPdfResults.map((part, idx) => {
-          const prev = existingManifest?.parts?.[idx];
-          const defaultOutputDir = path.join(splitWorkDir, `extracted_part_${part.partIndex + 1}`);
-          return {
-            partIndex: part.partIndex,
-            pageStart: part.startPage,
-            pageEnd: part.endPage,
-            pageOffset: part.pageOffset,
-            pageCount: part.pageCount,
-            pdfPath: part.path,
-            status: prev?.status === 'done' || prev?.status === 'failed' ? prev.status : 'pending',
-            outputDir: prev?.outputDir || defaultOutputDir,
-            contentJsonPath: prev?.contentJsonPath ?? null,
-            middleJsonPath: prev?.middleJsonPath ?? null,
-            markdownPath: prev?.markdownPath ?? null,
-            batchId: prev?.batchId ?? null,
-            fullZipUrl: prev?.fullZipUrl ?? null,
-            usedToken: prev?.usedToken ?? null,
-            mineruBackend: prev?.mineruBackend,
-            mineruOcrEnable: prev?.mineruOcrEnable,
-            mineruVersion: prev?.mineruVersion,
-            ...(prev?.error ? { error: prev.error } : {}),
-            updatedAt: prev?.updatedAt || initTimestamp,
-          };
-        }),
-      };
+        // 2. 官方云端超限（>200 页或 >200 MB）：持久化分片断点目录与 split_manifest.json，
+        //    单分片失败保留已完成分片，重跑时校验落盘产物并仅续传未完成/失败分片；
+        //    最终合并成功后再清理分片目录，同时机会式清理超期（默认 7 天）废弃目录。
+        const splitFingerprint = computeSplitPdfFingerprint({
+          pdfPath,
+          fileSizeBytes,
+          mtimeMs: fileMtimeMs,
+          totalPageCount,
+          splitPlans,
+          parseOptions: {
+            enableFormula: options.enableFormula,
+            enableTable: options.enableTable,
+            language: options.language,
+            modelVersion: options.modelVersion,
+            isOcr: options.isOcr,
+          },
+        });
+        const splitWorkDir = buildSplitCheckpointDir(
+          appPaths.mineruCacheDir,
+          fileName,
+          splitFingerprint,
+        );
+        const manifestPath = path.join(splitWorkDir, SPLIT_MANIFEST_FILE_NAME);
 
-      const partResults = new Array(splitPdfResults.length);
-      let resumedPartCount = 0;
+        await pruneExpiredSplitCheckpoints(appPaths.mineruCacheDir, {
+          maxAgeMs: options.splitCheckpointMaxAgeMs,
+          excludeDir: splitWorkDir,
+        }).catch(() => {});
 
-      // 校验历史已完成分片的落盘文件是否仍完好；完好则直接跳过，缺失则退回 pending 重跑。
-      for (let i = 0; i < manifest.parts.length; i += 1) {
-        const entry = manifest.parts[i];
-        if (entry.status === 'done') {
-          const validOnDisk = await verifyCompletedSplitPartOnDisk(entry, splitWorkDir);
-          if (validOnDisk) {
-            resumedPartCount += 1;
-            partResults[entry.partIndex] = {
-              partIndex: entry.partIndex,
-              startPage: entry.pageStart,
-              endPage: entry.pageEnd,
-              pageOffset: entry.pageOffset,
-              pageCount: entry.pageCount,
-              extracted: {
-                batchId: entry.batchId || `resumed_part_${entry.partIndex + 1}`,
-                fullZipUrl: entry.fullZipUrl || '',
-                usedToken: entry.usedToken || '',
-                mineruBackend: entry.mineruBackend,
-                mineruOcrEnable: entry.mineruOcrEnable,
-                mineruVersion: entry.mineruVersion,
-                assetRootDir: entry.outputDir,
-                contentJsonPath: entry.contentJsonPath,
-                middleJsonPath: entry.middleJsonPath,
-                markdownPath: entry.markdownPath,
-                contentJsonText: null,
-                middleJsonText: null,
-                markdownText: null,
-              },
-            };
-          } else {
-            entry.status = 'pending';
-            entry.contentJsonPath = null;
-            entry.middleJsonPath = null;
-            entry.markdownPath = null;
-            delete entry.error;
-            entry.updatedAt = new Date().toISOString();
-          }
-        }
-      }
-
-      manifest.updatedAt = new Date().toISOString();
-      await writeSplitManifestAtomic(manifestPath, manifest);
-
-      let manifestWriteChain = Promise.resolve();
-      const persistManifestUpdate = (mutator) => {
-        manifestWriteChain = manifestWriteChain
-          .then(async () => {
-            mutator();
-            manifest.updatedAt = new Date().toISOString();
-            await writeSplitManifestAtomic(manifestPath, manifest);
-          })
-          .catch((writeErr) => {
-            console.warn(`[MinerU] Failed to persist split_manifest.json for ${fileName}:`, writeErr);
-          });
-        return manifestWriteChain;
-      };
-
-      const pendingPartIndices = manifest.parts
-        .map((entry, idx) => (entry.status === 'done' ? -1 : idx))
-        .filter((idx) => idx >= 0);
-
-      // 3. 受控并发执行未完成分卷解析（多 Key 时并发度 min(tokens.length, 2)，单卷仍保留全 Key 故障切换），
-      // 共享 AbortController 确保任一分卷失败即刻中止其余分卷轮询与上传；
-      // 失败时不删除 splitWorkDir（保留已完成分片与 split_manifest.json），仅在最终合并成功后清理。
-      const configuredConcurrency =
-        typeof options.maxSplitConcurrency === 'number' && options.maxSplitConcurrency > 0
-          ? Math.floor(options.maxSplitConcurrency)
-          : 2;
-      const splitConcurrency = pendingPartIndices.length > 0
-        ? Math.max(1, Math.min(tokens.length, configuredConcurrency, pendingPartIndices.length))
-        : 0;
-      const splitAbortController = new AbortController();
-      const externalSignal = options.signal;
-      const onExternalAbort = () => {
-        splitAbortController.abort(externalSignal?.reason);
-      };
-      if (externalSignal) {
-        if (externalSignal.aborted) {
-          splitAbortController.abort(externalSignal.reason);
-        } else {
-          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-        }
-      }
-      let mergeSucceeded = false;
-      try {
-        let nextCursor = 0;
-        let firstError = null;
-        const worker = async () => {
-          while (!firstError && !splitAbortController.signal.aborted) {
-            const cursorIdx = nextCursor;
-            nextCursor += 1;
-            if (cursorIdx >= pendingPartIndices.length) {
+        const existingManifest = await loadSplitManifest(manifestPath, splitFingerprint, splitPlans);
+        let splitPdfResults = [];
+        let allSplitPdfsPresent = false;
+        if (existingManifest) {
+          allSplitPdfsPresent = true;
+          for (const entry of existingManifest.parts) {
+            const validPdf = await isNonEmptyRegularFileWithin(entry.pdfPath, splitWorkDir);
+            if (!validPdf) {
+              allSplitPdfsPresent = false;
               break;
             }
-            const partArrayIndex = pendingPartIndices[cursorIdx];
-            const part = splitPdfResults[partArrayIndex];
-            const partExtractDir = path.join(splitWorkDir, `extracted_part_${part.partIndex + 1}`);
-            try {
-              // 清理该未完成分片历史残留目录（绝不动已完成分片目录）
-              await fsp.rm(partExtractDir, { recursive: true, force: true }).catch(() => {});
-              const partParsed = await runSingleMineruParse({
-                pdfPath: part.path,
-                fileName: path.basename(part.path),
-                dataId: `paper_reader_part_${part.partIndex + 1}_${now()}_${crypto.randomUUID().slice(0, 8)}`,
-                tokens,
-                apiBaseUrl,
-                options,
-                extractDir: partExtractDir,
-                fetchImpl,
-                downloadUrlToFileImpl,
-                dnsLookup,
-                signal: splitAbortController.signal,
-              });
+          }
+          if (allSplitPdfsPresent) {
+            splitPdfResults = splitPlans.map((plan, idx) => ({
+              ...plan,
+              path: existingManifest.parts[idx].pdfPath,
+            }));
+          }
+        }
 
-              partResults[part.partIndex] = {
-                partIndex: part.partIndex,
-                startPage: part.startPage,
-                endPage: part.endPage,
-                pageOffset: part.pageOffset,
-                pageCount: part.pageCount,
-                extracted: partParsed,
+        if (!allSplitPdfsPresent) {
+          try {
+            splitPdfResults = await splitPdfFiles(pdfPath, splitPlans, splitWorkDir);
+          } catch (splitErr) {
+            if (!existingManifest) {
+              await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});
+            }
+            console.warn(`[MinerU] Failed to split PDF for ${fileName}, falling back to direct parse:`, splitErr);
+            const singleExtractDir = resolveExtractDir(
+              appPaths,
+              options.extractDir,
+              fallbackExtractName,
+              pathPolicy,
+              appSettings,
+            );
+            const fallbackResult = await runSingleMineruParse({
+              pdfPath,
+              fileName,
+              dataId,
+              tokens,
+              apiBaseUrl,
+              options,
+              extractDir: singleExtractDir,
+              fetchImpl,
+              downloadUrlToFileImpl,
+              dnsLookup,
+              signal: requestController.signal,
+            });
+            return finalizeMineruParseOutput(fallbackResult, finalizeOptions);
+          }
+        }
+
+        const initTimestamp = new Date().toISOString();
+        const canonicalSourcePdfPath = canonicalizeExistingAncestor(pdfPath);
+        const manifest = {
+          version: 1,
+          fingerprint: splitFingerprint,
+          sourcePdfPath: canonicalSourcePdfPath,
+          fileName,
+          fileSizeBytes,
+          mtimeMs: Math.floor(fileMtimeMs),
+          totalPageCount,
+          createdAt: existingManifest?.createdAt || initTimestamp,
+          updatedAt: initTimestamp,
+          parts: splitPdfResults.map((part, idx) => {
+            const prev = existingManifest?.parts?.[idx];
+            const defaultOutputDir = path.join(splitWorkDir, `extracted_part_${part.partIndex + 1}`);
+            return {
+              partIndex: part.partIndex,
+              pageStart: part.startPage,
+              pageEnd: part.endPage,
+              pageOffset: part.pageOffset,
+              pageCount: part.pageCount,
+              pdfPath: part.path,
+              status: prev?.status === 'done' || prev?.status === 'failed' ? prev.status : 'pending',
+              outputDir: prev?.outputDir || defaultOutputDir,
+              contentJsonPath: prev?.contentJsonPath ?? null,
+              middleJsonPath: prev?.middleJsonPath ?? null,
+              markdownPath: prev?.markdownPath ?? null,
+              batchId: prev?.batchId ?? null,
+              fullZipUrl: prev?.fullZipUrl ?? null,
+              mineruBackend: prev?.mineruBackend,
+              mineruOcrEnable: prev?.mineruOcrEnable,
+              mineruVersion: prev?.mineruVersion,
+              ...(prev?.error ? { error: prev.error } : {}),
+              updatedAt: prev?.updatedAt || initTimestamp,
+            };
+          }),
+        };
+
+        const partResults = new Array(splitPdfResults.length);
+        let resumedPartCount = 0;
+
+        // 校验历史已完成分片的落盘文件是否仍完好；完好则直接跳过，缺失则退回 pending 重跑。
+        for (let i = 0; i < manifest.parts.length; i += 1) {
+          const entry = manifest.parts[i];
+          if (entry.status === 'done') {
+            const validOnDisk = await verifyCompletedSplitPartOnDisk(entry, splitWorkDir);
+            if (validOnDisk) {
+              resumedPartCount += 1;
+              partResults[entry.partIndex] = {
+                partIndex: entry.partIndex,
+                startPage: entry.pageStart,
+                endPage: entry.pageEnd,
+                pageOffset: entry.pageOffset,
+                pageCount: entry.pageCount,
+                extracted: {
+                  batchId: entry.batchId || `resumed_part_${entry.partIndex + 1}`,
+                  fullZipUrl: entry.fullZipUrl || '',
+                  mineruBackend: entry.mineruBackend,
+                  mineruOcrEnable: entry.mineruOcrEnable,
+                  mineruVersion: entry.mineruVersion,
+                  assetRootDir: entry.outputDir,
+                  contentJsonPath: entry.contentJsonPath,
+                  middleJsonPath: entry.middleJsonPath,
+                  markdownPath: entry.markdownPath,
+                  contentJsonText: null,
+                  middleJsonText: null,
+                  markdownText: null,
+                },
               };
+            } else {
+              entry.status = 'pending';
+              entry.contentJsonPath = null;
+              entry.middleJsonPath = null;
+              entry.markdownPath = null;
+              delete entry.error;
+              entry.updatedAt = new Date().toISOString();
+            }
+          }
+        }
 
-              await persistManifestUpdate(() => {
-                const entry = manifest.parts[partArrayIndex];
-                entry.status = 'done';
-                entry.outputDir = partExtractDir;
-                entry.contentJsonPath = partParsed.contentJsonPath ?? null;
-                entry.middleJsonPath = partParsed.middleJsonPath ?? null;
-                entry.markdownPath = partParsed.markdownPath ?? null;
-                entry.batchId = partParsed.batchId ?? null;
-                entry.fullZipUrl = partParsed.fullZipUrl ?? null;
-                entry.usedToken = partParsed.usedToken ?? null;
-                entry.mineruBackend = partParsed.mineruBackend;
-                entry.mineruOcrEnable = partParsed.mineruOcrEnable;
-                entry.mineruVersion = partParsed.mineruVersion;
-                delete entry.error;
-                entry.updatedAt = new Date().toISOString();
-              });
-            } catch (err) {
-              const isSiblingAbort = Boolean(firstError) && splitAbortController.signal.aborted;
-              if (!firstError) {
-                firstError = err;
-                splitAbortController.abort(err);
+        manifest.updatedAt = new Date().toISOString();
+        await writeSplitManifestAtomic(manifestPath, manifest);
+
+        let manifestWriteChain = Promise.resolve();
+        const persistManifestUpdate = (mutator) => {
+          manifestWriteChain = manifestWriteChain
+            .then(async () => {
+              mutator();
+              manifest.updatedAt = new Date().toISOString();
+              await writeSplitManifestAtomic(manifestPath, manifest);
+            })
+            .catch((writeErr) => {
+              console.warn(`[MinerU] Failed to persist split_manifest.json for ${fileName}:`, writeErr);
+            });
+          return manifestWriteChain;
+        };
+
+        const pendingPartIndices = manifest.parts
+          .map((entry, idx) => (entry.status === 'done' ? -1 : idx))
+          .filter((idx) => idx >= 0);
+
+        // 3. 受控并发执行未完成分卷解析（多 Key 时并发度 min(tokens.length, 2)，单卷仍保留全 Key 故障切换），
+        // 共享 AbortController 确保任一分卷失败即刻中止其余分卷轮询与上传；
+        // 失败时不删除 splitWorkDir（保留已完成分片与 split_manifest.json），仅在最终合并成功后清理。
+        const configuredConcurrency =
+          typeof options.maxSplitConcurrency === 'number' && options.maxSplitConcurrency > 0
+            ? Math.floor(options.maxSplitConcurrency)
+            : 2;
+        const splitConcurrency = pendingPartIndices.length > 0
+          ? Math.max(1, Math.min(tokens.length, configuredConcurrency, pendingPartIndices.length))
+          : 0;
+        const splitAbortController = new AbortController();
+        const onRequestAbort = () => {
+          splitAbortController.abort(requestController.signal.reason);
+        };
+        if (requestController.signal.aborted) {
+          splitAbortController.abort(requestController.signal.reason);
+        } else {
+          requestController.signal.addEventListener('abort', onRequestAbort, { once: true });
+        }
+        let mergeSucceeded = false;
+        try {
+          let nextCursor = 0;
+          let firstError = null;
+          const worker = async () => {
+            while (!firstError && !splitAbortController.signal.aborted) {
+              const cursorIdx = nextCursor;
+              nextCursor += 1;
+              if (cursorIdx >= pendingPartIndices.length) {
+                break;
               }
-              if (!isSiblingAbort) {
-                const errMessage = err instanceof Error ? err.message : String(err);
+              const partArrayIndex = pendingPartIndices[cursorIdx];
+              const part = splitPdfResults[partArrayIndex];
+              const partExtractDir = path.join(splitWorkDir, `extracted_part_${part.partIndex + 1}`);
+              try {
+                // 清理该未完成分片历史残留目录（绝不动已完成分片目录）
+                await fsp.rm(partExtractDir, { recursive: true, force: true }).catch(() => {});
+                const partParsed = await runSingleMineruParse({
+                  pdfPath: part.path,
+                  fileName: path.basename(part.path),
+                  dataId: `paper_reader_part_${part.partIndex + 1}_${now()}_${crypto.randomUUID().slice(0, 8)}`,
+                  tokens,
+                  apiBaseUrl,
+                  options,
+                  extractDir: partExtractDir,
+                  fetchImpl,
+                  downloadUrlToFileImpl,
+                  dnsLookup,
+                  signal: splitAbortController.signal,
+                });
+
+                partResults[part.partIndex] = {
+                  partIndex: part.partIndex,
+                  startPage: part.startPage,
+                  endPage: part.endPage,
+                  pageOffset: part.pageOffset,
+                  pageCount: part.pageCount,
+                  extracted: partParsed,
+                };
+
                 await persistManifestUpdate(() => {
                   const entry = manifest.parts[partArrayIndex];
-                  entry.status = 'failed';
-                  entry.error = errMessage;
+                  entry.status = 'done';
+                  entry.outputDir = partExtractDir;
+                  entry.contentJsonPath = partParsed.contentJsonPath ?? null;
+                  entry.middleJsonPath = partParsed.middleJsonPath ?? null;
+                  entry.markdownPath = partParsed.markdownPath ?? null;
+                  entry.batchId = partParsed.batchId ?? null;
+                  entry.fullZipUrl = partParsed.fullZipUrl ?? null;
+                  entry.mineruBackend = partParsed.mineruBackend;
+                  entry.mineruOcrEnable = partParsed.mineruOcrEnable;
+                  entry.mineruVersion = partParsed.mineruVersion;
+                  delete entry.error;
                   entry.updatedAt = new Date().toISOString();
                 });
+              } catch (err) {
+                const isSiblingAbort = Boolean(firstError) && splitAbortController.signal.aborted;
+                if (!firstError) {
+                  firstError = err;
+                  splitAbortController.abort(err);
+                }
+                if (!isSiblingAbort) {
+                  const errMessage = err instanceof Error ? err.message : String(err);
+                  await persistManifestUpdate(() => {
+                    const entry = manifest.parts[partArrayIndex];
+                    entry.status = 'failed';
+                    entry.error = errMessage;
+                    entry.updatedAt = new Date().toISOString();
+                  });
+                }
+                break;
               }
-              break;
             }
+          };
+
+          if (splitConcurrency > 0) {
+            await Promise.all(Array.from({ length: splitConcurrency }, () => worker()));
           }
-        };
+          await manifestWriteChain;
+          throwIfAborted(requestController.signal);
+          if (firstError) {
+            throw firstError;
+          }
 
-        if (splitConcurrency > 0) {
-          await Promise.all(Array.from({ length: splitConcurrency }, () => worker()));
+          const orderedPartResults = partResults.filter(Boolean);
+
+          // 4. 产物合并（统一 content_list.json、middle.json、full.md 与 images），
+          //    按路径 + 轻量摘要交付，超过 IPC 阈值时省略巨型内联 JSON 字符串。
+          const finalExtractDir = resolveExtractDir(
+            appPaths,
+            options.extractDir,
+            fallbackExtractName,
+            pathPolicy,
+            appSettings,
+          );
+
+          const merged = await mergeMineruParseResults(orderedPartResults, finalExtractDir, {
+            inlineMaxBytes: options.inlineIpcMaxBytes,
+          });
+          mergeSucceeded = true;
+
+          const layoutMetadata = orderedPartResults.find((part) =>
+            part.extracted.mineruBackend !== undefined
+            || part.extracted.mineruOcrEnable !== undefined
+            || part.extracted.mineruVersion !== undefined,
+          )?.extracted;
+
+          return finalizeMineruParseOutput(
+            {
+              batchId: orderedPartResults.map((p) => p.extracted.batchId).join(','),
+              dataId,
+              fileName,
+              state: 'done',
+              fullZipUrl: orderedPartResults[0]?.extracted.fullZipUrl || '',
+              isSplitMerged: true,
+              splitPartCount: orderedPartResults.length,
+              resumedPartCount,
+              checkpointResumed: resumedPartCount > 0,
+              totalPageCount,
+              mineruBackend: layoutMetadata?.mineruBackend,
+              mineruOcrEnable: layoutMetadata?.mineruOcrEnable,
+              mineruVersion: layoutMetadata?.mineruVersion,
+              ...merged,
+            },
+            finalizeOptions,
+          );
+        } finally {
+          requestController.signal.removeEventListener('abort', onRequestAbort);
+          if (mergeSucceeded) {
+            await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});
+          }
         }
-        await manifestWriteChain;
-        if (firstError) {
-          throw firstError;
-        }
-
-        const orderedPartResults = partResults.filter(Boolean);
-
-        // 4. 产物合并（统一 content_list.json、middle.json、full.md 与 images），
-        //    按路径 + 轻量摘要交付，超过 IPC 阈值时省略巨型内联 JSON 字符串。
-        const finalExtractDir = resolveExtractDir(
-          appPaths,
-          options.extractDir,
-          fallbackExtractName,
-          pathPolicy,
-          appSettings,
-        );
-
-        const merged = await mergeMineruParseResults(orderedPartResults, finalExtractDir, {
-          inlineMaxBytes: options.inlineIpcMaxBytes,
-        });
-        mergeSucceeded = true;
-
-        const usedTokens = Array.from(
-          new Set(orderedPartResults.map((p) => p.extracted.usedToken).filter(Boolean)),
-        ).join(', ');
-        const layoutMetadata = orderedPartResults.find((part) =>
-          part.extracted.mineruBackend !== undefined
-          || part.extracted.mineruOcrEnable !== undefined
-          || part.extracted.mineruVersion !== undefined,
-        )?.extracted;
-
-        return {
-          batchId: orderedPartResults.map((p) => p.extracted.batchId).join(','),
-          dataId,
-          fileName,
-          state: 'done',
-          fullZipUrl: orderedPartResults[0]?.extracted.fullZipUrl || '',
-          usedToken: usedTokens,
-          isSplitMerged: true,
-          splitPartCount: orderedPartResults.length,
-          resumedPartCount,
-          checkpointResumed: resumedPartCount > 0,
-          totalPageCount,
-          mineruBackend: layoutMetadata?.mineruBackend,
-          mineruOcrEnable: layoutMetadata?.mineruOcrEnable,
-          mineruVersion: layoutMetadata?.mineruVersion,
-          ...merged,
-        };
       } finally {
-        externalSignal?.removeEventListener('abort', onExternalAbort);
-        if (mergeSucceeded) {
-          await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});
+        outerSignal?.removeEventListener('abort', onOuterAbort);
+        if (requestId && activeMineruControllers.get(requestId) === requestController) {
+          activeMineruControllers.delete(requestId);
         }
       }
     },
@@ -1922,8 +2012,10 @@ module.exports = {
   MAX_CLOUD_FILE_SIZE_BYTES,
   SPLIT_CHECKPOINT_ROOT_DIR_NAME,
   SPLIT_MANIFEST_FILE_NAME,
+  activeMineruControllers,
   buildSplitCheckpointDir,
   buildSplitWorkDir,
+  cancelMineruCloudParse,
   computeSplitPdfFingerprint,
   createMineruCommands,
   downloadMineruZipToTempFile,

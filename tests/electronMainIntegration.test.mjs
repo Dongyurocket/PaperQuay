@@ -227,6 +227,10 @@ function createMainHarness({ singleInstanceLock = true } = {}) {
     './backend/externalWriteWatch.cjs': {
       createExternalWriteWatcher: () => ({ close() {} }),
     },
+    './backend/mcpClientConfig.cjs': {
+      shouldPrepareMcpRuntime: () => false,
+      prepareMcpRuntimeDirectory: () => ({ prepared: false, reason: 'not-applicable' }),
+    },
     './backend/backupImport.cjs': backupImport,
     './backend/backupExport.cjs': {
       cleanupOrphanBackupStages: async () => {},

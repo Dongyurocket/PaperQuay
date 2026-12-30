@@ -1492,6 +1492,8 @@ export interface ReaderSettings {
   noteCitationStyle: "gbt7714" | "apa7" | "ieee";
   notesVaultAutoSyncEnabled: boolean;
   notesVaultAutoSyncIntervalMinutes: number;
+  /** 允许外部 Agent（MCP/CLI）在桌面端运行时并行写入（ADR-0006 Amendment）；默认关闭。 */
+  mcpAllowParallelWrite?: boolean;
 }
 
 export interface ReaderSecrets {

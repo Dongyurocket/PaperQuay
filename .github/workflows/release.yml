@@ -460,6 +460,68 @@ jobs:
           Install-AndCheck $oldInstaller @('/S', "/D=$installDir") $previous
           $newInstaller = Resolve-Path -LiteralPath "release/PaperQuay-$candidate-win-x64.exe"
           Install-AndCheck $newInstaller.Path @('--updated', '/S') $candidate
+
+          # Verify upgraded MCP bundle manifest, integrity, PDF.js runtime, and bundled skills
+          $verifyScript = @'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { verifyInstalledMcpBundle, readMcpBundleManifest } = require('./electron/mcpBundleManifest.cjs');
+          const { TOOLS } = require('./electron/mcp/mcpTools.cjs');
+          const { compareSkillsDirs, computeToolNamesHash, listSkillNames } = require('./electron/shared/mcpClientDiagnostics.cjs');
+          const { resolvePdfJsRuntime } = require('./electron/pdfJsAssets.cjs');
+
+          const installDir = process.argv[1];
+          const expectedVersion = process.argv[2];
+          const resourcesDir = path.join(installDir, 'resources');
+          const mcpDir = path.join(resourcesDir, 'paperquay-mcp');
+
+          const manifest = readMcpBundleManifest({ outDir: mcpDir });
+          if (manifest.version !== expectedVersion) {
+            throw new Error('Upgraded MCP bundle version mismatch: got ' + manifest.version + ', expected ' + expectedVersion);
+          }
+          if (manifest.schemaVersion !== 2) {
+            throw new Error('Upgraded MCP bundle schemaVersion must be 2, got ' + manifest.schemaVersion);
+          }
+          if (manifest.toolCount !== TOOLS.length) {
+            throw new Error('Upgraded MCP bundle toolCount mismatch: got ' + manifest.toolCount + ', expected ' + TOOLS.length);
+          }
+          if (typeof manifest.toolNamesHash === 'string' && manifest.toolNamesHash) {
+            const expectedHash = computeToolNamesHash(TOOLS.map((t) => t.name));
+            if (manifest.toolNamesHash !== expectedHash) {
+              throw new Error('Upgraded MCP bundle toolNamesHash mismatch');
+            }
+          }
+          const bundleProblems = verifyInstalledMcpBundle({ bundleDir: mcpDir });
+          if (bundleProblems.length > 0) {
+            throw new Error('Upgraded MCP bundle integrity failed: ' + bundleProblems.join('; '));
+          }
+
+          const pdfjs = resolvePdfJsRuntime({ isPackaged: true, resourcesPath: resourcesDir, disableDevFallback: true });
+          if (!pdfjs.pdfModulePath || !pdfjs.cmapsDir || !pdfjs.standardFontsDir) {
+            throw new Error('Upgraded PDF.js runtime incomplete: ' + JSON.stringify(pdfjs));
+          }
+
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const extraResources = Array.isArray(pkg.build?.extraResources) ? pkg.build.extraResources : [];
+          const skillsConfigured = extraResources.some((entry) => entry && String(entry.to || '').replace(/\\/g, '/') === 'paperquay-skills');
+          const packagedSkillsDir = path.join(resourcesDir, 'paperquay-skills');
+          const repoSkillsDir = path.resolve('skills');
+          if (skillsConfigured || fs.existsSync(packagedSkillsDir)) {
+            if (!fs.existsSync(packagedSkillsDir)) {
+              throw new Error('Upgraded resources/paperquay-skills directory is missing');
+            }
+            const diff = compareSkillsDirs({ sourceDir: repoSkillsDir, targetDir: packagedSkillsDir, version: expectedVersion });
+            if (diff.missing.length || diff.changed.length || diff.orphaned.length) {
+              throw new Error('Upgraded resources/paperquay-skills out of sync: ' + JSON.stringify(diff));
+            }
+            console.log('Verified upgraded resources/paperquay-skills (' + listSkillNames(packagedSkillsDir).length + ' skills)');
+          }
+
+          console.log('Verified upgraded MCP bundle v' + manifest.version + ' (' + manifest.toolCount + ' tools) and PDF.js runtime');
+          '@
+          node -e $verifyScript $installDir $candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Post-upgrade MCP/skills verification failed' }
+
           "status=Passed ($tag to v$candidate)" >> $env:GITHUB_OUTPUT
 
       - name: Summarize candidate installer acceptance

@@ -9,11 +9,11 @@ import {
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Check, ChevronDown, Database, GitBranch, PanelRightOpen, Sparkles, Star, Tag, Trash2, X } from 'lucide-react';
+import { Check, Database, GitBranch, PanelRightOpen, Sparkles, Star, Tag, Trash2, X } from 'lucide-react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { emitOpenGraphFocus } from '../../app/appEvents';
 import * as libraryService from '../../services/library';
-import type { ListPapersRequest, LiteratureCategory, LiteraturePaper, LiteraturePaperTaskState, PaperTier } from '../../types/library';
+import type { ListPapersRequest, LiteratureCategory, LiteraturePaper, LiteraturePaperTaskState } from '../../types/library';
 import { getPaperTierOptions } from './savedViewUtils';
 import type { QaModelPreset, RagDocumentIndexStatus } from '../../types/reader';
 import type {
@@ -86,6 +86,11 @@ import {
   OPEN_AUTHOR_ALIAS_WORKBENCH_EVENT,
 } from '../graph/AuthorAliasWorkbenchModal';
 import type { ParagraphTranslationLookup } from './paragraphTranslationStatus';
+import {
+  BatchSelectionDetailsSummary,
+  buildBatchMoreMenuEntries,
+} from './libraryBatchMenu';
+import { LibraryBatchToolbar } from './components/LibraryBatchToolbar';
 
 interface LiteratureLibraryViewProps {
   translatedLanguageEditRequest?: TranslatedLanguageEditRequest | null;
@@ -102,6 +107,10 @@ interface LiteratureLibraryViewProps {
   onTranslatePaper?: (paper: LiteraturePaper) => void;
   onTranslatePaperTitle?: (paper: LiteraturePaper) => Promise<string | null>;
   onGenerateSummary?: (paper: LiteraturePaper) => void;
+  /** 选中批量：触发 MinerU 结构解析（传入选中文献 ID 列表）。 */
+  onBatchMineruParse?: (paperIds: string[]) => void;
+  /** 当前是否有批量 MinerU 解析任务正在运行。 */
+  batchMineruRunning?: boolean;
   /** 批量标题翻译（P1）：由 Reader 层注入，作用于多选集合。 */
   onBatchTranslatePaperTitles?: (papers: LiteraturePaper[]) => void;
   /** 批量导出 Bib（P2）：由 Reader 层注入，作用于多选集合。mode=merged 合并单文件，separate 每篇一个文件。 */
@@ -162,6 +171,8 @@ function LiteratureLibraryView({
   onTranslatePaper,
   onTranslatePaperTitle,
   onGenerateSummary,
+  onBatchMineruParse,
+  batchMineruRunning = false,
   onBatchTranslatePaperTitles,
   onBatchExportBib,
   batchTitleTranslationRunning = false,
@@ -985,105 +996,42 @@ function LiteratureLibraryView({
     if (userCategory && paperIds.length) setConfirmDialog({ kind: 'remove-from-category', category: userCategory, paperIds });
   };
 
-  const batchMoreMenuEntries = (): MenuEntry[] => {
-    const runWithSelected = (action: (resolved: LiteraturePaper[]) => void) => {
-      void resolveSelectedPapers(paperSelectionRef.current.ids)
-        .then(action)
-        .catch((nextError) => {
-          const message = nextError instanceof Error ? nextError.message : l('读取选中文献失败', 'Failed to load the selected papers');
-          setError(message);
-          setStatusMessage(message);
-        });
-    };
-    const tierOptions: Array<[PaperTier | null, string]> = [
-      ['T1', l('设为分档：T1 核心精读', 'Set Tier: T1 Core')],
-      ['T2', l('设为分档：T2 重点参考', 'Set Tier: T2 Important')],
-      ['T3', l('设为分档：T3 一般了解', 'Set Tier: T3 Background')],
-      ['ref', l('设为分档：ref 工具参考', 'Set Tier: ref Reference')],
-      ['archive', l('设为分档：archive 仅存档', 'Set Tier: archive Archive')],
-      [null, l('清除分档', 'Clear Tier')],
-    ];
-    const ragModes: Array<[RagBatchMode, string]> = [
-      ['missing', l('本地知识库：补建未建立', 'Local knowledge base: Build missing')],
-      ['failed', l('本地知识库：重试失败', 'Local knowledge base: Retry failed')],
-      ['stale', l('本地知识库：更新过期', 'Local knowledge base: Update stale')],
-      ['parse-updated', l('本地知识库：检查解析更新并刷新', 'Local knowledge base: Refresh parse-updated')],
-      ['rebuild', l('本地知识库：重建全部', 'Local knowledge base: Rebuild all')],
-    ];
-    return [
-      ...(userCategory ? [{
-        id: 'batch-delete-permanently', label: l('永久删除选中文献…', 'Permanently delete selected papers…'),
-        disabled: demoMode || batchWorking, onSelect: batch.handleBatchDeletePapers,
-      }] : []),
-      { id: 'batch-favorite', label: l('收藏', 'Favorite'), disabled: batchWorking, onSelect: () => { void batch.handleBatchSetFavorite(true); } },
-      { id: 'batch-export-citations', label: l('导出多格式引文…', 'Export Citations…'), disabled: batchWorking, onSelect: handleOpenBatchCitationExport },
-      ...(onBatchTranslatePaperTitles ? [{
-        id: 'batch-translate-titles',
-        label: l('翻译标题', 'Translate Titles'),
-        disabled: batchWorking || batchTitleTranslationRunning || demoMode,
-        onSelect: () => runWithSelected((resolved) => onBatchTranslatePaperTitles(resolved)),
-      }] : []),
-      ...(onBatchExportBib ? [
-        { id: 'export-bib-merged', label: l('导出 Bib（合并单文件）', 'Export Bib (Merge into one .bib)'), disabled: batchWorking, onSelect: () => runWithSelected((resolved) => onBatchExportBib(resolved, 'merged')) },
-        { id: 'export-bib-separate', label: l('导出 Bib（每篇一个）', 'Export Bib (One .bib per paper)'), disabled: batchWorking, onSelect: () => runWithSelected((resolved) => onBatchExportBib(resolved, 'separate')) },
-      ] : []),
-      { type: 'separator', id: 'batch-tier-separator' },
-      ...tierOptions.map(([tier, label]) => ({
-        id: `batch-tier-${tier ?? 'clear'}`,
-        label,
-        disabled: batchWorking || demoMode,
-        onSelect: () => { void batch.handleBatchSetTier(tier); },
-      })),
-      ...(onPreviewBatchRagIndex ? [
-        { type: 'separator' as const, id: 'batch-rag-separator' },
-        ...ragModes.map(([mode, label]) => ({
-          id: `batch-rag-${mode}`,
-          label,
-          disabled: batchWorking || ragIndexRunning || demoMode,
-          onSelect: () => { void openBatchRagIndexConfirm(mode); },
-        })),
-      ] : []),
-      { type: 'separator', id: 'batch-files-separator' },
-      { id: 'batch-translated-pdf-language', label: l('设置译版语言', 'Set translated PDF language'), disabled: batchWorking || demoMode, onSelect: () => { void batch.handleBeginBatchTranslatedPdfLanguage(); } },
-      { id: 'batch-check-pdfs', label: l('PDF 批量校验…', 'Batch PDF check…'), disabled: batchWorking || demoMode,
-        onSelect: () => {
-          setQualitySelection([...paperSelectionRef.current.ids]);
-          setResearch('pdf-quality');
-        },
-      },
-      { id: 'batch-normalize-filenames', label: l('规范化文件名…', 'Normalize Filenames…'), disabled: batchWorking || demoMode, onSelect: () => { void batch.handleOpenBatchPdfNormalizeDialog(); } },
-    ];
-  };
+  const batchMoreMenuEntries = (): MenuEntry[] => buildBatchMoreMenuEntries({
+    l,
+    demoMode,
+    batchWorking,
+    batchMineruRunning,
+    batchTitleTranslationRunning,
+    ragIndexRunning,
+    selectedCount,
+    userCategory,
+    paperSelectionRef,
+    resolveSelectedPapers,
+    setError,
+    setStatusMessage,
+    onBatchDeletePapers: batch.handleBatchDeletePapers,
+    onBatchSetFavorite: batch.handleBatchSetFavorite,
+    onOpenBatchCitationExport: handleOpenBatchCitationExport,
+    onBatchMineruParse,
+    onBatchTranslatePaperTitles,
+    onBatchExportBib,
+    onBatchSetTier: batch.handleBatchSetTier,
+    onPreviewBatchRagIndex,
+    onOpenBatchRagIndexConfirm: openBatchRagIndexConfirm,
+    onBeginBatchTranslatedPdfLanguage: batch.handleBeginBatchTranslatedPdfLanguage,
+    onOpenBatchPdfQuality: (ids) => {
+      setQualitySelection(ids);
+      setResearch('pdf-quality');
+    },
+    onOpenBatchPdfNormalizeDialog: batch.handleOpenBatchPdfNormalizeDialog,
+  });
 
   const detailsPaneContent = selectedCount >= 2 ? (
-    <div className="flex h-full min-h-0 flex-col overflow-y-auto p-4">
-      <div className="rounded-[22px] border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] p-4">
-        <div className="text-xs font-semibold uppercase tracking-[0.18em] text-[var(--pq-text-faint)]">
-          {l('批量操作', 'Batch Operations')}
-        </div>
-        <div className="mt-2 text-base font-semibold">
-          {l(`已选择 ${selectedCount} 篇文献`, `${selectedCount} papers selected`)}
-        </div>
-        <p className="mt-2 text-sm leading-6 text-[var(--pq-text-muted)]">
-          {l(
-            '使用列表顶部的批量工具栏执行移动分类、知识库成员切换、更多批量操作或删除。再次普通点击任一篇文献可退出多选。',
-            'Use the batch toolbar above the list to move categories, update KB membership, open more batch actions, or delete. Click any paper normally to exit multi-select.',
-          )}
-        </p>
-        <ul className="mt-3 max-h-72 space-y-1.5 overflow-y-auto text-sm text-[var(--pq-text-muted)]">
-          {multiSelectedPapers.slice(0, 12).map((paper) => (
-            <li key={paper.id} className="truncate">
-              · {paper.title}
-            </li>
-          ))}
-          {selectedCount > multiSelectedPapers.slice(0, 12).length ? (
-            <li className="text-[var(--pq-text-faint)]">
-              {l(`… 等 ${selectedCount} 篇`, `… and ${selectedCount} papers`)}
-            </li>
-          ) : null}
-        </ul>
-      </div>
-    </div>
+    <BatchSelectionDetailsSummary
+      l={l}
+      selectedCount={selectedCount}
+      multiSelectedPapers={multiSelectedPapers}
+    />
   ) : (
     <LiteraturePaperDetails
       active={active}
@@ -1193,89 +1141,37 @@ function LiteratureLibraryView({
           onDismiss={pdfNamingSync.dismissPrompt}
         />
         {selectedCount > 0 ? (
-          <div
-            data-library-batch-bar
-            className="flex flex-nowrap items-center gap-1.5 overflow-hidden border-b border-[var(--pq-border)] bg-[var(--pq-accent-soft)] px-3 py-1.5"
-          >
-            <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-[var(--pq-accent)]">
-              {l(`已选 ${selectedCount} 篇`, `${selectedCount} selected`)}
-            </span>
-            <div className="mx-0.5 h-4 w-px shrink-0 bg-[var(--pq-border)]" />
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
-              <select
-                value=""
-                disabled={batchWorking}
-                onChange={(event) => {
-                  const categoryId = event.target.value;
-                  event.target.value = '';
-                  if (categoryId) {
-                    void batch.handleBatchMoveToCategory(categoryId);
-                  }
-                }}
-                aria-label={l('添加到分类', 'Add to category')}
-                className="pq-input h-7 max-w-[112px] shrink-0 px-2 text-xs disabled:opacity-50"
-                title={l('添加到分类', 'Add to category')}
-              >
-                <option value="">{l('添加到分类…', 'Add to…')}</option>
-                {flatCategories
-                  .filter((category) => !category.isSystem)
-                  .map((category) => (
-                    <option key={category.id} value={category.id}>
-                      {'\u00a0\u00a0'.repeat(Math.min(category.depth, 6))}{category.name}
-                    </option>
-                  ))}
-              </select>
-              <Button size="sm"
-                type="button"
-                disabled={batchWorking || demoMode}
-                onClick={batch.handleBatchIncludeRag}
-              >
-                {l('加入本地知识库', 'Include in KB')}
-              </Button>
-              <Button size="sm"
-                type="button"
-                disabled={batchWorking || demoMode}
-                onClick={batch.handleBatchExcludeRag}
-              >
-                {l('移出本地知识库', 'Exclude from KB')}
-              </Button>
-              <Button size="sm" disabled={batchWorking || demoMode} onClick={() => setResearch('matrix')}>{l('对比矩阵', 'Compare')}</Button>
-              <Button size="sm" type="button" data-batch-export-citations disabled={batchWorking} onClick={handleOpenBatchCitationExport}>
-                {l('导出引文', 'Cite')}
-              </Button>
-              <Button size="sm"
-                type="button"
-                data-batch-more-actions
-                disabled={batchWorking}
-                aria-haspopup="menu"
-                aria-expanded={Boolean(batchMoreMenu)}
-                onClick={(event) => {
-                  const rect = event.currentTarget.getBoundingClientRect();
-                  setBatchMoreMenu((current) => (
-                    current ? null : { x: rect.left, y: rect.bottom + 4, anchor: event.currentTarget }
-                  ));
-                }}
-              >
-                <span>{l('更多批量操作', 'More batch actions')}</span>
-                <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={2} />
-              </Button>
-            </div>
-            <Button size="sm"
-              type="button"
-              disabled={batchWorking || demoMode}
-              onClick={() => userCategory ? requestCategoryRemoval(paperSelectionRef.current.ids) : batch.handleBatchDeletePapers()}
-              className="text-[var(--pq-danger)]"
-            >
-              {userCategory ? l('移出分类', 'Remove') : l('删除', 'Delete')}
-            </Button>
-            <Button size="sm"
-              type="button"
-              disabled={batchWorking}
-              onClick={clearMultiSelection}
-            >
-              {l('取消选择', 'Clear')}
-            </Button>
-          </div>
+          <LibraryBatchToolbar
+            l={l}
+            selectedCount={selectedCount}
+            batchWorking={batchWorking}
+            batchMineruRunning={batchMineruRunning}
+            demoMode={demoMode}
+            flatCategories={flatCategories}
+            userCategory={userCategory}
+            batchMoreMenuOpen={Boolean(batchMoreMenu)}
+            onMoveToCategory={(categoryId) => { void batch.handleBatchMoveToCategory(categoryId); }}
+            onIncludeRag={batch.handleBatchIncludeRag}
+            onExcludeRag={batch.handleBatchExcludeRag}
+            onBatchMineruParse={onBatchMineruParse ? () => {
+              const ids = [...paperSelectionRef.current.ids];
+              if (ids.length > 0) {
+                onBatchMineruParse(ids);
+              }
+            } : undefined}
+            onOpenCompareMatrix={() => setResearch('matrix')}
+            onOpenBatchCitationExport={handleOpenBatchCitationExport}
+            onToggleBatchMoreMenu={(event) => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              setBatchMoreMenu((current) => (
+                current ? null : { x: rect.left, y: rect.bottom + 4, anchor: event.currentTarget }
+              ));
+            }}
+            onRemoveOrDelete={() => (
+              userCategory ? requestCategoryRemoval(paperSelectionRef.current.ids) : batch.handleBatchDeletePapers()
+            )}
+            onClearSelection={clearMultiSelection}
+          />
         ) : null}
         {responsiveLayout.detailsAsDrawer && (selectedPaper || selectedCount >= 2) ? (
           <div

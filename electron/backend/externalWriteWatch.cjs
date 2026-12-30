@@ -1,5 +1,10 @@
 const fs = require('node:fs');
-const { MARKER_FILE, externalWriteRevisions, readExternalWriteMarker } = require('./externalWriteMarker.cjs');
+const {
+  MARKER_FILE,
+  WRITE_SCOPES,
+  externalWriteRevisions,
+  readExternalWriteMarker,
+} = require('./externalWriteMarker.cjs');
 
 /**
  * 监听外部写入标记并广播变化。
@@ -19,7 +24,7 @@ function createExternalWriteWatcher({ dataDir, onChange }) {
   const check = () => {
     if (closed) return;
     const next = readRevisions();
-    for (const scope of ['library', 'notes', 'graph']) {
+    for (const scope of WRITE_SCOPES) {
       if (next[scope] !== lastRevisions[scope]) {
         const payload = {
           scope,

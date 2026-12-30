@@ -24,6 +24,16 @@ const {
 } = require(path.join(REPO_ROOT, 'electron/mcp/mcpTools.cjs'));
 const { resolveAppPaths } = require(path.join(REPO_ROOT, 'electron/mcp/knowledgeMcpService.cjs'));
 const { auditMcpBundle, verifyInstalledMcpBundle } = require(path.join(REPO_ROOT, 'electron/mcpBundleManifest.cjs'));
+const {
+  PDFJS_ASSET_DIRS,
+  PDFJS_REQUIRED_FILES,
+  resolvePdfJsRuntime,
+} = require(path.join(REPO_ROOT, 'electron/pdfJsAssets.cjs'));
+const {
+  computeToolNamesHash,
+  diffToolNameSets,
+  inspectMcpBundleManifest,
+} = require(path.join(REPO_ROOT, 'electron/shared/mcpClientDiagnostics.cjs'));
 const { checkNotesFtsHealth } = require(path.join(REPO_ROOT, 'electron/backend/noteSearch.cjs'));
 const { checkVersionConsistency } = require('./bump-version.cjs');
 const { compareSkills, detectSkillTargets, listSkillNames } = require('./sync-skills.cjs');
@@ -343,7 +353,12 @@ function discoverClientConfigs({ homeDir = os.homedir(), repoRoot = REPO_ROOT, p
   ];
 }
 
-function inspectMcpConfigEntry(label, configPath, entry, { expectedVersion, expectedToolCount }) {
+function inspectMcpConfigEntry(label, configPath, entry, {
+  expectedVersion,
+  expectedToolCount,
+  expectedToolNames = undefined,
+  expectedToolNamesHash = '',
+}) {
   const issues = [];
   const notes = [];
   let hasHardFailure = false;
@@ -429,10 +444,46 @@ function inspectMcpConfigEntry(label, configPath, entry, { expectedVersion, expe
     }
     const manifestPath = path.join(bundleDir || path.dirname(entryScript), 'bundle-manifest.json');
     const manifest = readJsonSafe(manifestPath);
-    if (manifest && manifest.version) {
-      notes.push(`installed bundle v${manifest.version}/${manifest.toolCount ?? '?'} tools`);
-      if (manifest.version !== expectedVersion) {
-        issues.push(`installed bundle version lags behind repo (installed v${manifest.version} vs repo v${expectedVersion})`);
+    if (manifest) {
+      if (manifest.schemaVersion !== 2) {
+        issues.push(`bundle manifest schemaVersion is ${String(manifest.schemaVersion)} (expected 2)`);
+      }
+      if (manifest.version) {
+        notes.push(`installed bundle v${manifest.version}/${manifest.toolCount ?? '?'} tools`);
+        if (manifest.version !== expectedVersion) {
+          issues.push(`installed bundle version lags behind repo (installed v${manifest.version} vs repo v${expectedVersion})`);
+        }
+      }
+      if (Array.isArray(expectedToolNames)) {
+        const expectedHash = expectedToolNamesHash || computeToolNamesHash(expectedToolNames);
+        if (typeof manifest.toolCount === 'number' && manifest.toolCount !== expectedToolNames.length) {
+          issues.push(`installed bundle toolCount=${manifest.toolCount} (expected ${expectedToolNames.length})`);
+        }
+        if (typeof manifest.toolNamesHash === 'string' && manifest.toolNamesHash && manifest.toolNamesHash !== expectedHash) {
+          issues.push(`installed bundle toolNamesHash drift (${manifest.toolNamesHash.slice(0, 12)} vs ${expectedHash.slice(0, 12)})`);
+        }
+        if (Array.isArray(manifest.toolNames)) {
+          const diff = diffToolNameSets(expectedToolNames, manifest.toolNames.map(String));
+          if (!diff.inSync) {
+            const parts = [];
+            if (diff.missing.length > 0) parts.push(`missing: ${diff.missing.join(', ')}`);
+            if (diff.extra.length > 0) parts.push(`extra: ${diff.extra.join(', ')}`);
+            issues.push(`installed bundle toolNames drift (${parts.join('; ')})`);
+          }
+        }
+      }
+      if (manifest.profiles && typeof manifest.profiles === 'object' && !Array.isArray(manifest.profiles)) {
+        const profileInspection = inspectMcpBundleManifest({
+          bundleDir: bundleDir || path.dirname(entryScript),
+          expectedVersion,
+          expectedToolNames,
+          verifyFiles: false,
+        });
+        for (const item of profileInspection.problems) {
+          if (item.includes('profile') && !issues.includes(item)) {
+            issues.push(item);
+          }
+        }
       }
       if (manifest.schemaVersion === 2 && bundleDir) {
         const integrityProblems = verifyInstalledMcpBundle({ bundleDir });
@@ -600,6 +651,16 @@ function checkRepoMcpBundle(root = REPO_ROOT, { bundleDir = '', strict = false }
     };
   }
   const problems = [...auditMcpBundle({ root, outDir: targetDir })];
+  const expectedToolNames = TOOLS.map((tool) => tool.name);
+  const manifestAudit = inspectMcpBundleManifest({
+    bundleDir: targetDir,
+    expectedToolNames,
+    verifyFiles: false,
+  });
+  const warnings = [...manifestAudit.warnings];
+  for (const item of manifestAudit.problems) {
+    if (!problems.includes(item)) problems.push(item);
+  }
   if (strict || bundleDir) {
     for (const problem of verifyInstalledMcpBundle({ bundleDir: targetDir })) {
       if (!problems.includes(problem)) problems.push(problem);
@@ -610,12 +671,134 @@ function checkRepoMcpBundle(root = REPO_ROOT, { bundleDir = '', strict = false }
       }
     }
   }
+  const allFindings = [...problems, ...warnings];
+  if (problems.length > 0) {
+    return {
+      level: strict || bundleDir ? 'FAIL' : 'WARN',
+      name: 'Repo MCP bundle',
+      detail: `stale/invalid (${allFindings.join('; ')}); run npm run mcp:bundle`,
+    };
+  }
+  if (warnings.length > 0) {
+    return {
+      level: 'WARN',
+      name: 'Repo MCP bundle',
+      detail: `${targetDir} · ${warnings.join('; ')}`,
+    };
+  }
   return {
-    level: problems.length > 0 ? (strict || bundleDir ? 'FAIL' : 'WARN') : 'PASS',
+    level: 'PASS',
     name: 'Repo MCP bundle',
-    detail: problems.length > 0
-      ? `stale/invalid (${problems.join('; ')}); run npm run mcp:bundle`
-      : `${targetDir} is consistent`,
+    detail: `${targetDir} is consistent (${expectedToolNames.length} tools, hash ${computeToolNamesHash(expectedToolNames).slice(0, 12)})`,
+  };
+}
+
+function checkPdfJsRuntime({ root = REPO_ROOT, bundleDir = '', dataDir = '', env = process.env, strict = false } = {}) {
+  const runtime = resolvePdfJsRuntime({
+    baseDir: bundleDir ? path.resolve(bundleDir) : path.join(root, 'packaging', 'mcp'),
+    appDir: path.join(root, 'electron'),
+    dataDir: dataDir || undefined,
+    env,
+  });
+  if (!runtime.pdfModulePath) {
+    return {
+      level: strict ? 'FAIL' : 'WARN',
+      name: 'PDF.js runtime assets',
+      detail: 'resolvePdfJsRuntime() could not locate pdf.mjs (cmaps/standard_fonts/image_decoders unavailable)',
+    };
+  }
+  const missingAssets = [];
+  const dirMap = {
+    cmaps: runtime.cmapsDir,
+    standard_fonts: runtime.standardFontsDir,
+    image_decoders: runtime.imageDecodersDir,
+  };
+  for (const dirName of PDFJS_ASSET_DIRS) {
+    const resolvedDir = dirMap[dirName];
+    if (!resolvedDir) {
+      missingAssets.push(`${dirName} directory`);
+      continue;
+    }
+    for (const fileName of PDFJS_REQUIRED_FILES[dirName] || []) {
+      if (!fileExists(path.join(resolvedDir, fileName))) {
+        missingAssets.push(`${dirName}/${fileName}`);
+      }
+    }
+  }
+  if (missingAssets.length > 0) {
+    return {
+      level: strict ? 'FAIL' : 'WARN',
+      name: 'PDF.js runtime assets',
+      detail: `${runtime.assetRoot || runtime.pdfModulePath} (${runtime.source}) missing: ${missingAssets.join(', ')}`,
+    };
+  }
+  return {
+    level: 'PASS',
+    name: 'PDF.js runtime assets',
+    detail: `${runtime.assetRoot || runtime.pdfModulePath} (${runtime.source}; cmaps, standard_fonts, image_decoders ok)`,
+  };
+}
+
+function checkAppImageMcpRuntime({
+  dataDir = '',
+  root = REPO_ROOT,
+  bundleDir = '',
+  env = process.env,
+  expectedVersion = PKG.version,
+  expectedToolNames = TOOLS.map((tool) => tool.name),
+} = {}) {
+  if (!dataDir) return null;
+  const runtimeDir = path.join(dataDir, 'mcp-runtime');
+  const appImageActive = Boolean((env?.APPIMAGE && String(env.APPIMAGE).trim()) || (env?.APPDIR && String(env.APPDIR).trim()));
+  if (!fs.existsSync(runtimeDir) && !appImageActive) return null;
+  if (!fs.existsSync(runtimeDir)) {
+    return {
+      level: 'WARN',
+      name: 'AppImage MCP runtime',
+      detail: `AppImage signal active but ${runtimeDir} has not been initialized yet`,
+    };
+  }
+
+  const inspection = inspectMcpBundleManifest({
+    bundleDir: runtimeDir,
+    expectedVersion,
+    expectedToolNames,
+    verifyFiles: true,
+  });
+  const warnings = [...inspection.warnings];
+  const problems = [...inspection.problems];
+
+  const sourceBundleDir = bundleDir ? path.resolve(bundleDir) : path.join(root, 'packaging', 'mcp');
+  const sourceManifest = readJsonSafe(path.join(sourceBundleDir, 'bundle-manifest.json'));
+  if (sourceManifest && inspection.manifest) {
+    if (sourceManifest.serverSha256 && inspection.manifest.serverSha256 && sourceManifest.serverSha256 !== inspection.manifest.serverSha256) {
+      warnings.push('mcp-runtime server.cjs hash differs from current bundle (drift detected)');
+    }
+  }
+
+  const runtimePdfJs = path.join(runtimeDir, 'pdfjs');
+  if (appImageActive && !fs.existsSync(runtimePdfJs)) {
+    warnings.push('mcp-runtime/pdfjs is missing (PDF.js extraction may fail under AppImage)');
+  }
+
+  if (problems.length > 0) {
+    return {
+      level: 'FAIL',
+      name: 'AppImage MCP runtime',
+      detail: `${runtimeDir} · ${[...problems, ...warnings].join('; ')}`,
+    };
+  }
+  if (warnings.length > 0) {
+    return {
+      level: 'WARN',
+      name: 'AppImage MCP runtime',
+      detail: `${runtimeDir} · ${warnings.join('; ')}`,
+    };
+  }
+  return {
+    level: 'PASS',
+    name: 'AppImage MCP runtime',
+    detail: `${runtimeDir} in sync (v${inspection.bundleVersion || expectedVersion})`,
   };
 }
 
@@ -704,11 +887,17 @@ function runDoctor({ ci = false, config = '', bundleDir = '', root = REPO_ROOT, 
   const repoBundleCheck = checkRepoMcpBundle(resolvedRoot, { bundleDir, strict: ci });
   if (repoBundleCheck) add(checks, repoBundleCheck.level, repoBundleCheck.name, repoBundleCheck.detail);
 
+  const pdfJsCheck = checkPdfJsRuntime({ root: resolvedRoot, bundleDir, env, strict: ci });
+  add(checks, pdfJsCheck.level, pdfJsCheck.name, pdfJsCheck.detail);
+
   const docsVersionCheck = checkDocsVersionHeader(resolvedRoot, expectedVersion, { strict: ci });
   add(checks, docsVersionCheck.level, docsVersionCheck.name, docsVersionCheck.detail);
 
   const livingDocsCheck = checkLivingDocsVersion(resolvedRoot, expectedVersion, { strict: ci });
   add(checks, livingDocsCheck.level, livingDocsCheck.name, livingDocsCheck.detail);
+
+  const expectedToolNames = TOOLS.map((tool) => tool.name);
+  const expectedToolNamesHash = computeToolNamesHash(expectedToolNames);
 
   if (ci) {
     const repoSkillsCheck = checkRepoSkills(resolvedRoot);
@@ -731,6 +920,18 @@ function runDoctor({ ci = false, config = '', bundleDir = '', root = REPO_ROOT, 
     );
     const notesFtsCheck = checkNotesFtsIndex(paths.dataDir);
     add(checks, notesFtsCheck.level, notesFtsCheck.name, notesFtsCheck.detail);
+
+    const appImageRuntimeCheck = checkAppImageMcpRuntime({
+      dataDir: paths.dataDir,
+      root: resolvedRoot,
+      bundleDir,
+      env,
+      expectedVersion,
+      expectedToolNames,
+    });
+    if (appImageRuntimeCheck) {
+      add(checks, appImageRuntimeCheck.level, appImageRuntimeCheck.name, appImageRuntimeCheck.detail);
+    }
 
     const skillTargets = detectSkillTargets();
     for (const skillsTarget of skillTargets) {
@@ -761,6 +962,8 @@ function runDoctor({ ci = false, config = '', bundleDir = '', root = REPO_ROOT, 
       const result = inspectMcpConfigEntry('custom', configPath, entry, {
         expectedVersion,
         expectedToolCount: TOOLS.length,
+        expectedToolNames,
+        expectedToolNamesHash,
       });
       add(checks, result.level, result.name, result.detail);
     }
@@ -777,6 +980,8 @@ function runDoctor({ ci = false, config = '', bundleDir = '', root = REPO_ROOT, 
         const result = inspectMcpConfigEntry(item.label, item.filePath, item.entry, {
           expectedVersion,
           expectedToolCount: TOOLS.length,
+          expectedToolNames,
+          expectedToolNamesHash,
         });
         add(checks, result.level, result.name, result.detail);
       }
@@ -816,10 +1021,12 @@ function main() {
 if (require.main === module) main();
 
 module.exports = {
+  checkAppImageMcpRuntime,
   checkDocsToolCount,
   checkDocsVersionHeader,
   checkLivingDocsVersion,
   checkNotesFtsIndex,
+  checkPdfJsRuntime,
   checkRepoMcpBundle,
   checkRepoSkills,
   checkSourceMcpRuntime,

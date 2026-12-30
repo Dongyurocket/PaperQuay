@@ -7,6 +7,8 @@ const { readSources } = require('../backend/pdfAttachmentStore.cjs');
 const { embedTexts } = require('../backend/utils.cjs');
 const { desktopRunMarkerState } = require('../backend/desktopRunMarker.cjs');
 const { recordExternalWrite } = require('../backend/externalWriteMarker.cjs');
+const { createPdfRebuildRunner } = require('../backend/rag/indexPipeline.cjs');
+const { readPublicSettingsProjection } = require('../shared/mcpSecretGuard.cjs');
 const {
   detectDesktopAppRunning,
   getTableColumns,
@@ -23,6 +25,7 @@ const {
 const papersDomain = require('./domains/papers.cjs');
 const paperBriefsDomain = require('./domains/paperBriefs.cjs');
 const papersWriteDomain = require('./domains/papersWrite.cjs');
+const ragIndexWriteDomain = require('./domains/ragIndexWrite.cjs');
 const translatedPdfsDomain = require('./domains/translatedPdfs.cjs');
 const pdfNamingDomain = require('./domains/pdfNaming.cjs');
 const notesDomain = require('./domains/notes.cjs');
@@ -30,6 +33,18 @@ const ragDomain = require('./domains/rag.cjs');
 const graphDomain = require('./domains/graph.cjs');
 const zoteroDomain = require('./domains/zotero.cjs');
 const qaSessionsDomain = require('./domains/qaSessions.cjs');
+const indexJobsDomain = require('./domains/indexJobs.cjs');
+const mineruWriteDomain = require('./domains/mineruWrite.cjs');
+const overviewWriteDomain = require('./domains/overviewWrite.cjs');
+const diagnosticsDomain = require('./domains/diagnostics.cjs');
+const settingsAndBackupDomain = require('./domains/settingsAndBackup.cjs');
+const notesGovernanceDomain = require('./domains/notesGovernance.cjs');
+const comparisonMatrixDomain = require('./domains/comparisonMatrix.cjs');
+const pdfBookmarksDomain = require('./domains/pdfBookmarks.cjs');
+const annotationsAndQaWriteDomain = require('./domains/annotationsAndQaWrite.cjs');
+const storageGovernanceDomain = require('./domains/storageGovernance.cjs');
+const libraryGovernanceDomain = require('./domains/libraryGovernance.cjs');
+const attachmentExtrasDomain = require('./domains/attachmentExtras.cjs');
 
 /** @returns {any} */
 function loadLibraryStoreModule() {
@@ -51,9 +66,15 @@ class PaperQuayKnowledgeService {
   constructor(options = {}) {
     this.appPaths = resolveAppPaths(options.dataDir);
     // 测试可注入 embedFn(queryText, embeddingConfig) => Promise<number[]>，默认走 OpenAI 兼容接口。
-    this.embedFn = typeof options.embedFn === 'function'
+    this.hasCustomEmbedFn = typeof options.embedFn === 'function';
+    this.embedFn = this.hasCustomEmbedFn
       ? options.embedFn
       : async (/** @type {string} */ text, /** @type {Record<string, any>} */ embedding) => (await embedTexts([text], embedding))[0];
+    this.embedBatchFn = typeof options.embedBatchFn === 'function' ? options.embedBatchFn : null;
+    this.extractPdfFn = typeof options.extractPdfFn === 'function' ? options.extractPdfFn : null;
+    this.allowParallelWriteOption = typeof options.allowParallelWrite === 'boolean'
+      ? options.allowParallelWrite
+      : null;
     // 测试可注入 isAppRunning() => true/false/null。
     this.isAppRunning = typeof options.isAppRunning === 'function'
       ? options.isAppRunning
@@ -68,6 +89,16 @@ class PaperQuayKnowledgeService {
       : (/** @type {any} */ appPaths) => loadLibraryStoreModule().createLibraryStore(appPaths);
     /** @type {any} */
     this.libraryStore = null;
+    // 注入 headless pdfRebuildRunner，打通附件写工具 rebuild: true（支持测试覆盖或置 null）。
+    this.pdfRebuildRunner = Object.prototype.hasOwnProperty.call(options, 'pdfRebuildRunner')
+      ? options.pdfRebuildRunner
+      : createPdfRebuildRunner({
+        appPaths: this.appPaths,
+        getLibraryStore: () => this.getLibraryStore(),
+        embedBatchFn: this.embedBatchFn || undefined,
+        embedFn: this.hasCustomEmbedFn ? this.embedFn : undefined,
+        externalWriteSource: 'mcp',
+      });
     const zoteroLocal = loadZoteroLocalModule();
     const customZotero = options.zotero && typeof options.zotero === 'object' ? options.zotero : null;
     this.zotero = {
@@ -77,6 +108,7 @@ class PaperQuayKnowledgeService {
       listLocalLibraryItems: zoteroLocal.listLocalLibraryItems,
       getLocalItemsByKeys: zoteroLocal.getLocalItemsByKeys,
       searchLocalLibraryItems: zoteroLocal.searchLocalLibraryItems,
+      listRelatedNotes: zoteroLocal.listRelatedNotes,
       ...(customZotero
         ? customZotero
         : {
@@ -103,10 +135,23 @@ class PaperQuayKnowledgeService {
   /** @param {{ timeoutMs?: number }} [options] */
   async drainBackgroundWork({ timeoutMs = 5000 } = {}) {
     const { drainExternalQueues } = loadNoteEmbeddingModule();
-    return drainExternalQueues({
-      timeoutMs,
-      ragDatabasePath: this.appPaths?.ragDatabasePath || '',
-    });
+    const [jobsResult, queuesResult] = await Promise.all([
+      indexJobsDomain.drainBackgroundWork(this, { timeoutMs }),
+      drainExternalQueues({
+        timeoutMs,
+        ragDatabasePath: this.appPaths?.ragDatabasePath || '',
+      }),
+    ]);
+    const remaining = (Number(jobsResult?.remaining) || 0) + (Number(queuesResult?.remaining) || 0);
+    const timedOut = Boolean(jobsResult?.timedOut || queuesResult?.timedOut);
+    return {
+      drained: Boolean(jobsResult?.drained !== false && queuesResult?.drained !== false && !timedOut && remaining === 0),
+      timedOut,
+      remaining,
+      abortedCount: Number(jobsResult?.abortedCount) || 0,
+      jobs: jobsResult,
+      noteQueues: queuesResult,
+    };
   }
 
   close() {
@@ -234,10 +279,45 @@ class PaperQuayKnowledgeService {
   }
 
   /**
-   * 写操作护栏：运行状态未知时默认拒绝；allowWhileAppRunning 启用受检并行写。
-   * @param {boolean} allowWhileAppRunning
+   * 检测是否启用了 ADR-0006 Amendment 自主并行写模式：
+   * 1. 构造显式开关 `options.allowParallelWrite`；
+   * 2. 环境变量 `PAPERQUAY_MCP_ALLOW_PARALLEL=1|true`（`0|false` 显式回退严格档）；
+   * 3. 公开设置投影中的 `mcpAllowParallelWrite === true`（零密钥读取）。
+   * @returns {boolean}
    */
-  assertWritable(allowWhileAppRunning) {
+  isAutonomousParallelWriteEnabled() {
+    if (typeof this.allowParallelWriteOption === 'boolean') {
+      return this.allowParallelWriteOption;
+    }
+    const envRaw = String(process.env.PAPERQUAY_MCP_ALLOW_PARALLEL || '').trim().toLowerCase();
+    if (envRaw === '1' || envRaw === 'true') {
+      return true;
+    }
+    if (envRaw === '0' || envRaw === 'false') {
+      return false;
+    }
+    try {
+      const projection = readPublicSettingsProjection(this.appPaths.configPath, {
+        dataDir: this.appPaths.dataDir,
+      });
+      return projection?.settings?.mcpAllowParallelWrite === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 写操作护栏（ADR-0006 双档）：
+   * - 永远守住 `PAPERQUAY_MCP_WRITE=off` 与 `BACKUP_RESTORE_PENDING` 两条硬红线；
+   * - 默认严格档：与历史 ADR-0006 行为 100% 一致（运行态默认拒写，需 `allowWhileAppRunning: true` + 版本令牌）；
+   * - 自主并行档（`PAPERQUAY_MCP_ALLOW_PARALLEL=1` 或 `mcpAllowParallelWrite === true`）：
+   *   - Class A（幂等衍生/追加创建）：免 `allowWhileAppRunning`、免版本令牌直跑；
+   *   - Class B（白名单字段 Patch）：免 `allowWhileAppRunning`，省版本时事务内对最新行 patch（传版本仍严校验）；
+   *   - Class C（全文/结构替换或破坏性合并）：免 `APP_RUNNING_WRITE_BLOCKED`，由调用方在锁/事务内重算前置条件。
+   * @param {boolean} allowWhileAppRunning
+   * @param {{ writeClass?: 'A' | 'B' | 'C'; requireVersionInAutonomous?: boolean }} [options]
+   */
+  assertWritable(allowWhileAppRunning, options = {}) {
     if (String(process.env.PAPERQUAY_MCP_WRITE || '').trim().toLowerCase() === 'off') {
       throw Object.assign(new Error('MCP write tools are disabled (PAPERQUAY_MCP_WRITE=off)'), {
         code: 'MCP_WRITE_DISABLED',
@@ -252,10 +332,29 @@ class PaperQuayKnowledgeService {
     }
 
     const running = this.isAppRunning();
+    const autonomousParallel = this.isAutonomousParallelWriteEnabled();
+
+    if (autonomousParallel) {
+      const writeClass = options?.writeClass === 'A' || options?.writeClass === 'C'
+        ? options.writeClass
+        : 'B';
+      const requireVersion = writeClass === 'C' && options?.requireVersionInAutonomous === true
+        ? running !== false
+        : false;
+      return {
+        running,
+        requireVersion,
+        parallelMode: 'autonomous',
+        writeClass,
+        warning: null,
+      };
+    }
+
     if (allowWhileAppRunning === true) {
       return {
         running,
         requireVersion: running !== false,
+        parallelMode: 'strict',
         warning: running === true
           ? '已显式允许在 PaperQuay 运行期间写入；这是受检并行写，版本冲突会拒绝并返回 PAPER_CONFLICT/NOTE_CONFLICT。'
           : running === null
@@ -279,7 +378,7 @@ class PaperQuayKnowledgeService {
       ), { code: 'APP_RUNNING_WRITE_BLOCKED' });
     }
 
-    return { running: false, requireVersion: false, warning: null };
+    return { running: false, requireVersion: false, parallelMode: 'strict', warning: null };
   }
 
   /**
@@ -361,6 +460,82 @@ class PaperQuayKnowledgeService {
    * @returns {any}
    */
   getDocumentOverview(options = {}) { return paperBriefsDomain.getDocumentOverview(this, options); }
+
+  /**
+   * @param {Record<string, any>} [options]
+   * @returns {any}
+   */
+  listRagIndexStatuses(options = {}) {
+    return ragIndexWriteDomain.listRagIndexStatuses(this, options);
+  }
+
+  /**
+   * @param {Record<string, any>} [options]
+   * @returns {any}
+   */
+  previewBatchIndexPapers(options = {}) {
+    return ragIndexWriteDomain.previewBatchIndexPapers(this, options);
+  }
+
+  /**
+   * @param {Record<string, any>} [options]
+   * @param {Record<string, any>} [ctx]
+   * @returns {Promise<any>}
+   */
+  async indexPapers(options = {}, ctx = {}) {
+    const guard = this.assertWritable(options.allowWhileAppRunning === true, { writeClass: 'A' });
+    const runtime = Object.create(this, {
+      writeGuard: { value: guard },
+      recordMutation: { value: () => {} },
+      getLibraryStore: { value: () => this.getLibraryStore() },
+    });
+    const result = await ragIndexWriteDomain.indexPapers(runtime, options, ctx);
+    return guard.warning && result && typeof result === 'object' && !Array.isArray(result)
+      ? { ...result, warning: guard.warning }
+      : result;
+  }
+
+  /**
+   * @param {Record<string, any>} [options]
+   * @param {Record<string, any>} [ctx]
+   * @returns {any}
+   */
+  clearPaperRagIndexes(options = {}, ctx = {}) {
+    const guard = this.assertWritable(options.allowWhileAppRunning === true, { writeClass: 'A' });
+    const runtime = Object.create(this, {
+      writeGuard: { value: guard },
+      recordMutation: { value: () => {} },
+      getLibraryStore: { value: () => this.getLibraryStore() },
+    });
+    const result = ragIndexWriteDomain.clearPaperRagIndexes(runtime, options, ctx);
+    return guard.warning && result && typeof result === 'object' && !Array.isArray(result)
+      ? { ...result, warning: guard.warning }
+      : result;
+  }
+
+  /**
+   * @param {Record<string, any>} [options]
+   * @returns {any}
+   */
+  setCategoryRagEnabled(options = {}) {
+    const guard = this.assertWritable(options.allowWhileAppRunning === true, { writeClass: 'B' });
+    let recorded = false;
+    const runtime = Object.create(this, {
+      writeGuard: { value: guard },
+      recordMutation: {
+        value: () => {
+          if (recorded) return;
+          recorded = true;
+          this.markExternalWrite('library');
+        },
+      },
+      getLibraryStore: { value: () => this.getLibraryStore() },
+    });
+    const result = papersWriteDomain.setCategoryRagEnabled(runtime, options);
+    return guard.warning && result && typeof result === 'object' && !Array.isArray(result)
+      ? { ...result, warning: guard.warning }
+      : result;
+  }
 }
 
 // Compatibility for direct service callers and inter-domain reads.
@@ -370,6 +545,7 @@ const domains = {
   paperBriefs: paperBriefsDomain,
   graph: graphDomain,
   rag: ragDomain,
+  ragIndexWrite: ragIndexWriteDomain,
   qaSessions: qaSessionsDomain,
   notes: notesDomain,
   zotero: zoteroDomain,
@@ -377,6 +553,18 @@ const domains = {
   translatedPdfs: translatedPdfsDomain,
   pdfAttachments: require('./domains/pdfAttachments.cjs'),
   pdfNaming: pdfNamingDomain,
+  indexJobs: indexJobsDomain,
+  mineruWrite: mineruWriteDomain,
+  overviewWrite: overviewWriteDomain,
+  diagnostics: diagnosticsDomain,
+  settingsAndBackup: settingsAndBackupDomain,
+  notesGovernance: notesGovernanceDomain,
+  comparisonMatrix: comparisonMatrixDomain,
+  pdfBookmarks: pdfBookmarksDomain,
+  annotationsAndQaWrite: annotationsAndQaWriteDomain,
+  storageGovernance: storageGovernanceDomain,
+  libraryGovernance: libraryGovernanceDomain,
+  attachmentExtras: attachmentExtrasDomain,
 };
 const { TOOL_DESCRIPTORS, bindToolImplementation } = require('./mcpTools.cjs');
 for (const descriptor of TOOL_DESCRIPTORS) {

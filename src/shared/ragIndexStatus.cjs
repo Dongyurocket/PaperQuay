@@ -7,8 +7,70 @@
  * 放在 src/shared 下由两边 require，避免两份实现漂移。
  */
 
+const LEXICAL_ONLY_MODEL_KEY = 'lexical-only';
+
+/**
+ * 判断单条索引记录是否为纯词法索引（`lexical-only`）：
+ * - `embeddingModelKey === 'lexical-only'`
+ * - `lexicalReadyAt > 0`
+ * - 无真实向量（`embeddingDimension <= 0` 或 `indexedChunkCount <= 0`）
+ * - 未处于失败态
+ * @param {any} entry
+ * @returns {boolean}
+ */
+function isLexicalOnlyEntry(entry) {
+  if (!entry || entry.status === 'failed') {
+    return false;
+  }
+
+  const modelKey = typeof entry.embeddingModelKey === 'string'
+    ? entry.embeddingModelKey.trim()
+    : '';
+  if (modelKey !== LEXICAL_ONLY_MODEL_KEY) {
+    return false;
+  }
+
+  const lexicalReadyAt = Number(entry.lexicalReadyAt);
+  if (!Number.isFinite(lexicalReadyAt) || lexicalReadyAt <= 0) {
+    return false;
+  }
+
+  const embeddingDimension = Number(entry.embeddingDimension) || 0;
+  const indexedChunkCount = Number(entry.indexedChunkCount) || 0;
+  const hasRealVectors = embeddingDimension > 0 && indexedChunkCount > 0;
+  return !hasRealVectors;
+}
+
+/**
+ * 当配置了真实 Embedding 模型时，判断词法索引记录（单条或数组）是否需要升级补充向量。
+ * @param {any} entryOrEntries
+ * @param {{ embeddingModelKey?: string } | undefined} [options]
+ * @returns {boolean}
+ */
+function needsVectorUpgrade(entryOrEntries, options) {
+  const targetModelKey = typeof options?.embeddingModelKey === 'string'
+    ? options.embeddingModelKey.trim()
+    : '';
+  if (!targetModelKey || targetModelKey === LEXICAL_ONLY_MODEL_KEY) {
+    return false;
+  }
+
+  const entries = Array.isArray(entryOrEntries)
+    ? entryOrEntries
+    : (entryOrEntries ? [entryOrEntries] : []);
+  if (entries.length === 0) {
+    return false;
+  }
+
+  return entries.some((entry) => isLexicalOnlyEntry(entry));
+}
+
 function isRagIndexStale(entry, options) {
   if (!entry || entry.status !== 'ready') {
+    return false;
+  }
+
+  if (isLexicalOnlyEntry(entry)) {
     return false;
   }
 
@@ -31,7 +93,10 @@ function isRagIndexStale(entry, options) {
   return false;
 }
 
-/** 同一文献可能有 mineru-markdown / pdf-text 两个来源：任一失败视为失败，否则任一待建视为待建。 */
+/**
+ * 同一文献可能有 mineru-markdown / pdf-text 两个来源：
+ * 优先级：failed > pending（非 lexical-only）> lexical-only > stale > ready。
+ */
 function aggregateRagIndexStatus(entries, options) {
   if (!entries || entries.length === 0) {
     return 'none';
@@ -41,8 +106,12 @@ function aggregateRagIndexStatus(entries, options) {
     return 'failed';
   }
 
-  if (entries.some((entry) => entry.status === 'pending')) {
+  if (entries.some((entry) => entry.status === 'pending' && !isLexicalOnlyEntry(entry))) {
     return 'pending';
+  }
+
+  if (entries.some((entry) => isLexicalOnlyEntry(entry))) {
+    return 'lexical-only';
   }
 
   if (entries.every((entry) => entry.status === 'ready')) {
@@ -63,7 +132,10 @@ function groupRagIndexStatuses(entries) {
 }
 
 module.exports = {
+  LEXICAL_ONLY_MODEL_KEY,
   aggregateRagIndexStatus,
   groupRagIndexStatuses,
+  isLexicalOnlyEntry,
   isRagIndexStale,
+  needsVectorUpgrade,
 };

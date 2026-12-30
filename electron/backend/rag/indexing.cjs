@@ -62,10 +62,27 @@ const {
 const RAG_SOURCE_TYPES = new Set(['mineru-markdown', 'pdf-text', 'note']);
 const RAG_SOURCE_MODES = new Set(['mineru-preferred', 'hybrid', 'mineru-markdown', 'pdf-text']);
 const DEFAULT_RAG_SOURCE_MODE = 'mineru-preferred';
+const LEXICAL_ONLY_MODEL_KEY = 'lexical-only';
 const MAX_AGENT_LOG_STRING_LENGTH = 4096;
 const DEFAULT_ORPHAN_STAGING_MAX_AGE_MS = 24 * 3600_000;
 const DEFAULT_FAILED_REBUILD_STAGING_MAX_AGE_MS = 7 * 24 * 3600_000;
 const STAGED_COMMIT_BATCH_SIZE = 200;
+
+/**
+ * 解析可选的跨进程租约 fencing 核验回调（支持放在 request.fencingCheck 或 options.fencingCheck）。
+ * @param {any} request
+ * @param {{ fencingCheck?: (() => void) | null } | null} [options]
+ * @returns {(() => void) | null}
+ */
+function resolveFencingCheck(request, options = null) {
+  if (typeof options?.fencingCheck === 'function') {
+    return options.fencingCheck;
+  }
+  if (typeof request?.fencingCheck === 'function') {
+    return request.fencingCheck;
+  }
+  return null;
+}
 
 function computeChunkContentHash(embeddingText, embeddingModelKey) {
   const text = typeof embeddingText === 'string' ? embeddingText : String(embeddingText ?? '');
@@ -2008,27 +2025,40 @@ function indexDocument(db, request) {
  * - Marks `rag_indexes.lexical_ready_at = now` so FTS / exact retrieval and `getChunkContext` work
  *   immediately while keeping `status = 'pending'` until all vectors exist (or `'ready'` if 100% reused).
  */
-function indexDocumentLexical(db, request) {
+function indexDocumentLexical(db, request, options = null) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
   const title = cleanString(request?.title);
   const sourceSignature = normalizeRequiredString(request?.sourceSignature, 'sourceSignature');
-  const embeddingModelKey = normalizeRequiredString(request?.embeddingModelKey, 'embeddingModelKey');
-  const rawChunks = Array.isArray(request?.chunks) ? request.chunks : [];
-  const totalChunkCount = normalizeNonNegativeInteger(request?.totalChunkCount, rawChunks.length);
-  const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion') || null;
+  const rawModelKey = cleanString(request?.embeddingModelKey);
   const requestedDimension = request?.embeddingDimension !== undefined && request?.embeddingDimension !== null && Number(request.embeddingDimension) > 0
     ? normalizeVectorDimension(request.embeddingDimension)
     : 0;
+  const isLexicalOnlyRequest = rawModelKey === LEXICAL_ONLY_MODEL_KEY;
+  if (isLexicalOnlyRequest && requestedDimension !== 0) {
+    throw new Error('RAG lexical-only index requires embeddingDimension === 0');
+  }
+  const embeddingModelKey = isLexicalOnlyRequest
+    ? LEXICAL_ONLY_MODEL_KEY
+    : normalizeRequiredString(request?.embeddingModelKey, 'embeddingModelKey');
+  const isLexicalOnly = embeddingModelKey === LEXICAL_ONLY_MODEL_KEY && requestedDimension === 0;
+  const fencingCheck = resolveFencingCheck(request, options);
+  const rawChunks = Array.isArray(request?.chunks) ? request.chunks : [];
+  const totalChunkCount = normalizeNonNegativeInteger(request?.totalChunkCount, rawChunks.length);
+  const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion') || null;
   const normalizedChunks = rawChunks.map((rawChunk) =>
     normalizeLexicalChunk(rawChunk, embeddingModelKey, { generationId: request?.generationId }),
   );
 
   return withTransaction(db, () => {
+    if (fencingCheck) {
+      fencingCheck();
+    }
     const now = Date.now();
     const existing = getStatus(db, documentKey, sourceType);
     const existingDim = Number(existing?.embeddingDimension) || 0;
     const canReuseFromExisting = Boolean(
+      !isLexicalOnly &&
       existing &&
       existing.embeddingModelKey === embeddingModelKey &&
       existingDim > 0 &&
@@ -2204,13 +2234,18 @@ function indexDocumentLexical(db, request) {
     }
 
     const chunkCount = countChunks(db, documentKey, sourceType);
-    const vectorizedCount = reuseDimension > 0
+    const vectorizedCount = !isLexicalOnly && reuseDimension > 0
       ? countVectorizedChunks(db, documentKey, sourceType, reuseDimension)
       : 0;
     const activeDimension = vectorizedCount > 0 ? reuseDimension : 0;
-    const nextStatus = totalChunkCount === 0 || (vectorizedCount >= totalChunkCount && chunkCount >= totalChunkCount)
-      ? 'ready'
-      : 'pending';
+    const nextStatus = isLexicalOnly
+      ? 'pending'
+      : (totalChunkCount === 0 || (vectorizedCount >= totalChunkCount && chunkCount >= totalChunkCount)
+        ? 'ready'
+        : 'pending');
+    const reportedStatus = isLexicalOnly && chunkCount >= totalChunkCount
+      ? 'lexical-only'
+      : nextStatus;
 
     upsertStatus(db, {
       documentKey,
@@ -2257,7 +2292,7 @@ function indexDocumentLexical(db, request) {
     }
 
     return {
-      status: nextStatus,
+      status: reportedStatus,
       lexicalReadyAt: now,
       totalChunkCount,
       indexedChunkCount: vectorizedCount,
@@ -2274,16 +2309,20 @@ function indexDocumentLexical(db, request) {
  * - Updates `indexed_chunk_count` and `embedding_dimension`, flipping `status = 'ready'` once all
  *   chunks have vectors (with optional `deferDocumentVectorRebuild` for batch loops).
  */
-function attachChunkVectors(db, request) {
+function attachChunkVectors(db, request, options = null) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
   const requestedSignature = cleanString(request?.sourceSignature) || null;
   const requestedModelKey = cleanString(request?.embeddingModelKey) || null;
+  const fencingCheck = resolveFencingCheck(request, options);
   const rawChunks = Array.isArray(request?.chunks)
     ? request.chunks
     : (Array.isArray(request?.vectors) ? request.vectors : []);
 
   return withTransaction(db, () => {
+    if (fencingCheck) {
+      fencingCheck();
+    }
     const existing = getStatus(db, documentKey, sourceType);
     if (!existing) {
       throw new Error(`RAG lexical index not found for ${documentKey} (${sourceType})`);
@@ -2534,7 +2573,7 @@ function listIndexedChunkIds(db, request) {
 
 // 索引循环结束后按期望 chunkId 集收敛状态：清理同一 signature/模型下遗留的
 // 陈旧 chunk 行，重算计数，并把状态写为 ready/pending，使断续/缺陷状态自愈。
-function finalizeDocumentIndex(db, request) {
+function finalizeDocumentIndex(db, request, options = null) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
   const title = cleanString(request?.title);
@@ -2542,11 +2581,15 @@ function finalizeDocumentIndex(db, request) {
   const embeddingModelKey = normalizeRequiredString(request?.embeddingModelKey, 'embeddingModelKey');
   const totalChunkCount = normalizeNonNegativeInteger(request?.totalChunkCount);
   const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion') || null;
+  const fencingCheck = resolveFencingCheck(request, options);
   const expectedChunkIds = Array.isArray(request?.expectedChunkIds)
     ? new Set(request.expectedChunkIds.map((id) => cleanString(id)).filter(Boolean))
     : null;
 
   return withTransaction(db, () => {
+    if (fencingCheck) {
+      fencingCheck();
+    }
     const existing = getStatus(db, documentKey, sourceType);
 
     // signature 或模型不匹配说明内容已变化，后续索引流程会走重建路径，
@@ -2705,19 +2748,23 @@ function getStagingMeta(db, documentKey, sourceType) {
  * 开始（或继续）一次暂存重建：配置一致时保留已有暂存行以支持断点续传，
  * 签名、模型或抽取器版本变化时清空重来。返回已经带向量的 chunkId。
  */
-function prepareStagedRebuild(db, request) {
+function prepareStagedRebuild(db, request, options = null) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
   const sourceSignature = normalizeRequiredString(request?.sourceSignature, 'sourceSignature');
   const embeddingModelKey = normalizeRequiredString(request?.embeddingModelKey, 'embeddingModelKey');
   const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion') || null;
   const totalChunkCount = normalizeNonNegativeInteger(request?.totalChunkCount);
+  const fencingCheck = resolveFencingCheck(request, options);
 
   if (sourceType === 'note') {
     throw new Error('Staged rebuild does not support note indexes');
   }
 
   return withTransaction(db, () => {
+    if (fencingCheck) {
+      fencingCheck();
+    }
     const meta = getStagingMeta(db, documentKey, sourceType);
     const reusable =
       meta &&
@@ -2960,7 +3007,7 @@ function stageEmbeddedChunks(db, request) {
  *    再按 `STAGED_COMMIT_BATCH_SIZE`（默认 200 块/批）短事务分批删旧插新，大幅降低长书 WAL 锁竞争；
  * 3) 最终单事务原子校验计数、翻转 `status = 'ready'` + `lexical_ready_at`、清理暂存并重建文档平均向量。
  */
-function commitStagedRebuild(db, request) {
+function commitStagedRebuild(db, request, options = null) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
   const title = cleanString(request?.title);
@@ -2968,10 +3015,15 @@ function commitStagedRebuild(db, request) {
   const embeddingModelKey = normalizeRequiredString(request?.embeddingModelKey, 'embeddingModelKey');
   const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion') || null;
   const totalChunkCount = normalizeNonNegativeInteger(request?.totalChunkCount);
+  const fencingCheck = resolveFencingCheck(request, options);
   const batchSize = Math.max(
     1,
     Math.min(1000, normalizeNonNegativeInteger(request?.batchSize, STAGED_COMMIT_BATCH_SIZE) || STAGED_COMMIT_BATCH_SIZE),
   );
+
+  if (fencingCheck) {
+    fencingCheck();
+  }
 
   // Stage 1: pre-flight validation without loading embedding BLOBs.
   const meta = getStagingMeta(db, documentKey, sourceType);
@@ -3037,6 +3089,9 @@ function commitStagedRebuild(db, request) {
   const startNow = Date.now();
   const preservedTitle = title || getStoredIndexTitle(db, documentKey, sourceType);
   withTransaction(db, () => {
+    if (fencingCheck) {
+      fencingCheck();
+    }
     clearStaleTextIndexCache(db, documentKey, sourceType);
     upsertStatus(db, {
       documentKey,
@@ -3073,6 +3128,9 @@ function commitStagedRebuild(db, request) {
       .filter((id) => Number.isSafeInteger(id) && id > 0);
     if (oldIds.length === 0) break;
     withTransaction(db, () => {
+      if (fencingCheck) {
+        fencingCheck();
+      }
       deleteVectorRowsByIds(db, oldIds);
       for (const id of oldIds) {
         deleteChunkById.run(BigInt(id));
@@ -3138,6 +3196,9 @@ function commitStagedRebuild(db, request) {
       if (batchRows.length === 0) break;
 
       withTransaction(db, () => {
+        if (fencingCheck) {
+          fencingCheck();
+        }
         for (const row of batchRows) {
           const text = row.text ?? '';
           const contentHash = cleanString(row.content_hash) || computeChunkContentHash(text, embeddingModelKey);
@@ -3180,6 +3241,9 @@ function commitStagedRebuild(db, request) {
 
   // Stage 5: final atomic flip to ready + xref rebuild + staging cleanup + document vector rebuild.
   return withTransaction(db, () => {
+    if (fencingCheck) {
+      fencingCheck();
+    }
     const finishNow = Date.now();
     const chunkCount = countChunks(db, documentKey, sourceType);
     const indexedChunkCount = dimension > 0
@@ -4315,6 +4379,7 @@ module.exports = {
   DEFAULT_FAILED_REBUILD_STAGING_MAX_AGE_MS,
   DEFAULT_ORPHAN_STAGING_MAX_AGE_MS,
   DEFAULT_RAG_SOURCE_MODE,
+  LEXICAL_ONLY_MODEL_KEY,
   MAX_AGENT_LOG_STRING_LENGTH,
   MAX_STALE_TEXT_INDEX_CACHE_ENTRIES,
   RAG_SOURCE_MODES,

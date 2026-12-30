@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+
+resolve_script_dir() {
+  target="$1"
+  if command -v readlink >/dev/null 2>&1; then
+    resolved="$(readlink -f -- "$target" 2>/dev/null || true)"
+    if [ -n "$resolved" ]; then
+      CDPATH= cd -- "$(dirname -- "$resolved")" && pwd
+      return 0
+    fi
+  fi
+  CDPATH= cd -- "$(dirname -- "$target")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_script_dir "$0")"
+DATA_DIR="${PAPERQUAY_DATA_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/PaperQuay/data}"
+
+CLI_ENTRY=""
+if [ -f "$SCRIPT_DIR/resources/paperquay-mcp/cli.cjs" ]; then
+  CLI_ENTRY="$SCRIPT_DIR/resources/paperquay-mcp/cli.cjs"
+elif [ -f "$SCRIPT_DIR/cli.cjs" ]; then
+  CLI_ENTRY="$SCRIPT_DIR/cli.cjs"
+elif [ -f "$DATA_DIR/mcp-runtime/cli.cjs" ]; then
+  CLI_ENTRY="$DATA_DIR/mcp-runtime/cli.cjs"
+elif [ -f "$SCRIPT_DIR/../../bin/paperquay-cli.cjs" ]; then
+  CLI_ENTRY="$SCRIPT_DIR/../../bin/paperquay-cli.cjs"
+fi
+
+if [ -z "$CLI_ENTRY" ]; then
+  printf '%s\n' "PaperQuay CLI entry (cli.cjs) not found." >&2
+  exit 1
+fi
+
+APP_BIN=""
+for candidate in \
+  "$SCRIPT_DIR/paperquay" \
+  "$SCRIPT_DIR/PaperQuay" \
+  "$SCRIPT_DIR/../../paperquay" \
+  "$SCRIPT_DIR/../../PaperQuay" \
+  "${APPIMAGE:-}"
+do
+  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+    APP_BIN="$candidate"
+    break
+  fi
+done
+
+if [ -n "$APP_BIN" ]; then
+  exec env ELECTRON_RUN_AS_NODE=1 "$APP_BIN" "$CLI_ENTRY" "$@"
+fi
+
+if command -v node >/dev/null 2>&1; then
+  exec node "$CLI_ENTRY" "$@"
+fi
+
+printf '%s\n' "PaperQuay CLI requires either the PaperQuay executable or Node.js 22.13+." >&2
+exit 1

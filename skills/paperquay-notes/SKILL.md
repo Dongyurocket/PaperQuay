@@ -1,26 +1,32 @@
 ---
 name: paperquay-notes
-description: PaperQuay 笔记维护与侧边栏 QA 蒸馏：搜索、创建、修改或整理笔记与文件夹，将未沉淀的侧边栏问答蒸馏为带锚点笔记，并增量刷新 overview/log 导航。涵盖页面类型、双链、锚点保真与写入版本护栏；文库管理、Zotero 同步与只读正文检索使用对应 Skill。
+description: PaperQuay 笔记、批注、书签与侧边栏 QA 维护：搜索、创建、修改或恢复笔记与文件夹、管理笔记索引/回收站/修订/反链、经 noteStore 维护 PDF 批注与书签、管理并蒸馏侧边栏 QA 会话，并增量刷新 overview/log 导航。文库管理用 paperquay-library-manage，Zotero 同步用 paperquay-zotero-sync，只读检索用 paperquay-knowledge-search。
 ---
 
-# PaperQuay 笔记维护
+# PaperQuay 笔记、批注与 QA 维护
 
-通过已连接的 `paperquay` MCP 操作；缺少工具时直接说明接入缺失。`aiSummary` 仅作导航材料。
+`aiSummary` 仅作导航材料；缺少工具时直接说明接入缺失，不以脚本直连 SQLite 绕过 `noteStore`。
 
-## 工具
+## 调用入口优先级（`pq` CLI vs MCP）
 
-- **只读**：`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_qa_sessions`、`get_qa_session`、`list_annotations`（批注只读，不覆盖成普通笔记）。
-- **写入**：`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`。
+- **有终端时优先使用 `pq` CLI**（如 `pq note search --json`、`pq note index-status --json`、`pq note rebuild-index --json`、`pq annotation manage --json`、`pq qa manage --json`、`pq bookmark manage --json`）：零 MCP Schema 开销，需并行写时附 `--allow-parallel`。
+- **无终端时**通过已连接的 `paperquay` MCP 操作。
+
+## 工具清单
+
+- **只读**：`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`get_notes_index_status`（检查笔记 FTS5 与向量覆盖/滞后/孤儿项）、`list_note_trash`（列出可恢复软删笔记）、`list_note_revisions`（查修订历史或按 `revisionId` 读快照）、`get_note_backlinks`（查入向 `[[双链]]` 及可选未链接提及）、`list_qa_sessions`、`get_qa_session`、`list_annotations`、`list_pdf_bookmarks`。
+- **写入（笔记与文件夹）**：`create_note`、`update_note`、`delete_note`、`restore_note`（从回收站无损恢复软删笔记及全部锚点与 `contentJson`）、`rebuild_notes_index`（重建笔记 FTS5/向量索引，`mode` 支持 `"auto"`/`"fts"`/`"hybrid"`）、`create_note_folder`、`rename_note_folder`、`delete_note_folder`。
+- **写入（批注、书签与 QA 会话）**：`manage_annotations`（**全程经 `noteStore` 读写**，严格保真 Tiptap `contentJson` 与 `noteAnchorBlock`/`paperquay://anchor/<id>` 锚点，支持软删恢复与笔记索引同步）、`manage_qa_sessions`（严守 `UPSERT` 禁 `INSERT OR REPLACE`，支持创建、重命名、调范围、版本校验覆盖与事务级级联删消息）、`manage_pdf_bookmarks`（新增/更新或删除 PDF 书签）。
 
 ## 按需参考
 
 - **笔记宪章（页面类型、命名、双链与摘录红线）**：优先读取 MCP Resource `paperquay://notes/charter`，或同目录 `references/notes-charter-summary.md`。
-- **QA 定期蒸馏与总览保鲜**：排查未沉淀的侧边栏问答、转为带原文锚点的 `paper-card`/`qa` 笔记或刷新 `overview`/`log` 时，先读 `references/qa-distill-and-overview-refresh.md`。
+- **QA 定期蒸馏与总览保鲜**：排查未沉淀侧边栏问答、转为带原文锚点的 `paper-card`/`qa` 笔记或刷新 `overview`/`log` 时，先读 `references/qa-distill-and-overview-refresh.md`。
 
 ## 写入护栏与完成判据
 
-1. 先读目标与版本号，只提交用户要求的字段；发生冲突时重新读取并合并意图。
-2. 应用运行中默认拒绝写入；受检并行写仅在用户明确要求时开启，并携带 `expectedUpdatedAt` 或级联 `expectedFolderVersions`。`PAPERQUAY_MCP_WRITE=off` 与待恢复备份护栏不可绕过。
-3. 删除笔记或文件夹前说明目标与级联影响并取得明确确认。
-4. 修改含锚点笔记的正文时，基于 `get_note` 返回的 `contentJson` 精确编辑，完整保留所有 `paperquay://anchor/<id>` 链接与 `noteAnchorBlock`（纯 Markdown 无法表达摘录原文快照）。
-5. **完成判据**：写入后回读目标笔记/文件夹，报告实际落地状态与版本结果。
+1. **先读后写**：修改/删除前先读目标与版本号；发生 `NOTE_CONFLICT` 时重读并合并意图，绝不盲目覆盖。
+2. **双写档位与不可绕过底线**：默认严格档下桌面端运行中拒写，须经用户要求传 `allowWhileAppRunning: true` 并携带 `expectedUpdatedAt` / `expectedFolderVersions`；显式开启自主并行写后按 Class A/B/C 协调（全文覆盖类属 Class C，仍严守版本校验与脏草稿保护）。`PAPERQUAY_MCP_WRITE=off` 与 `BACKUP_RESTORE_PENDING` 永不可绕过。
+3. **锚点保真红线**：修改含锚点笔记或批注正文时，基于 `get_note` 返回的 `contentJson` 精确编辑，完整保留每个 `paperquay://anchor/<id>` 与 `noteAnchorBlock`（丢失将触发 `NOTE_ANCHOR_MISSING`）。
+4. **删除确认**：删除笔记、批注、QA 会话或文件夹前说明影响范围（及软删可经 `list_note_trash`/`restore_note` 恢复的边界）并取得确认。
+5. **完成判据**：写入后回读目标笔记/批注/书签/会话或索引状态，报告实际落地结果与版本。

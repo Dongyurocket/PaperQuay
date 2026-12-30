@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,14 +8,18 @@ import path from 'node:path';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const require = createRequire(import.meta.url);
-const { TOOLS } = require('../electron/mcp/mcpTools.cjs');
+const { TOOLS, TOOL_ANNOTATIONS } = require('../electron/mcp/mcpTools.cjs');
 const { compareSkills, copySkill } = require('../scripts/sync-skills.cjs');
 const {
   inspectMcpConfigEntry,
   parseCodexPaperQuayEntry,
   readPaperQuayConfigEntry,
 } = require('../scripts/mcp-doctor.cjs');
-const mcpToolNames = TOOLS.map((tool: { name: string }) => tool.name);
+const mcpToolNames: string[] = TOOLS.map((tool: { name: string }) => tool.name);
+const expectedReadOnlyCount = TOOLS.filter(
+  (tool: { name: string }) => TOOL_ANNOTATIONS[tool.name]?.readOnlyHint === true,
+).length;
+const expectedWriteCount = TOOLS.length - expectedReadOnlyCount;
 
 const SKILL_TOOLS: Record<string, string[]> = {
   'paperquay-knowledge-search': [
@@ -43,6 +48,13 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'list_note_folders',
     'list_qa_sessions',
     'get_qa_session',
+    'list_rag_index_statuses',
+    'get_index_job_status',
+    'list_comparison_matrices',
+    'list_pdf_bookmarks',
+    'list_attachment_history',
+    'find_pdf_candidates',
+    'inspect_runtime_diagnostics',
   ],
   'paperquay-research-workflow': [
     'get_library_overview',
@@ -52,6 +64,9 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'get_paper_brief',
     'get_papers_brief',
     'get_document_overview',
+    'estimate_document_overview',
+    'generate_document_overview',
+    'export_overview_to_note',
     'get_paper_outline',
     'search_knowledge_base',
     'read_paper_content',
@@ -66,6 +81,8 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'get_paper_graph_neighbors',
     'list_graph_relations',
     'manage_graph_relation',
+    'list_comparison_matrices',
+    'manage_comparison_matrix',
     'update_paper',
     'batch_update_papers',
     'search_notes',
@@ -78,6 +95,7 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'zotero_search_items',
     'zotero_preview_sync',
     'paperquay_sync_from_zotero',
+    'zotero_list_related_notes',
   ],
   'paperquay-library-manage': [
     'get_library_overview',
@@ -88,6 +106,15 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'manage_category',
     'set_paper_categories',
     'set_papers_rag_enabled',
+    'set_category_rag_enabled',
+    'list_rag_index_statuses',
+    'preview_batch_index_papers',
+    'index_papers',
+    'clear_paper_rag_indexes',
+    'trigger_mineru_parse',
+    'calibrate_mineru_status',
+    'get_index_job_status',
+    'cancel_index_job',
     'update_paper',
     'batch_update_papers',
     'preview_delete_papers',
@@ -114,6 +141,19 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'normalize_pdf_filenames',
     'list_author_aliases',
     'manage_author_alias',
+    'audit_storage',
+    'reclaim_storage',
+    'find_duplicate_papers',
+    'merge_duplicate_papers',
+    'extract_paper_references',
+    'list_missing_cited_papers',
+    'list_saved_views',
+    'manage_saved_views',
+    'get_app_settings',
+    'update_app_settings',
+    'estimate_backup',
+    'export_backup',
+    'inspect_runtime_diagnostics',
   ],
   'paperquay-notes': [
     'search_notes',
@@ -129,6 +169,16 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'create_note_folder',
     'rename_note_folder',
     'delete_note_folder',
+    'get_notes_index_status',
+    'rebuild_notes_index',
+    'list_note_trash',
+    'restore_note',
+    'list_note_revisions',
+    'get_note_backlinks',
+    'list_pdf_bookmarks',
+    'manage_pdf_bookmarks',
+    'manage_annotations',
+    'manage_qa_sessions',
   ],
 };
 
@@ -157,6 +207,35 @@ function skillDocumentsTool(bundleText: string, tool: string): boolean {
   return new RegExp(`\`${escaped}(?:\\([^\`]*\\))?\``).test(bundleText)
     || new RegExp(`(?:^|[\\[,\\s])${escaped}(?=[\\],\\s]|$)`, 'm').test(bundleText);
 }
+
+test('planned skill tool matrix covers all 105 registered MCP tools (52 RO + 53 W)', () => {
+  assert.equal(TOOLS.length, 105, 'MCP TOOLS registry must contain 105 tools');
+  assert.equal(expectedReadOnlyCount, 52, 'MCP TOOLS registry must contain 52 read-only tools');
+  assert.equal(expectedWriteCount, 53, 'MCP TOOLS registry must contain 53 write tools');
+  assert.equal(new Set(mcpToolNames).size, mcpToolNames.length, 'MCP tool names must be unique');
+
+  const plannedUnion = new Set<string>();
+  for (const [skillName, tools] of Object.entries(SKILL_TOOLS)) {
+    assert.equal(new Set(tools).size, tools.length, `${skillName} tool list must not contain duplicates`);
+    for (const tool of tools) {
+      assert.ok(mcpToolNames.includes(tool), `${skillName} matrix references unknown MCP tool: ${tool}`);
+      if (skillName === 'paperquay-knowledge-search') {
+        assert.equal(
+          TOOL_ANNOTATIONS[tool]?.readOnlyHint,
+          true,
+          `paperquay-knowledge-search must only own read-only tools, found write tool: ${tool}`,
+        );
+      }
+      plannedUnion.add(tool);
+    }
+  }
+
+  assert.deepEqual(
+    [...plannedUnion].sort(),
+    [...new Set(mcpToolNames)].sort(),
+    'SKILL_TOOLS matrix must cover every registered MCP tool (105 total)',
+  );
+});
 
 test('repo skills cover the planned set and every referenced tool exists in MCP', () => {
   assert.equal(new Set(mcpToolNames).size, mcpToolNames.length, 'MCP tool names must be unique');
@@ -196,6 +275,32 @@ test('MCP integration guide documents every registered tool and repo skill', () 
   for (const skillName of Object.keys(SKILL_TOOLS)) {
     assert.ok(guide.includes(`skills/${skillName}/SKILL.md`), `MCP guide must reference ${skillName}`);
   }
+});
+
+test('USER_MANUAL.zh-CN.md documents exact MCP tool count matching TOOLS.length', () => {
+  const manual = readFileSync(path.join(repoRoot, 'docs/USER_MANUAL.zh-CN.md'), 'utf8');
+  const countMatch = manual.match(
+    /(?:共提供\s*)?(?:\*\*)?(\d+)\s*个工具（(\d+)\s*个只读[、,，]\s*(\d+)\s*个写入）(?:\*\*)?/,
+  );
+  assert.ok(
+    countMatch,
+    'docs/USER_MANUAL.zh-CN.md must state the MCP tool total and read-only/write breakdown',
+  );
+  assert.equal(
+    Number(countMatch[1]),
+    TOOLS.length,
+    `docs/USER_MANUAL.zh-CN.md tool count (${countMatch[1]}) must equal TOOLS.length (${TOOLS.length})`,
+  );
+  assert.equal(
+    Number(countMatch[2]),
+    expectedReadOnlyCount,
+    `docs/USER_MANUAL.zh-CN.md read-only count (${countMatch[2]}) must equal ${expectedReadOnlyCount}`,
+  );
+  assert.equal(
+    Number(countMatch[3]),
+    expectedWriteCount,
+    `docs/USER_MANUAL.zh-CN.md write count (${countMatch[3]}) must equal ${expectedWriteCount}`,
+  );
 });
 
 test('sync-skills detects stale target metadata version and missing metadata', () => {
@@ -240,9 +345,27 @@ test('mcp-doctor parses Proma, mcpServers JSON, and Codex TOML entries and flags
     mkdirSync(bundleDir, { recursive: true });
     const fakeExe = path.join(appDir, 'PaperQuay.exe');
     const fakeServer = path.join(bundleDir, 'server.cjs');
+    const fakeWorker = path.join(bundleDir, 'ragWorker.cjs');
+    const sqliteVecDir = path.join(bundleDir, 'node_modules', 'sqlite-vec');
+    mkdirSync(sqliteVecDir, { recursive: true });
+    writeFileSync(path.join(sqliteVecDir, 'package.json'), JSON.stringify({ name: 'sqlite-vec' }));
     writeFileSync(fakeExe, 'exe');
     writeFileSync(fakeServer, 'server');
-    writeFileSync(path.join(bundleDir, 'bundle-manifest.json'), JSON.stringify({ version: '0.5.1', toolCount: 35 }));
+    writeFileSync(fakeWorker, 'worker');
+    const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
+    writeFileSync(
+      path.join(bundleDir, 'bundle-manifest.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        name: 'paperquay-mcp',
+        version: '0.5.1',
+        runtimeEntry: 'server.cjs',
+        workerFile: 'ragWorker.cjs',
+        serverSha256: sha256('server'),
+        workerSha256: sha256('worker'),
+        toolCount: 35,
+      }),
+    );
 
     const mcpServersPath = path.join(tmpRoot, 'mcp_config.json');
     writeFileSync(mcpServersPath, JSON.stringify({

@@ -1,13 +1,14 @@
 # 质量分档与 RAG 净度治理 SOP
 
-当用户要求对 PaperQuay 文库执行批量分档、标签体系梳理、缺字段体检或 RAG 知识库去噪时，按以下四步执行。
+当用户要求对 PaperQuay 文库执行批量分档、标签体系梳理、缺字段体检或 RAG 知识库去噪时，按以下四步执行。有终端时可优先使用 `pq paper search --json`、`pq category rag --json`、`pq paper batch-update --input-json @plan.json --json` 降低上下文开销。
 
 ## 第一步：全库盘点（只读）
 
 1. 调用 `get_library_overview` 与 `list_categories`，掌握总篇数、未分类篇数、`ragDisabledPapers`、各分类 `defaultRagEnabled` 策略与高频标签。
-2. 分页调用 `search_papers`（按 `nextOffset` 翻完）完成结构化摸底：
+2. 分页调用 `search_papers`（按 `nextOffset` 翻完，可附加 `includeProcessingStatus: true` 或按 `ragIndexStatus`、`mineruStatus` 筛选）完成结构化摸底：
    - 按 `itemType` 区分教材/专著（`book`）、章节（`bookSection`）、报告/标准（`report`）、学位论文（`thesis`）与期刊/会议论文；
-   - 按 `missingFields` 筛出缺字段条目，并记录每篇的 `updatedAt`、`tags`、`categoryIds`、`referenceCount` 与 `ragEnabled`。
+   - 按 `missingFields` 筛出缺字段条目，并记录每篇的 `updatedAt`、`tags`、`categoryIds`、`referenceCount`、`ragEnabled` 与索引/解析状态。
+3. 如需按索引状态统计，可补充调用 `list_rag_index_statuses`。
 
 ## 第二步：半自动分档启发式与豁免规则
 
@@ -26,13 +27,15 @@
 - 分档汇总表（各档篇数、拟移出/恢复 RAG 篇数）；
 - 拟移出 RAG 的完整清单及原因（注明为无损暂停，保留已有向量索引与笔记）；
 - 枢纽豁免条目与待用户拍板的边界条目；
+- 拟按分类整体切换 RAG 状态的范围（注明 `set_category_rag_enabled` 会递归作用于后代分类并报告多分类共享篇数 `sharedPaperCount`）；
 - 拟调整 `defaultRagEnabled` 的目标分类（注明仅影响后续新导入，不自动切换存量文献）。
 
 ## 第四步：批量写入与完成判据
 
 取得确认后执行最小批次写入并回读核验：
 
-1. 元数据与标签变更：调用 `batch_update_papers`（单批原子事务；并行写时每项带 `expectedUpdatedAt`）。遇到 `PAPER_CONFLICT` 时重读冲突项版本并确认后重试。
-2. RAG 成员批量切换：调用 `set_papers_rag_enabled`（或合并在 `batch_update_papers` 中）。
+1. 元数据与标签变更：调用 `batch_update_papers`（单批 1–200 篇原子事务；严格档并行写时每项带 `expectedUpdatedAt`）。遇到 `PAPER_CONFLICT` 时重读冲突项版本并确认后重试。
+2. RAG 成员批量切换：按文献列表调用 `set_papers_rag_enabled`（或合并在 `batch_update_papers` 中）；按分类整棵子树切换时调用 `set_category_rag_enabled`。
 3. 分类默认策略：按需调用 `manage_category` 更新 `defaultRagEnabled`。
-4. **完成判据**：重调 `get_library_overview` 与 `search_papers` 核对前后 RAG 启用/暂停篇数变化，逐项汇报成功、跳过与冲突/失败项。
+4. 索引补建衔接：若本次重新启用了尚未建立索引的文献，按 `references/indexing-and-parsing.md` 调用 `index_papers`（或 `pq index run`）补建全文索引。
+5. **完成判据**：重调 `get_library_overview` 与 `search_papers`（或 `list_rag_index_statuses`）核对前后 RAG 启用/暂停篇数变化，逐项汇报成功、跳过与冲突/失败项。

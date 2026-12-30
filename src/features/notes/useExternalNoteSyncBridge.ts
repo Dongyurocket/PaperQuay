@@ -11,14 +11,186 @@ import { useNotesStore } from '../../stores/useNotesStore';
 import { useReaderNotesStore } from '../../stores/useReaderNotesStore';
 import { useTabsStore } from '../../stores/useTabsStore';
 import type { Note, NoteFolder } from '../../types/notes';
+import {
+  emitNoteExternalDeleteConflict,
+  type ExternalDeletedDirtyNoteDraft,
+  type NoteExternalDeleteConflictEventDetail,
+} from './noteExternalDeleteContract';
 
 export const EXTERNAL_NOTE_WRITE_SOURCE_ID = 'external-write';
 export const EXTERNAL_NOTE_SYNC_EVENT_ID = 'external-write:sync';
 export const EXTERNAL_NOTE_FOLDERS_EVENT_ID = 'folder:external-write';
 
+// 与 noteEditorUtils.ts 保持一致，避免在顶层 App 启动闭包中静态引入 Tiptap/notesTiptap。
+const NOTE_EDITOR_DRAFT_STORAGE_PREFIX = 'paperquay.note-editor-draft.v1:';
+
 export interface NoteVersionRecord {
   id: string;
   updatedAt: number;
+}
+
+export interface LiveDirtyNoteDraftProvider {
+  isDirty: () => boolean;
+  getDraft: () => ExternalDeletedDirtyNoteDraft | null;
+}
+
+const LIVE_DIRTY_DRAFTS_SYMBOL = Symbol.for('paperquay.liveDirtyNoteDrafts');
+const PENDING_EXTERNAL_DELETE_DRAFTS_SYMBOL = Symbol.for('paperquay.pendingExternalDeleteDrafts');
+
+function getLiveDirtyDraftProvidersMap(): Map<string, Set<LiveDirtyNoteDraftProvider>> {
+  const host = globalThis as Record<symbol, unknown>;
+  let map = host[LIVE_DIRTY_DRAFTS_SYMBOL] as Map<string, Set<LiveDirtyNoteDraftProvider>> | undefined;
+  if (!map) {
+    map = new Map();
+    host[LIVE_DIRTY_DRAFTS_SYMBOL] = map;
+  }
+  return map;
+}
+
+function getPendingExternalDeleteDraftsMap(): Map<string, ExternalDeletedDirtyNoteDraft> {
+  const host = globalThis as Record<symbol, unknown>;
+  let map = host[PENDING_EXTERNAL_DELETE_DRAFTS_SYMBOL] as Map<string, ExternalDeletedDirtyNoteDraft> | undefined;
+  if (!map) {
+    map = new Map();
+    host[PENDING_EXTERNAL_DELETE_DRAFTS_SYMBOL] = map;
+  }
+  return map;
+}
+
+const liveDirtyDraftProviders = getLiveDirtyDraftProvidersMap();
+const pendingExternalDeleteDrafts = getPendingExternalDeleteDraftsMap();
+
+export function registerLiveDirtyNoteDraft(
+  noteId: string,
+  provider: LiveDirtyNoteDraftProvider,
+): () => void {
+  if (!noteId) return () => undefined;
+  let set = liveDirtyDraftProviders.get(noteId);
+  if (!set) {
+    set = new Set();
+    liveDirtyDraftProviders.set(noteId, set);
+  }
+  set.add(provider);
+  return () => {
+    const current = liveDirtyDraftProviders.get(noteId);
+    if (!current) return;
+    current.delete(provider);
+    if (current.size === 0) {
+      liveDirtyDraftProviders.delete(noteId);
+    }
+  };
+}
+
+export function getPendingExternalDeleteDraft(noteId: string): ExternalDeletedDirtyNoteDraft | null {
+  return pendingExternalDeleteDrafts.get(noteId) ?? null;
+}
+
+export function setPendingExternalDeleteDraft(draft: ExternalDeletedDirtyNoteDraft): void {
+  if (!draft?.noteId) return;
+  pendingExternalDeleteDrafts.set(draft.noteId, draft);
+}
+
+export function clearPendingExternalDeleteDraft(noteId: string): void {
+  pendingExternalDeleteDrafts.delete(noteId);
+}
+
+/**
+ * 探测某条笔记当前是否存在未保存的脏草稿：
+ * 1. 优先查询已挂载编辑器的实时脏状态（覆盖 300ms 本地草稿防抖窗口）；
+ * 2. 回退扫描 localStorage 中持久化的草稿键（覆盖已切离但仍打开的笔记标签页）。
+ */
+export function findDirtyNoteDraft(
+  noteId: string,
+  options?: {
+    storage?: Pick<Storage, 'length' | 'key' | 'getItem'> | null;
+    now?: () => number;
+  },
+): ExternalDeletedDirtyNoteDraft | null {
+  if (!noteId) return null;
+  const nowFn = options?.now ?? Date.now;
+
+  const providers = liveDirtyDraftProviders.get(noteId);
+  if (providers) {
+    for (const provider of providers) {
+      try {
+        if (!provider.isDirty()) continue;
+        const draft = provider.getDraft();
+        if (draft) {
+          return {
+            noteId,
+            title: draft.title ?? '',
+            contentJson: draft.contentJson ?? { type: 'doc', content: [] },
+            deletedAt: Number.isFinite(draft.deletedAt) ? draft.deletedAt : nowFn(),
+          };
+        }
+      } catch {
+        // Ignore broken provider and fall through to persisted draft scan.
+      }
+    }
+  }
+
+  let storage: Pick<Storage, 'length' | 'key' | 'getItem'> | null = null;
+  if (options && 'storage' in options) {
+    storage = options.storage ?? null;
+  } else {
+    try {
+      storage = typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+    } catch {
+      storage = null;
+    }
+  }
+
+  if (!storage) return null;
+
+  const suffix = `::${noteId}`;
+  let latestPersisted: { updatedAt: number; draft: ExternalDeletedDirtyNoteDraft } | null = null;
+  try {
+    const total = storage.length ?? 0;
+    for (let index = 0; index < total; index += 1) {
+      const storageKey = storage.key(index);
+      if (!storageKey || !storageKey.startsWith(NOTE_EDITOR_DRAFT_STORAGE_PREFIX) || !storageKey.endsWith(suffix)) {
+        continue;
+      }
+      const raw = storage.getItem(storageKey);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as {
+          noteId?: unknown;
+          title?: unknown;
+          savedSignature?: unknown;
+          draftSignature?: unknown;
+          updatedAt?: unknown;
+          snapshot?: { contentJson?: unknown } | null;
+        };
+        if (parsed?.noteId !== noteId) continue;
+        if (
+          typeof parsed.savedSignature === 'string' &&
+          typeof parsed.draftSignature === 'string' &&
+          parsed.savedSignature === parsed.draftSignature
+        ) {
+          continue;
+        }
+        const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
+        if (!latestPersisted || updatedAt >= latestPersisted.updatedAt) {
+          latestPersisted = {
+            updatedAt,
+            draft: {
+              noteId,
+              title: typeof parsed.title === 'string' ? parsed.title : '',
+              contentJson: parsed.snapshot?.contentJson ?? { type: 'doc', content: [] },
+              deletedAt: nowFn(),
+            },
+          };
+        }
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  return latestPersisted?.draft ?? null;
 }
 
 export interface ExternalNoteSyncDeps {
@@ -41,9 +213,14 @@ export interface ExternalNoteSyncDeps {
     closeTab: (tabId: string) => void;
     setNoteTabExternalUpdate: (noteId: string, externalUpdate: boolean) => void;
   };
+  getDirtyNoteDraft?: (noteId: string) => ExternalDeletedDirtyNoteDraft | null;
   listAllNotes?: () => Promise<Note[]>;
   listNoteFolders?: () => Promise<NoteFolder[]>;
   emitNoteChanged?: (detail: NoteChangedEventDetail) => void;
+  emitNoteExternalDeleteConflict?: (
+    draft: ExternalDeletedDirtyNoteDraft,
+    options?: { sourceId?: string },
+  ) => NoteExternalDeleteConflictEventDetail;
   eventTarget?: Pick<Window, 'addEventListener' | 'removeEventListener'>;
 }
 
@@ -103,9 +280,12 @@ export function startExternalNoteSyncBridge(deps: ExternalNoteSyncDeps = {}): ()
       ? (listener: (state: { notes: Note[] }) => void) => useReaderNotesStore.subscribe(listener)
       : undefined);
   const getTabsState = deps.getTabsState ?? (() => useTabsStore.getState());
+  const resolveDirtyNoteDraft = deps.getDirtyNoteDraft ?? ((noteId: string) => findDirtyNoteDraft(noteId));
   const fetchAllNotes = deps.listAllNotes ?? (() => listAllNotes({}));
   const fetchNoteFolders = deps.listNoteFolders ?? (() => listNoteFolders());
   const broadcastNoteChanged = deps.emitNoteChanged ?? emitNoteChanged;
+  const broadcastExternalDeleteConflict =
+    deps.emitNoteExternalDeleteConflict ?? emitNoteExternalDeleteConflict;
 
   const knownNotes = new Map<string, { updatedAt: number }>();
   let hasNotesBaseline = false;
@@ -113,6 +293,35 @@ export function startExternalNoteSyncBridge(deps: ExternalNoteSyncDeps = {}): ()
   let running = false;
   let rerunRequested = false;
   let disposed = false;
+
+  const handleExternallyDeletedNote = (
+    tabsState: ReturnType<typeof getTabsState>,
+    noteId: string,
+  ) => {
+    const hasOpenTab = tabsState.tabs.some((tab) => tab.type === 'note' && tab.noteId === noteId);
+    const hasMountedEditor = (liveDirtyDraftProviders.get(noteId)?.size ?? 0) > 0;
+
+    if (hasOpenTab || hasMountedEditor) {
+      const dirtyDraft = resolveDirtyNoteDraft(noteId);
+      if (dirtyDraft) {
+        // S10：目标标签页/编辑器存在未保存脏草稿时，严禁直接 closeTab()，
+        // 保留标签页与草稿内容并广播冲突事件供 NoteEditor 展示解决选项。
+        setPendingExternalDeleteDraft(dirtyDraft);
+        tabsState.setNoteTabExternalUpdate(noteId, true);
+        broadcastExternalDeleteConflict(dirtyDraft, { sourceId: EXTERNAL_NOTE_WRITE_SOURCE_ID });
+        return;
+      }
+    }
+
+    clearPendingExternalDeleteDraft(noteId);
+    tabsState.setNoteTabExternalUpdate(noteId, false);
+    tabsState.closeTab(`note:${noteId}`);
+    broadcastNoteChanged({
+      action: 'deleted',
+      noteId,
+      sourceId: EXTERNAL_NOTE_WRITE_SOURCE_ID,
+    });
+  };
 
   const seedKnownFromStores = () => {
     mergeNotesIntoMap(knownNotes, getReaderNotesState().notes);
@@ -153,6 +362,7 @@ export function startExternalNoteSyncBridge(deps: ExternalNoteSyncDeps = {}): ()
 
     if (detail.action === 'deleted') {
       knownNotes.delete(detail.noteId);
+      clearPendingExternalDeleteDraft(detail.noteId);
       return;
     }
 
@@ -216,17 +426,12 @@ export function startExternalNoteSyncBridge(deps: ExternalNoteSyncDeps = {}): ()
         for (const tab of tabsState.tabs) {
           if (tab.type !== 'note' || !tab.noteId) continue;
           if (!freshById.has(tab.noteId)) {
-            tabsState.setNoteTabExternalUpdate(tab.noteId, false);
-            tabsState.closeTab(`note:${tab.noteId}`);
-            broadcastNoteChanged({
-              action: 'deleted',
-              noteId: tab.noteId,
-              sourceId: EXTERNAL_NOTE_WRITE_SOURCE_ID,
-            });
+            handleExternallyDeletedNote(tabsState, tab.noteId);
           }
         }
       } else {
         for (const note of freshNotes) {
+          clearPendingExternalDeleteDraft(note.id);
           const previous = previousNotes.get(note.id);
           if (!previous) {
             broadcastNoteChanged({
@@ -250,15 +455,17 @@ export function startExternalNoteSyncBridge(deps: ExternalNoteSyncDeps = {}): ()
         }
 
         const tabsState = getTabsState();
+        const handledDeleted = new Set<string>();
         for (const previousId of previousNotes.keys()) {
           if (freshById.has(previousId)) continue;
-          tabsState.setNoteTabExternalUpdate(previousId, false);
-          tabsState.closeTab(`note:${previousId}`);
-          broadcastNoteChanged({
-            action: 'deleted',
-            noteId: previousId,
-            sourceId: EXTERNAL_NOTE_WRITE_SOURCE_ID,
-          });
+          handledDeleted.add(previousId);
+          handleExternallyDeletedNote(tabsState, previousId);
+        }
+        for (const tab of tabsState.tabs) {
+          if (tab.type !== 'note' || !tab.noteId) continue;
+          if (freshById.has(tab.noteId) || handledDeleted.has(tab.noteId)) continue;
+          handledDeleted.add(tab.noteId);
+          handleExternallyDeletedNote(tabsState, tab.noteId);
         }
       }
 

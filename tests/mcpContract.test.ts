@@ -21,7 +21,7 @@ const {
 const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 
-const EXPECTED_TOOL_COUNT = 65;
+const EXPECTED_TOOL_COUNT = 105;
 
 function createFakeService(overrides: Record<string, (...args: any[]) => any> = {}) {
   const calls: Array<{ method: string; args: any[] }> = [];
@@ -174,8 +174,8 @@ test('every tool declares valid MCP annotations aligned with read/write guards',
   const readOnlyTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === true);
   const writeTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === false);
 
-  assert.equal(readOnlyTools.length, 32, 'expected 32 read-only MCP tools');
-  assert.equal(writeTools.length, 33, 'expected 33 write MCP tools');
+  assert.equal(readOnlyTools.length, 52, 'expected 52 read-only MCP tools');
+  assert.equal(writeTools.length, 53, 'expected 53 write MCP tools');
   assert.equal(readOnlyTools.length + writeTools.length, TOOLS.length);
 
   for (const tool of TOOLS) {
@@ -452,7 +452,13 @@ test('resources methods are registered and unknown methods return JSON-RPC -3260
     jsonrpc: '2.0', id: 30, method: 'resources/list', params: {},
   });
   assert.equal(resources.errors.length, 0);
-  assert.equal(resources.results[0].result.resources.length, 2);
+  assert.equal(resources.results[0].result.resources.length, 3);
+  assert.ok(
+    resources.results[0].result.resources.some(
+      (resource: { uri: string }) => resource.uri === 'paperquay://server/capabilities',
+    ),
+    'resources/list must include paperquay://server/capabilities',
+  );
   const templates = await callMessage(service, {
     jsonrpc: '2.0', id: 31, method: 'resources/templates/list', params: {},
   });

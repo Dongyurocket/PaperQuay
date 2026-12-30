@@ -196,10 +196,10 @@ export default function PaperDetailsStatusBar({
       ? 'warning'
       : effectiveRagStatus === 'excluded'
         ? 'muted'
-        : effectiveRagStatus === 'ready'
+        : effectiveRagStatus === 'ready' || effectiveRagStatus === 'lexical-only'
           ? 'success'
           : 'neutral';
-  const ragDone = effectiveRagStatus === 'ready';
+  const ragDone = effectiveRagStatus === 'ready' || effectiveRagStatus === 'lexical-only';
   const mineruDone = Boolean(paperStatus?.mineruParsed || mineruTask?.status === 'success');
   const overviewDone = Boolean(paper.aiSummary?.trim() || overviewTask?.status === 'success');
 

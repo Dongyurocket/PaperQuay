@@ -8,10 +8,37 @@ const MCP_BUNDLE_MANIFEST_FILE = 'bundle-manifest.json';
 const MCP_BUNDLE_SCHEMA_VERSION = 2;
 const MCP_BUNDLE_SOURCE_ENTRY = 'bin/paperquay-mcp.cjs';
 const MCP_BUNDLE_SOURCE_WORKER_ENTRY = 'electron/backend/ragWorker.cjs';
+const MCP_BUNDLE_SOURCE_CLI_ENTRY = 'bin/paperquay-cli.cjs';
 const MCP_BUNDLE_SERVER_FILE = 'server.cjs';
 const MCP_BUNDLE_WORKER_FILE = 'ragWorker.cjs';
+const MCP_BUNDLE_CLI_FILE = 'cli.cjs';
 
 /** @typedef {{ root?: string, outDir?: string, sourceFiles?: string[] }} BundleOptions */
+
+/**
+ * Deterministic ASCII/codepoint sort comparator (locale-independent).
+ * Matches `electron/shared/mcpClientDiagnostics.cjs` and `electron/core/operationCatalog.cjs`.
+ * @param {string} left
+ * @param {string} right
+ * @returns {number}
+ */
+function compareCodepoint(left, right) {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+/**
+ * Compute SHA-256 over sorted unique tool names joined by `\n`.
+ * @param {readonly string[]} toolNames
+ * @returns {string}
+ */
+function computeToolNamesHash(toolNames) {
+  const sorted = [...new Set((Array.isArray(toolNames) ? toolNames : []).map((n) => String(n)))].sort(
+    compareCodepoint,
+  );
+  return crypto.createHash('sha256').update(sorted.join('\n'), 'utf8').digest('hex');
+}
 
 /** @param {string} filePath */
 function sha256File(filePath) {
@@ -24,8 +51,46 @@ function readPackageVersion(root) {
   return String(packageJson.version ?? '');
 }
 
-function currentToolCount() {
-  return require('./mcp/mcpTools.cjs').TOOLS.length;
+/**
+ * Build deterministic tool list, SHA-256 hash, and profile summary (`full` + `core`) from `mcpTools.cjs`.
+ */
+function currentToolCatalogSummary() {
+  const { TOOLS, TOOL_ANNOTATIONS, getToolsForProfile } = require('./mcp/mcpTools.cjs');
+  /** @param {Array<{ name: string }>} list */
+  const summarize = (list) => {
+    const toolNames = [...new Set(list.map((tool) => String(tool.name)))].sort(compareCodepoint);
+    const toolNamesHash = computeToolNamesHash(toolNames);
+    let readOnlyCount = 0;
+    for (const name of toolNames) {
+      if (TOOL_ANNOTATIONS?.[name]?.readOnlyHint === true) {
+        readOnlyCount += 1;
+      }
+    }
+    const writeCount = toolNames.length - readOnlyCount;
+    return {
+      toolCount: toolNames.length,
+      readOnlyCount,
+      writeCount,
+      toolNames,
+      toolNamesHash,
+    };
+  };
+
+  const full = summarize(TOOLS);
+  const coreTools = typeof getToolsForProfile === 'function' ? getToolsForProfile('core') : [];
+  const core = summarize(coreTools);
+
+  return {
+    toolCount: full.toolCount,
+    readOnlyCount: full.readOnlyCount,
+    writeCount: full.writeCount,
+    toolNames: full.toolNames,
+    toolNamesHash: full.toolNamesHash,
+    profiles: {
+      full,
+      core,
+    },
+  };
 }
 
 /** @param {string} root @param {string} [outDir] */
@@ -91,7 +156,7 @@ function collectSourceFilesFromMetafiles(root, metafiles) {
   return [...files].sort();
 }
 
-/** Generate a manifest after server.cjs and ragWorker.cjs have been written.
+/** Generate a manifest after server.cjs and ragWorker.cjs (and optional cli.cjs) have been written.
  * @param {BundleOptions} [options]
  */
 function buildMcpBundleManifest({ root, outDir, sourceFiles } = {}) {
@@ -101,10 +166,17 @@ function buildMcpBundleManifest({ root, outDir, sourceFiles } = {}) {
   if (fs.existsSync(path.join(resolvedRoot, MCP_BUNDLE_SOURCE_WORKER_ENTRY))) {
     defaultFiles.push(MCP_BUNDLE_SOURCE_WORKER_ENTRY);
   }
+  const hasCliSource = fs.existsSync(path.join(resolvedRoot, MCP_BUNDLE_SOURCE_CLI_ENTRY));
+  const cliBundlePath = path.join(bundleDir, MCP_BUNDLE_CLI_FILE);
+  const hasCliBundle = fs.existsSync(cliBundlePath);
+  if (hasCliSource && hasCliBundle) {
+    defaultFiles.push(MCP_BUNDLE_SOURCE_CLI_ENTRY);
+  }
   const inputs = normalizeSourceFiles(resolvedRoot, sourceFiles ?? defaultFiles);
   if (inputs.length === 0) throw new Error('MCP sourceFiles must contain at least one input');
   const sourceGraphSha256 = computeSourceGraphSha256(resolvedRoot, inputs);
   if (sourceGraphSha256 === null) throw new Error('MCP sourceFiles contains a missing source file');
+  const catalog = currentToolCatalogSummary();
   return {
     schemaVersion: MCP_BUNDLE_SCHEMA_VERSION,
     name: 'paperquay-mcp',
@@ -113,13 +185,23 @@ function buildMcpBundleManifest({ root, outDir, sourceFiles } = {}) {
     workerFile: MCP_BUNDLE_WORKER_FILE,
     sourceEntry: MCP_BUNDLE_SOURCE_ENTRY,
     sourceWorkerEntry: MCP_BUNDLE_SOURCE_WORKER_ENTRY,
+    ...(hasCliBundle ? {
+      cliEntry: MCP_BUNDLE_CLI_FILE,
+      ...(hasCliSource ? { sourceCliEntry: MCP_BUNDLE_SOURCE_CLI_ENTRY } : {}),
+      cliSha256: sha256File(cliBundlePath),
+    } : {}),
     entrySha256: sha256File(path.join(resolvedRoot, MCP_BUNDLE_SOURCE_ENTRY)),
     sourceGraphSha256,
     inputFileCount: inputs.length,
     sourceFiles: inputs,
     serverSha256: sha256File(path.join(bundleDir, MCP_BUNDLE_SERVER_FILE)),
     workerSha256: sha256File(path.join(bundleDir, MCP_BUNDLE_WORKER_FILE)),
-    toolCount: currentToolCount(),
+    toolCount: catalog.toolCount,
+    readOnlyCount: catalog.readOnlyCount,
+    writeCount: catalog.writeCount,
+    toolNames: catalog.toolNames,
+    toolNamesHash: catalog.toolNamesHash,
+    profiles: catalog.profiles,
   };
 }
 
@@ -144,6 +226,8 @@ function readMcpBundleManifest({ root, outDir } = {}) {
 const FORBIDDEN_MCP_BUNDLE_MARKERS = Object.freeze([
   'node_modules/electron/index.js',
   'Downloading Electron binary',
+  'node_modules/pdfjs-dist/legacy/build/pdf.mjs',
+  'node_modules/pdfjs-dist/build/pdf.mjs',
 ]);
 
 /** @param {string} bundleDir @param {Record<string, unknown>} manifest
@@ -155,10 +239,15 @@ function auditRuntimeFiles(bundleDir, manifest) {
     problems.push(`bundle manifest schema ${String(manifest.schemaVersion)} is not supported`);
   }
   if (manifest.name !== 'paperquay-mcp') problems.push('bundle manifest name must be paperquay-mcp');
-  for (const [field, file, hashField] of [
+  /** @type {Array<[string, string, string]>} */
+  const runtimeChecks = [
     ['runtimeEntry', MCP_BUNDLE_SERVER_FILE, 'serverSha256'],
     ['workerFile', MCP_BUNDLE_WORKER_FILE, 'workerSha256'],
-  ]) {
+  ];
+  if (manifest.cliEntry || manifest.cliSha256) {
+    runtimeChecks.push(['cliEntry', MCP_BUNDLE_CLI_FILE, 'cliSha256']);
+  }
+  for (const [field, file, hashField] of runtimeChecks) {
     // Only these fixed local filenames may be opened, regardless of manifest input.
     if (manifest[field] !== file) problems.push(`bundle manifest ${field} must be ${file}`);
     try {
@@ -170,7 +259,7 @@ function auditRuntimeFiles(bundleDir, manifest) {
       const sourceText = rawBuffer.toString('utf8');
       for (const marker of FORBIDDEN_MCP_BUNDLE_MARKERS) {
         if (sourceText.includes(marker)) {
-          problems.push(`${file} embeds forbidden electron wrapper marker "${marker}"; run "npm run mcp:bundle"`);
+          problems.push(`${file} embeds forbidden bundle marker "${marker}"; run "npm run mcp:bundle"`);
         }
       }
     } catch (error) {
@@ -224,9 +313,18 @@ function auditMcpBundle({ root, outDir } = {}) {
     if (manifest.version !== version) {
       problems.push(`bundle version ${String(manifest.version)} does not match package.json ${version}`);
     }
-    const toolCount = currentToolCount();
-    if (manifest.toolCount !== toolCount) {
-      problems.push(`bundle exposes ${String(manifest.toolCount)} tools, source exposes ${toolCount}`);
+    const catalog = currentToolCatalogSummary();
+    if (manifest.toolCount !== catalog.toolCount) {
+      problems.push(`bundle exposes ${String(manifest.toolCount)} tools, source exposes ${catalog.toolCount}`);
+    }
+    if (Array.isArray(manifest.toolNames)) {
+      const manifestNames = manifest.toolNames.map(String);
+      if (JSON.stringify(manifestNames) !== JSON.stringify(catalog.toolNames)) {
+        problems.push('bundle manifest toolNames drifted from current MCP tool registry; run "npm run mcp:bundle"');
+      }
+    }
+    if (typeof manifest.toolNamesHash === 'string' && manifest.toolNamesHash && manifest.toolNamesHash !== catalog.toolNamesHash) {
+      problems.push('bundle manifest toolNamesHash drifted from current MCP tool registry; run "npm run mcp:bundle"');
     }
     if (!Array.isArray(manifest.sourceFiles) || manifest.sourceFiles.length === 0) {
       problems.push('bundle manifest sourceFiles must be a nonempty array');
@@ -256,8 +354,12 @@ module.exports = {
   MCP_BUNDLE_SCHEMA_VERSION,
   MCP_BUNDLE_SOURCE_ENTRY,
   MCP_BUNDLE_SOURCE_WORKER_ENTRY,
+  MCP_BUNDLE_SOURCE_CLI_ENTRY,
   MCP_BUNDLE_SERVER_FILE,
   MCP_BUNDLE_WORKER_FILE,
+  MCP_BUNDLE_CLI_FILE,
+  computeToolNamesHash,
+  currentToolCatalogSummary,
   computeSourceGraphSha256,
   collectSourceFilesFromMetafiles,
   buildMcpBundleManifest,

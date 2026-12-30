@@ -24,6 +24,7 @@ import { parseMineruPagesOffThread } from './mineruParseWorker';
 import { prepareReaderRagDocument } from './readerRag';
 import { buildMineruCachePaths } from '../../utils/mineruCache';
 import { applyPdfjsRepairPatchToBlocks } from '../../shared/pdfjsBlockRepairCore.cjs';
+import { canUseOriginal } from './readerAttachments';
 
 /**
  * MinerU 解析完成后，把文献的 MinerU markdown 源纳入本地 RAG 知识库索引，
@@ -676,4 +677,92 @@ export async function indexLibraryPaperMineruSource(input: {
   }
 
   return mergeLibraryRagIndexResults(results);
+}
+
+export interface ScheduleLibraryItemRagIndexingInput {
+  item: WorkspaceItem;
+  settings: Pick<
+    ReaderSettings,
+    | 'localRagEnabled'
+    | 'ragSourceMode'
+    | 'ragAutoIndexAfterParse'
+    | 'embeddingBaseUrl'
+    | 'embeddingModel'
+    | 'embeddingDimensions'
+    | 'embeddingRequestTimeoutSeconds'
+    | 'embeddingBatchSize'
+    | 'mineruCacheDir'
+  > & { ragEmbeddingConcurrency?: number };
+  embeddingApiKey: string;
+  blocks?: PositionedMineruBlock[];
+  mineruPath?: string;
+  contentJsonText?: string | null;
+  contentJsonPath?: string | null;
+  middleJsonPath?: string | null;
+  markdownText?: string | null;
+  markdownPath?: string | null;
+  force?: boolean;
+  skipIfSignatureMismatch?: boolean;
+  signal?: AbortSignal;
+  l: <T>(zh: T, en: T) => T;
+  onIndexed?: (item: WorkspaceItem) => void;
+  onError?: (error: unknown, item: WorkspaceItem) => void;
+  deps?: PrepareLibraryMineruDeps;
+}
+
+/**
+ * 统一判定某篇已解析文献是否允许在解析后自动纳入本地 RAG 索引（S5）。
+ */
+export function canAutoIndexParsedLibraryItem(
+  item: WorkspaceItem,
+  settings: Pick<ReaderSettings, 'ragAutoIndexAfterParse'>,
+): boolean {
+  return (
+    settings.ragAutoIndexAfterParse !== false
+    && canUseOriginal(item)
+    && item.ragEnabled !== false
+  );
+}
+
+/**
+ * 批量解析、单篇文库解析与阅读器单篇解析共用的解析后自动 RAG 入库调度器（S5）。
+ * 严格校验 `settings.ragAutoIndexAfterParse !== false && canUseOriginal(item) && item.ragEnabled !== false`。
+ */
+export function scheduleLibraryItemRagIndexing(
+  input: ScheduleLibraryItemRagIndexingInput,
+): Promise<LibraryRagIndexResult> | null {
+  if (!canAutoIndexParsedLibraryItem(input.item, input.settings)) {
+    return null;
+  }
+
+  return indexLibraryPaperMineruSource({
+    item: input.item,
+    settings: input.settings,
+    embeddingApiKey: input.embeddingApiKey,
+    blocks: input.blocks,
+    mineruPath: input.mineruPath,
+    contentJsonText: input.contentJsonText,
+    contentJsonPath: input.contentJsonPath,
+    middleJsonPath: input.middleJsonPath,
+    markdownText: input.markdownText,
+    markdownPath: input.markdownPath,
+    force: input.force,
+    skipIfSignatureMismatch: input.skipIfSignatureMismatch,
+    signal: input.signal,
+    l: input.l,
+    deps: input.deps,
+  })
+    .then((result) => {
+      if (result.outcome === 'indexed') {
+        input.onIndexed?.(input.item);
+      }
+      return result;
+    })
+    .catch((error) => {
+      input.onError?.(error, input.item);
+      return {
+        outcome: 'failed' as const,
+        errorMessage: error instanceof Error ? error.message : String(error),
+      };
+    });
 }

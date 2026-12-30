@@ -531,6 +531,7 @@ export async function loadPdfBinary(source: PdfSource): Promise<Uint8Array | nul
 }
 
 export interface MineruCloudParseOptions {
+  requestId?: string;
   apiToken?: string;
   apiTokens?: string[];
   apiBaseUrl?: string;
@@ -546,6 +547,7 @@ export interface MineruCloudParseOptions {
 }
 
 export interface MineruCloudParseResult {
+  requestId?: string;
   taskId?: string;
   batchId: string;
   dataId: string;
@@ -562,9 +564,19 @@ export interface MineruCloudParseResult {
   markdownPath: string | null;
   layoutJsonPath: string | null;
   zipEntries: string[];
+  deliveredByPath?: boolean;
+  mergedContentBytes?: number;
+  pageCount?: number;
+  blockCount?: number;
   mineruBackend?: string;
   mineruOcrEnable?: boolean;
   mineruVersion?: string;
+}
+
+export interface CancelMineruCloudParseResult {
+  ok: boolean;
+  cancelled: boolean;
+  requestId: string;
 }
 
 export async function runMineruCloudParse(
@@ -574,6 +586,22 @@ export async function runMineruCloudParse(
     return await invoke<MineruCloudParseResult>('run_mineru_cloud_parse', { options });
   } catch (error) {
     throw new Error(toErrorMessage(error, '调用 MinerU 云端解析失败'));
+  }
+}
+
+export async function cancelMineruCloudParse(
+  requestId: string,
+): Promise<CancelMineruCloudParseResult> {
+  const normalizedRequestId = requestId.trim();
+  if (!normalizedRequestId) {
+    return { ok: false, cancelled: false, requestId: '' };
+  }
+  try {
+    return await invoke<CancelMineruCloudParseResult>('cancel_mineru_cloud_parse', {
+      requestId: normalizedRequestId,
+    });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '取消 MinerU 云端解析失败'));
   }
 }
 

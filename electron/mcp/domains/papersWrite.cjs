@@ -13,7 +13,10 @@ const {
 } = require('./shared.cjs');
 
 const {
+  SET_CATEGORY_RAG_ENABLED_OPERATION,
+  SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION,
   batchUpdatePapers,
+  setCategoryRagEnabled,
   setPaperCategories,
   setPapersRagEnabled,
 } = require('./papersBatchWrite.cjs');
@@ -188,6 +191,7 @@ function importPdfs(service, {
       }
       const stat = fs.statSync(storedPath);
 
+      const preserveOriginalPath = settings.preserveOriginalPath !== false;
       const paper = buildImportedPaperRecord({
         paperId,
         attachmentId,
@@ -197,7 +201,7 @@ function importPdfs(service, {
         categoryIds: resolvedCategoryId ? [resolvedCategoryId] : [],
         attachment: {
           ownership: effectiveMode === 'keep' ? 'external' : 'managed',
-          originalPath: sourcePath,
+          originalPath: preserveOriginalPath ? sourcePath : null,
           originalFileName,
           storedPath,
           relativePath,
@@ -729,6 +733,8 @@ function deletePapers(service, {
 }
 
 module.exports = {
+  SET_CATEGORY_RAG_ENABLED_OPERATION,
+  SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION,
   batchUpdatePapers,
   deletePapers,
   describeDeletePreview,
@@ -736,6 +742,7 @@ module.exports = {
   manageCategory,
   previewDeletePapers,
   removeRagIndexes,
+  setCategoryRagEnabled,
   setPaperCategories,
   setPapersRagEnabled,
   updatePaper,

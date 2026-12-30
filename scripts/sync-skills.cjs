@@ -11,6 +11,7 @@
  *   node scripts/sync-skills.cjs                       # 同步默认目标（--sync 为兼容别名）
  *   node scripts/sync-skills.cjs --all                 # 同步所有自动探测到的本机目标目录
  *   node scripts/sync-skills.cjs --check               # 只检查，不一致时退出码 1
+ *   node scripts/sync-skills.cjs --check --strict-version # 遇版本元数据过期/缺失亦返回非 0 退出码
  *   node scripts/sync-skills.cjs --target=DIR          # 指定目标目录（可多次传参）
  *   node scripts/sync-skills.cjs --dry-run             # 打印将发生的变更
  */
@@ -35,6 +36,7 @@ const VERSION = getCurrentVersion();
 function parseArgs(argv) {
   const options = {
     check: false,
+    strictVersion: false,
     sync: false,
     dryRun: false,
     all: false,
@@ -43,6 +45,7 @@ function parseArgs(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--check') options.check = true;
+    else if (arg === '--strict-version') options.strictVersion = true;
     else if (arg === '--sync') options.sync = true;
     else if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--all') options.all = true;
@@ -316,8 +319,14 @@ function main() {
       const drift = diff.changed.filter((name) => !pending.includes(name));
       if (drift.length) problems.push(`stale content: ${drift.join(', ')}`);
       if (pending.length) console.log(`Pending SKILL.md edits (installed copy matches HEAD) at ${targetDir}: ${pending.join(', ')}`);
-      if (diff.missingMeta.length) console.log(`Missing metadata (content matches) at ${targetDir}: ${diff.missingMeta.join(', ')}`);
-      if (diff.staleMeta.length) console.log(`Version only (content matches) at ${targetDir}: ${diff.staleMeta.join(', ')}`);
+      if (diff.missingMeta.length) {
+        if (args.strictVersion) problems.push(`missing metadata: ${diff.missingMeta.join(', ')}`);
+        else console.log(`Missing metadata (content matches) at ${targetDir}: ${diff.missingMeta.join(', ')}`);
+      }
+      if (diff.staleMeta.length) {
+        if (args.strictVersion) problems.push(`stale version metadata: ${diff.staleMeta.join(', ')}`);
+        else console.log(`Version only (content matches) at ${targetDir}: ${diff.staleMeta.join(', ')}`);
+      }
       if (diff.orphaned.length > 0) problems.push(`orphaned: ${diff.orphaned.join(', ')}`);
       if (problems.length > 0) {
         hasFailure = true;
@@ -365,6 +374,7 @@ module.exports = {
   detectSkillTargets,
   hasAnyPaperQuaySkill,
   listSkillNames,
+  parseArgs,
   SOURCE_DIR,
   VERSION,
 };

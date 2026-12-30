@@ -1,4 +1,5 @@
 import {
+  readLocalTextFileIfExists,
   runMineruCloudParse,
   type MineruCloudParseOptions,
   type MineruCloudParseResult,
@@ -16,6 +17,9 @@ import { isPageDecorationBlockType } from '../../shared/typographyNormalize.cjs'
 import type { MineruModelVersion, MineruOcrMode } from '../../types/reader';
 import type { PdfTextHealthReport } from './pdfHealthProbe';
 
+export const DELIVERED_ARTIFACT_MISSING_CODE = 'DELIVERED_ARTIFACT_MISSING';
+export const DELIVERED_ARTIFACT_PATH_UNSAFE_CODE = 'DELIVERED_ARTIFACT_PATH_UNSAFE';
+
 export interface MineruParseWithFallbackResult {
   result: MineruCloudParseResult;
   jsonText: string;
@@ -23,6 +27,8 @@ export interface MineruParseWithFallbackResult {
   usedOcr: boolean;
   resolvedLanguage: string;
   modelVersion: MineruModelVersion;
+  deliveredByPath?: boolean;
+  resolvedJsonPath?: string | null;
 }
 
 /** 当前唯一的结构识别引擎标签。缓存契约统一为 MinerU。 */
@@ -60,12 +66,151 @@ export function detectMineruLanguageFromText(sampleText: string): 'ch' | 'en' {
   return 'ch';
 }
 
+/** 判断异常是否属于主动取消/中止。 */
+export function isMineruAbortError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const candidate = error as { name?: unknown; code?: unknown; message?: unknown };
+  if (candidate.name === 'AbortError' || candidate.code === 'MINERU_PARSE_CANCELLED') {
+    return true;
+  }
+  return typeof candidate.message === 'string'
+    && /\b(MINERU_PARSE_CANCELLED|MinerU parse (?:aborted|cancelled))\b/i.test(candidate.message);
+}
+
+function normalizeComparableFsPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return null;
+  }
+  // 拒绝 UNC 网络路径与相对路径，仅接受 POSIX/Windows 绝对路径。
+  if (/^\\\\|^\/\//.test(trimmed)) {
+    return null;
+  }
+  const isWindowsDrive = /^[A-Za-z]:[\\/]/.test(trimmed);
+  const isPosixAbsolute = trimmed.startsWith('/');
+  if (!isWindowsDrive && !isPosixAbsolute) {
+    return null;
+  }
+  const slashPath = trimmed.replace(/\\/g, '/');
+  const rawSegments = slashPath.split('/');
+  // 严格拒绝任何显式 ".." 路径穿越段。
+  if (rawSegments.some((segment) => segment === '..')) {
+    return null;
+  }
+  const normalizedSegments: string[] = [];
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const seg = rawSegments[i];
+    if (i === 0 && isWindowsDrive) {
+      normalizedSegments.push(seg.toLowerCase());
+      continue;
+    }
+    if (!seg || seg === '.') {
+      continue;
+    }
+    normalizedSegments.push(isWindowsDrive ? seg.toLowerCase() : seg);
+  }
+  if (isWindowsDrive) {
+    return normalizedSegments.join('/');
+  }
+  return `/${normalizedSegments.join('/')}`;
+}
+
+/**
+ * 校验路径交付的 MinerU 产物是否位于已授权缓存根目录内，严格拒绝 `..` 与路径逃逸。
+ */
+export function isAuthorizedMineruArtifactPath(
+  artifactPath: string | null | undefined,
+  authorizedRoots: readonly (string | null | undefined)[],
+): boolean {
+  if (typeof artifactPath !== 'string' || !artifactPath.trim()) {
+    return false;
+  }
+  const normalizedTarget = normalizeComparableFsPath(artifactPath);
+  if (!normalizedTarget) {
+    return false;
+  }
+  for (const root of authorizedRoots) {
+    if (typeof root !== 'string' || !root.trim()) {
+      continue;
+    }
+    const normalizedRoot = normalizeComparableFsPath(root);
+    if (!normalizedRoot) {
+      continue;
+    }
+    if (
+      normalizedTarget === normalizedRoot
+      || normalizedTarget.startsWith(`${normalizedRoot}/`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 判断某个落盘产物路径是否已位于目标缓存目录内（跳过巨型 JSON/MD 二次 IPC 写盘）。
+ */
+export function isArtifactAlreadyInCacheDir(
+  artifactPath: string | null | undefined,
+  targetCacheDir: string | null | undefined,
+): boolean {
+  if (!targetCacheDir?.trim() || !artifactPath?.trim()) {
+    return false;
+  }
+  return isAuthorizedMineruArtifactPath(artifactPath, [targetCacheDir]);
+}
+
+/**
+ * 构造写入缓存所需的文本载荷：若产物已落盘在目标缓存目录内，或以 deliveredByPath 交付且已在目标目录，
+ * 跳过对应巨型 JSON/Markdown 的二次 IPC 写盘，仅允许调用方写入轻量的 manifest.json。
+ */
+export function buildMineruCacheWritePayload(
+  result: Pick<
+    MineruCloudParseResult,
+    | 'contentJsonText'
+    | 'middleJsonText'
+    | 'markdownText'
+    | 'contentJsonPath'
+    | 'middleJsonPath'
+    | 'markdownPath'
+    | 'deliveredByPath'
+  >,
+  targetCacheDir?: string | null,
+): {
+  contentJsonText: string | null;
+  middleJsonText: string | null;
+  markdownText: string | null;
+  skippedAlreadyCached: boolean;
+} {
+  const skipContent = isArtifactAlreadyInCacheDir(result.contentJsonPath, targetCacheDir)
+    || (result.deliveredByPath === true && !result.contentJsonText?.trim());
+  const skipMiddle = isArtifactAlreadyInCacheDir(result.middleJsonPath, targetCacheDir)
+    || (result.deliveredByPath === true && !result.middleJsonText?.trim());
+  const skipMarkdown = isArtifactAlreadyInCacheDir(result.markdownPath, targetCacheDir)
+    || (result.deliveredByPath === true && !result.markdownText?.trim());
+
+  return {
+    contentJsonText: skipContent ? null : (result.contentJsonText ?? null),
+    middleJsonText: skipMiddle ? null : (result.middleJsonText ?? null),
+    markdownText: skipMarkdown ? null : (result.markdownText ?? null),
+    skippedAlreadyCached: Boolean(
+      isArtifactAlreadyInCacheDir(result.contentJsonPath, targetCacheDir)
+      || isArtifactAlreadyInCacheDir(result.middleJsonPath, targetCacheDir)
+      || isArtifactAlreadyInCacheDir(result.markdownPath, targetCacheDir),
+    ),
+  };
+}
+
 /** 阅读器、文献库与批量任务共用的 MinerU 云端请求参数。 */
 export interface MineruParseRequest {
+  requestId?: string;
   reparse?: boolean;
   documentKey?: string;
   pdfPath: string;
   extractDir?: string;
+  allowedCacheRoots?: string[];
   mineruApiToken: string;
   mineruApiBaseUrl?: string;
   modelVersion?: MineruModelVersion;
@@ -111,27 +256,172 @@ function createEmptyResultError() {
   return new Error('MinerU returned an empty structured result.');
 }
 
+function createDeliveredArtifactError(
+  code: typeof DELIVERED_ARTIFACT_MISSING_CODE | typeof DELIVERED_ARTIFACT_PATH_UNSAFE_CODE,
+  message: string,
+): Error & { code: string } {
+  const error = new Error(message) as Error & { code: string };
+  error.code = code;
+  return error;
+}
+
 function shouldRetryWithOcr(error: unknown) {
+  if (isMineruAbortError(error)) {
+    return false;
+  }
+  if (error && typeof error === 'object') {
+    const code = (error as { code?: unknown }).code;
+    if (
+      code === DELIVERED_ARTIFACT_MISSING_CODE
+      || code === DELIVERED_ARTIFACT_PATH_UNSAFE_CODE
+      || code === 'MINERU_PARSE_CANCELLED'
+    ) {
+      return false;
+    }
+  }
+
   const message = error instanceof Error ? error.message : String(error ?? '');
 
   if (!message.trim()) {
     return true;
   }
 
-  return !/(api\s*token|authorization|unauthori[sz]ed|forbidden|http\s*(?:401|403)|upload url|upload failed|zip download|timed?\s*out|timeout|200\s*pages?|exceeds?\s*limit|200\s*页|页数超出|200\s*mb)/i.test(
+  return !/(DELIVERED_ARTIFACT_MISSING|DELIVERED_ARTIFACT_PATH_UNSAFE|MINERU_PARSE_CANCELLED|api\s*token|authorization|unauthori[sz]ed|forbidden|http\s*(?:401|403)|upload url|upload failed|zip download|timed?\s*out|timeout|200\s*pages?|exceeds?\s*limit|200\s*页|页数超出|200\s*mb)/i.test(
     message,
   );
+}
+
+async function resolveDeliveredArtifactsFromDisk(
+  result: MineruCloudParseResult,
+  authorizedRoots: readonly (string | null | undefined)[],
+): Promise<{
+  hydratedSource: Pick<MineruCloudParseResult, 'contentJsonText' | 'middleJsonText' | 'markdownText'>;
+  resolvedJsonPath: string | null;
+}> {
+  const candidateEntries: Array<{
+    field: 'contentJsonText' | 'middleJsonText' | 'markdownText';
+    pathValue: string | null | undefined;
+  }> = [
+    { field: 'contentJsonText', pathValue: result.contentJsonPath },
+    { field: 'middleJsonText', pathValue: result.middleJsonPath },
+    { field: 'markdownText', pathValue: result.markdownPath },
+  ];
+
+  const nonEmptyEntries = candidateEntries.filter(
+    (entry): entry is { field: 'contentJsonText' | 'middleJsonText' | 'markdownText'; pathValue: string } =>
+      typeof entry.pathValue === 'string' && entry.pathValue.trim().length > 0,
+  );
+
+  if (nonEmptyEntries.length === 0) {
+    throw createDeliveredArtifactError(
+      DELIVERED_ARTIFACT_MISSING_CODE,
+      `${DELIVERED_ARTIFACT_MISSING_CODE}: MinerU marked result as deliveredByPath without any artifact path.`,
+    );
+  }
+
+  const effectiveRoots = authorizedRoots.filter(
+    (root): root is string => typeof root === 'string' && root.trim().length > 0,
+  );
+  if (effectiveRoots.length === 0 && typeof result.assetRootDir === 'string' && result.assetRootDir.trim()) {
+    effectiveRoots.push(result.assetRootDir.trim());
+  }
+
+  for (const entry of nonEmptyEntries) {
+    if (!isAuthorizedMineruArtifactPath(entry.pathValue, effectiveRoots)) {
+      throw createDeliveredArtifactError(
+        DELIVERED_ARTIFACT_PATH_UNSAFE_CODE,
+        `${DELIVERED_ARTIFACT_PATH_UNSAFE_CODE}: Refusing to read MinerU artifact outside authorized cache root: ${entry.pathValue}`,
+      );
+    }
+  }
+
+  const hydratedSource: {
+    contentJsonText: string | null;
+    middleJsonText: string | null;
+    markdownText: string | null;
+  } = {
+    contentJsonText: result.contentJsonText ?? null,
+    middleJsonText: result.middleJsonText ?? null,
+    markdownText: result.markdownText ?? null,
+  };
+
+  let readAnyFile = false;
+  let resolvedJsonPath: string | null = null;
+
+  for (const entry of nonEmptyEntries) {
+    if (hydratedSource[entry.field]?.trim()) {
+      readAnyFile = true;
+      if (!resolvedJsonPath && entry.field !== 'markdownText') {
+        resolvedJsonPath = entry.pathValue;
+      }
+      continue;
+    }
+
+    let text: string | null = null;
+    try {
+      text = await readLocalTextFileIfExists(entry.pathValue);
+    } catch {
+      text = null;
+    }
+
+    if (text?.trim()) {
+      hydratedSource[entry.field] = text;
+      readAnyFile = true;
+      if (!resolvedJsonPath && entry.field !== 'markdownText') {
+        resolvedJsonPath = entry.pathValue;
+      }
+    }
+  }
+
+  if (!readAnyFile) {
+    throw createDeliveredArtifactError(
+      DELIVERED_ARTIFACT_MISSING_CODE,
+      `${DELIVERED_ARTIFACT_MISSING_CODE}: Delivered MinerU artifact files were missing or empty on disk.`,
+    );
+  }
+
+  return {
+    hydratedSource,
+    resolvedJsonPath: resolvedJsonPath ?? result.contentJsonPath ?? result.middleJsonPath ?? null,
+  };
 }
 
 async function runAttempt(
   options: MineruCloudParseOptions,
   usedOcr: boolean,
+  allowedCacheRoots?: readonly string[],
 ): Promise<MineruParseWithFallbackResult> {
   const result = await runMineruCloudParse({
     ...options,
     isOcr: usedOcr,
   });
-  const { jsonText, blockCount } = selectValidMineruSource(result);
+
+  const hasInlineText = Boolean(
+    result.contentJsonText?.trim()
+    || result.middleJsonText?.trim()
+    || result.markdownText?.trim(),
+  );
+  const hasArtifactPaths = Boolean(
+    result.contentJsonPath?.trim()
+    || result.middleJsonPath?.trim()
+    || result.markdownPath?.trim(),
+  );
+  const deliveredByPath = result.deliveredByPath === true;
+  const needsPathHydration = deliveredByPath || (!hasInlineText && hasArtifactPaths);
+
+  let sourceForSelection: Pick<MineruCloudParseResult, 'contentJsonText' | 'middleJsonText' | 'markdownText'> = result;
+  let resolvedJsonPath: string | null = result.contentJsonPath ?? result.middleJsonPath ?? null;
+
+  if (needsPathHydration) {
+    const resolved = await resolveDeliveredArtifactsFromDisk(result, [
+      options.extractDir,
+      ...(allowedCacheRoots ?? []),
+    ]);
+    sourceForSelection = resolved.hydratedSource;
+    resolvedJsonPath = resolved.resolvedJsonPath;
+  }
+
+  const { jsonText, blockCount } = selectValidMineruSource(sourceForSelection);
 
   return {
     result,
@@ -140,22 +430,25 @@ async function runAttempt(
     usedOcr,
     resolvedLanguage: options.language ?? 'ch',
     modelVersion: options.modelVersion === 'pipeline' ? 'pipeline' : 'vlm',
+    deliveredByPath,
+    resolvedJsonPath,
   };
 }
 
 export async function runMineruCloudParseWithOcrFallback(
   options: MineruCloudParseOptions,
   onRetry?: () => void,
+  allowedCacheRoots?: readonly string[],
 ): Promise<MineruParseWithFallbackResult> {
   try {
-    return await runAttempt(options, options.isOcr === true);
+    return await runAttempt(options, options.isOcr === true, allowedCacheRoots);
   } catch (firstError) {
     if (options.isOcr === true || !shouldRetryWithOcr(firstError)) {
       throw firstError;
     }
 
     onRetry?.();
-    return runAttempt(options, true);
+    return runAttempt(options, true, allowedCacheRoots);
   }
 }
 
@@ -163,7 +456,8 @@ export async function runMineruCloudParseWithOcrFallback(
  * 按统一 MinerU 参数执行一次结构识别。
  *
  * 保留「空结果 / 结构不可用 → 切 OCR 重试」的兜底，同时支持用户配置的
- * `modelVersion` / `language`（含 `auto` 首页检测） / `ocrMode`。
+ * `modelVersion` / `language`（含 `auto` 首页检测） / `ocrMode`，
+ * 并完整兼容 >2 MiB 路径交付（`deliveredByPath: true`）。
  */
 export async function runDocumentParseWithFallback(
   request: MineruParseRequest,
@@ -205,6 +499,7 @@ export async function runDocumentParseWithFallback(
 
   const result = await runMineruCloudParseWithOcrFallback(
     {
+      requestId: request.requestId,
       apiToken: request.mineruApiToken.trim(),
       apiBaseUrl: request.mineruApiBaseUrl,
       pdfPath: request.pdfPath,
@@ -218,6 +513,7 @@ export async function runDocumentParseWithFallback(
       pollIntervalSecs: request.pollIntervalSecs ?? 5,
     },
     onRetry,
+    request.allowedCacheRoots,
   );
   return {
     ...result,

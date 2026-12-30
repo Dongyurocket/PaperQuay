@@ -22,6 +22,7 @@ import {
   clearLegacyAppSettingsStorage,
   getAppSettingsSecretsSnapshot,
   getAppSettingsSnapshot,
+  hydrateAppSettings,
   patchAppSettingsAndSync,
   patchAppSettingsSecretsAndSync,
   patchZoteroLocalDataDirAndSync,
@@ -29,6 +30,7 @@ import {
   readLegacyAppSettingsStorage,
   subscribeAppSettings,
 } from '../../app/settings/appSettingsCache';
+import { SECRET_KEYS, SETTING_KEYS } from '../../shared/appSettingsContract.cjs';
 import type {
   QaModelPreset,
   ReaderSecrets,
@@ -428,7 +430,10 @@ export function useReaderSettings({
         }
 
         if (!migrated.ok) {
-          throw new Error(migrated.message || 'Failed to migrate the settings document');
+          throw new Error(
+            ('message' in migrated ? migrated.message : undefined)
+            || 'Failed to migrate the settings document',
+          );
         }
 
         const secretDocument = await getAppSettingsSecrets();
@@ -543,64 +548,99 @@ export function useReaderSettings({
     };
   }, []);
 
-  // Notes 与 Reader 共享同一份文档：任一入口改引用样式/界面语言/重排密钥后同步到本 hook。
-  useEffect(() => subscribeAppSettings(() => {
-    const next = getAppSettingsSnapshot();
-    if (next) {
-      if (persistedSettingsRef.current) {
+  // H5：按 SETTING_KEYS / SECRET_KEYS 通用差分合并（包含 mcpAllowParallelWrite 等全部设置键），
+  // 并监听外部进程（MCP/CLI）触发的设置变更事件及时刷新。
+  useEffect(() => {
+    const syncFromSettingsCache = () => {
+      const next = getAppSettingsSnapshot();
+      if (next) {
         const previousPersisted = persistedSettingsRef.current;
-        if (
-          !valuesEqual(previousPersisted.noteCitationStyle, next.settings.noteCitationStyle) ||
-          !valuesEqual(previousPersisted.uiLanguage, next.settings.uiLanguage)
-        ) {
-          persistedSettingsRef.current = {
-            ...previousPersisted,
-            noteCitationStyle: next.settings.noteCitationStyle,
-            uiLanguage: next.settings.uiLanguage,
-          };
+        const changedSettingsKeys: Array<keyof ReaderSettings> = [];
+
+        if (previousPersisted) {
+          let nextPersisted: ReaderSettings | null = null;
+          for (const key of SETTING_KEYS as ReadonlyArray<keyof ReaderSettings>) {
+            if (!valuesEqual(previousPersisted[key], next.settings[key])) {
+              changedSettingsKeys.push(key);
+              if (!nextPersisted) nextPersisted = { ...previousPersisted };
+              (nextPersisted as unknown as Record<string, unknown>)[key] = next.settings[key];
+            }
+          }
+          if (nextPersisted) {
+            persistedSettingsRef.current = nextPersisted;
+          }
         }
+
+        const keysToMerge = previousPersisted
+          ? changedSettingsKeys
+          : (SETTING_KEYS as ReadonlyArray<keyof ReaderSettings>);
+
+        if (keysToMerge.length > 0) {
+          setSettings((current) => {
+            let nextState: ReaderSettings | null = null;
+            for (const key of keysToMerge) {
+              if (!valuesEqual(current[key], next.settings[key])) {
+                if (!nextState) nextState = { ...current };
+                (nextState as unknown as Record<string, unknown>)[key] = next.settings[key];
+              }
+            }
+            return nextState ?? current;
+          });
+        }
+
+        const nextZoteroDir = next.zoteroLocalDataDir.trim();
+        setZoteroLocalDataDirState((current) => (current === nextZoteroDir ? current : nextZoteroDir));
       }
 
-      setSettings((current) => {
-        if (
-          valuesEqual(current.noteCitationStyle, next.settings.noteCitationStyle) &&
-          valuesEqual(current.uiLanguage, next.settings.uiLanguage)
-        ) {
-          return current;
+      const nextSecrets = getAppSettingsSecretsSnapshot();
+      if (nextSecrets) {
+        const previousSecrets = persistedSecretsRef.current;
+        const changedSecretKeys: Array<keyof ReaderSecrets> = [];
+
+        if (previousSecrets) {
+          let nextPersistedSecrets: ReaderSecrets | null = null;
+          for (const key of SECRET_KEYS as ReadonlyArray<keyof ReaderSecrets>) {
+            if (!valuesEqual(previousSecrets[key], nextSecrets[key])) {
+              changedSecretKeys.push(key);
+              if (!nextPersistedSecrets) nextPersistedSecrets = { ...previousSecrets };
+              (nextPersistedSecrets as unknown as Record<string, unknown>)[key] = nextSecrets[key];
+            }
+          }
+          if (nextPersistedSecrets) {
+            persistedSecretsRef.current = nextPersistedSecrets;
+          }
         }
 
-        return {
-          ...current,
-          noteCitationStyle: next.settings.noteCitationStyle,
-          uiLanguage: next.settings.uiLanguage,
-        };
-      });
-    }
+        const secretKeysToMerge = previousSecrets
+          ? changedSecretKeys
+          : (SECRET_KEYS as ReadonlyArray<keyof ReaderSecrets>);
 
-    const nextSecrets = getAppSettingsSecretsSnapshot();
-    if (nextSecrets) {
-      if (
-        persistedSecretsRef.current &&
-        !valuesEqual(persistedSecretsRef.current.rerankApiKey, nextSecrets.rerankApiKey)
-      ) {
-        persistedSecretsRef.current = {
-          ...persistedSecretsRef.current,
-          rerankApiKey: nextSecrets.rerankApiKey,
-        };
+        if (secretKeysToMerge.length > 0) {
+          setReaderSecrets((current) => {
+            let nextState: ReaderSecrets | null = null;
+            for (const key of secretKeysToMerge) {
+              if (!valuesEqual(current[key], nextSecrets[key])) {
+                if (!nextState) nextState = { ...current };
+                (nextState as unknown as Record<string, unknown>)[key] = nextSecrets[key];
+              }
+            }
+            return nextState ?? current;
+          });
+        }
       }
+    };
 
-      setReaderSecrets((current) => {
-        if (valuesEqual(current.rerankApiKey, nextSecrets.rerankApiKey)) {
-          return current;
-        }
+    const unsubscribe = subscribeAppSettings(syncFromSettingsCache);
+    const handleExternalSettingsWrite = () => {
+      void hydrateAppSettings().catch(() => undefined);
+    };
+    window.addEventListener('paperquay:external-settings-write', handleExternalSettingsWrite);
 
-        return {
-          ...current,
-          rerankApiKey: nextSecrets.rerankApiKey,
-        };
-      });
-    }
-  }), []);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('paperquay:external-settings-write', handleExternalSettingsWrite);
+    };
+  }, []);
 
   useEffect(() => {
     emitUiLanguageChanged(settings.uiLanguage);

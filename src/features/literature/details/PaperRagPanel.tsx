@@ -86,7 +86,7 @@ function statusBadgeClass(status: LiteraturePaperRagStatus): string {
   if (status === 'stale' || status === 'pending') {
     return 'border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]';
   }
-  if (status === 'ready') {
+  if (status === 'ready' || status === 'lexical-only') {
     return 'border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]';
   }
   return 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)]';

@@ -1,67 +1,60 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.13.7`，2026-12-29。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.14.0`，2026-12-30。对象是 PaperQuay 随安装包发布的单核心 Operation Catalog、`paperquay-knowledge-mcp` 服务、`pq` CLI、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
-> 主要入口：`bin/paperquay-mcp.cjs`（stdio 传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（65 工具注册、严格校验、Resources/Prompts 与 JSON-RPC 分发）→ `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`（各领域只读与写入实现）。客户端配置由 `electron/backend/mcpClientConfig.cjs` 生成，设置页在 `src/app/settings/McpSettingsSection.tsx`。
+> 主要入口：传输无关单核心 `electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`（统一 105 项操作）同时驱动两套薄壳入口——① **MCP stdio**：`bin/paperquay-mcp.cjs`（传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（105 工具注册、`full`/`core` Profile、严格校验、5 Resources / 7 Prompts 与 JSON-RPC 分发）；② **`pq` CLI**：`bin/paperquay-cli.cjs` → `electron/cli/cliAdapter.cjs` + `electron/cli/formatters.cjs`（105 命令、21 组、`--json`/`--jsonl` 与 `SIGINT` 优雅取消）→ 共享领域服务 `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`。客户端配置与桌面端一键同步由 `electron/backend/mcpClientConfig.cjs` 驱动，设置页在 `src/app/settings/McpSettingsSection.tsx`。
 
-## 图 2：MCP 服务、Skills 与外部 Agent
+## 图 2：单核心 Operation Catalog、MCP、`pq` CLI、Skills 与外部 Agent
 
 ```mermaid
 flowchart TD
-  subgraph CFG["应用内配置"]
-    S1["设置 → MCP 服务"] --> S2["mcp_get_client_config"]
+  subgraph CFG["应用内配置与一键同步"]
+    S1["设置 → MCP 服务"] --> S2["mcp_get_client_config / 巡检漂移"]
     S2 --> S3{"安装版？"}
-    PKG["发布打包<br/>npm run mcp:bundle → packaging/mcp<br/>electron-builder → resources/paperquay-mcp"] --> S3
-    S3 -->|是| S4["标准模式：应用可执行文件 + server.cjs<br/>env ELECTRON_RUN_AS_NODE=1<br/>免 env 模式：paperquay-mcp.cmd（经 cmd.exe /d /c）/ .sh<br/>AppImage 复制到 dataDir/mcp-runtime（仅标准模式）"]
-    S3 -->|否| S5["entry = bin/paperquay-mcp.cjs<br/>command = 自动探测的系统 node 绝对路径（≥ 22.13）"]
-    S4 --> S6["生成 Proma / Claude / Codex 片段<br/>附带 --data-dir"]
+    PKG["发布打包<br/>npm run mcp:bundle → packaging/mcp<br/>(server.cjs + cli.cjs + ragWorker.cjs + launchers)<br/>electron-builder → resources/paperquay-mcp + paperquay-skills"] --> S3
+    S3 -->|是| S4["标准模式：应用可执行文件 + server.cjs (ELECTRON_RUN_AS_NODE=1)<br/>免 env 模式：paperquay-mcp.cmd / .sh<br/>AppImage 自动刷新 dataDir/mcp-runtime"]
+    S3 -->|否| S5["entry = bin/paperquay-mcp.cjs / bin/paperquay-cli.cjs<br/>command = 自动探测的系统 node 绝对路径（≥ 22.13）"]
+    S4 --> S6["生成配置片段 / 并行写开关 (mcpAllowParallelWrite)<br/>主动点击一键同步客户端配置与 Skills（写前留 .bak）"]
     S5 --> S6
-    S6 --> S7["用户复制片段到 Agent 配置"]
   end
-  S7 --> A1["外部 Agent<br/>Antigravity / Claude Code / Codex / Cursor / Proma / Pi"]
-  A1 --> A2["按配置启动 stdio 子进程"]
-  A2 --> B1["服务入口<br/>Node ≥ 22.13 检查<br/>process.title = paperquay-mcp<br/>解析 --data-dir"]
-  B1 --> B2["stdio 逐行 JSON-RPC（支持 Batch 数组）<br/>initialize / ping / tools/* / resources/* / prompts/*"]
-  B2 --> B3["initialize 协商 2025-06-18 / 2025-03-26 / 2024-11-05<br/>2025-03-26+ 附 structuredContent<br/>serverInfo paperquay-knowledge-mcp"]
-  B2 --> B4["tools/list：65 工具（32 只读 + 33 写入，含 annotations）<br/>resources/list + templates（4 项）· prompts/list（7 项）"]
-  B2 --> B5["tools/call<br/>validateToolArguments 严格校验 + 补默认值<br/>只读并发 · 写工具进程内 writeChain 串行"]
-  A1 --> SK{"按任务选择 Skill"}
-  SK --> K1["paperquay-knowledge-search<br/>25 只读工具 + 4 Resources"]
-  SK --> K2["paperquay-library-manage<br/>9 读 + 25 写 + tiering 参考包"]
-  SK --> K3["paperquay-notes<br/>6 读 + 1 批注读 + 6 写 + 2 参考包"]
-  SK --> K4["paperquay-zotero-sync<br/>4 核心读 + 1 写"]
-  SK --> K5["paperquay-research-workflow<br/>路由器：manifest.yaml 7 路由 + 7 references"]
-  K1 --> B5
-  K2 --> B5
-  K3 --> B5
-  K4 --> B5
-  K5 --> B5
-  B5 --> R1["只读工具（32 个）<br/>每次调用打开只读 SQLite"]
-  B5 --> W1["写入工具（33 个）<br/>进程级可写 libraryStore / 独立 noteStore / 图谱边存储"]
-  R1 --> R2["search_knowledge_base<br/>paperId / paperIds（≤30）<br/>FTS5 + exact + 向量 KNN + RRF · 空结果再 LIKE"]
-  R1 --> R3["search_notes<br/>BM25 + exact/LIKE + 单次批量笔记向量 KNN RRF"]
-  R1 --> R4["papers / briefs / outline / graph / annotations<br/>read_paper_content（页或 blockId/chunkId 邻域）<br/>list_paper_figures_and_tables / read_paper_figure<br/>list_qa_sessions / get_qa_session / list_categories"]
-  R1 --> R5["Zotero 只读<br/>分类 / 条目 / 同步预检"]
-  W1 --> G1{"assertWritable()"}
+  S6 --> A1["外部 Agent<br/>Antigravity / Claude Code / Codex / Cursor / Proma / Pi"]
+  A1 --> SK{"按任务选择 Skill（5 套）"}
+  SK --> K1["paperquay-knowledge-search<br/>只读证据 / 矩阵 / 书签 / 诊断 + 5 Resources"]
+  SK --> K2["paperquay-library-manage<br/>文库 / 批量索引 / MinerU / 存储治理 / 设置 / 备份 + 3 参考包"]
+  SK --> K3["paperquay-notes<br/>笔记 / 回收站 / 修订 / 反链 / noteStore 批注 / 书签 / QA"]
+  SK --> K4["paperquay-zotero-sync<br/>Zotero 分类 / 条目 / 关联笔记 / 预检 / 同步"]
+  SK --> K5["paperquay-research-workflow<br/>路由器：7 路由 + 长文档导览生成导出 + 对比矩阵"]
+  K1 --> ROUTE{"终端可用？"}
+  K2 --> ROUTE
+  K3 --> ROUTE
+  K4 --> ROUTE
+  K5 --> ROUTE
+  ROUTE -->|"有终端（推荐批量/零 Schema）"| CLI["pq CLI (bin/paperquay-cli.cjs / cli.cjs)<br/>21 命令组 / 105 命令 · --json / --jsonl<br/>--allow-parallel · --password-stdin · SIGINT 取消"]
+  ROUTE -->|"无终端 / 需图块 / Resources / Prompts"| B1["MCP stdio (bin/paperquay-mcp.cjs / server.cjs)<br/>Node ≥ 22.13 · PAPERQUAY_MCP_PROFILE=full(105)|core(21)<br/>2025-06-18 / 2025-03-26(+structuredContent) / 2024-11-05<br/>5 Resources · 7 Prompts · 读并发 / 写 writeChain 串行"]
+  CLI --> CAT["单核心 Operation Catalog<br/>electron/core/buildUnifiedCatalog.cjs (105 操作)"]
+  B1 --> CAT
+  CAT --> R1["只读操作（52 个）<br/>独立只读 SQLite + 公开设置投影（零密钥）"]
+  CAT --> W1["写入操作（53 个）<br/>共享 Service + 跨进程 SQLite 租约 & fencing_token"]
+  R1 --> R2["检索 / 诊断 / 审计<br/>search_knowledge_base(+rerank) / search_notes<br/>list_rag_index_statuses / audit_storage / inspect_runtime_diagnostics"]
+  W1 --> G1{"assertWritable() + 两大硬底线"}
   G1 -->|"PAPERQUAY_MCP_WRITE=off"| G2["MCP_WRITE_DISABLED"]
   G1 -->|"备份恢复 pending"| G3["BACKUP_RESTORE_PENDING"]
-  G1 -->|"应用运行或状态未知<br/>且未允许并行写"| G4["APP_RUNNING_WRITE_BLOCKED"]
-  G1 -->|"allowWhileAppRunning=true"| G5{"携带版本？"}
-  G5 -->|否| G6["PAPER / CATEGORY / NOTE_CONFLICT<br/>reason = missing-version"]
-  G5 -->|是| G7["校验版本并执行目标记录写<br/>delete_papers 同事务清 QA 会话并清 RAG"]
-  G1 -->|"确认应用未运行"| G7
-  G7 --> G8["写 external-writes 标记<br/>revision + 1"]
-  R2 --> OUT["返回 JSON（2025-03-26+ 附 structuredContent）<br/>paperId / title / page / blockId / locatorState<br/>错误统一返回结构化信封（retryable / recoveryHint）"]
-  R3 --> OUT
-  R4 --> OUT
-  R5 --> OUT
+  G1 -->|"触及密钥/带凭证端点/明文密码"| GSEC["SECRET_FIELD_FORBIDDEN / SECURE_CREDENTIAL_REQUIRED"]
+  G1 -->|"默认严格档 + 应用运行/未知"| G4["APP_RUNNING_WRITE_BLOCKED<br/>（或 allowWhileAppRunning + 版本校验）"]
+  G1 -->|"自主并行档 (ALLOW_PARALLEL=1)<br/>或确认应用未运行"| G7["按 Class A / B / C 协调提交<br/>UPSERT Only (ADR-0001) · noteStore 锚点保真 (ADR-0002)<br/>lstat/realpath 路径防逃逸"]
+  G7 --> G8["写 external-writes 标记<br/>library / notes / graph / rag / settings"]
+  R2 --> OUT["统一结果与结构化错误信封<br/>保留 locatorState · 绝不暴露 usedToken/密钥"]
   G7 --> OUT
-  OUT --> A3["Agent 基于证据回答<br/>保留 locatorState，标注 (Paper Title, P.x) 或 [n]"]
-  G8 --> WATCH["桌面应用 fs.watch 数据目录"]
-  WATCH --> REFRESH["广播 paperquay://external-write<br/>文献库 / 笔记刷新 · 冲突横幅"]
+  OUT --> A3["Agent 基于证据回答或推进工作流"]
+  G8 --> WATCH["桌面应用 fs.watch 数据目录 + 焦点对账"]
+  WATCH --> REFRESH["广播 paperquay://external-write<br/>热刷新各视图 · 脏草稿保护弹窗（绝不静默 closeTab）"]
 ```
 
-> Skills 是仓库里的 Markdown / YAML 作业规范，不是应用安装的插件，也不会被 MCP 服务执行或校验。外部 Agent 需要自己加载 / 同步这些 Skill；图里的 `SK` 是 Agent 侧的决策，不是服务端的分支。
+> **两大不可逾越底线**：
+> 1. **零明文密钥与防间接外泄（`electron/shared/mcpSecretGuard.cjs`）**：所有 MCP/CLI 工具、Resources、日志与诊断仅经独立公开投影暴露无敏三布尔（`configured`/`supported`/`migrationRequired`），严禁读取/写入/回显 API Key、掩码 Token（已移除 `usedToken`）或带凭证外部端点 URL；`export_backup` 强制 `excludeSecretsForAgent: true` 并使用加密 `.pqbackup` 容器（MCP 须 `credentialRef`、CLI 须 `--password-stdin` 或隐藏输入，绝不降级明文包）。
+> 2. **数据库与资产物理安全**：核心实体严格 `UPSERT`（禁 `INSERT OR REPLACE`，ADR-0001）；所有笔记与批注经 `noteStore.cjs` 保真全部 `paperquay://anchor/<id>`、`noteAnchorBlock` 与 `noteAnchorLink`（ADR-0002）；跨进程写共享 `cross_process_job_leases` + `rag_index_intents` + 单调 `fencing_token`；触盘操作执行 `lstat`/`realpath` 校验拒绝软链/junction/路径逃逸；桌面端收到外部删除/修改时对未保存脏草稿实施保留与显式冲突弹窗。
+>
+> Skills 是仓库（及安装包 `resources/paperquay-skills`）里的 Markdown / YAML 作业规范，不会由 MCP 服务端执行；桌面端设置页提供主动触发的「一键同步内置 Skills（写前留 `.bak`）」。
 
 ## 1. 两条调用路径
 
@@ -106,89 +99,129 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | 并发与优雅停机 | `createMessageDispatcher` 追踪所有在途请求：只读请求并发执行，写入请求（`readOnlyHint === false`）进入进程级 `writeChain` 串行执行避免互相踩踏。stdin 关闭（30s 超时）或 `SIGINT`/`SIGTERM`（5s 超时，二次信号强退）时先排空在途请求与后台笔记向量队列（`service.drainBackgroundWork`，5s），关闭 `libraryStore` 并 flush stdout 后退出。 | `bin/paperquay-mcp.cjs` (`createMessageDispatcher` / `shutdown`)；`electron/mcp/knowledgeMcpService.cjs` (`drainBackgroundWork` / `close`) |
 | 协议方法 | 实现 `initialize`、`ping`、`tools/list`、`tools/call`、`resources/list`、`resources/templates/list`、`resources/read`、`prompts/list`、`prompts/get`；通知处理 `notifications/initialized`。 | `electron/mcp/mcpTools.cjs` (`handleSingleMessage`) |
 | `initialize` | 支持 `2025-06-18`、`2025-03-26`、`2024-11-05` 协商（其余回退 `2024-11-05`）；返回 `capabilities.tools.listChanged = false`、`capabilities.resources = { subscribe: false, listChanged: false }`、`capabilities.prompts.listChanged = false`；`serverInfo.name = 'paperquay-knowledge-mcp'`，版本取 `package.json`。 | `electron/mcp/mcpTools.cjs` (`resolveProtocolVersion` / `handleSingleMessage`) |
-| `tools/list` | 返回完整 65 个工具描述，包含 `name` / `description` / `inputSchema` 与标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；不含 `outputSchema` 和分页。 | `electron/mcp/mcpTools.cjs` (`TOOLS`) |
-| `tools/call` 严格校验 | 调用前先经 `validateToolArguments` 校验全部 65 个工具：拒绝非对象参数、未声明参数、缺失必填项，以及类型、`enum`、`minimum`/`maximum`、数组元素校验错误。失败抛 `INVALID_ARGUMENTS`，`details` 含 `unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离，每键最多 3 条拼写建议）与 `issues`。校验通过后再由 `applySchemaDefaults` 补顶层默认值并派发 handler。 | `electron/mcp/mcpTools.cjs` (`validateToolArguments` / `applySchemaDefaults` / `handleToolCall`) |
+| `tools/list` | 按 `PAPERQUAY_MCP_PROFILE` 返回完整 105 个工具（`full`，默认：52 只读 + 53 写入）或 21 个核心工具（`core`：14 只读 + 7 写入），含 `name` / `description` / `inputSchema` 与标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；不含 `outputSchema` 和分页。 | `electron/mcp/mcpTools.cjs` (`TOOLS` / `getToolsForProfile`) |
+| `tools/call` 严格校验 | 调用前先经 `validateToolArguments` 校验全部 105 个工具：拒绝非对象参数、未声明参数、缺失必填项，以及类型、`enum`、`minimum`/`maximum`、数组元素校验错误。失败抛 `INVALID_ARGUMENTS`，`details` 含 `unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离，每键最多 3 条拼写建议）与 `issues`。校验通过后再由 `applySchemaDefaults` 补顶层默认值并派发 handler。 | `electron/mcp/mcpTools.cjs` (`validateToolArguments` / `applySchemaDefaults` / `handleToolCall`) |
 | 成功结果 | `content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]`，`isError: false`；`read_paper_figure` 在 8 MiB 内额外附加 `image` content block。协商到 `2025-03-26` 或 `2025-06-18` 且返回值为普通对象时，额外返回 `structuredContent`（`read_paper_figure` 为不含 `base64`/`mimeType` 的元数据对象）。 | `electron/mcp/mcpTools.cjs` (`supportsStructuredContent` / `handleSingleMessage`) |
 | 错误结果与信封 | `isError: true`，由 `createErrorEnvelope` 生成 `{ ok: false, errorCode, tool, message, retryable, details, recoveryHint }`：`NOTE_CONFLICT` / `PAPER_CONFLICT` / `BACKUP_RESTORE_PENDING` / `APP_RUNNING_WRITE_BLOCKED` 标为 `retryable: true`。文本为 `Error executing <tool>: [CODE: ]<message>[\n<details>]\n<信封 JSON>`；协商到 `2025-03-26` / `2025-06-18` 时同时作为 `structuredContent` 返回。 | `electron/mcp/mcpTools.cjs` (`createErrorEnvelope` / `errorCodeFor` / `errorRetryable` / `errorRecoveryHint`) |
 
 ## 3. 工具、Resources 与 Prompts 目录
 
-### 3.1 只读工具（32 个）
+### 3.1 只读工具（52 个）
 
 | 工具 | 数据 / 能力 | 关键默认值与上限 | 覆盖 Skill |
 | :--- | :--- | :--- | :--- |
-| `search_papers` | 文献元数据：标题、中文标题、作者、期刊、DOI、标签、关键词、`tier`、`itemType` | `limit` 默认 10，最大 200；支持 `tag`/`tags`/`tagMatchMode`/`excludeTags`、`tier`/`tiers`、`itemType`、`missingFields`/`missingMode`、`categoryId`、`author`、`yearFrom`/`yearTo`、`ragEnabled`、`sort`、`offset`；返回 `matchedTotal`、`hasMore`、`nextOffset` | knowledge-search、library-manage、research-workflow |
+| `search_papers` | 文献元数据与索引/解析状态：标题、中文标题、作者、期刊、DOI、标签、关键词、`tier`、`itemType`、`ragIndexStatus`、`mineruStatus` | `limit` 默认 10，最大 200；支持 `tag`/`tags`/`tagMatchMode`/`excludeTags`、`tier`/`tiers`、`itemType`、`missingFields`/`missingMode`、`categoryId`、`author`、`yearFrom`/`yearTo`、`ragEnabled`、`ragIndexStatus`、`mineruStatus`、`includeProcessingStatus`、`sort`、`offset` | knowledge-search、library-manage、research-workflow |
 | `get_library_overview` | 文库汇总：文献 / 收藏 / 未分类 / 附件、分类分布、最近入库、RAG 就绪与失败、笔记统计 | `recentLimit` 默认 5；`topCategories` 默认 10；`includeTags` 默认 false | knowledge-search、library-manage、research-workflow |
 | `get_paper_brief` | 单篇精读聚合：元数据、附件与多译版状态、索引状态、大纲前 30 节、最近批注、笔记统计、参考文献 | `outlineLimit` 默认 30（1–200）、`outlineMaxDepth` 默认 2（1–6）、`includeAiSummary` 默认 true；返回 `aiSummaryMeta` 与大纲截断标记 | knowledge-search、research-workflow |
 | `get_papers_brief` | 批量获取 1–20 篇文献轻量精读上下文，去重保序并返回 `missingPaperIds` | `paperIds` 1–20；`outlineLimit` 默认 15（上限 50）；`includeAiSummary`/`includeAnnotations` 默认 false | knowledge-search、research-workflow |
 | `get_document_overview` | 读取已持久化的长文档总览（`rag_documents`）与章节摘要卡片（`rag_nodes`），零 LLM 调用，严格遵循 ADR-0003 与旧库降级 | `paperId` 必填；`includeNodeSummaries` 默认 true；`maxDepth` 1–4 默认 2；`offset` 默认 0；`limit` 1–100 默认 50 | knowledge-search、research-workflow |
+| `estimate_document_overview` | 确定性预估生成两层长文档导览的 Token 与 LLM 调用次数（零 LLM 调用，遵循 ADR-0003） | `paperId` 必填；`sourceType`（`mineru-markdown`/`pdf-text`）；`includeCompleted` 默认 false；`excludeRoles` | research-workflow |
 | `get_paper_outline` | 分层分页章节大纲：优先 `rag_nodes`（含 `rag_documents` 元信息），缺失或排除时回退 MinerU 标题（PDF.js 补丁 + `parse-edits`）与 `rag_chunks` | `maxDepth` 1–6（长文档缺省 2，其余缺省 3）；支持 `parentNodeId`、`offset`、`limit`（默认 80，最大 200）、`query`；返回 `nodeId`/`pageStart`/`pageEnd`/`locatorState` | knowledge-search、research-workflow |
 | `list_paper_references` | 参考文献列表，按 DOI / 标题标记库内匹配 | `limit` 默认 50，最大 200；`resolveInLibrary` 默认 true | knowledge-search、research-workflow |
-| `export_citations` | BibTeX / RIS / CSL-JSON 导出 | `paperIds` 1–50；`format` 默认 `bibtex`；`includeAbstract` 默认 true | knowledge-search、research-workflow |
+| `list_missing_cited_papers` | 统计本地库内高频被引用但尚未导入的候选文献 | `minCitations` 默认 2；`limit` 默认 50；`offset` 默认 0 | library-manage |
+| `export_citations` | 多格式引用导出（与桌面端统一引用引擎字节一致） | `paperIds` 1–50；`format` 支持 `bibtex`/`ris`/`csl-json`/`gbt7714`/`apa7`/`ieee`/`latex-cite`（默认 `bibtex`）；`includeAbstract` 默认 true | knowledge-search、research-workflow |
 | `list_annotations` | PDF 高亮 / 区域批注，按页码排序 | `type` 默认 `all`；`limit` 默认 50，最大 100；双标 `pageIndex` / `pageNumber` | knowledge-search、notes、research-workflow |
+| `list_pdf_bookmarks` | 列出单篇文献的 PDF 书签（页码、标题、颜色、备注、时间戳） | `paperId` 必填 | knowledge-search、notes、library-manage |
+| `list_comparison_matrices` | 列出文献对比矩阵，或按 `matrixId` 读取完整列定义与单元格 | `matrixId` 可选；`limit` 默认 50；`offset` 默认 0 | knowledge-search、research-workflow、library-manage |
 | `get_paper_details` | 单篇完整元数据、摘要、笔记、引用、附件（含 `language` BCP 47 与多译版）、`updatedAt`、`ragEnabled` | `paperId` 必填 | knowledge-search、library-manage、research-workflow |
 | `get_paper_graph_neighbors` | 单篇知识图谱邻域：本地互引、ABTT mutual-kNN 语义近邻与桥接、自定义关系、共同作者、关联笔记 | `paperId` 必填；`semanticNeighbors` 默认 8、`minCenteredCosine` 默认 0.15、`bridge` 默认 true、`limit` 默认 20 | knowledge-search、research-workflow |
-| `get_library_graph_summary` | 全局知识图谱分析：引文枢纽、作者变体（常见姓氏守卫）、标签共现、机构与跨校合著、孤立节点与可选社区 | `topN` 默认 15（1–50）；`includeCommunities` 默认 false | research-workflow |
-| `list_graph_relations` | 列出自定义图谱关系边，支持按节点或标签筛选分页 | `limit` 默认 50（1–200） | research-workflow |
+| `get_library_graph_summary` | 全局知识图谱分析：引文枢纽、作者变体（常见姓氏守卫）、标签共现、机构与跨校合著、孤立节点与可选社区 | `topN` 默认 15（1–50）；`includeCommunities` 默认 false | knowledge-search、research-workflow |
+| `list_graph_relations` | 列出自定义图谱关系边，支持按节点或标签筛选分页 | `limit` 默认 50（1–200） | knowledge-search、research-workflow |
 | `list_author_aliases` | 列出已存作者别名规则与疑似作者变体簇（含东亚连写/连字符变体、论文数、机构、ORCID） | `includeVariantCandidates` 默认 true；`limit` 默认 30（1–100） | knowledge-search、library-manage、research-workflow |
 | `list_categories` | 文库分类树、父级、排序、文献数与 `updatedAt`（通过 `openReadOnlyDb` 只读连接查询） | 无参数 | knowledge-search、library-manage、zotero-sync、research-workflow |
-| `search_knowledge_base` | RAG 证据：支持单篇 `paperId` 或多篇 `paperIds`（1–30 互斥）、`maxChunksPerPaper`、页码/章节/节点范围过滤（`pageStart`/`pageEnd`/`sectionIds`/`sectionPathPrefix`/`nodeId`）、通道与 `locatorState` | `limit` 默认 8，最大 30；`mode` = `auto`/`hybrid`/`keyword` | knowledge-search、research-workflow |
+| `list_saved_views` | 列出已保存的文献筛选视图 | 无参数 | library-manage |
+| `search_knowledge_base` | RAG 证据：支持单篇 `paperId` 或多篇 `paperIds`（1–30 互斥）、`maxChunksPerPaper`、页码/章节/节点范围过滤、可选 `rerank` 重排、通道与 `locatorState` | `limit` 默认 8，最大 30；`mode` = `auto`/`hybrid`/`keyword`；`rerank` 默认 false | knowledge-search、research-workflow |
 | `read_paper_content` | 文献正文分块：支持按页/页范围（≤ 20 页）、`blockId`/`chunkId` + `around`（0–10）邻域，或 `nodeId`/`sectionId` 章节读取，带 `maxChars` 字符预算与 `locatorState` | `sourceType` 默认 `auto`；`limit` 默认 20（最大 100）；`around` 默认 2；`maxChars` 默认 24000（500–80000） | knowledge-search、research-workflow |
 | `read_paper_figure` | MinerU 图表/表格块（叠加 PDF.js 修复补丁与 parse-edits）；表格返回结构化文本，图片 8 MiB 内返回 image block | `paperId` 必填；以 `blockId` 或 `pageIndex` / `pageNumber` 定位 | knowledge-search、research-workflow |
 | `list_paper_figures_and_tables` | 列出规范化后的 MinerU `image`/`table`/`equation`/`chart` 块目录与 `countsByKind`、`locatorState` | `paperId` 必填；`kinds` 默认四类（传 `["image"]` 不混入 `chart`）；`limit` 默认 50（上限 200） | knowledge-search、research-workflow |
 | `list_qa_sessions` | 只读列出已保存的侧边栏 QA 会话与蒸馏状态（缺 QA 表时静默返回空页，不触发迁移） | `paperId`、`scopeType`（`all`/`paper`/`global`）、`query`、`minMessageCount`、`undistilledOnly`、`limit` 默认 20（上限 50）、`offset` | knowledge-search、notes、research-workflow |
-| `get_qa_session` | 只读读取单条 QA 会话与按 `seq` 排序消息，解析 `citations`/`retrievalTrace`/`qaContext`/`attachmentsMeta` 及 `skill_meta_json`（`researchSkill`/`locatorState`/`evidenceAudit`） | `sessionId` 必填；`includeRetrievalTrace` 默认 true；`includeThinking` 默认 false；`maxChars` 默认 40000（1000–120000） | knowledge-search、research-workflow |
+| `get_qa_session` | 只读读取单条 QA 会话与按 `seq` 排序消息，解析 `citations`/`retrievalTrace`/`qaContext`/`attachmentsMeta` 及 `skill_meta_json` | `sessionId` 必填；`includeRetrievalTrace` 默认 true；`includeThinking` 默认 false；`maxChars` 默认 40000（1000–120000） | knowledge-search、notes、research-workflow |
 | `search_notes` | 笔记检索：关键词 / 混合（支持 `paperId`/`linkedPaperId`/`pageKind`/`tag`/`type`/`noteIds`） | `limit` 默认 10，最大 50；`mode` 默认 `auto` | knowledge-search、notes、research-workflow |
-| `get_note` | 笔记正文、标签、文件夹、双链、锚点、`contentJson`（`tiptap-json`，超 2 MB 省略）与分页 `contentText`、`updatedAt` | `offset` 默认 0；`limit` 默认 12000，最大 20000；锚点/双链各最多 100 条 | knowledge-search、notes |
+| `get_note` | 笔记正文、标签、文件夹、双链、锚点、`contentJson`（`tiptap-json`，超 2 MB 省略）与分页 `contentText`、`updatedAt` | `offset` 默认 0；`limit` 默认 12000，最大 20000；锚点/双链各最多 100 条 | knowledge-search、notes、research-workflow |
 | `list_note_tags` | 笔记标签与使用次数 | 可按 `paperId` 过滤 | knowledge-search、notes |
 | `list_note_folders` | 笔记文件夹树与 `updatedAt` | 无参数 | knowledge-search、notes |
+| `get_notes_index_status` | 笔记 FTS5 全文与向量索引覆盖、滞后、孤儿条目及无敏 Embedding 就绪态 | 无参数 | notes |
+| `list_note_trash` | 列出回收站中可恢复的软删除笔记 | `paperId` 可选；`limit` 默认 50；`offset` 默认 0 | notes |
+| `list_note_revisions` | 查询笔记修订历史或按 `revisionId` 读取修订快照正文 | `noteId` 必填；`includeContent` 默认 false；`limit` 默认 20 | notes |
+| `get_note_backlinks` | 查询指向笔记的入向 `[[双链]]` 反链与可选未链接提及 | `noteId` 必填；`includeUnlinkedMentions` 默认 false；`limit` 默认 50 | notes |
+| `list_rag_index_statuses` | 全库 RAG 索引状态（含 `lexical-only`/`ready`/`stale`/`pending`/`failed`/`none`/`excluded`/`paused`/`ambiguous`）、MinerU 状态与三布尔就绪态 | `cursor` 默认 0；`limit` 默认 100；支持 `paperIds`/`categoryId`/`status`/`mineruStatus`/`ragEnabled` | library-manage、knowledge-search |
+| `preview_batch_index_papers` | 批量建索引前可选只读预估（非强制门禁）：候选数、跳过原因、预估分块与 `resolvedIndexMode` | `indexMode` 默认 `auto`；`force`/`enableBeforeIndex`/`resumePaused` 默认 false；`limit` 默认 200 | library-manage |
+| `get_index_job_status` | 查询异步索引/MinerU/概览作业实时进度或列出近期作业 | `jobId`/`kind`/`phase` 可选；`limit` 默认 20 | library-manage、knowledge-search、research-workflow |
+| `inspect_runtime_diagnostics` | 运行时只读诊断：Node/SQLite/`sqlite-vec`/PDF.js/Embedding/MinerU/Rerank/密钥存储三布尔就绪态（零密钥、零敏感路径） | 无参数 | library-manage、knowledge-search |
+| `get_app_settings` | 通过独立公开投影读取白名单非敏感设置、`revision` 与无敏 `secretStatus`（不读/不解密密钥） | `keys` 可选 | library-manage |
+| `audit_storage` | 存储占用诊断：RAG SQLite、孤儿索引、单列 `lexicalOnlyCount`、冗余 MinerU 缓存、向量碎片与 `planHash` | `topN` 默认 10；`includeTopPapers` 默认 true | library-manage |
+| `find_duplicate_papers` | 按 PDF SHA-256、归一化 DOI 或标题相似度识别重复文献簇 | `titleThreshold` 默认 0.9；`limit` 默认 50；`offset` 默认 0 | library-manage |
+| `estimate_backup` | 估算无密钥加密 `.pqbackup` 备份体积与条目数 | `preset` 默认 `migration`；`includeVault`/`includePdfs` 默认 true | library-manage |
 | `preview_delete_papers` | 删除预览（只读）：`updatedAt`、附件、将删文件、共享 / 非受管文件、`previewVersion` | `paperIds` 必填；`deleteFiles` 默认 false | library-manage |
-| `preview_attachment_change` | 只读预览附件变更 | paperId、action 及下表同一操作参数 | library-manage |
-| `inspect_pdf_identity` | 本地检查 PDF 身份 | paperId 或 paperIds（1–500 篇），depth（quick/deep）、cursor、limit（1–50） | library-manage |
+| `preview_attachment_change` | 只读预览附件变更 | `paperId`、`action` 及下表同一操作参数 | library-manage |
+| `list_attachment_history` | 列出文献历史与解绑 PDF 附件记录、哈希校验与待复核定位数 | `paperId` 必填；`detachedOnly` 默认 false；`limit` 默认 50 | library-manage、knowledge-search |
+| `find_pdf_candidates` | 只读扫描授权本地目录或 Zotero 目录匹配缺失 PDF（拒路径逃逸、零磁盘写入） | `paperId` 必填；`source` 默认 `local`；`cursor` 默认 0；`limit` 默认 10 | library-manage、knowledge-search |
+| `inspect_pdf_identity` | 本地检查 PDF 身份 | `paperId` 或 `paperIds`（1–500 篇），`depth`（`quick`/`deep`）、`cursor`、`limit`（1–50） | library-manage |
 | `preview_pdf_filename_normalization` | 预览 PDF（含译版）文件名规范化方案：列出可改名项、冲突/跳过/外链原因与 `planHash` | 可按 `paperIds` / `attachmentIds` / `roles` / `overrideConfig` 筛选 | library-manage |
 | `zotero_list_collections` | 本地 Zotero 分类树与条目数 | `dataDir` 可覆盖自动探测 | zotero-sync |
 | `zotero_search_items` | 本地 Zotero 条目检索 | `limit` 默认 50，最大 200 | zotero-sync |
+| `zotero_list_related_notes` | 本地 Zotero 条目子笔记与关联 Markdown/文本附件笔记 | `itemKey` 必填；`includeContent` 默认 true；`maxContentChars` 默认 20000 | zotero-sync |
 | `zotero_preview_sync` | 同步预检：`ready` / `alreadyExists` / `missingPdf` | `itemKeys` 或 `collectionKey` | zotero-sync |
 
-### 3.2 写入工具（33 个）
+### 3.2 写入工具（53 个）
 
-| 工具 | 数据 / 能力 | 关键默认值与版本要求 | 覆盖 Skill |
+| 工具 | 数据 / 能力 | 关键默认值、写级别与版本要求 | 覆盖 Skill |
 | :--- | :--- | :--- | :--- |
-| `paperquay_sync_from_zotero` | 从 Zotero 导入选定条目或分类，复制 PDF、建分类，继承分类 `defaultRagEnabled` | 需先预览；`createCollectionCategory` 默认 true；重复文献补分类路径**不校验 `expectedUpdatedAt`** | zotero-sync |
-| `import_pdfs` | 批量导入本地 PDF，按内容哈希 / DOI / 标题查重，继承分类 `defaultRagEnabled` | `paths` 必填；`importMode` 取显式值 → 文库设置 → `copy` | library-manage |
-| `manage_category` | 建、更新、改名、移动、删除分类（含 `defaultRagEnabled`） | 更新 / 改名 / 移动 / 级联删除需 `expectedUpdatedAt` 或 `expectedCategoryVersions`；系统分类不可改 | library-manage |
-| `set_paper_categories` | 批量加 / 减 / 替换分类 | 整批事务；任一版本冲突整批不写 | library-manage |
-| `set_papers_rag_enabled` | 批量无损切换 1–200 篇文献的 RAG 知识库参与状态（保留索引） | 单事务原子更新；支持数字或 `{paperId: updatedAt}` 乐观锁，冲突整批回滚 `PAPER_CONFLICT` | library-manage |
-| `update_paper` | 白名单元数据更新（含 `tier`、`ragEnabled` 与增量 `addTags`/`removeTags`） | `expectedUpdatedAt`；未知字段由边界校验与领域层双重拒绝；冲突返回 `PAPER_CONFLICT` | library-manage、research-workflow |
-| `batch_update_papers` | 批量原子增量更新 1–200 篇文献元数据与标签 | 单事务全成功或全回滚；`addTags`/`removeTags` 大小写不敏感去重且与 `patch.tags` 互斥 | library-manage、research-workflow |
-| `manage_graph_relation` | 创建、批量创建、更新或删除自定义图谱关系边并触发桌面图谱热刷新 | 校验两端节点存在（`NODE_NOT_FOUND`）；`update`/`delete` 校验 `expectedUpdatedAt`（`GRAPH_RELATION_CONFLICT`） | research-workflow |
-| `manage_author_alias` | 创建/更新（`upsert`）或删除（`delete`）作者别名归并规则并触发桌面库/图谱热刷新 | 受 ADR-0006 写护栏约束；更新/删除已有规则在并行写时校验 `expectedUpdatedAt`（`PAPER_CONFLICT`） | library-manage、research-workflow |
-| `delete_papers` | 批量删除文献；同事务级联清理目标文献的单篇 QA 会话（`qa_sessions`/`qa_messages`/`qa_search_fts`），提交后清理 RAG 索引并可选删受管未共享文件 | 应用运行 / 状态未知时需 `previewVersion`；文件删除失败返回 `partialFailure` + `fileErrors` | library-manage |
-| `attach_translated_pdf` | 追加翻译版 PDF 附件（`attach-translation`，强制预览确认，支持多语种/多版本共存） | `paperId` + `sourcePath` + `previewVersion`/`expectedUpdatedAt`/`requestId`（缺 `previewVersion` 抛 `PREVIEW_REQUIRED`）；可选 `language`、`variant`、`importMode`、`rebuild` | library-manage |
-| `attach_original_pdf` | 添加原文（`attach-original`） | sourcePath、importMode | library-manage |
-| `replace_original_pdf` | 更换原文（`replace`） | attachmentId、sourcePath、importMode、oldDisposition（detach/translated/delete/version）、language、variant | library-manage |
-| `remove_original_pdf` | 移除原文（`remove`） | attachmentId、deleteFile | library-manage |
-| `relocate_attachment` | 重新定位同内容文件（`relocate`） | attachmentId、newPath | library-manage |
-| `swap_pdf_roles` | 提升译版并将已有原文转为译版（`swap`） | attachmentId（译版）、originalAttachmentId、language、variant | library-manage |
-| `demote_original_pdf` | 将主原文转为译版（`demote`） | attachmentId、language、variant | library-manage |
-| `set_primary_pdf` | 设为主原文并保留旧版（`set-primary`） | attachmentId、originalAttachmentId | library-manage |
-| `attach_version_pdf` | 添加其他版本（`attach-version`） | sourcePath、importMode、label、source、versionDate | library-manage |
-| `update_version_pdf` | 编辑版本或补充材料信息（`update-version`） | attachmentId、label、source、versionDate | library-manage |
-| `remove_version_pdf` | 移除其他版本（`remove`） | attachmentId、deleteFile | library-manage |
-| `attach_supplementary_pdf` | 添加补充材料（`attach-supplementary`） | sourcePath、importMode、label、source、versionDate | library-manage |
-| `remove_supplementary_pdf` | 移除补充材料（`remove`） | attachmentId、deleteFile | library-manage |
-| `update_translated_pdf` | 修改译版信息（`update-translation`） | attachmentId、language、variant | library-manage |
-| `replace_translated_pdf` | 更换译版（`replace-translation`） | attachmentId、sourcePath、importMode、language、variant | library-manage |
-| `remove_translated_pdf` | 移除指定翻译版 PDF 附件（`remove`，强制预览确认） | 必填 `attachmentId`、`previewVersion`、`expectedUpdatedAt`、`requestId`（缺 `previewVersion` 抛 `PREVIEW_REQUIRED`）；`deleteFile` 默认 `false`；先提交数据库再按预览绑定的独占受管副本决定是否删文件 | library-manage |
-| `normalize_pdf_filenames` | 执行或撤销受管目录 PDF（含译版）原地两阶段原子改名，记录路径别名并热同步阅读器 | 执行需 `planHash`，撤销需 `rollbackOperationId`；应用运行时需 `expectedPaperVersions` | library-manage |
-| `create_note` | 新建笔记，自动解析 `[[双链]]` 与 `#标签`，支持验真 `anchors[]`（≤50）与 `fromQaSessionId` 直转 | `title` / `content` 至少一个非空；MinerU `blockId` 强制验真（`INVALID_ANCHOR_BLOCK`）；`tags` 最多 30；`type` 默认 `standalone` | notes、research-workflow |
-| `update_note` | 局部更新标题、正文（`content` 或结构化 `contentJson`）、标签、`pageKind`、`folderId`、`paperId` | 需 `expectedUpdatedAt`；`content` 与 `contentJson` 互斥；含锚点笔记须保留全部 `paperquay://anchor/<id>` 或 `noteAnchorBlock`，否则 `NOTE_ANCHOR_MISSING` | notes、research-workflow |
-| `delete_note` | 软删除并移出全文索引 | 需 `expectedUpdatedAt` | notes |
-| `create_note_folder` | 新建文件夹，可嵌套 | `name` 必填 | notes |
-| `rename_note_folder` | 重命名文件夹 | 需 `expectedUpdatedAt` | notes |
-| `delete_note_folder` | 删除文件夹及子文件夹，笔记移到未分类 | 目标版本 + `expectedFolderVersions`；任一变化整批拒绝 `NOTE_CONFLICT` | notes |
+| `paperquay_sync_from_zotero` | 从 Zotero 导入选定条目或分类，复制 PDF、建分类，继承分类 `defaultRagEnabled` | Class A；需先预览；`createCollectionCategory` 默认 true | zotero-sync |
+| `import_pdfs` | 批量导入本地 PDF，按内容哈希 / DOI / 标题查重，继承分类 `defaultRagEnabled`（不自动解析/建索引） | Class A；`paths` 必填；`importMode` 取显式值 → 文库设置 → `copy` | library-manage |
+| `manage_category` | 建、更新、改名、移动、删除分类（含 `defaultRagEnabled`） | Class B；更新 / 改名 / 移动 / 级联删除严格档需 `expectedUpdatedAt` 或 `expectedCategoryVersions`；系统分类不可改 | library-manage |
+| `set_paper_categories` | 批量加 / 减 / 替换分类 | Class B；整批事务；任一版本冲突整批不写 | library-manage |
+| `set_papers_rag_enabled` | 批量无损切换 1–200 篇文献的 RAG 知识库参与状态（保留索引） | Class B；单事务原子更新；冲突整批回滚 `PAPER_CONFLICT` | library-manage |
+| `set_category_rag_enabled` | 按非系统分类及全部后代无损批量切换 `ragEnabled`（保留索引并返回 `sharedPaperCount`） | Class B；`categoryId`、`ragEnabled` 必填；单事务原子提交 | library-manage |
+| `index_papers` | 批量/全库建立或刷新两阶段 RAG 索引（无 50 篇上限，受跨进程租约与 fencing 保护） | Class A；`indexMode` 默认 `auto`（支持 `lexical`/`hybrid`）；`timeBudgetMs` 默认 45000；支持 `enableBeforeIndex`/`resumePaused`/`async` | library-manage |
+| `clear_paper_rag_indexes` | 清除指定文献 RAG 分块与向量（保留 `ragEnabled`/PDF/MinerU/笔记） | Class A；`paperIds` 必填；`sourceType` 默认 `all` | library-manage |
+| `trigger_mineru_parse` | 触发单篇/多篇/分类/全库 MinerU 解析（仅受信任端点与凭证，脱敏不返 `usedToken`） | Class A；`autoIndex` 默认 `none`（可选 `auto`/`lexical`/`hybrid`）；支持 `async` | library-manage |
+| `calibrate_mineru_status` | 纯本地扫描 MinerU 缓存校准 `paper_processing_status`（幂等、零网络） | Class A；`force` 默认 false；`limit` 默认 500 | library-manage |
+| `cancel_index_job` | 经 `AbortController` 即时中止异步索引/MinerU/概览作业并释放租约 | Class A；`jobId` 必填；保留已完成文献结果 | library-manage、research-workflow |
+| `generate_document_overview` | 使用桌面配置 LLM 生成或续跑两层长文档章节与全文导览（不重复计费） | Class A；`concurrency` 默认 3；支持 `async: true` 与取消续跑 | research-workflow |
+| `export_overview_to_note` | 将持久化长文档导览经 `noteStore.cjs` 导出为带锚点内部笔记（不动 Obsidian Vault） | Class A；`paperId` 必填；严格遵循 ADR-0002 | research-workflow |
+| `manage_comparison_matrix` | 创建、更新单元格、删除或导出（Markdown/CSV/LaTeX）文献对比矩阵 | Class B；`action` 必填；更新/删除可传 `expectedUpdatedAt` | research-workflow、library-manage |
+| `manage_saved_views` | 创建、更新或删除文献库保存视图 | Class B；`action` 必填；更新/删除可传 `expectedUpdatedAt` | library-manage |
+| `extract_paper_references` | 从本地 MinerU 缓存和/或 Crossref 提取并入库文献参考文献 | Class A；`source` 默认 `auto`（`auto`/`mineru`/`crossref`） | library-manage |
+| `reclaim_storage` | 预览（`dryRun: true`）或执行孤儿索引/冗余缓存/向量压缩回收 | Class C；锁内重算计划、拒活跃作业/软链/硬链/越界路径，默认跳过 `ragEnabled: false` 且保留纯词法索引 | library-manage |
+| `merge_duplicate_papers` | 预览（`dryRun: true`）或合并重复文献并迁移附件/笔记/QA/图谱边 | Class C；跨进程锁内复核版本、附件指纹与受管归属，保证唯一主原文；`deleteMergedFiles` 默认 false | library-manage |
+| `update_app_settings` | 局部更新白名单非敏感应用设置并通知桌面端热同步 | Class B；`patch` 必填；携 `expectedRevision`；严禁 `SECRET_KEYS`/带凭证端点 URL/`qaModelPresets`（`SECRET_FIELD_FORBIDDEN`） | library-manage |
+| `export_backup` | 导出无密钥（`excludeSecretsForAgent: true`）加密 `.pqbackup` 至受管目录 | Class C；MCP 须 `credentialRef`（CLI 用 `--password-stdin` 或隐藏输入），绝不降级明文包；`verifyAfterExport` 默认 true | library-manage |
+| `update_paper` | 白名单元数据更新（含 `tier`、`ragEnabled` 与增量 `addTags`/`removeTags`） | Class B；`expectedUpdatedAt`；未知字段由边界校验与领域层双重拒绝；冲突返回 `PAPER_CONFLICT` | library-manage、research-workflow |
+| `batch_update_papers` | 批量原子增量更新 1–200 篇文献元数据与标签 | Class B；单事务全成功或全回滚；`addTags`/`removeTags` 大小写不敏感去重且与 `patch.tags` 互斥 | library-manage、research-workflow |
+| `manage_graph_relation` | 创建、批量创建、更新或删除自定义图谱关系边并触发桌面图谱热刷新 | Class B；校验两端节点存在（`NODE_NOT_FOUND`）；`update`/`delete` 校验 `expectedUpdatedAt`（`GRAPH_RELATION_CONFLICT`） | research-workflow |
+| `manage_author_alias` | 创建/更新（`upsert`）或删除（`delete`）作者别名归并规则并触发桌面库/图谱热刷新 | Class B；更新/删除已有规则在严格档并行写时校验 `expectedUpdatedAt`（`PAPER_CONFLICT`） | library-manage、research-workflow |
+| `delete_papers` | 批量删除文献；同事务级联清理目标文献的单篇 QA 会话，提交后清理 RAG 索引并可选删受管未共享文件 | Class C；应用运行 / 状态未知时需 `previewVersion`；文件删除失败返回 `partialFailure` + `fileErrors` | library-manage |
+| `attach_translated_pdf` | 追加翻译版 PDF 附件（`attach-translation`，强制预览确认，支持多语种/多版本共存） | Class A；`paperId` + `sourcePath` + `previewVersion`/`expectedUpdatedAt`/`requestId`（缺 `previewVersion` 抛 `PREVIEW_REQUIRED`） | library-manage |
+| `attach_original_pdf` | 添加原文（`attach-original`） | Class A；`sourcePath`、`importMode`、预览令牌 | library-manage |
+| `replace_original_pdf` | 更换原文（`replace`） | Class C；`attachmentId`、`sourcePath`、`importMode`、`oldDisposition`、预览令牌 | library-manage |
+| `remove_original_pdf` | 移除原文（`remove`） | Class C；`attachmentId`、`deleteFile`、预览令牌 | library-manage |
+| `relocate_attachment` | 重新定位同内容文件（`relocate`） | Class B；`attachmentId`、`newPath`、预览令牌 | library-manage |
+| `swap_pdf_roles` | 提升译版并将已有原文转为译版（`swap`） | Class C；`attachmentId`（译版）、`originalAttachmentId`、`language`、`variant`、预览令牌 | library-manage |
+| `demote_original_pdf` | 将主原文转为译版（`demote`） | Class B；`attachmentId`、`language`、`variant`、预览令牌 | library-manage |
+| `set_primary_pdf` | 设为主原文并保留旧版 / 核定多原文歧义（`set-primary`） | Class B；`attachmentId`、`originalAttachmentId`、预览令牌 | library-manage |
+| `attach_version_pdf` | 添加其他版本（`attach-version`） | Class A；`sourcePath`、`importMode`、`label`、`source`、`versionDate`、预览令牌 | library-manage |
+| `update_version_pdf` | 编辑版本或补充材料信息（`update-version`） | Class B；`attachmentId`、`label`、`source`、`versionDate`、预览令牌 | library-manage |
+| `remove_version_pdf` | 移除其他版本（`remove`） | Class B；`attachmentId`、`deleteFile`、预览令牌 | library-manage |
+| `attach_supplementary_pdf` | 添加补充材料（`attach-supplementary`） | Class A；`sourcePath`、`importMode`、`label`、`source`、`versionDate`、预览令牌 | library-manage |
+| `remove_supplementary_pdf` | 移除补充材料（`remove`） | Class B；`attachmentId`、`deleteFile`、预览令牌 | library-manage |
+| `update_translated_pdf` | 修改译版信息（`update-translation`） | Class B；`attachmentId`、`language`、`variant`、预览令牌 | library-manage |
+| `replace_translated_pdf` | 更换译版（`replace-translation`） | Class C；`attachmentId`、`sourcePath`、`importMode`、`language`、`variant`、预览令牌 | library-manage |
+| `remove_translated_pdf` | 移除指定翻译版 PDF 附件（`remove`，强制预览确认） | Class B；必填 `attachmentId` 与预览令牌；`deleteFile` 默认 `false` | library-manage |
+| `normalize_pdf_filenames` | 执行或撤销受管目录 PDF（含译版）原地两阶段原子改名，记录路径别名并热同步阅读器 | Class C；执行需 `planHash`，撤销需 `rollbackOperationId`；严格档并行写需 `expectedPaperVersions` | library-manage |
+| `create_note` | 新建笔记，自动解析 `[[双链]]` 与 `#标签`，支持验真 `anchors[]`（≤50）与 `fromQaSessionId` 直转 | Class A；`title` / `content` 至少一个非空；MinerU `blockId` 强制验真（`INVALID_ANCHOR_BLOCK`）；`tags` 最多 30 | notes、research-workflow |
+| `update_note` | 局部更新标题、正文（`content` 或结构化 `contentJson`）、标签、`pageKind`、`folderId`、`paperId` | Class C；`content` 与 `contentJson` 互斥；含锚点笔记须保留全部 `paperquay://anchor/<id>` 或 `noteAnchorBlock`，否则 `NOTE_ANCHOR_MISSING` | notes、research-workflow |
+| `delete_note` | 软删除并移出全文索引 | Class B；可传 `expectedUpdatedAt` | notes |
+| `restore_note` | 从回收站无损恢复软删除笔记（保留锚点、`contentJson`、标签与文件夹并同步 FTS） | Class A；`noteId` 必填 | notes |
+| `rebuild_notes_index` | 重建笔记 FTS5 全文与可选向量索引并记录 `notes` 外部写 | Class A；`mode` 默认 `auto`（`auto`/`fts`/`hybrid`）；`force` 默认 true | notes |
+| `create_note_folder` | 新建文件夹，可嵌套 | Class A；`name` 必填 | notes |
+| `rename_note_folder` | 重命名文件夹 | Class B；严格档并行写需 `expectedUpdatedAt` | notes |
+| `delete_note_folder` | 删除文件夹及子文件夹，笔记移到未分类 | Class B；目标版本 + `expectedFolderVersions`；任一变化整批拒绝 `NOTE_CONFLICT` | notes |
+| `manage_annotations` | 经 `noteStore` 创建、更新或软删 PDF 高亮/区域批注（严格保真 `contentJson` 与 ADR-0002 锚点） | Class C；`action` 必填；支持软删回收站恢复与 FTS/向量同步 | notes |
+| `manage_pdf_bookmarks` | 经 `pdfBookmarkStore` 新增/更新（`upsert`）或删除 PDF 书签 | Class B；`action` 必填；记录 `library` 外部写 | notes、library-manage |
+| `manage_qa_sessions` | 经 `qaSessionStore`（严守 `UPSERT` 禁 `INSERT OR REPLACE`）创建/重命名/调范围/覆盖/删除 QA 会话 | Class C；`action` 必填；删除在事务内统计 `deletedMessageCount` 并同步 FTS | notes |
 
-### 3.3 MCP Resources（4 项：2 静态 + 2 动态模板）
+### 3.3 MCP Resources（5 项：3 静态 + 2 动态模板）
 
 通过 `resources/list`、`resources/templates/list`、`resources/read` 暴露（`electron/mcp/mcpTools.cjs`）：
 
@@ -196,6 +229,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | :--- | :--- | :--- | :--- |
 | `paperquay://library/overview` | 静态资源 | `application/json` | 调用 `service.getLibraryOverview()` |
 | `paperquay://notes/charter` | 静态资源 | `text/markdown` | `electron/mcp/notesCharter.cjs` 静态导出，随 `server.cjs` 打包，离线直接可读 |
+| `paperquay://server/capabilities` | 静态资源 | `application/json` | `electron/mcp/domains/diagnostics.cjs` (`buildServerCapabilitiesResource`)，返回版本、当前 Profile、工具数、`toolNamesHash`、`parallelWriteMode`、`supportsBatchIndex`、`rebuildRunnerAvailable` 与 `pdfjsAvailable`（零密钥） |
 | `paperquay://paper/{paperId}/brief` | 动态模板 | `application/json` | 解码 `paperId` 后调用 `service.getPaperBrief({ paperId })` |
 | `paperquay://paper/{paperId}/outline` | 动态模板 | `application/json` | 解码 `paperId` 后调用 `service.getPaperOutline({ paperId })` |
 
@@ -346,15 +380,15 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 
 | Skill | 触发 | 声明的工具 / 资源 | 规定顺序与附属参考包 |
 | :--- | :--- | :--- | :--- |
-| `paperquay-knowledge-search` | 从本地文献正文、书目、图表目录、长文档导览或侧边栏问答中查证 | 25 个只读工具：`search_knowledge_base`、`read_paper_content`、`list_paper_figures_and_tables`、`read_paper_figure`、`get_paper_brief`、`get_document_overview`、`get_paper_outline`、`get_papers_brief`、`list_qa_sessions`、`get_qa_session`、`get_paper_graph_neighbors`、`get_library_graph_summary`、`list_graph_relations`、`list_author_aliases`、`list_paper_references`、`list_annotations`、`get_library_overview`、`search_papers`、`get_paper_details`、`list_categories`、`export_citations`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`；加 4 个 MCP Resources/模板 | 先查连接与 `tools/list` / `resources/list`；按导览/大纲 → 范围检索 → 按节/块/图表核验推进；定位与通道边界见 `references/evidence-and-locator.md` |
-| `paperquay-library-manage` | 导入 PDF、改元数据/分类、批量分档与 RAG 净度治理、管理译版附件、规范化/重命名 PDF 文件名、删文献 | 9 读 + 25 写（含第 3 节附件工具及作者别名管理）：`search_papers`、`get_paper_details`、`list_categories`、`get_library_overview`、`preview_delete_papers`、`preview_pdf_filename_normalization`；`import_pdfs`、`manage_category`、`set_paper_categories`、`set_papers_rag_enabled`、`update_paper`、`batch_update_papers`、`delete_papers`、`attach_translated_pdf`、`remove_translated_pdf`、`normalize_pdf_filenames` | 先读目标与版本 → 展示变更并确认 → 写入 → 回读；批量质量分档与 RAG 净度治理按需读取 `references/tiering-and-rag-hygiene.md`；删除前先 `preview_delete_papers`（带 `previewVersion`）；改名前先 `preview_pdf_filename_normalization`（带 `planHash`） |
-| `paperquay-notes` | 搜索、创建、修改、整理笔记与文件夹或蒸馏侧边栏 QA | 6 读 + `list_annotations` + 6 写：`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_qa_sessions`、`get_qa_session`、`list_annotations`；`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`；加 `paperquay://notes/charter` | 先读版本后局部更新；含锚点笔记优先改 `contentJson` 保留全部锚点；QA 定期蒸馏与总览保鲜按需读取 `references/qa-distill-and-overview-refresh.md`；摘要见 `references/notes-charter-summary.md` |
-| `paperquay-zotero-sync` | 从本机 Zotero 查找、预检并选择性导入 | 4 核心读 + 2 核对读 + 1 写：`zotero_list_collections`、`zotero_search_items`、`zotero_preview_sync`、`list_categories`（核对用 `search_papers` / `get_paper_details`）；`paperquay_sync_from_zotero` | 浏览/检索 → 每次写入前 `zotero_preview_sync` → 展示 `ready`/`alreadyExists`/`missingPdf` 并确认 → 同步 → 回读 |
-| `paperquay-research-workflow` | 多阶段科研工作流路由器 | 入口 `SKILL.md` 与 `manifest.yaml` 7 条路由按需引入只读/图谱/笔记工具及全部 7 个内置 MCP Prompt | 按阶段读取 `manifest.yaml` 对应参考包：`deep-reading`、`mece-synthesis`、`critical-audit`、`idea-stress-test`、`ref-verification`、`evidence-handoff`、`lineage-graph`（`lineage-graph-workflow.md`）；保留 `locatorState` 边界，不代写论文/不制图 |
+| `paperquay-knowledge-search` | 从本地文献正文、书目、图表目录、长文档导览、对比矩阵、书签、附件排查、索引/运行诊断或侧边栏问答中查证 | 32 个只读工具（原有 25 只读 + `list_comparison_matrices`、`list_pdf_bookmarks`、`list_attachment_history`、`find_pdf_candidates`、`list_rag_index_statuses`、`get_index_job_status`、`inspect_runtime_diagnostics`）+ 5 项 MCP Resources/模板（含 `paperquay://server/capabilities`） | 优先 `pq` CLI 查证（图块/Resources 走 MCP）；按导览/大纲 → 范围检索（可选 `rerank`）→ 按节/块/图表核验；未索引文献引导切 `paperquay-library-manage` 调 `index_papers`；定位细则见 `references/evidence-and-locator.md` |
+| `paperquay-library-manage` | 导入 PDF、批量建索引与 MinerU 解析、作业管理、改元数据/分类/保存视图、RAG 净度治理、存储审计回收、查重合并、参考文献提取、非密钥公开设置、无密钥加密备份、附件全生命周期、PDF 改名与删文献 | 覆盖全部文库读/写工具（含批量索引/解析/作业 9 工具、存储/查重/引文/视图/设置/备份/诊断 13 工具及全部附件/元数据/分类/别名工具） | 优先 `pq` CLI（大批量 `--jsonl`）；先读现状与版本 → 预览并确认 → 最小批次写入 → 回读核验；含 3 份参考包：`references/tiering-and-rag-hygiene.md`、`references/indexing-and-parsing.md`、`references/governance-and-matrix.md` |
+| `paperquay-notes` | 搜索、创建、修改、恢复笔记与文件夹，维护笔记索引/回收站/修订/反链，`noteStore` 批注与书签，管理并蒸馏侧边栏 QA | 12 读 + 11 写：原有笔记/QA/批注工具 + `get_notes_index_status`、`rebuild_notes_index`、`list_note_trash`、`restore_note`、`list_note_revisions`、`get_note_backlinks`、`manage_annotations`、`manage_qa_sessions`、`list_pdf_bookmarks`、`manage_pdf_bookmarks`；加 `paperquay://notes/charter` | 先读版本后局部更新；含锚点笔记与批注经 `noteStore` 与 `contentJson` 严格保真锚点；附 `references/notes-charter-summary.md` 与 `references/qa-distill-and-overview-refresh.md` |
+| `paperquay-zotero-sync` | 从本机 Zotero 查找分类/条目/关联笔记、预检并选择性导入，导入后衔接建立全文索引 | `zotero_list_collections`、`zotero_search_items`、`zotero_list_related_notes`、`zotero_preview_sync`、`list_categories`、`search_papers`、`get_paper_details`；写：`paperquay_sync_from_zotero` | 浏览/检索/查关联笔记 → 写前 `zotero_preview_sync` → 确认并同步 → 回读 → 按需衔接 `index_papers` / `pq index run` 建立全文索引 |
+| `paperquay-research-workflow` | 多阶段科研工作流路由器、长文档两层导览生成/导出与文献对比矩阵维护 | 入口 `SKILL.md` 与 `manifest.yaml` 7 条路由 + `estimate_document_overview`、`generate_document_overview`、`export_overview_to_note`、`list_comparison_matrices`、`manage_comparison_matrix`、`get_index_job_status`、`cancel_index_job` 及全部 7 个内置 MCP Prompt | 大批量优先 `pq` CLI；按阶段读取 `manifest.yaml` 对应参考包；长文档先估算再生成后导出带锚点笔记；保留 `locatorState` 边界，不代写论文/不制图 |
 
 双重契约测试覆盖：
-- `tests/paperquaySkills.test.ts`：断言 5 个 Skill 目录与基线工具表一致，所有引用工具均已在 MCP 注册，且 `docs/MCP_AGENT_INTEGRATION.md` 完整列出全部 65 个工具与 5 个 Skill。
-- `tests/skillsContract.test.mjs`：扫描全部 `skills/paperquay-*/**/*.{md,yaml}`，断言所有工具名、参数签名、Resource URI 与 Prompt 名均已注册，禁止泄露仓库相对路径（`docs/*.md`），断言 `manifest.yaml` 路由指向真实 `references/*.md` / 工具 / Prompt，断言入口 `SKILL.md` 行数上限（路由器 ≤ 95 行，其余 ≤ 120 行），并验证 `sync-skills.cjs` 递归复制与单字符变更检测。
+- `tests/paperquaySkills.test.ts`：断言 5 个 Skill 目录覆盖全部 105 个已注册工具（52 只读 + 53 写入），`docs/MCP_AGENT_INTEGRATION.md` 完整列出全部 105 个工具与 5 个 Skill，且 `docs/USER_MANUAL.zh-CN.md` 工具总数与 `TOOLS.length`（105）一致。
+- `tests/skillsContract.test.mjs`：扫描全部 `skills/paperquay-*/**/*.{md,yaml}`，覆盖全部动宾前缀严格校验工具名、参数签名、读写分类（对照 `TOOL_ANNOTATIONS.readOnlyHint`）、Resource URI 与 Prompt 名，禁止泄露仓库相对路径（`docs/*.md`），断言 `manifest.yaml` 路由与入口 `SKILL.md` 行数上限（`<= 120` 行），并验证 `sync-skills.cjs` 递归复制与单字符变更检测。
 
 ## 7. 打包与发布
 
@@ -362,14 +396,15 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 npm run mcp:bundle
   → scripts/bundle-mcp.cjs
   → packaging/mcp/server.cjs（esbuild 打包 bin/paperquay-mcp.cjs）
+  → packaging/mcp/cli.cjs（esbuild 打包 bin/paperquay-cli.cjs）
   → packaging/mcp/ragWorker.cjs（esbuild 打包 electron/backend/ragWorker.cjs）
   → packaging/mcp/paperquay-mcp.cmd（Windows CRLF 免 env 包装器）
   → packaging/mcp/paperquay-mcp.sh（macOS/Linux LF 免 env 包装器，非 win32 设 0755）
   → packaging/mcp/node_modules/sqlite-vec*（sqlite-vec 与各平台原生包；基于 node:sqlite，无 WASM SQLite 文件）
-  → packaging/mcp/bundle-manifest.json（schemaVersion: 2，含 entrySha256 / serverSha256 / workerSha256 / sourceGraphSha256 / inputFileCount / sourceFiles / toolCount）
+  → packaging/mcp/bundle-manifest.json（schemaVersion: 2，含 entrySha256 / serverSha256 / workerSha256 / sourceGraphSha256 / inputFileCount / sourceFiles / toolCount / toolNamesHash / profiles）
 
 electron-builder
-  → extraResources: packaging/mcp → resources/paperquay-mcp
+  → extraResources: packaging/mcp → resources/paperquay-mcp；skills → resources/paperquay-skills
 
 afterPack（electron/afterPack.cjs）
   → assertMcpSqliteVec：断言 server.cjs / ragWorker.cjs / sqlite-vec package.json / 平台原生扩展 vec0.(dll|dylib|so) 存在（Windows 仅支持 x64，arm64 显式拒绝）
@@ -397,12 +432,15 @@ afterPack（electron/afterPack.cjs）
 
 | 文件 | 作用 |
 | :--- | :--- |
-| `bin/paperquay-mcp.cjs` | stdio 传输、参数解析、Node ≥ 22.13 检查、写串行调度（`createMessageDispatcher`）与优雅停机排空。 |
-| `electron/mcp/mcpTools.cjs` | 65 个工具 schema 与 `annotations`、严格参数校验（`validateToolArguments`）、结构化错误信封（`createErrorEnvelope`）、Resources / Prompts 与 JSON-RPC 分发。 |
+| `bin/paperquay-mcp.cjs` | MCP stdio 传输、参数解析、Node ≥ 22.13 检查、写串行调度（`createMessageDispatcher`）与优雅停机排空。 |
+| `bin/paperquay-cli.cjs`、`electron/cli/cliAdapter.cjs`、`electron/cli/formatters.cjs` | `pq` CLI 独立入口、参数/JSON/@file 解析、`--json`/`--jsonl` 格式化、零明文密码校验与 `SIGINT`/`SIGTERM` 优雅取消。 |
+| `electron/core/operationCatalog.cjs`、`electron/core/buildUnifiedCatalog.cjs` | 传输无关的单核心 Operation Catalog，统一注册并向 MCP 与 `pq` CLI 投影全部 105 项操作。 |
+| `electron/shared/mcpSecretGuard.cjs`、`electron/shared/crossProcessLease.cjs` | 独立非密钥公开设置投影、防端点凭证外泄校验，以及桌面端/MCP/CLI 共享 SQLite 跨进程租约与 `fencing_token`。 |
+| `electron/mcp/mcpTools.cjs` | 105 个工具 schema 与 `annotations`、`PAPERQUAY_MCP_PROFILE=full|core`、严格参数校验（`validateToolArguments`）、结构化错误信封（`createErrorEnvelope`）、5 Resources / 7 Prompts 与 JSON-RPC 分发。 |
 | `electron/mcp/prompts.cjs` | 7 个内置 MCP Prompts 定义与严格参数校验。 |
 | `electron/mcp/notesCharter.cjs` | 静态内嵌的笔记宪章 Markdown，供 `paperquay://notes/charter` 打包后离线读取。 |
-| `electron/mcp/knowledgeMcpService.cjs` | 服务入口门面：数据目录、只读/可写连接管理、写护栏 `assertWritable`、外部写入标记与后台队列排空。 |
-| `electron/mcp/domains/*.cjs` | 22 个领域模块：`papers.cjs`、`papersSearch.cjs`、`paperBriefs.cjs`、`papersWrite.cjs`、`papersBatchWrite.cjs`、`translatedPdfs.cjs`、`pdfAttachments.cjs`、`pdfNaming.cjs`、`mineru.cjs`、`mineruBlockLookup.cjs`、`mineruLongDocHelpers.cjs`、`mineruTableHelpers.cjs`、`rag.cjs`、`ragLongDocHelpers.cjs`、`graph.cjs`、`graphSummary.cjs`、`graphRelations.cjs`、`notes.cjs`、`noteAnchors.cjs`、`qaSessions.cjs`、`zotero.cjs`、`shared.cjs`。 |
+| `electron/mcp/knowledgeMcpService.cjs` | 服务入口门面：数据目录、只读/可写连接管理、ADR-0006 双档写护栏 `assertWritable`、无头 `pdfRebuildRunner`、外部写入标记与后台队列排空。 |
+| `electron/mcp/domains/*.cjs` | 37 个领域模块：`annotationsAndQaWrite.cjs`、`attachmentExtras.cjs`、`comparisonMatrix.cjs`、`diagnostics.cjs`、`graph.cjs`、`graphRelations.cjs`、`graphSummary.cjs`、`indexJobs.cjs`、`libraryGovernance.cjs`、`mineru.cjs`、`mineruBlockLookup.cjs`、`mineruLongDocHelpers.cjs`、`mineruTableHelpers.cjs`、`mineruWrite.cjs`、`noteAnchors.cjs`、`notes.cjs`、`notesGovernance.cjs`、`overviewWrite.cjs`、`paperBriefs.cjs`、`papers.cjs`、`papersBatchWrite.cjs`、`papersSearch.cjs`、`papersWrite.cjs`、`pdfAttachments.cjs`、`pdfBookmarks.cjs`、`pdfNaming.cjs`、`qaSessions.cjs`、`rag.cjs`、`ragIndexWrite.cjs`、`ragLongDocHelpers.cjs`、`ragRerankHelper.cjs`、`settingsAndBackup.cjs`、`shared.cjs`、`storageGovernance.cjs`、`translatedPdfs.cjs`、`zotero.cjs`、`zoteroRelatedNotes.cjs`。 |
 | `electron/backend/pdfAttachmentLifecycle.cjs` | 附件生命周期核心事务、跨进程 `BEGIN IMMEDIATE` 租约、零路径 `result_json` / `recovery_json` v2 与故障恢复。 |
 | `electron/backend/pdfRebuildDispatcher.cjs` | 桌面端与 MCP 共用的统一重建分发器（`dispatchRebuild`），规范输出 `rebuild` 与 `indexStatus`。 |
 | `electron/backend/rag/sourceBarrier.cjs` | 双快照 RAG/MCP 来源屏障（`readSourceBarrier` / `blockedSince` / `assertSource`），隔离歧义态、暂停态与旧代次数据。 |

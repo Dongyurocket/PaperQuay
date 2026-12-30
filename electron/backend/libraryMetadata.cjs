@@ -24,7 +24,14 @@ const MAX_CROSSREF_REFERENCES_PER_PAPER = 200;
 const CROSSREF_CONCURRENCY = 3;
 const NEGATIVE_REFERENCE_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
-async function runWithConcurrency(items, concurrency, worker) {
+/**
+ * @param {any[]} items
+ * @param {number} concurrency
+ * @param {(item: any, index: number) => Promise<any>} worker
+ * @param {{ signal?: AbortSignal }} [options]
+ */
+async function runWithConcurrency(items, concurrency, worker, options = {}) {
+  const { signal } = options;
   const list = Array.isArray(items) ? items : [];
   if (list.length === 0) return [];
   const limit = Math.max(1, Math.min(Math.trunc(Number(concurrency) || 1), list.length));
@@ -33,6 +40,7 @@ async function runWithConcurrency(items, concurrency, worker) {
 
   async function runWorker() {
     for (;;) {
+      if (signal?.aborted) break;
       const current = nextIndex;
       if (current >= list.length) break;
       nextIndex += 1;
@@ -768,8 +776,134 @@ function emitLibraryAffiliationProgress(sender, payload) {
   });
 }
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** @type {AbortController | null} */
+let activeFetchAllReferencesController = null;
+/** @type {AbortController | null} */
+let activeBackfillAffiliationsController = null;
+
+function isAbortLikeError(error, signal) {
+  return Boolean(
+    signal?.aborted
+    || error?.name === 'AbortError'
+    || error?.code === 'ABORT_ERR',
+  );
+}
+
+function createJobRunningError(jobName) {
+  const error = new Error(`JOB_ALREADY_RUNNING: ${jobName} is already running.`);
+  /** @type {Error & { code?: string }} */ (error).code = 'JOB_ALREADY_RUNNING';
+  return error;
+}
+
+/**
+ * 取消正在运行的全库参考文献抓取任务（供 Merge 1a 注册取消 IPC）。
+ */
+function cancelLibraryFetchAllReferences() {
+  if (!activeFetchAllReferencesController || activeFetchAllReferencesController.signal.aborted) {
+    return { ok: true, cancelled: false };
+  }
+  activeFetchAllReferencesController.abort();
+  return { ok: true, cancelled: true };
+}
+
+/**
+ * 取消正在运行的作者机构批量回填任务（供 Merge 1a 注册取消 IPC）。
+ */
+function cancelLibraryBackfillAuthorAffiliations() {
+  if (!activeBackfillAffiliationsController || activeBackfillAffiliationsController.signal.aborted) {
+    return { ok: true, cancelled: false };
+  }
+  activeBackfillAffiliationsController.abort();
+  return { ok: true, cancelled: true };
+}
+
+function getLibraryMetadataJobState() {
+  return {
+    fetchAllReferencesRunning: Boolean(activeFetchAllReferencesController),
+    backfillAuthorAffiliationsRunning: Boolean(activeBackfillAffiliationsController),
+  };
+}
+
+function delay(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      resolve();
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+function listLightweightPapersForReferences(store) {
+  const db = typeof store.getDatabase === 'function' ? store.getDatabase() : null;
+  if (db) {
+    try {
+      return db
+        .prepare('SELECT id, doi, title FROM papers ORDER BY sort_order ASC, imported_at DESC')
+        .all();
+    } catch {
+      // Fallback to store.load() if a mock DB omits the papers table.
+    }
+  }
+  return store.load().papers;
+}
+
+function listLightweightPapersForAffiliations(store, requestedIds) {
+  const db = typeof store.getDatabase === 'function' ? store.getDatabase() : null;
+  if (db) {
+    try {
+      const hasIds = Array.isArray(requestedIds) && requestedIds.length > 0;
+      const paperRows = hasIds
+        ? db
+            .prepare(
+              `SELECT id, doi, title FROM papers WHERE id IN (${requestedIds.map(() => '?').join(',')})`,
+            )
+            .all(...requestedIds)
+        : db
+            .prepare('SELECT id, doi, title FROM papers ORDER BY sort_order ASC, imported_at DESC')
+            .all();
+      if (paperRows.length === 0) return [];
+      const paperIdSet = new Set(paperRows.map((row) => row.id));
+      const authorRows = hasIds
+        ? db
+            .prepare(
+              `SELECT paper_id AS paperId, name, given_name AS givenName, family_name AS familyName, affiliation, orcid, ror_id AS rorId, sort_order AS sortOrder FROM authors WHERE paper_id IN (${requestedIds.map(() => '?').join(',')}) ORDER BY sort_order ASC`,
+            )
+            .all(...requestedIds)
+        : db
+            .prepare(
+              'SELECT paper_id AS paperId, name, given_name AS givenName, family_name AS familyName, affiliation, orcid, ror_id AS rorId, sort_order AS sortOrder FROM authors ORDER BY sort_order ASC',
+            )
+            .all();
+      const authorsByPaper = new Map();
+      for (const row of authorRows) {
+        if (!paperIdSet.has(row.paperId)) continue;
+        const list = authorsByPaper.get(row.paperId);
+        if (list) list.push(row);
+        else authorsByPaper.set(row.paperId, [row]);
+      }
+      return paperRows.map((row) => ({
+        id: row.id,
+        doi: row.doi ?? null,
+        title: row.title ?? '',
+        authors: authorsByPaper.get(row.id) ?? [],
+      }));
+    } catch {
+      // Fallback below when mock store lacks SQL tables.
+    }
+  }
+  return Array.isArray(requestedIds) && requestedIds.length > 0
+    ? requestedIds
+        .map((paperId) => (typeof store.getPaper === 'function'
+          ? store.getPaper(paperId)
+          : store.load().papers.find((item) => item.id === paperId)))
+        .filter(Boolean)
+    : store.load().papers;
 }
 
 function crossrefReferenceTitle(reference) {
@@ -838,13 +972,23 @@ function createLibraryMetadataCommands({
 }) {
   // Bound requests across both providers, including fallback work lookups.
   const scheduleReference = createConcurrencyLimiter(CROSSREF_CONCURRENCY);
-  async function fetchAndSave(paper) {
+  async function fetchAndSave(paper, signal) {
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Reference fetch cancelled'), { name: 'AbortError' });
+    }
+    const requestLimits = signal ? { ...httpLimits, signal } : httpLimits;
     const settings = store.loadSettings?.() ?? store.load?.().settings;
     const useAlex = settings?.openAlexEnabled !== false
       && (fetchReferencesFn === fetchCrossrefReferences || fetchJson !== fetchJsonLimited);
     const [crossref, alex] = await Promise.allSettled([
-      paper.doi ? scheduleReference(() => fetchReferencesFn(paper.doi, paper.id, httpLimits)) : [],
-      useAlex ? scheduleReference(() => lookupOpenAlexMetadata({ ...paper, settings, limits: httpLimits, fetchJson })) : null,
+      paper.doi ? scheduleReference(() => {
+        if (signal?.aborted) throw Object.assign(new Error('Reference fetch cancelled'), { name: 'AbortError' });
+        return fetchReferencesFn(paper.doi, paper.id, requestLimits);
+      }) : [],
+      useAlex ? scheduleReference(() => {
+        if (signal?.aborted) throw Object.assign(new Error('Reference fetch cancelled'), { name: 'AbortError' });
+        return lookupOpenAlexMetadata({ ...paper, settings, limits: requestLimits, fetchJson });
+      }) : null,
     ]);
     const work = alex.status === 'fulfilled' ? alex.value : null;
     const refs = crossref.status === 'fulfilled' ? [...crossref.value] : [];
@@ -854,11 +998,12 @@ function createLibraryMetadataCommands({
     if (!refs.length && work?.referencedWorks.length) {
       const ids = [...new Set(work.referencedWorks.map(url => url.split('/').pop()).filter(id => /^W\d+$/.test(id)))];
       for (let offset = 0; offset < ids.length; offset += 50) {
+        if (signal?.aborted) break;
         const endpoint = buildUrl(`${OPENALEX_API_BASE}/works`, {
           filter: 'openalex:' + ids.slice(offset, offset + 50).join('|'), 'per-page': '50',
           api_key: settings?.openAlexApiKey, mailto: settings?.openAlexMailto,
         });
-        const data = await scheduleReference(() => fetchJson(endpoint, 'OpenAlex references', httpLimits));
+        const data = await scheduleReference(() => fetchJson(endpoint, 'OpenAlex references', requestLimits));
         for (const item of data.results ?? []) {
           const ref = mapOpenAlexWork(item);
           if (ref?.title || ref?.doi) refs.push({ ...ref, authors: ref.authors.join('; '), journal: ref.publication });
@@ -867,6 +1012,9 @@ function createLibraryMetadataCommands({
     }
     if (!refs.length && crossref.status === 'rejected') throw crossref.reason;
     if (!refs.length && alex.status === 'rejected') throw alex.reason;
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Reference fetch cancelled'), { name: 'AbortError' });
+    }
     const cached = store.loadReferences(paper.id);
     if (!refs.length && cached.length) return cached;
     const local = cached.filter(ref => ref.id?.startsWith('mineru:') && !refs.some(other =>
@@ -947,30 +1095,65 @@ function createLibraryMetadataCommands({
     },
 
     async library_fetch_all_references({ force = false } = {}, event) {
-      const allowTitle = store.loadSettings?.().openAlexEnabled !== false;
-      const papers = store.load().papers.filter(paper => normalizeDoi(paper.doi) || (allowTitle && paper.title));
-      const fetchedAtByPaperId = typeof store.listReferencesFetchedAt === 'function'
-        ? store.listReferencesFetchedAt()
-        : new Map();
-      let completed = 0;
-      let fetched = 0;
-      let skipped = 0;
-      let failed = 0;
+      if (activeFetchAllReferencesController) {
+        throw createJobRunningError('Reference fetch job');
+      }
+      const controller = new AbortController();
+      activeFetchAllReferencesController = controller;
 
-      emitLibraryReferenceProgress(event?.sender, {
-        status: 'running',
-        current: 0,
-        total: papers.length,
-        fetched,
-        skipped,
-        failed,
-      });
+      try {
+        const allowTitle = store.loadSettings?.().openAlexEnabled !== false;
+        const papers = listLightweightPapersForReferences(store)
+          .filter(paper => normalizeDoi(paper.doi) || (allowTitle && paper.title));
+        const fetchedAtByPaperId = typeof store.listReferencesFetchedAt === 'function'
+          ? store.listReferencesFetchedAt()
+          : new Map();
+        let completed = 0;
+        let fetched = 0;
+        let skipped = 0;
+        let failed = 0;
 
-      await runWithConcurrency(papers, CROSSREF_CONCURRENCY, async (paper) => {
-        const cached = store.loadReferences(paper.id);
-        const lastFetchedAt = fetchedAtByPaperId.get(paper.id) ?? 0;
-        if (!force && (cached.length > 0 || isNegativeCached(lastFetchedAt))) {
-          skipped += 1;
+        emitLibraryReferenceProgress(event?.sender, {
+          status: 'running',
+          current: 0,
+          total: papers.length,
+          fetched,
+          skipped,
+          failed,
+        });
+
+        await runWithConcurrency(papers, CROSSREF_CONCURRENCY, async (paper) => {
+          if (controller.signal.aborted) return;
+          const cached = store.loadReferences(paper.id);
+          const lastFetchedAt = fetchedAtByPaperId.get(paper.id) ?? 0;
+          if (!force && (cached.length > 0 || isNegativeCached(lastFetchedAt))) {
+            skipped += 1;
+            completed += 1;
+            emitLibraryReferenceProgress(event?.sender, {
+              status: 'running',
+              current: completed,
+              total: papers.length,
+              paperId: paper.id,
+              title: paper.title,
+              fetched,
+              skipped,
+              failed,
+            });
+            return;
+          }
+
+          try {
+            await fetchAndSave(paper, controller.signal);
+            graphSnapshotCache?.invalidate?.();
+            fetched += 1;
+          } catch (error) {
+            if (isAbortLikeError(error, controller.signal)) {
+              return;
+            }
+            failed += 1;
+            console.warn(`[PaperQuay] Failed to fetch Crossref references for ${paper.id}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+
           completed += 1;
           emitLibraryReferenceProgress(event?.sender, {
             status: 'running',
@@ -982,40 +1165,28 @@ function createLibraryMetadataCommands({
             skipped,
             failed,
           });
-          return;
-        }
+          await delay(50, controller.signal);
+        }, { signal: controller.signal });
 
-        try {
-          await fetchAndSave(paper);
-          graphSnapshotCache?.invalidate?.();
-          fetched += 1;
-        } catch (error) {
-          failed += 1;
-          console.warn(`[PaperQuay] Failed to fetch Crossref references for ${paper.id}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-
-        completed += 1;
-        emitLibraryReferenceProgress(event?.sender, {
-          status: 'running',
-          current: completed,
-          total: papers.length,
-          paperId: paper.id,
-          title: paper.title,
+        const cancelled = controller.signal.aborted;
+        const result = {
           fetched,
           skipped,
           failed,
+          ...(cancelled ? { cancelled: true } : {}),
+        };
+        emitLibraryReferenceProgress(event?.sender, {
+          status: cancelled ? 'cancelled' : (failed > 0 ? 'error' : 'done'),
+          current: completed,
+          total: papers.length,
+          ...result,
         });
-        await delay(50);
-      });
-
-      const result = { fetched, skipped, failed };
-      emitLibraryReferenceProgress(event?.sender, {
-        status: failed > 0 ? 'error' : 'done',
-        current: papers.length,
-        total: papers.length,
-        ...result,
-      });
-      return result;
+        return result;
+      } finally {
+        if (activeFetchAllReferencesController === controller) {
+          activeFetchAllReferencesController = null;
+        }
+      }
     },
 
     async library_record_reading({ request }) {
@@ -1074,6 +1245,9 @@ function createLibraryMetadataCommands({
      * @param {any} [event]
      */
     async library_backfill_author_affiliations({ paperIds, force = false } = {}, event) {
+      if (activeBackfillAffiliationsController) {
+        throw createJobRunningError('Author affiliation backfill job');
+      }
       const settings = typeof store.loadSettings === 'function'
         ? store.loadSettings()
         : store.load().settings;
@@ -1081,116 +1255,128 @@ function createLibraryMetadataCommands({
         throw new Error('OpenAlex metadata lookup is disabled in settings.');
       }
 
-      const requestedIds = Array.isArray(paperIds)
-        ? [...new Set(paperIds.map(cleanString).filter(Boolean))]
-        : [];
-      const candidatePapers = requestedIds.length > 0
-        ? requestedIds
-          .map((paperId) => (typeof store.getPaper === 'function'
-            ? store.getPaper(paperId)
-            : store.load().papers.find((item) => item.id === paperId)))
-          .filter(Boolean)
-        : store.load().papers;
+      const controller = new AbortController();
+      activeBackfillAffiliationsController = controller;
 
-      const targets = candidatePapers.filter((paper) => {
-        if (!normalizeDoi(paper.doi) && !cleanString(paper.title)) return false;
-        if (force) return true;
-        const authors = Array.isArray(paper.authors) ? paper.authors : [];
-        if (authors.length === 0) return true;
-        return authors.some((author) => !cleanString(author?.affiliation) || !normalizeRorId(author?.rorId ?? author?.ror_id));
-      });
+      try {
+        const requestedIds = Array.isArray(paperIds)
+          ? [...new Set(paperIds.map(cleanString).filter(Boolean))]
+          : [];
+        const candidatePapers = listLightweightPapersForAffiliations(store, requestedIds);
 
-      let completed = 0;
-      let updated = 0;
-      let skipped = candidatePapers.length - targets.length;
-      let failed = 0;
-      /** @type {string[]} */
-      const updatedPaperIds = [];
+        const targets = candidatePapers.filter((paper) => {
+          if (!normalizeDoi(paper.doi) && !cleanString(paper.title)) return false;
+          if (force) return true;
+          const authors = Array.isArray(paper.authors) ? paper.authors : [];
+          if (authors.length === 0) return true;
+          return authors.some((author) => !cleanString(author?.affiliation) || !normalizeRorId(author?.rorId ?? author?.ror_id));
+        });
 
-      emitLibraryAffiliationProgress(event?.sender, {
-        status: 'running',
-        current: 0,
-        total: targets.length,
-        updated,
-        skipped,
-        failed,
-      });
+        let completed = 0;
+        let updated = 0;
+        let skipped = candidatePapers.length - targets.length;
+        let failed = 0;
+        /** @type {string[]} */
+        const updatedPaperIds = [];
+        const requestLimits = { ...httpLimits, signal: controller.signal };
 
-      await runWithConcurrency(targets, CROSSREF_CONCURRENCY, async (paper) => {
-        try {
-          const doi = normalizeDoi(paper.doi);
-          const title = cleanString(paper.title);
-          const lookedUp = await lookupOpenAlexMetadata({ doi, title, settings, limits: httpLimits, fetchJson });
-          if (lookedUp?.citedByCount != null) {
-            paper.citedByCount = lookedUp.citedByCount;
-            store.saveCitationCount?.(paper.id, lookedUp.citedByCount);
-          }
-          const authorDetails = lookedUp?.authorDetails ?? [];
-          if (authorDetails.length === 0) {
-            skipped += 1;
-          } else {
-            let didChange = false;
-            if (typeof store.applyPaperChange === 'function') {
-              store.applyPaperChange({
-                paperId: paper.id,
-                change(current) {
-                  const merged = mergePaperAuthorAffiliations(current.authors, authorDetails, { force: Boolean(force) });
-                  if (!merged.changed) return false;
-                  current.authors = merged.authors;
-                  didChange = true;
-                  return true;
-                },
-              });
-            } else {
-              const merged = mergePaperAuthorAffiliations(paper.authors, authorDetails, { force: Boolean(force) });
-              if (merged.changed) {
-                store.savePaper({ ...paper, authors: merged.authors, updatedAt: Date.now() });
-                didChange = true;
-              }
-            }
-            if (didChange) {
-              updated += 1;
-              updatedPaperIds.push(paper.id);
-              graphSnapshotCache?.invalidate?.();
-            } else {
-              skipped += 1;
-            }
-          }
-        } catch (error) {
-          failed += 1;
-          console.warn(
-            `[PaperQuay] Failed to backfill OpenAlex affiliations for ${paper.id}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-
-        completed += 1;
         emitLibraryAffiliationProgress(event?.sender, {
           status: 'running',
-          current: completed,
+          current: 0,
           total: targets.length,
-          paperId: paper.id,
-          title: paper.title,
           updated,
           skipped,
           failed,
         });
-        await delay(50);
-      });
 
-      const result = {
-        total: targets.length,
-        updated,
-        skipped,
-        failed,
-        updatedPaperIds,
-      };
-      emitLibraryAffiliationProgress(event?.sender, {
-        status: failed > 0 && updated === 0 ? 'error' : 'done',
-        current: targets.length,
-        total: targets.length,
-        ...result,
-      });
-      return result;
+        await runWithConcurrency(targets, CROSSREF_CONCURRENCY, async (paper) => {
+          if (controller.signal.aborted) return;
+          try {
+            const doi = normalizeDoi(paper.doi);
+            const title = cleanString(paper.title);
+            const lookedUp = await lookupOpenAlexMetadata({ doi, title, settings, limits: requestLimits, fetchJson });
+            if (controller.signal.aborted) return;
+            if (lookedUp?.citedByCount != null) {
+              paper.citedByCount = lookedUp.citedByCount;
+              store.saveCitationCount?.(paper.id, lookedUp.citedByCount);
+            }
+            const authorDetails = lookedUp?.authorDetails ?? [];
+            if (authorDetails.length === 0) {
+              skipped += 1;
+            } else {
+              let didChange = false;
+              if (typeof store.applyPaperChange === 'function') {
+                store.applyPaperChange({
+                  paperId: paper.id,
+                  change(current) {
+                    const merged = mergePaperAuthorAffiliations(current.authors, authorDetails, { force: Boolean(force) });
+                    if (!merged.changed) return false;
+                    current.authors = merged.authors;
+                    didChange = true;
+                    return true;
+                  },
+                });
+              } else {
+                const fullPaper = typeof store.getPaper === 'function' ? store.getPaper(paper.id) ?? paper : paper;
+                const merged = mergePaperAuthorAffiliations(fullPaper.authors, authorDetails, { force: Boolean(force) });
+                if (merged.changed) {
+                  store.savePaper({ ...fullPaper, authors: merged.authors, updatedAt: Date.now() });
+                  didChange = true;
+                }
+              }
+              if (didChange) {
+                updated += 1;
+                updatedPaperIds.push(paper.id);
+                graphSnapshotCache?.invalidate?.();
+              } else {
+                skipped += 1;
+              }
+            }
+          } catch (error) {
+            if (isAbortLikeError(error, controller.signal)) {
+              return;
+            }
+            failed += 1;
+            console.warn(
+              `[PaperQuay] Failed to backfill OpenAlex affiliations for ${paper.id}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+
+          completed += 1;
+          emitLibraryAffiliationProgress(event?.sender, {
+            status: 'running',
+            current: completed,
+            total: targets.length,
+            paperId: paper.id,
+            title: paper.title,
+            updated,
+            skipped,
+            failed,
+          });
+          await delay(50, controller.signal);
+        }, { signal: controller.signal });
+
+        const cancelled = controller.signal.aborted;
+        const result = {
+          total: targets.length,
+          updated,
+          skipped,
+          failed,
+          updatedPaperIds,
+          ...(cancelled ? { cancelled: true } : {}),
+        };
+        emitLibraryAffiliationProgress(event?.sender, {
+          status: cancelled ? 'cancelled' : (failed > 0 && updated === 0 ? 'error' : 'done'),
+          current: completed,
+          total: targets.length,
+          ...result,
+        });
+        return result;
+      } finally {
+        if (activeBackfillAffiliationsController === controller) {
+          activeBackfillAffiliationsController = null;
+        }
+      }
     },
 
     library_list_author_aliases() {
@@ -1231,10 +1417,13 @@ module.exports = {
   LIBRARY_AFFILIATION_PROGRESS_EVENT,
   LIBRARY_REFERENCE_PROGRESS_EVENT,
   NEGATIVE_REFERENCE_CACHE_TTL_MS,
+  cancelLibraryBackfillAuthorAffiliations,
+  cancelLibraryFetchAllReferences,
   createConcurrencyLimiter,
   createLibraryMetadataCommands,
   emitLibraryReferenceProgress,
   fetchCrossrefReferences,
+  getLibraryMetadataJobState,
   lookupOpenAlexMetadata,
   lookupArxivMetadata,
   parseArxivAtom,

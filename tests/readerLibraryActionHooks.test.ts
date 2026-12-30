@@ -79,13 +79,20 @@ interface HookTestControl {
   confirmCalls: Array<{ title: string; description: string }>;
   toastInfos: string[];
   toastErrors: string[];
-  mineruFallbackHandler: (input: { documentKey: string; pdfPath: string }) => Promise<{
+  toastSuccesses: string[];
+  cancelledRequestIds: string[];
+  useLibraryBackend: boolean;
+  libraryPapers: Array<Record<string, unknown>>;
+  libraryStorageDir: string;
+  mineruFallbackHandler: (input: { requestId?: string; documentKey: string; pdfPath: string }) => Promise<{
     result: {
-      contentJsonText?: string;
-      middleJsonText?: string;
-      markdownText?: string;
-      contentJsonPath?: string;
-      middleJsonPath?: string;
+      contentJsonText?: string | null;
+      middleJsonText?: string | null;
+      markdownText?: string | null;
+      contentJsonPath?: string | null;
+      middleJsonPath?: string | null;
+      markdownPath?: string | null;
+      deliveredByPath?: boolean;
     };
     jsonText: string;
     modelVersion: string;
@@ -93,6 +100,7 @@ interface HookTestControl {
     usedOcr: boolean;
   }>;
   mineruFallbackCalls: string[];
+  mineruFallbackRequestIds: string[];
   zoteroDetectResult: string | null;
   zoteroDetectError: Error | null;
   zoteroDetectCalls: number;
@@ -121,6 +129,11 @@ const control: HookTestControl = {
   confirmCalls: [],
   toastInfos: [],
   toastErrors: [],
+  toastSuccesses: [],
+  cancelledRequestIds: [],
+  useLibraryBackend: false,
+  libraryPapers: [],
+  libraryStorageDir: 'C:/fake-lib',
   mineruFallbackHandler: async () => ({
     result: {
       contentJsonText: SAMPLE_MINERU_JSON,
@@ -132,6 +145,7 @@ const control: HookTestControl = {
     usedOcr: false,
   }),
   mineruFallbackCalls: [],
+  mineruFallbackRequestIds: [],
   zoteroDetectResult: null,
   zoteroDetectError: null,
   zoteroDetectCalls: 0,
@@ -156,6 +170,11 @@ function resetControl() {
   control.confirmCalls = [];
   control.toastInfos = [];
   control.toastErrors = [];
+  control.toastSuccesses = [];
+  control.cancelledRequestIds = [];
+  control.useLibraryBackend = false;
+  control.libraryPapers = [];
+  control.libraryStorageDir = 'C:/fake-lib';
   control.mineruFallbackHandler = async () => ({
     result: {
       contentJsonText: SAMPLE_MINERU_JSON,
@@ -167,6 +186,7 @@ function resetControl() {
     usedOcr: false,
   });
   control.mineruFallbackCalls = [];
+  control.mineruFallbackRequestIds = [];
   control.zoteroDetectResult = null;
   control.zoteroDetectError = null;
   control.zoteroDetectCalls = 0;
@@ -183,20 +203,32 @@ const harnessBundlePromise = build({
       import React from 'react';
       import { DEFAULT_SETTINGS } from './src/features/reader/readerShared.ts';
       import { useReaderRagIndexActions } from './src/features/reader/useReaderRagIndexActions.ts';
-      import { useReaderLibraryBatchActions } from './src/features/reader/useReaderLibraryBatchActions.ts';
+      import {
+        acquireMineruPaperLock,
+        releaseMineruPaperLock,
+        useReaderLibraryBatchActions,
+      } from './src/features/reader/useReaderLibraryBatchActions.ts';
       import { useReaderZoteroSync } from './src/features/reader/useReaderZoteroSync.ts';
       import {
+        LIBRARY_PAPERS_IMPORTED_EVENT,
         LIBRARY_SETTINGS_UPDATED_EVENT,
         ZOTERO_IMPORT_REQUEST_EVENT,
+        emitLibraryPapersImported,
         emitLibrarySettingsUpdated,
       } from './src/features/literature/libraryEvents.ts';
+      import { EXTERNAL_LIBRARY_WRITE_EVENT } from './src/services/externalWrite.ts';
       import { MINERU_RAG_EXTRACTOR_VERSION } from './src/shared/ragIndexVersions.ts';
 
       export {
         DEFAULT_SETTINGS,
+        EXTERNAL_LIBRARY_WRITE_EVENT,
+        LIBRARY_PAPERS_IMPORTED_EVENT,
         LIBRARY_SETTINGS_UPDATED_EVENT,
         ZOTERO_IMPORT_REQUEST_EVENT,
+        acquireMineruPaperLock,
+        emitLibraryPapersImported,
         emitLibrarySettingsUpdated,
+        releaseMineruPaperLock,
         MINERU_RAG_EXTRACTOR_VERSION,
       };
 
@@ -260,6 +292,14 @@ const harnessBundlePromise = build({
           path: 'zotero-stub',
           namespace: 'hooks-test',
         }));
+        builder.onResolve({ filter: /services\/library(?:\.ts)?$/ }, () => ({
+          path: 'library-stub',
+          namespace: 'hooks-test',
+        }));
+        builder.onResolve({ filter: /services\/desktop(?:\.ts)?$/ }, () => ({
+          path: 'desktop-stub',
+          namespace: 'hooks-test',
+        }));
 
         builder.onLoad({ filter: /.*/, namespace: 'hooks-test' }, (args) => {
           if (args.path === 'rag-stub') {
@@ -294,6 +334,18 @@ const harnessBundlePromise = build({
                   });
                   return ctrl.indexHandler(input);
                 }
+                export function scheduleLibraryItemRagIndexing(input) {
+                  const item = input.item;
+                  const canUseOrig = item.source !== 'native-library' || (
+                    !item.sourcePaused &&
+                    item.primaryAttachmentId !== null &&
+                    (!item.activeAttachmentId || item.activeAttachmentId === item.primaryAttachmentId)
+                  );
+                  if (input.settings.ragAutoIndexAfterParse === false || !canUseOrig || item.ragEnabled === false) {
+                    return null;
+                  }
+                  return indexLibraryPaperMineruSource(input).catch(() => ({ outcome: 'failed' }));
+                }
                 export async function inspectLibraryPaperMineruRagRefresh(input) {
                   const ctrl = globalThis.__readerHooksTestControl;
                   return ctrl.inspectHandler(input);
@@ -320,7 +372,7 @@ const harnessBundlePromise = build({
                 export const toast = {
                   info(msg) { globalThis.__readerHooksTestControl.toastInfos.push(msg); },
                   error(msg) { globalThis.__readerHooksTestControl.toastErrors.push(msg); },
-                  success() {},
+                  success(msg) { globalThis.__readerHooksTestControl.toastSuccesses.push(msg); },
                 };
               `,
             };
@@ -340,9 +392,21 @@ const harnessBundlePromise = build({
                   }
                   return String(mineruApiToken ?? '').trim() ? null : '缺少 MinerU API Token';
                 }
+                export function isMineruAbortError(error) {
+                  return Boolean(error && typeof error === 'object' && (error.name === 'AbortError' || error.code === 'MINERU_PARSE_CANCELLED'));
+                }
+                export function buildMineruCacheWritePayload(result) {
+                  return {
+                    contentJsonText: result.contentJsonText ?? null,
+                    middleJsonText: result.middleJsonText ?? null,
+                    markdownText: result.markdownText ?? null,
+                    skippedAlreadyCached: false,
+                  };
+                }
                 export async function runDocumentParseWithFallback(input) {
                   const ctrl = globalThis.__readerHooksTestControl;
                   ctrl.mineruFallbackCalls.push(input.documentKey);
+                  if (input.requestId) ctrl.mineruFallbackRequestIds.push(input.requestId);
                   return ctrl.mineruFallbackHandler(input);
                 }
               `,
@@ -377,6 +441,42 @@ const harnessBundlePromise = build({
               `,
             };
           }
+          if (args.path === 'library-stub') {
+            return {
+              loader: 'js',
+              contents: `
+                export async function listAllLibraryPapers() {
+                  const ctrl = globalThis.__readerHooksTestControl;
+                  if (!ctrl.useLibraryBackend) {
+                    throw new Error('library backend disabled in test');
+                  }
+                  return ctrl.libraryPapers;
+                }
+                export async function getLibraryPaper(paperId) {
+                  const ctrl = globalThis.__readerHooksTestControl;
+                  if (!ctrl.useLibraryBackend) {
+                    throw new Error('library backend disabled in test');
+                  }
+                  return ctrl.libraryPapers.find((p) => p.id === paperId) ?? null;
+                }
+                export async function getLibrarySettings() {
+                  const ctrl = globalThis.__readerHooksTestControl;
+                  return { storageDir: ctrl.libraryStorageDir };
+                }
+              `,
+            };
+          }
+          if (args.path === 'desktop-stub') {
+            return {
+              loader: 'js',
+              contents: `
+                export async function cancelMineruCloudParse(requestId) {
+                  globalThis.__readerHooksTestControl.cancelledRequestIds.push(requestId);
+                  return { ok: true, cancelled: true, requestId };
+                }
+              `,
+            };
+          }
           return null;
         });
       },
@@ -386,9 +486,14 @@ const harnessBundlePromise = build({
 
 interface LoadedHarness {
   DEFAULT_SETTINGS: ReaderSettings;
+  EXTERNAL_LIBRARY_WRITE_EVENT: string;
+  LIBRARY_PAPERS_IMPORTED_EVENT: string;
   LIBRARY_SETTINGS_UPDATED_EVENT: string;
   ZOTERO_IMPORT_REQUEST_EVENT: string;
+  acquireMineruPaperLock: (paperId: string) => boolean;
+  emitLibraryPapersImported: (input: { paperIds: string[]; source: 'local' | 'drop' | 'zotero' | 'external' | 'mcp'; eventId?: string }) => unknown;
   emitLibrarySettingsUpdated: (settings: Record<string, unknown>, source?: string) => void;
+  releaseMineruPaperLock: (paperId: string) => void;
   MINERU_RAG_EXTRACTOR_VERSION: string;
   RagIndexHarness: React.ComponentType<{
     options: Record<string, unknown>;
@@ -1103,6 +1208,289 @@ test('useReaderZoteroSync: handles detect/select/reload/import transitions, erro
     assert.deepEqual(dirUpdates, ['E:/SyncedFromLibrary']);
   } finally {
     window.removeEventListener(harness.ZOTERO_IMPORT_REQUEST_EVENT, onImportEvent);
+    await mounted.unmount();
+  }
+});
+
+function makeLibraryPaperRecord(
+  id: string,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    id,
+    title: `Library Paper ${id}`,
+    authors: [{ name: 'Author One' }],
+    year: '2026',
+    ragEnabled: true,
+    primaryAttachmentId: `att-${id}`,
+    sourceRevision: 1,
+    sourcePaused: false,
+    attachments: [
+      {
+        id: `att-${id}`,
+        paperId: id,
+        kind: 'pdf',
+        fileName: `${id}.pdf`,
+        originalPath: `C:/fake-lib/${id}.pdf`,
+        storedPath: `C:/fake-lib/${id}.pdf`,
+        relativePath: `${id}.pdf`,
+        mimeType: 'application/pdf',
+        fileSize: 1024,
+        contentHash: `hash-${id}`,
+        createdAt: Date.now(),
+        missing: false,
+        availability: 'available',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test('useReaderLibraryBatchActions (R1-R6/S1/S5): scans full library with 0 open tabs, respects ragAutoIndexAfterParse, queues import events, cancels in-flight requestId, and retries transient errors after cooldown', async () => {
+  resetControl();
+  const harness = await loadHarness();
+  control.useLibraryBackend = true;
+  control.libraryPapers = [
+    makeLibraryPaperRecord('lib-1'),
+    makeLibraryPaperRecord('lib-2'),
+  ];
+
+  const statusEvents: Array<{ paperId: string; mineruParsed: boolean }> = [];
+  const onMineruUpdated = (event: Event) => {
+    statusEvents.push((event as CustomEvent<{ paperId: string; mineruParsed: boolean }>).detail);
+  };
+  window.addEventListener('paperquay:native-mineru-status-updated', onMineruUpdated);
+
+  const errors: string[] = [];
+  const statuses: string[] = [];
+  const syncedKeys: string[] = [];
+  let api!: UseReaderLibraryBatchActionsResult;
+
+  const baseOptions = {
+    // 0 open reader tabs -> allKnownItems is empty!
+    allKnownItems: [] as WorkspaceItem[],
+    configHydrated: true,
+    embeddingApiKey: 'embed-key',
+    findExistingMineruJson: async () => null,
+    generateLibraryPreview: async () => 'generated' as const,
+    itemParseStatusMap: {},
+    l: zhPicker,
+    mineruApiToken: 'mineru-token',
+    saveLibraryMineruParseCache: async ({ item }: { item: WorkspaceItem }) => ({
+      directory: `C:/cache/${item.itemKey}`,
+      contentJsonPath: `C:/cache/${item.itemKey}/content_list_v2.json`,
+      middleJsonPath: `C:/cache/${item.itemKey}/middle.json`,
+    }),
+    setError: (msg: string) => errors.push(msg),
+    setPreferencesOpen: () => {},
+    setStatusMessage: (msg: string) => statuses.push(msg),
+    settings: makeRagSettings(harness.DEFAULT_SETTINGS, {
+      ragAutoIndexAfterParse: false,
+      autoMineruParse: false,
+    }),
+    summaryConfigured: true,
+    syncLibraryParsedState: (item: WorkspaceItem) => {
+      syncedKeys.push(item.itemKey);
+      return { pages: [], blocks: [] };
+    },
+    autoRetryCooldownMs: 15,
+  };
+
+  const mounted = mountHarness(harness.BatchActionsHarness, {
+    options: baseOptions,
+    onApi: (next) => {
+      api = next;
+    },
+  });
+
+  try {
+    await mounted.render();
+
+    // 1. R1 + R5 + S5: Full library batch parse works with 0 open tabs, dispatches status events,
+    //    and skips RAG indexing when settings.ragAutoIndexAfterParse === false.
+    await act(async () => {
+      await api.handleBatchMineruParse();
+    });
+    assert.deepEqual(syncedKeys, ['lib-1', 'lib-2']);
+    assert.equal(statusEvents.length, 2);
+    assert.deepEqual(
+      statusEvents.map((e) => e.paperId),
+      ['lib-1', 'lib-2'],
+    );
+    assert.equal(control.indexCalls.length, 0, 'must NOT index when ragAutoIndexAfterParse === false');
+    assert.equal(control.toastSuccesses.length, 1);
+    assert.equal(
+      api.batchMineruProgress.succeeded
+        + api.batchMineruProgress.skipped
+        + api.batchMineruProgress.failed
+        + (api.batchMineruProgress.cancelled ?? 0),
+      api.batchMineruProgress.total,
+    );
+
+    // 2. R1 fresh DB verification + R5 shared lock:
+    //    - Locked paper is skipped without duplicate submission;
+    //    - Paper whose sourceRevision changed mid-parse is skipped before save/sync.
+    syncedKeys.length = 0;
+    control.mineruFallbackCalls.length = 0;
+    assert.equal(harness.acquireMineruPaperLock('lib-1'), true);
+    control.mineruFallbackHandler = async ({ documentKey }) => {
+      if (documentKey === 'native-library:lib-2') {
+        // Simulate attachment swap mid-parse
+        control.libraryPapers[1] = makeLibraryPaperRecord('lib-2', { sourceRevision: 2 });
+      }
+      return {
+        result: { contentJsonText: SAMPLE_MINERU_JSON, markdownText: '# Parsed' },
+        jsonText: SAMPLE_MINERU_JSON,
+        modelVersion: 'vlm',
+        resolvedLanguage: 'en',
+        usedOcr: false,
+      };
+    };
+    try {
+      await act(async () => {
+        await api.handleBatchMineruParse({ paperIds: ['lib-1', 'lib-2'] });
+      });
+    } finally {
+      harness.releaseMineruPaperLock('lib-1');
+    }
+    assert.deepEqual(control.mineruFallbackCalls, ['native-library:lib-2']);
+    assert.deepEqual(syncedKeys, [], 'changed revision must not be synced/saved');
+    assert.equal(api.batchMineruProgress.skipped, 2);
+    assert.equal(api.batchMineruProgress.total, 2);
+
+    // 3. R6 immediate cancellation sends cancelMineruCloudParse(requestId) and conserves total counts.
+    control.libraryPapers = [
+      makeLibraryPaperRecord('cancel-1'),
+      makeLibraryPaperRecord('cancel-2'),
+      makeLibraryPaperRecord('cancel-3'),
+    ];
+    control.cancelledRequestIds.length = 0;
+    control.mineruFallbackRequestIds.length = 0;
+    const cancelGate = createDeferred<{
+      result: { contentJsonText: string; markdownText: string };
+      jsonText: string;
+      modelVersion: string;
+      resolvedLanguage: string;
+      usedOcr: boolean;
+    }>();
+    control.mineruFallbackHandler = async () => cancelGate.promise;
+
+    let runningBatch!: Promise<void>;
+    await act(async () => {
+      runningBatch = api.handleBatchMineruParse();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(api.batchMineruRunning, true);
+    assert.equal(control.mineruFallbackRequestIds.length, 1);
+
+    await act(async () => {
+      api.handleCancelBatchMineru();
+    });
+    assert.deepEqual(control.cancelledRequestIds, [control.mineruFallbackRequestIds[0]]);
+
+    const abortErr = new Error('MinerU parse cancelled') as Error & { code: string };
+    abortErr.name = 'AbortError';
+    abortErr.code = 'MINERU_PARSE_CANCELLED';
+    await act(async () => {
+      cancelGate.reject(abortErr);
+      await runningBatch;
+    });
+    assert.equal(api.batchMineruRunning, false);
+    assert.equal(api.batchMineruProgress.failed, 0, 'cancelled request must not be recorded as failed');
+    assert.equal(api.batchMineruProgress.cancelled, 3);
+    assert.equal(api.batchMineruProgress.total, 3);
+
+    // 4. R2 import event deduper + in-flight queue continuation + R5 transient cooldown retry.
+    control.libraryPapers = [makeLibraryPaperRecord('auto-1')];
+    control.mineruFallbackCalls.length = 0;
+    let transientAttempts = 0;
+    const auto1Gate = createDeferred<{
+      result: { contentJsonText: string; markdownText: string };
+      jsonText: string;
+      modelVersion: string;
+      resolvedLanguage: string;
+      usedOcr: boolean;
+    }>();
+
+    control.mineruFallbackHandler = async ({ documentKey }) => {
+      if (documentKey === 'native-library:auto-1') {
+        return auto1Gate.promise;
+      }
+      if (documentKey === 'native-library:auto-2') {
+        transientAttempts += 1;
+        if (transientAttempts === 1) {
+          throw new Error('HTTP 503 Service Unavailable');
+        }
+      }
+      return {
+        result: { contentJsonText: SAMPLE_MINERU_JSON, markdownText: '# Auto' },
+        jsonText: SAMPLE_MINERU_JSON,
+        modelVersion: 'vlm',
+        resolvedLanguage: 'en',
+        usedOcr: false,
+      };
+    };
+
+    await mounted.rerender({
+      options: {
+        ...baseOptions,
+        settings: makeRagSettings(harness.DEFAULT_SETTINGS, {
+          ragAutoIndexAfterParse: true,
+          autoMineruParse: true,
+        }),
+      },
+      onApi: (next) => {
+        api = next;
+      },
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(api.batchMineruRunning, true);
+
+    // While auto-1 is running, emit LIBRARY_PAPERS_IMPORTED_EVENT twice with the SAME eventId.
+    control.libraryPapers = [
+      makeLibraryPaperRecord('auto-1'),
+      makeLibraryPaperRecord('auto-2'),
+    ];
+    await act(async () => {
+      harness.emitLibraryPapersImported({
+        paperIds: ['auto-2'],
+        source: 'drop',
+        eventId: 'evt-dup-1',
+      });
+      harness.emitLibraryPapersImported({
+        paperIds: ['auto-2'],
+        source: 'drop',
+        eventId: 'evt-dup-1',
+      });
+    });
+
+    // Finish auto-1 -> finally auto-continues with queued auto-2 (which fails transiently once).
+    await act(async () => {
+      auto1Gate.resolve({
+        result: { contentJsonText: SAMPLE_MINERU_JSON, markdownText: '# Auto 1' },
+        jsonText: SAMPLE_MINERU_JSON,
+        modelVersion: 'vlm',
+        resolvedLanguage: 'en',
+        usedOcr: false,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(transientAttempts, 1, 'queued auto-2 must auto-continue after auto-1 finishes');
+    assert.ok(control.indexCalls.some((c) => c.documentKey === 'auto-1'));
+
+    // After transient cooldown (15ms) elapses, auto-2 can be retried and succeeds (not permanently locked out).
+    await new Promise((r) => setTimeout(r, 25));
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(harness.EXTERNAL_LIBRARY_WRITE_EVENT));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(transientAttempts, 2, 'transient network error must retry after cooldown');
+  } finally {
+    window.removeEventListener('paperquay:native-mineru-status-updated', onMineruUpdated);
     await mounted.unmount();
   }
 });

@@ -12,7 +12,6 @@ const { aggregateLocatorState, computeLocatorState } = require('../../../src/sha
 const {
   cleanString,
   collectOrphanDocumentKeys,
-  expandExcludedDocumentKeys,
   filterReadyRagRows,
   getKnowledgeBaseStats,
   getTableColumns,
@@ -32,125 +31,20 @@ const {
   readStandardPaperChunks,
   tryMineruSectionFallback,
 } = require('./ragLongDocHelpers.cjs');
+const {
+  SEARCH_KNOWLEDGE_BASE_RERANK_PARAM_SCHEMA,
+  SEARCH_KNOWLEDGE_BASE_SCHEMA,
+  applySearchRerank,
+  createRagCatalogDefinitions,
+  embedQuery,
+  pickVectorDimension,
+  resolveRerankConfig,
+  retrieveVectorChunks,
+} = require('./ragRerankHelper.cjs');
 
 /** @returns {any} */
 function loadRagSearch() {
   return require('../../shared/ragSearch.cjs');
-}
-
-/**
- * @param {any} ragDb
- * @param {string} modelKey
- * @param {Set<string> | string[] | null} [excludedPaperIds]
- */
-function pickVectorDimension(ragDb, modelKey, excludedPaperIds = null) {
-  /** @type {Set<number>} */
-  let registered;
-  try {
-    registered = new Set(
-      ragDb.prepare('SELECT dimension FROM rag_vec_dimensions').all()
-        .map((/** @type {any} */ row) => Number(row.dimension))
-        .filter((/** @type {number} */ d) => Number.isSafeInteger(d) && d > 0),
-    );
-  } catch {
-    return null;
-  }
-
-  if (registered.size === 0) {
-    return null;
-  }
-
-  const excludedList = expandExcludedDocumentKeys(excludedPaperIds);
-  const excludeClause = excludedList.length > 0
-    ? ' AND document_key NOT IN (SELECT value FROM json_each(?))'
-    : '';
-  const excludeParams = excludedList.length > 0 ? [JSON.stringify(excludedList)] : [];
-
-  const rows = ragDb.prepare(`
-    SELECT embedding_dimension AS dimension, embedding_model_key AS modelKey,
-           COUNT(DISTINCT document_key) AS documentCount
-    FROM rag_indexes
-    WHERE status = 'ready' AND source_type != 'note'${excludeClause}
-    GROUP BY embedding_dimension, embedding_model_key
-  `).all(...excludeParams).filter((/** @type {any} */ row) => registered.has(Number(row.dimension)));
-
-  if (rows.length === 0) {
-    return null;
-  }
-
-  const exact = rows.find((/** @type {any} */ row) => row.modelKey === modelKey);
-  if (exact) {
-    return { dimension: Number(exact.dimension), modelKeyMatched: true };
-  }
-
-  return { dimension: null, modelKeyMatched: false };
-}
-
-/**
- * @param {any} ragDb
- * @param {{
- *   queryVector: number[];
- *   dimension: number;
- *   modelKey: string;
- *   paperId?: string;
- *   paperIds?: string[];
- *   candidateLimit: number;
- *   excludedPaperIds: Set<string>;
- *   pageStart?: number | null;
- *   pageEnd?: number | null;
- *   sectionIds?: string[] | null;
- *   sectionPathPrefix?: string | null;
- *   nodeId?: string | null;
- * }} options
- */
-function retrieveVectorChunks(ragDb, {
-  queryVector,
-  dimension,
-  modelKey,
-  paperId,
-  paperIds,
-  candidateLimit,
-  excludedPaperIds,
-  pageStart = null,
-  pageEnd = null,
-  sectionIds = null,
-  sectionPathPrefix = null,
-  nodeId = null,
-}) {
-  const { searchVectorChunks } = loadRagSearch();
-  const targetCandidates = Array.isArray(paperIds) && paperIds.length > 0
-    ? [...new Set(paperIds.flatMap((id) => paperIdCandidates(id)))]
-    : paperId ? paperIdCandidates(paperId) : [];
-  const rows = searchVectorChunks(ragDb, {
-    queryVector,
-    dimension,
-    limit: candidateLimit,
-    documentKey: null,
-    documentKeys: targetCandidates.length > 0 ? targetCandidates : null,
-    sourceType: null,
-    modelKey,
-    excludedDocumentKeys: excludedPaperIds,
-    requireReady: true,
-    pageStart,
-    pageEnd,
-    sectionIds,
-    sectionPathPrefix,
-    nodeId,
-  });
-  return { rows, truncated: false };
-}
-
-/**
- * @param {any} service
- * @param {string} queryText
- * @param {Record<string, any>} config
- */
-async function embedQuery(service, queryText, config) {
-  const vector = await service.embedFn(queryText, config);
-  if (!Array.isArray(vector) || vector.length === 0) {
-    throw new Error('Embedding service returned an empty query vector');
-  }
-  return vector;
 }
 
 /**
@@ -167,6 +61,7 @@ async function embedQuery(service, queryText, config) {
  *   sectionIds?: string[] | null;
  *   sectionPathPrefix?: string;
  *   nodeId?: string;
+ *   rerank?: boolean;
  * }} [options]
  */
 async function searchKnowledgeBase(service, {
@@ -181,9 +76,11 @@ async function searchKnowledgeBase(service, {
   sectionIds = null,
   sectionPathPrefix = '',
   nodeId = '',
+  rerank = false,
 } = {}) {
   const cleanQuery = cleanString(query);
   if (!cleanQuery) throw new Error('query is required');
+  const wantsRerank = rerank === true;
   const rangeFilters = normalizeSearchRangeFilters({
     pageStart,
     pageEnd,
@@ -475,10 +372,11 @@ async function searchKnowledgeBase(service, {
     }
 
     const dedupedResults = dedupeCrossSourceByPage(candidateResults);
+    const selectionLimit = wantsRerank ? Math.min(50, Math.max(safeLimit * 3, 24)) : safeLimit;
     /** @type {Array<Record<string, any>>} */
     let results = targetPaperId
-      ? dedupedResults.slice(0, safeLimit)
-      : applyPerPaperDiversityQuota(dedupedResults, safeLimit, { maxChunksPerPaper });
+      ? dedupedResults.slice(0, selectionLimit)
+      : applyPerPaperDiversityQuota(dedupedResults, selectionLimit, { maxChunksPerPaper });
 
     let likeFallbackUsed = false;
     if (results.length === 0) {
@@ -487,7 +385,7 @@ async function searchKnowledgeBase(service, {
         query: cleanQuery,
         documentKey: null,
         documentKeys: targetPaperCandidates.length > 0 ? targetPaperCandidates : null,
-        limit: safeLimit,
+        limit: selectionLimit,
         excludedDocumentKeys: excludedPaperIds,
         readyMode,
         ...rangeFilters,
@@ -500,7 +398,8 @@ async function searchKnowledgeBase(service, {
     const snippets = assembleNeighborSnippets(ragDb, results);
     excludedPaperIds = refreshEffectiveExclusions(true);
     results = results.filter((row) => isAllowedActiveDocument(row.documentKey));
-    const mappedResults = results.map((row) => {
+    /** @type {Array<Record<string, any>>} */
+    let mappedResults = results.map((row) => {
       const paperIdValue = canonicalPaperId(row.documentKey) || row.documentKey;
       const pageIndexValue = row.pageIndex ?? null;
       const sectionPathValue = formatSectionPath(row.sectionPath);
@@ -530,11 +429,27 @@ async function searchKnowledgeBase(service, {
       };
     });
 
+    /** @type {Record<string, any> | undefined} */
+    let rerankInfo;
+    if (wantsRerank) {
+      const reranked = await applySearchRerank({
+        service,
+        query: cleanQuery,
+        mappedResults,
+        safeLimit,
+        warning,
+      });
+      mappedResults = reranked.mappedResults;
+      rerankInfo = reranked.rerankInfo;
+      warning = reranked.warning;
+    }
+
     return {
       query: cleanQuery,
       retrievalMode: vectorExecuted && !likeFallbackUsed ? 'hybrid' : 'keyword',
       ...(embeddingModel && vectorExecuted && !likeFallbackUsed ? { embeddingModel } : {}),
       ...(warning ? { warning } : {}),
+      ...(rerankInfo ? { rerank: rerankInfo } : {}),
       results: mappedResults,
       total: mappedResults.length,
       locatorState: aggregateLocatorState(mappedResults),
@@ -752,12 +667,22 @@ function readPaperContent(service, options = {}) {
   }
 }
 
+const {
+  RAG_OPERATION_DEFINITIONS,
+  RAG_TOOL_DEFINITIONS,
+} = createRagCatalogDefinitions(searchKnowledgeBase);
+
 module.exports = {
+  RAG_OPERATION_DEFINITIONS,
+  RAG_TOOL_DEFINITIONS,
+  SEARCH_KNOWLEDGE_BASE_RERANK_PARAM_SCHEMA,
+  SEARCH_KNOWLEDGE_BASE_SCHEMA,
   embedQuery,
   getKnowledgeBaseStats,
   pickVectorDimension,
   readPaperContent,
   resolveEmbeddingConfig,
+  resolveRerankConfig,
   retrieveVectorChunks,
   searchKnowledgeBase,
 };

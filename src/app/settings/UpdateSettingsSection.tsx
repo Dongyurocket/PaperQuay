@@ -2,6 +2,7 @@ import { Button } from '../../ui/button';
 import { Download, ExternalLink, RefreshCw, RotateCcw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
+import { invoke } from '../../platform/electron/core';
 import {
   checkForAppUpdate,
   downloadAppUpdate,
@@ -12,6 +13,43 @@ import {
 } from '../../services/appUpdate';
 import { SettingsField } from './settingsPrimitives';
 import type { ReaderPreferencesLocalizer } from './settingsTypes';
+
+export const LAST_SEEN_APP_VERSION_KEY = 'paperquay:updates:last-seen-app-version';
+
+interface McpUpgradeSyncProbe {
+  detectedClients?: Array<{ label: string; needsSync?: boolean }>;
+  skillsStatus?: {
+    anyNeedsSync?: boolean;
+    targets?: Array<{ targetDir: string; needsSync?: boolean }>;
+  };
+}
+
+interface VersionTransitionNotice {
+  previousVersion: string;
+  currentVersion: string;
+  detectedClientCount: number;
+  outdatedSkillTargetCount: number;
+}
+
+function readLastSeenAppVersion(): string {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return '';
+    return String(window.localStorage.getItem(LAST_SEEN_APP_VERSION_KEY) ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function writeLastSeenAppVersion(version: string): void {
+  if (!version) return;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(LAST_SEEN_APP_VERSION_KEY, version);
+    }
+  } catch {
+    // Ignore storage quota / sandbox write errors.
+  }
+}
 
 function formatDate(value: string): string {
   if (!value) {
@@ -81,13 +119,16 @@ function updateHeadline(status: AppUpdateStatus | null, l: ReaderPreferencesLoca
 export function UpdateSettingsSection({
   active,
   l,
+  onOpenMcpSettings,
 }: {
   active: boolean;
   l: ReaderPreferencesLocalizer;
+  onOpenMcpSettings?: () => void;
 }) {
   const [status, setStatus] = useState<AppUpdateStatus | null>(null);
   const [working, setWorking] = useState<'checking' | 'downloading' | 'installing' | ''>('');
   const [message, setMessage] = useState('');
+  const [upgradeNotice, setUpgradeNotice] = useState<VersionTransitionNotice | null>(null);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -105,6 +146,50 @@ export function UpdateSettingsSection({
     void refreshStatus();
   }, [active, refreshStatus]);
 
+  useEffect(() => {
+    const currentVersion = status?.currentVersion?.trim() ?? '';
+    if (!active || !currentVersion) return undefined;
+
+    const previousVersion = readLastSeenAppVersion();
+    if (!previousVersion) {
+      writeLastSeenAppVersion(currentVersion);
+      return undefined;
+    }
+    if (previousVersion === currentVersion) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    void invoke<McpUpgradeSyncProbe>('mcp_get_client_config')
+      .then((probe) => {
+        if (cancelled) return;
+        const detectedClientCount = probe?.detectedClients?.length ?? 0;
+        const outdatedSkillTargetCount = (probe?.skillsStatus?.targets ?? [])
+          .filter((item) => item.needsSync)
+          .length;
+        const hasOutdatedSkills = Boolean(probe?.skillsStatus?.anyNeedsSync) || outdatedSkillTargetCount > 0;
+
+        if (detectedClientCount > 0 || hasOutdatedSkills) {
+          setUpgradeNotice({
+            previousVersion,
+            currentVersion,
+            detectedClientCount,
+            outdatedSkillTargetCount,
+          });
+        } else {
+          writeLastSeenAppVersion(currentVersion);
+          setUpgradeNotice(null);
+        }
+      })
+      .catch(() => {
+        // Ignore probe failures so update section remains responsive.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [active, status?.currentVersion]);
+
   const visibleAssets = useMemo(
     () => (status?.assets ?? []).filter((asset) =>
       /\.(exe|msi|appimage|deb|dmg|zip|tar\.gz)$/i.test(asset.name),
@@ -120,6 +205,13 @@ export function UpdateSettingsSection({
   const downloading = working === 'downloading' || Boolean(status?.downloading);
   const installing = working === 'installing' || Boolean(status?.installing);
   const progress = status?.downloadProgress?.percent ?? 0;
+
+  const handleDismissUpgradeNotice = () => {
+    if (upgradeNotice?.currentVersion) {
+      writeLastSeenAppVersion(upgradeNotice.currentVersion);
+    }
+    setUpgradeNotice(null);
+  };
 
   const handleCheck = async () => {
     setWorking('checking');
@@ -191,6 +283,36 @@ export function UpdateSettingsSection({
       )}
     >
       <div className="space-y-3.5">
+        {upgradeNotice ? (
+          <div
+            role="status"
+            className="space-y-2 rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-warning)]"
+          >
+            <div className="font-semibold">
+              {l(
+                `PaperQuay 已从 v${upgradeNotice.previousVersion} 升级到 v${upgradeNotice.currentVersion}`,
+                `PaperQuay updated from v${upgradeNotice.previousVersion} to v${upgradeNotice.currentVersion}`,
+              )}
+            </div>
+            <div>
+              {l(
+                `检测到 ${upgradeNotice.detectedClientCount} 个外部 MCP 客户端${upgradeNotice.outdatedSkillTargetCount > 0 ? `以及 ${upgradeNotice.outdatedSkillTargetCount} 处旧版 Skills 目录` : ''}。建议前往左侧「MCP 服务」设置页一键同步配置与内置 Skills（写前自动留 .bak），随后重连外部客户端以启用新版工具。`,
+                `Detected ${upgradeNotice.detectedClientCount} external MCP client(s)${upgradeNotice.outdatedSkillTargetCount > 0 ? ` and ${upgradeNotice.outdatedSkillTargetCount} outdated Skills target(s)` : ''}. Open the "MCP Service" settings section to one-click sync configs and bundled skills (with .bak backups), then reconnect your external clients.`,
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2 pt-0.5">
+              {onOpenMcpSettings ? (
+                <Button size="sm" variant="primary" onClick={onOpenMcpSettings}>
+                  {l('前往 MCP 设置页', 'Open MCP Settings')}
+                </Button>
+              ) : null}
+              <Button size="sm" onClick={handleDismissUpgradeNotice}>
+                {l('知道了', 'Dismiss')}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         <div className="space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>

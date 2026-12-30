@@ -644,7 +644,9 @@ test('RDR-08 & RDR-04: same-workspace PDF variant switch preserves deferred Mine
     useLibraryReadingTracking: 'export const useLibraryReadingTracking = () => () => {};',
     desktop: `
       export const downloadRemoteFileToPath = async () => {};
+      export const extractPdfTextPages = async () => [];
       export const finishMineruCacheReparse = async () => {};
+      export const isDesktopBridgeAvailable = () => false;
       export const loadPdfBinary = async () => null;
       export const listLocalDirectoryFiles = async () => [];
       export const localPathExists = async () => true;
@@ -652,6 +654,7 @@ test('RDR-08 & RDR-04: same-workspace PDF variant switch preserves deferred Mine
       export const readLocalBinaryFile = async () => new Uint8Array();
       export const readLocalTextFile = async () => '';
       export const readLocalTextFileIfExists = async () => null;
+      export const readMineruParseEdits = async () => null;
       export const readMineruRepairPatch = async () => null;
       export const writeMineruRepairPatch = async () => {};
       export const repairMineruCacheImages = async () => {};
@@ -660,9 +663,9 @@ test('RDR-08 & RDR-04: same-workspace PDF variant switch preserves deferred Mine
     mineruParseWorker: 'export const parseMineruPagesOffThread = async () => [];',
     pdfjsBlockRepair: 'export const repairMineruPagesWithPdfJs = async () => null;',
     pdfHealthProbe: 'export const probePdfForMineruParse = async () => null;',
-    mineruOcrFallback: 'export const getMissingMineruCredentialMessage = () => ""; export const PARSE_ENGINE_LABEL = "MinerU"; export const runDocumentParseWithFallback = async () => { throw new Error("unused"); };',
+    mineruOcrFallback: 'export const buildMineruCacheWritePayload = () => ({ pages: [], markdown: "", rawJson: "[]" }); export const getMissingMineruCredentialMessage = () => ""; export const PARSE_ENGINE_LABEL = "MinerU"; export const runDocumentParseWithFallback = async () => { throw new Error("unused"); };',
     retainPdf: 'export const startRetainPdfTranslationOnce = async () => {};',
-    summarySource: 'export const buildSummaryBlockInputs = () => []; export const extractPdfTextByPdfJs = async () => "";',
+    summarySource: 'export const buildMineruMarkdownDocument = () => ""; export const buildSummaryBlockInputs = () => []; export const extractPdfTextByPdfJs = async () => "";',
     zotero: 'export const buildZoteroAttachmentPdfUrl = () => ""; export const lookupZoteroKey = async () => ({ userId: "" });',
     paperHistory: `
       export const isQaSessionsMigratedToSqlite = () => true;

@@ -133,6 +133,7 @@ export function selectRagIndexCandidates<
 
 export interface RagIndexOverview {
   ready: number;
+  lexicalOnly?: number;
   stale: number;
   pending: number;
   failed: number;
@@ -216,13 +217,13 @@ export function selectRagBatchTargets(
     const matches = mode === 'rebuild'
       ? true
       : mode === 'missing'
-        ? target.status === 'none'
+        ? target.status === 'none' || target.status === 'lexical-only'
         : mode === 'failed'
           ? target.status === 'failed'
           : mode === 'stale'
             ? target.status === 'stale'
             : mode === 'parse-updated'
-              ? target.status === 'ready' || target.status === 'stale'
+              ? target.status === 'ready' || target.status === 'stale' || target.status === 'lexical-only'
               : target.status !== 'ready';
 
     if (matches) {
@@ -273,6 +274,7 @@ export function summarizeRagIndexOverview(input: {
     );
 
     if (status === 'ready') overview.ready += 1;
+    else if (status === 'lexical-only') overview.lexicalOnly = (overview.lexicalOnly ?? 0) + 1;
     else if (status === 'stale') overview.stale += 1;
     else if (status === 'failed') overview.failed += 1;
     else if (status === 'pending') overview.pending += 1;

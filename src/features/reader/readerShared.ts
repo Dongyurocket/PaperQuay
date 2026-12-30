@@ -466,6 +466,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   noteCitationStyle: 'gbt7714',
   notesVaultAutoSyncEnabled: false,
   notesVaultAutoSyncIntervalMinutes: 30,
+  mcpAllowParallelWrite: false,
 };
 
 export const DEFAULT_QA_PRESET: QaModelPreset = {
@@ -877,6 +878,20 @@ export interface BatchProgressState {
   skipped: number;
   failed: number;
   currentLabel: string;
+  /** 尚未开始处理的队列项数量（终态恒为 0）。 */
+  queued?: number;
+  /** 当前正在执行的并发项数量（终态恒为 0）。 */
+  inFlight?: number;
+  /** 因取消或提前终止而未执行的项数量。 */
+  cancelled?: number;
+  /** 最近一次错误摘要（无错误时省略）。 */
+  lastError?: string;
+}
+
+export interface NormalizedBatchProgressState extends BatchProgressState {
+  queued: number;
+  inFlight: number;
+  cancelled: number;
 }
 
 export interface MineruCacheManifest {
@@ -912,7 +927,7 @@ export const EMPTY_LIBRARY_PREVIEW_STATE: LibraryPreviewState = {
   sourceKey: '',
 };
 
-export const EMPTY_BATCH_PROGRESS: BatchProgressState = {
+export const EMPTY_BATCH_PROGRESS: NormalizedBatchProgressState = {
   running: false,
   paused: false,
   cancelRequested: false,
@@ -921,11 +936,119 @@ export const EMPTY_BATCH_PROGRESS: BatchProgressState = {
   succeeded: 0,
   skipped: 0,
   failed: 0,
+  queued: 0,
+  inFlight: 0,
+  cancelled: 0,
   currentLabel: '',
 };
 
-export function getAutoParseAttemptKey(item: WorkspaceItem): string {
-  return `${item.workspaceId}::${item.localPdfPath?.trim() ?? ''}`;
+function toNonNegativeProgressInt(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.max(0, Math.trunc(value));
+}
+
+/**
+ * 归一化批量任务进度，确保：
+ * - 运行态：`succeeded + skipped + failed + cancelled + inFlight + queued === total`
+ * - 终态（`running === false`）：`inFlight === 0`、`queued === 0`，且
+ *   `total === succeeded + skipped + failed + cancelled`。
+ */
+export function normalizeBatchProgress(
+  state?: Partial<BatchProgressState> | null,
+): NormalizedBatchProgressState {
+  if (!state) {
+    return { ...EMPTY_BATCH_PROGRESS };
+  }
+
+  const running = Boolean(state.running);
+  const paused = running && Boolean(state.paused);
+  const cancelRequested = Boolean(state.cancelRequested);
+  const succeeded = toNonNegativeProgressInt(state.succeeded);
+  const skipped = toNonNegativeProgressInt(state.skipped);
+  const failed = toNonNegativeProgressInt(state.failed);
+  const explicitCancelled =
+    state.cancelled !== undefined ? toNonNegativeProgressInt(state.cancelled) : undefined;
+  const processed = succeeded + skipped + failed;
+  const rawTotal = toNonNegativeProgressInt(state.total);
+  const total = Math.max(rawTotal, processed + (explicitCancelled ?? 0));
+  const rawCompleted = toNonNegativeProgressInt(state.completed);
+  const completed = Math.min(total, Math.max(rawCompleted, processed));
+  const currentLabel = typeof state.currentLabel === 'string' ? state.currentLabel : '';
+  const lastError =
+    typeof state.lastError === 'string' && state.lastError.trim()
+      ? state.lastError.trim()
+      : undefined;
+
+  if (!running) {
+    const cancelled = Math.max(0, total - processed);
+    return {
+      running: false,
+      paused: false,
+      cancelRequested,
+      total,
+      completed,
+      succeeded,
+      skipped,
+      failed,
+      queued: 0,
+      inFlight: 0,
+      cancelled,
+      currentLabel,
+      ...(lastError ? { lastError } : {}),
+    };
+  }
+
+  const cancelled = explicitCancelled ?? 0;
+  const remaining = Math.max(0, total - processed - cancelled);
+  const inFlight = Math.min(remaining, toNonNegativeProgressInt(state.inFlight));
+  const queued = Math.max(0, remaining - inFlight);
+
+  return {
+    running: true,
+    paused,
+    cancelRequested,
+    total,
+    completed,
+    succeeded,
+    skipped,
+    failed,
+    queued,
+    inFlight,
+    cancelled,
+    currentLabel,
+    ...(lastError ? { lastError } : {}),
+  };
+}
+
+export interface AutoParseAttemptKeyOptions {
+  sourceRevision?: number | string | null;
+  primaryAttachmentId?: string | null;
+}
+
+export function getAutoParseAttemptKey(
+  item: Pick<
+    WorkspaceItem,
+    'workspaceId' | 'localPdfPath' | 'sourceRevision' | 'primaryAttachmentId'
+  >,
+  options?: AutoParseAttemptKeyOptions,
+): string {
+  const pdfPath = item.localPdfPath?.trim() ?? '';
+  const rawRevision =
+    options?.sourceRevision !== undefined ? options.sourceRevision : item.sourceRevision;
+  const revision =
+    rawRevision !== undefined && rawRevision !== null && String(rawRevision).trim() !== ''
+      ? String(rawRevision).trim()
+      : '';
+  const rawAttachmentId =
+    options?.primaryAttachmentId !== undefined
+      ? options.primaryAttachmentId
+      : item.primaryAttachmentId;
+  const primaryAttachmentId =
+    typeof rawAttachmentId === 'string' ? rawAttachmentId.trim() : '';
+
+  return `${item.workspaceId}::${pdfPath}::${revision}::${primaryAttachmentId}`;
 }
 
 export function getAutoSummaryAttemptKey(
@@ -1221,6 +1344,7 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
       60,
       Math.max(15, Math.trunc(Number(merged.notesVaultAutoSyncIntervalMinutes)) || 30),
     ),
+    mcpAllowParallelWrite: merged.mcpAllowParallelWrite === true,
   };
   stripRetiredReaderFields(normalized);
   return normalized;

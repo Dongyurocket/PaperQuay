@@ -82,6 +82,16 @@ import { countNotesInFolderTree } from './noteUtils';
 import { resolveNoteAnchorLocation } from './noteAnchorLocation.ts';
 import { extractNoteReferences } from './noteReferences';
 import { confirmAction } from '../../ui/confirmHost';
+import type { ExternalDeletedDirtyNoteDraft } from './noteExternalDeleteContract';
+
+const PENDING_EXTERNAL_DELETE_DRAFTS_SYMBOL = Symbol.for('paperquay.pendingExternalDeleteDrafts');
+
+function getPendingExternalDeleteDraft(noteId: string): ExternalDeletedDirtyNoteDraft | null {
+  const map = (globalThis as Record<symbol, unknown>)[PENDING_EXTERNAL_DELETE_DRAFTS_SYMBOL] as
+    | Map<string, ExternalDeletedDirtyNoteDraft>
+    | undefined;
+  return map?.get(noteId) ?? null;
+}
 import {
   UNTITLED_NOTE_TITLE,
   buildFolderDeleteConfirm,
@@ -1011,7 +1021,6 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     level: number;
     text: string;
   } | null>(null);
-  const vaultAutoSyncLastRunRef = useRef<number | null>(null);
   const tabs = useTabsStore((state) => state.tabs);
   const activeTabId = useTabsStore((state) => state.activeTabId);
   const openNoteTab = useTabsStore((state) => state.openNoteTab);
@@ -1049,7 +1058,41 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     if (!activeNoteTab || activeNote || loading) return;
     let cancelled = false;
     void getNote(activeNoteTab.noteId).then((item) => {
-      if (item && !cancelled) setPinnedActiveNote(item);
+      if (cancelled) return;
+      if (item) {
+        setPinnedActiveNote(item);
+        return;
+      }
+      // S10：若该标签页的笔记被外部删除但保留了未保存脏草稿，构造草稿态 Note 供编辑器展示冲突条。
+      const pendingDraft = getPendingExternalDeleteDraft(activeNoteTab.noteId);
+      if (pendingDraft) {
+        const contentJson = pendingDraft.contentJson && typeof pendingDraft.contentJson === 'object'
+          ? pendingDraft.contentJson as Note['contentJson']
+          : { type: 'doc', content: [] };
+        setPinnedActiveNote({
+          id: pendingDraft.noteId,
+          paperId: 'global-notes',
+          type: 'standalone',
+          pageKind: null,
+          title: pendingDraft.title,
+          content: '',
+          contentJson,
+          contentHtml: '',
+          contentText: '',
+          aiChatMessageIds: [],
+          anchors: [],
+          tags: [],
+          color: '#fef3c7',
+          createdAt: pendingDraft.deletedAt,
+          updatedAt: pendingDraft.deletedAt,
+          linkedNoteIds: [],
+          linkedPaperIds: [],
+          folderId: null,
+          wordCount: 0,
+          isPinned: false,
+          isFavorite: false,
+        });
+      }
     }).catch((error) => {
       if (!cancelled) toast.error(noteErrorMessage(error, l));
     });
@@ -1059,8 +1102,12 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
   /**
    * 笔记被外部删除后必须解除绑定：清掉 pin、活动 id 与标签页，
    * 否则 pin 兜底会让编辑器继续显示已经不存在的笔记。
+   * S10：若该笔记处于外部删除脏草稿冲突保护中，严禁在此解绑或关闭标签页。
    */
   const handleDeletedNote = useCallback((noteId: string) => {
+    if (getPendingExternalDeleteDraft(noteId)) {
+      return;
+    }
     setNoteTabExternalUpdate(noteId, false);
     setPinnedActiveNote((current) => (current?.id === noteId ? null : current));
 
@@ -1106,15 +1153,20 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     };
   }, []);
 
-  // Vault 同步只由用户触发：手动入口，或用户显式开启的定时自动同步。
-  // 打开笔记页不再隐式同步，避免挂载时的意外磁盘写入。
-  // 订阅统一设置文档：关闭/改间隔会即时清理并重挂载定时器（见 useVaultAutoSyncSchedule）。
-  useVaultAutoSyncSchedule({
-    loadNotes,
-    refreshFolders,
-    lastRunAtRef: vaultAutoSyncLastRunRef,
-    onConflict: setConflicts,
-  });
+  // S9：Vault 定时自动同步已提升至 App.tsx 顶层（与 mountNotes 懒加载解耦）；
+  // 这里仅订阅顶层广播的冲突结果，以便已挂载的 NotesWorkspace 打开冲突抽屉。
+  useEffect(() => {
+    const handleVaultAutoSyncConflicts = (event: Event) => {
+      const detail = (event as CustomEvent<NotesVaultSyncStats>).detail;
+      if (detail?.conflicts) {
+        setConflicts(detail);
+      }
+    };
+    window.addEventListener('paperquay:vault-auto-sync-conflicts', handleVaultAutoSyncConflicts);
+    return () => {
+      window.removeEventListener('paperquay:vault-auto-sync-conflicts', handleVaultAutoSyncConflicts);
+    };
+  }, []);
 
   useEffect(() => {
     if (!activeFolderId || activeFolderId === UNCATEGORIZED_FOLDER_ID) return;

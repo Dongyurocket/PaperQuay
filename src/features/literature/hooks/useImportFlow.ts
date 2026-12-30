@@ -58,6 +58,7 @@ import {
   metadataFromZoteroItem,
 } from '../literatureLibraryUtils';
 import {
+  emitLibraryPapersImported,
   emitLibrarySettingsUpdated,
   LIBRARY_SETTINGS_UPDATED_EVENT,
   ZOTERO_IMPORT_REQUEST_EVENT,
@@ -92,7 +93,7 @@ export interface ImportFlowState {
   dropActive: boolean;
   localImportMetadataWorking: boolean;
   importFirstPageTextRef: MutableRefObject<Map<string, string>>;
-  beginImportDrafts: (paths: string[]) => void;
+  beginImportDrafts: (paths: string[], source?: 'local' | 'drop') => void;
   handleImportPdfs: () => Promise<void>;
   handleImportDraftChange: (path: string, patch: Partial<ImportDraftItem>) => void;
   handleRemoveImportDraft: (path: string) => void;
@@ -122,6 +123,7 @@ export interface DesktopZoteroSyncSummary {
   collectionsCount: number;
   unfiledCount: number;
   importedCount: number;
+  importedPaperIds: string[];
   duplicateCount: number;
   failedCount: number;
   missingPdfCount: number;
@@ -164,6 +166,7 @@ export async function runDesktopZoteroLocalSync(
       collectionsCount: 0,
       unfiledCount: 0,
       importedCount: 0,
+      importedPaperIds: [],
       duplicateCount: 0,
       failedCount: 0,
       missingPdfCount: 0,
@@ -253,6 +256,7 @@ export async function runDesktopZoteroLocalSync(
   let duplicateCount = 0;
   let failedCount = 0;
   let missingPdfCount = 0;
+  const importedPaperIds = new Set<string>();
   const collectionItems: ZoteroLibraryItem[] = [];
   const itemsByCollectionKey = snapshot.itemsByCollectionKey ?? {};
 
@@ -278,6 +282,9 @@ export async function runDesktopZoteroLocalSync(
     for (const result of results) {
       if (result.status === 'imported') {
         importedCount += 1;
+        if (result.paper?.id) {
+          importedPaperIds.add(result.paper.id);
+        }
       } else if (result.status === 'duplicate') {
         duplicateCount += 1;
 
@@ -319,6 +326,7 @@ export async function runDesktopZoteroLocalSync(
     collectionsCount: zoteroCollections.length,
     unfiledCount: unfiledItems.length,
     importedCount,
+    importedPaperIds: Array.from(importedPaperIds),
     duplicateCount,
     failedCount,
     missingPdfCount,
@@ -343,6 +351,7 @@ export function useImportFlow({
   const { categories, selectedCategoryId, refreshAll, settings, setSettings, showDemoLockedMessage } = catalog;
   // 导入对话框中文献首页文本缓存（path -> firstPageText），供中文文献 LLM 元数据兜底使用。
   const importFirstPageTextRef = useRef(new Map<string, string>());
+  const pendingImportSourceRef = useRef<'local' | 'drop'>('local');
   const zoteroSyncInFlightRef = useRef(false);
   const [importDrafts, setImportDrafts] = useState<ImportDraftItem[]>([]);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
@@ -390,7 +399,7 @@ export function useImportFlow({
   );
 
   const beginImportDrafts = useCallback(
-    (paths: string[]) => {
+    (paths: string[], source: 'local' | 'drop' = 'local') => {
       if (demoMode) {
         showDemoLockedMessage();
         return;
@@ -408,6 +417,7 @@ export function useImportFlow({
         return;
       }
 
+      pendingImportSourceRef.current = source;
       setImportDrafts((current) => [...current, ...nextDrafts]);
       setImportDialogOpen(true);
       setStatusMessage(
@@ -433,8 +443,15 @@ export function useImportFlow({
     ],
   );
 
+  const handleDropPdfPaths = useCallback(
+    (paths: string[]) => {
+      beginImportDrafts(paths, 'drop');
+    },
+    [beginImportDrafts],
+  );
+
   useDesktopPdfDrop({
-    onPdfPaths: beginImportDrafts,
+    onPdfPaths: handleDropPdfPaths,
     onDragStateChange: setDropActive,
   });
 
@@ -496,6 +513,12 @@ export function useImportFlow({
       }
 
       await refreshAll();
+      if (summary.importedPaperIds.length > 0) {
+        emitLibraryPapersImported({
+          paperIds: summary.importedPaperIds,
+          source: 'zotero',
+        });
+      }
       setStatusMessage(
         l(
           `Zotero 导入完成：${summary.collectionsCount} 个分类，${summary.unfiledCount} 个未归档条目，导入 ${summary.importedCount}，重复 ${summary.duplicateCount}，失败 ${summary.failedCount}，缺少本地 PDF ${summary.missingPdfCount}。`,
@@ -558,7 +581,7 @@ export function useImportFlow({
         return;
       }
 
-      beginImportDrafts(paths);
+      beginImportDrafts(paths, 'local');
     } catch (nextError) {
       const message =
         nextError instanceof Error ? nextError.message : l('导入 PDF 失败', 'Failed to import PDFs');
@@ -720,6 +743,7 @@ export function useImportFlow({
     setImportDrafts([]);
     setMetadataAttemptedPaths(new Set());
     setLocalImportMetadataWorking(false);
+    pendingImportSourceRef.current = 'local';
     importFirstPageTextRef.current.clear();
   };
 
@@ -759,7 +783,12 @@ export function useImportFlow({
         results.push(...imported);
       }
 
-      const importedCount = results.filter((result) => result.status === 'imported').length;
+      const importedResults = results.filter((result) => result.status === 'imported');
+      const importedCount = importedResults.length;
+      const importedPaperIds = importedResults
+        .map((result) => result.paper?.id)
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+      const importSource = pendingImportSourceRef.current;
       const duplicateCount = results.filter((result) => result.status === 'duplicate').length;
       const failedCount = results.filter((result) => result.status === 'failed').length;
       const duplicateNames = results
@@ -772,6 +801,13 @@ export function useImportFlow({
         .slice(0, 2);
 
       await refreshAll();
+      if (importedPaperIds.length > 0) {
+        emitLibraryPapersImported({
+          paperIds: importedPaperIds,
+          source: importSource,
+        });
+      }
+      pendingImportSourceRef.current = 'local';
       setImportDialogOpen(false);
       setImportDrafts([]);
       importFirstPageTextRef.current.clear();

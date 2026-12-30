@@ -615,6 +615,7 @@ function createLibraryCommands(context) {
           }
 
           const stat = await fsp.stat(storedPath);
+          const preserveOriginalPath = library.settings.preserveOriginalPath !== false;
           const paper = buildImportedPaperRecord({
             paperId, attachmentId, metadata,
             source: request.source === 'zotero' ? 'zotero' : 'local',
@@ -622,7 +623,8 @@ function createLibraryCommands(context) {
             categoryIds: request.targetCategoryId ? [request.targetCategoryId] : [],
             attachment: {
               ownership: importMode === 'keep' ? 'external' : 'managed',
-              originalPath: normalizedSourcePath, originalFileName, storedPath, relativePath,
+              originalPath: preserveOriginalPath ? normalizedSourcePath : null,
+              originalFileName, storedPath, relativePath,
               fileName: importMode !== 'keep' ? path.basename(storedPath) : originalFileName,
               fileSize: stat.size, contentHash,
             },

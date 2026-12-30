@@ -1,6 +1,90 @@
 'use strict';
 
+const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
+const { buildEmbeddingModelKey } = require('../../../src/shared/embeddingConfig.cjs');
+const { aggregateRagIndexStatus, groupRagIndexStatuses } = require('../../../src/shared/ragIndexStatus.cjs');
+const { MINERU_RAG_EXTRACTOR_VERSION } = require('../../../src/shared/ragIndexVersions.cjs');
 const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+
+const VALID_RAG_INDEX_STATUS_FILTERS = new Set([
+  'none',
+  'lexical-only',
+  'pending',
+  'ready',
+  'stale',
+  'failed',
+]);
+
+const VALID_MINERU_STATUS_FILTERS = new Set(['parsed', 'missing', 'unknown']);
+
+/**
+ * @param {unknown} value
+ * @returns {'parsed' | 'missing' | 'unknown'}
+ */
+function normalizeMineruStatus(value) {
+  const cleaned = cleanString(value).toLowerCase();
+  if (cleaned === 'parsed' || cleaned === 'available') return 'parsed';
+  if (cleaned === 'missing') return 'missing';
+  return 'unknown';
+}
+
+/**
+ * Read RAG index entries for computing aggregated status per canonical paper ID.
+ * @param {any} service
+ * @returns {{ available: boolean; grouped: Record<string, any[]>; embeddingModelKey: string | null }}
+ */
+function readRagStatusesForSearch(service) {
+  let embeddingModelKey = null;
+  try {
+    const config = typeof service.resolveEmbeddingConfig === 'function'
+      ? service.resolveEmbeddingConfig()
+      : null;
+    if (config) {
+      embeddingModelKey = buildEmbeddingModelKey(config);
+    }
+  } catch {
+    embeddingModelKey = null;
+  }
+
+  const ragDb = typeof service.getRagDb === 'function' ? service.getRagDb({ withVec: false }) : null;
+  if (!ragDb) {
+    return { available: false, grouped: {}, embeddingModelKey };
+  }
+  try {
+    const cols = getTableColumns(ragDb, 'rag_indexes');
+    if (cols.size === 0) {
+      return { available: false, grouped: {}, embeddingModelKey };
+    }
+    const rows = ragDb.prepare(`
+      SELECT
+        document_key AS documentKey,
+        source_type AS sourceType,
+        source_signature AS sourceSignature,
+        embedding_model_key AS embeddingModelKey,
+        ${cols.has('embedding_dimension') ? 'embedding_dimension AS embeddingDimension,' : '0 AS embeddingDimension,'}
+        ${cols.has('indexed_chunk_count') ? 'indexed_chunk_count AS indexedChunkCount,' : '0 AS indexedChunkCount,'}
+        ${cols.has('lexical_ready_at') ? 'lexical_ready_at AS lexicalReadyAt,' : 'NULL AS lexicalReadyAt,'}
+        ${cols.has('status') ? 'status AS status,' : "'ready' AS status,"}
+        ${cols.has('extractor_version') ? 'extractor_version AS extractorVersion' : 'NULL AS extractorVersion'}
+      FROM rag_indexes
+      WHERE source_type != 'note'
+    `).all();
+    const normalized = rows.map((/** @type {any} */ row) => ({
+      ...row,
+      documentKey: canonicalPaperId(row.documentKey) || row.documentKey,
+      embeddingDimension: Number(row.embeddingDimension) || 0,
+      indexedChunkCount: Number(row.indexedChunkCount) || 0,
+      lexicalReadyAt: row.lexicalReadyAt === null || row.lexicalReadyAt === undefined ? null : Number(row.lexicalReadyAt),
+    }));
+    return {
+      available: true,
+      grouped: /** @type {Record<string, any[]>} */ (groupRagIndexStatuses(normalized)),
+      embeddingModelKey,
+    };
+  } finally {
+    ragDb.close();
+  }
+}
 
 const VALID_MISSING_FIELDS = new Set([
   'doi',
@@ -37,6 +121,9 @@ function searchPapers(service, {
   yearFrom = null,
   yearTo = null,
   ragEnabled = null,
+  ragIndexStatus = null,
+  mineruStatus = null,
+  includeProcessingStatus = false,
   sort = '',
 } = {}) {
   const db = service.getLibraryDb();
@@ -85,12 +172,47 @@ function searchPapers(service, {
       throw new Error(`Unsupported missingMode: ${missingMode}. Use any or all.`);
     }
 
+    const rawRagIndexFilters = Array.isArray(ragIndexStatus)
+      ? ragIndexStatus
+      : (ragIndexStatus !== null && ragIndexStatus !== undefined && cleanString(ragIndexStatus) !== '' ? [ragIndexStatus] : []);
+    const cleanRagIndexStatuses = [...new Set(rawRagIndexFilters.map((value) => {
+      const normalized = cleanString(value).toLowerCase();
+      if (!VALID_RAG_INDEX_STATUS_FILTERS.has(normalized)) {
+        throw new Error(
+          `Unsupported ragIndexStatus filter: ${value}. Allowed: ${[...VALID_RAG_INDEX_STATUS_FILTERS].join(', ')}.`,
+        );
+      }
+      return normalized;
+    }))];
+
+    const rawMineruFilters = Array.isArray(mineruStatus)
+      ? mineruStatus
+      : (mineruStatus !== null && mineruStatus !== undefined && cleanString(mineruStatus) !== '' ? [mineruStatus] : []);
+    const cleanMineruStatuses = [...new Set(rawMineruFilters.map((value) => {
+      const cleaned = cleanString(value).toLowerCase();
+      const mapped = cleaned === 'available' ? 'parsed' : cleaned;
+      if (!VALID_MINERU_STATUS_FILTERS.has(mapped)) {
+        throw new Error(
+          `Unsupported mineruStatus filter: ${value}. Allowed: ${[...VALID_MINERU_STATUS_FILTERS].join(', ')}.`,
+        );
+      }
+      return mapped;
+    }))];
+
+    const shouldAttachProcessingStatus = Boolean(
+      includeProcessingStatus === true
+      || cleanRagIndexStatuses.length > 0
+      || cleanMineruStatuses.length > 0,
+    );
+
     const safeLimit = Math.max(1, Math.min(200, Number(limit) || 10));
     const paperCols = getTableColumns(db, 'papers');
     const authorCols = getTableColumns(db, 'authors');
     const attachmentCols = getTableColumns(db, 'attachments');
     const referenceCols = getTableColumns(db, 'paper_references');
     const paperCategoryCols = getTableColumns(db, 'paper_categories');
+    const ppsCols = getTableColumns(db, 'paper_processing_status');
+    const sourceCols = getTableColumns(db, 'paper_pdf_sources');
 
     /** @type {string[]} */
     const conditions = [];
@@ -271,6 +393,63 @@ function searchPapers(service, {
       }
     }
 
+    if (cleanMineruStatuses.length > 0) {
+      if (ppsCols.has('mineru_status')) {
+        /** @type {string[]} */
+        const mineruClauses = [];
+        if (cleanMineruStatuses.includes('parsed')) {
+          mineruClauses.push(
+            `EXISTS (SELECT 1 FROM paper_processing_status pps WHERE pps.paper_id = p.id AND pps.mineru_status IN ('parsed', 'available'))`,
+          );
+        }
+        if (cleanMineruStatuses.includes('missing')) {
+          mineruClauses.push(
+            `EXISTS (SELECT 1 FROM paper_processing_status pps WHERE pps.paper_id = p.id AND pps.mineru_status = 'missing')`,
+          );
+        }
+        if (cleanMineruStatuses.includes('unknown')) {
+          mineruClauses.push(
+            `(NOT EXISTS (SELECT 1 FROM paper_processing_status pps WHERE pps.paper_id = p.id) OR EXISTS (SELECT 1 FROM paper_processing_status pps WHERE pps.paper_id = p.id AND pps.mineru_status NOT IN ('parsed', 'available', 'missing')))`,
+          );
+        }
+        conditions.push(`(${mineruClauses.join(' OR ')})`);
+      } else if (!cleanMineruStatuses.includes('unknown')) {
+        conditions.push('1 = 0');
+      }
+    }
+
+    /** @type {{ available: boolean; grouped: Record<string, any[]>; embeddingModelKey: string | null } | null} */
+    let ragStatusSnapshot = null;
+    if (cleanRagIndexStatuses.length > 0) {
+      ragStatusSnapshot = readRagStatusesForSearch(service);
+      const wantedSet = new Set(cleanRagIndexStatuses);
+      const statusOptions = {
+        extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
+        ...(ragStatusSnapshot.embeddingModelKey ? { embeddingModelKey: ragStatusSnapshot.embeddingModelKey } : {}),
+      };
+      const ragEnabledCol = paperCols.has('rag_enabled') ? 'rag_enabled AS ragEnabled' : '1 AS ragEnabled';
+      const allPaperRows = db.prepare(`SELECT id, ${ragEnabledCol} FROM papers`).all();
+      /** @type {string[]} */
+      const matchingIds = [];
+      for (const row of allPaperRows) {
+        const isEnabled = row.ragEnabled !== 0 && row.ragEnabled !== false;
+        if (!isEnabled) continue;
+        const cid = canonicalPaperId(row.id) || row.id;
+        const status = ragStatusSnapshot.available
+          ? aggregateRagIndexStatus(ragStatusSnapshot.grouped[cid], statusOptions)
+          : 'none';
+        if (wantedSet.has(status)) {
+          matchingIds.push(row.id);
+        }
+      }
+      if (matchingIds.length === 0) {
+        conditions.push('1 = 0');
+      } else {
+        conditions.push('p.id IN (SELECT value FROM json_each(?))');
+        params.push(JSON.stringify(matchingIds));
+      }
+    }
+
     if (cleanQuery) {
       conditions.push(`(
         lower(p.title) LIKE ?
@@ -405,6 +584,82 @@ function searchPapers(service, {
       }
     }
 
+    /** @type {Map<string, string>} */
+    const mineruStatusByPaper = new Map();
+    /** @type {Map<string, string>} */
+    const sourceStatusByPaper = new Map();
+    /** @type {Map<string, string>} */
+    const ragIndexStatusByPaper = new Map();
+
+    if (shouldAttachProcessingStatus && paperIds.length > 0) {
+      const placeholders = paperIds.map(() => '?').join(', ');
+      if (ppsCols.has('mineru_status')) {
+        const ppsRows = db.prepare(`
+          SELECT paper_id AS paperId, mineru_status AS mineruStatus
+          FROM paper_processing_status
+          WHERE paper_id IN (${placeholders})
+        `).all(...paperIds);
+        for (const row of ppsRows) {
+          mineruStatusByPaper.set(row.paperId, normalizeMineruStatus(row.mineruStatus));
+        }
+      }
+
+      /** @type {Map<string, number>} */
+      const origPdfCountByPaper = new Map();
+      if (attachmentCols.size > 0) {
+        const origRows = db.prepare(`
+          SELECT paper_id AS paperId, COUNT(*) AS cnt
+          FROM attachments
+          WHERE paper_id IN (${placeholders}) AND (kind = 'pdf' OR kind IS NULL OR trim(kind) = '')
+          GROUP BY paper_id
+        `).all(...paperIds);
+        for (const row of origRows) {
+          origPdfCountByPaper.set(row.paperId, Number(row.cnt) || 0);
+        }
+      }
+
+      /** @type {Map<string, { primaryAttachmentId: string | null; sourceStatus: string | null }>} */
+      const sourceMetaByPaper = new Map();
+      if (sourceCols.size > 0) {
+        const srcRows = db.prepare(`
+          SELECT
+            paper_id AS paperId,
+            primary_attachment_id AS primaryAttachmentId,
+            ${sourceCols.has('source_status') ? 'source_status AS sourceStatus' : 'NULL AS sourceStatus'}
+          FROM paper_pdf_sources
+          WHERE paper_id IN (${placeholders})
+        `).all(...paperIds);
+        for (const row of srcRows) {
+          sourceMetaByPaper.set(row.paperId, {
+            primaryAttachmentId: cleanString(row.primaryAttachmentId) || null,
+            sourceStatus: cleanString(row.sourceStatus) || null,
+          });
+        }
+      }
+
+      for (const pid of paperIds) {
+        const origCount = origPdfCountByPaper.get(pid) || 0;
+        const srcMeta = sourceMetaByPaper.get(pid);
+        const computedSourceStatus = srcMeta?.sourceStatus === 'ambiguous' || origCount > 1
+          ? 'ambiguous'
+          : (srcMeta?.sourceStatus || (srcMeta?.primaryAttachmentId || origCount === 1 ? 'single' : 'missing'));
+        sourceStatusByPaper.set(pid, computedSourceStatus);
+      }
+
+      const ragSnap = ragStatusSnapshot ?? readRagStatusesForSearch(service);
+      const statusOptions = {
+        extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
+        ...(ragSnap.embeddingModelKey ? { embeddingModelKey: ragSnap.embeddingModelKey } : {}),
+      };
+      for (const row of rows) {
+        const cid = canonicalPaperId(row.id) || row.id;
+        const computed = ragSnap.available
+          ? aggregateRagIndexStatus(ragSnap.grouped[cid], statusOptions)
+          : 'none';
+        ragIndexStatusByPaper.set(row.id, computed);
+      }
+    }
+
     const papers = rows.map((/** @type {any} */ row) => ({
       id: row.id,
       title: row.title,
@@ -426,6 +681,13 @@ function searchPapers(service, {
       isFavorite: Boolean(row.isFavorite),
       ragEnabled: row.ragEnabled !== 0 && row.ragEnabled !== false,
       updatedAt: Number(row.updatedAt) || 0,
+      ...(shouldAttachProcessingStatus
+        ? {
+          ragIndexStatus: ragIndexStatusByPaper.get(row.id) || 'none',
+          mineruStatus: mineruStatusByPaper.get(row.id) || 'unknown',
+          sourceStatus: sourceStatusByPaper.get(row.id) || 'missing',
+        }
+        : {}),
     }));
 
     const hasMore = safeOffset + papers.length < matchCount;

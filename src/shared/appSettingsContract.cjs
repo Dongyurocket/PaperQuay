@@ -107,6 +107,7 @@ const SETTING_KEYS = Object.freeze([
   'noteCitationStyle',
   'notesVaultAutoSyncEnabled',
   'notesVaultAutoSyncIntervalMinutes',
+  'mcpAllowParallelWrite',
 ]);
 
 const SECRET_KEYS = Object.freeze([
@@ -220,6 +221,9 @@ function normalizeKnownSettingsInPlace(target) {
   }
   if (Object.prototype.hasOwnProperty.call(target, 'rerankTopN')) {
     target.rerankTopN = normalizeRerankTopN(target.rerankTopN);
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'mcpAllowParallelWrite')) {
+    target.mcpAllowParallelWrite = target.mcpAllowParallelWrite === true;
   }
   return target;
 }
@@ -352,6 +356,7 @@ function buildPublicAppSettings(document) {
       rerankModel: normalizeRerankString(baseSettings.rerankModel),
       rerankLlmFallbackEnabled: baseSettings.rerankLlmFallbackEnabled === true,
       rerankTopN: normalizeRerankTopN(baseSettings.rerankTopN),
+      mcpAllowParallelWrite: baseSettings.mcpAllowParallelWrite === true,
     },
     zoteroLocalDataDir: document.zoteroLocalDataDir,
     leftSidebarCollapsed: document.leftSidebarCollapsed,

@@ -1,7 +1,8 @@
 import { invoke } from '../platform/electron/core.ts';
 import { listen } from '../platform/electron/event.ts';
+import { emitRagIndexStatusUpdated } from './ragIndexStatus.ts';
 
-export type ExternalWriteScope = 'library' | 'notes' | 'graph';
+export type ExternalWriteScope = 'library' | 'notes' | 'graph' | 'rag' | 'settings';
 
 export interface ExternalWriteEventDetail {
   scope: ExternalWriteScope;
@@ -14,27 +15,51 @@ export const EXTERNAL_WRITE_EVENT = 'paperquay://external-write';
 export const EXTERNAL_LIBRARY_WRITE_EVENT = 'paperquay:external-library-write';
 export const EXTERNAL_NOTES_WRITE_EVENT = 'paperquay:external-notes-write';
 export const EXTERNAL_GRAPH_WRITE_EVENT = 'paperquay:external-graph-write';
+export const EXTERNAL_RAG_WRITE_EVENT = 'paperquay:external-rag-write';
+export const EXTERNAL_SETTINGS_WRITE_EVENT = 'paperquay:external-settings-write';
+
+const EXTERNAL_WRITE_SCOPES = ['library', 'notes', 'graph', 'rag', 'settings'] as const;
+
+const SCOPE_EVENT_MAP: Record<ExternalWriteScope, string> = {
+  library: EXTERNAL_LIBRARY_WRITE_EVENT,
+  notes: EXTERNAL_NOTES_WRITE_EVENT,
+  graph: EXTERNAL_GRAPH_WRITE_EVENT,
+  rag: EXTERNAL_RAG_WRITE_EVENT,
+  settings: EXTERNAL_SETTINGS_WRITE_EVENT,
+};
 
 interface ExternalWriteRevisions {
   library: number;
   notes: number;
   graph: number;
+  rag: number;
+  settings: number;
 }
 
 let started = false;
-let revisions: ExternalWriteRevisions = { library: 0, notes: 0, graph: 0 };
+let revisions: ExternalWriteRevisions = {
+  library: 0,
+  notes: 0,
+  graph: 0,
+  rag: 0,
+  settings: 0,
+};
 
-function dispatch(detail: ExternalWriteEventDetail) {
-  const eventName = detail.scope === 'library'
-    ? EXTERNAL_LIBRARY_WRITE_EVENT
-    : detail.scope === 'graph'
-      ? EXTERNAL_GRAPH_WRITE_EVENT
-      : EXTERNAL_NOTES_WRITE_EVENT;
-  window.dispatchEvent(new CustomEvent<ExternalWriteEventDetail>(eventName, { detail }));
+function isExternalWriteScope(scope: unknown): scope is ExternalWriteScope {
+  return typeof scope === 'string' && Object.prototype.hasOwnProperty.call(SCOPE_EVENT_MAP, scope);
 }
 
-function applyRevisions(next: ExternalWriteRevisions, at = Date.now()) {
-  for (const scope of ['library', 'notes', 'graph'] as const) {
+function dispatch(detail: ExternalWriteEventDetail) {
+  const eventName = SCOPE_EVENT_MAP[detail.scope];
+  if (!eventName) return;
+  window.dispatchEvent(new CustomEvent<ExternalWriteEventDetail>(eventName, { detail }));
+  if (detail.scope === 'rag') {
+    emitRagIndexStatusUpdated({ documentKey: 'external-rag' });
+  }
+}
+
+function applyRevisions(next: Partial<ExternalWriteRevisions> | null | undefined, at = Date.now()) {
+  for (const scope of EXTERNAL_WRITE_SCOPES) {
     const revision = Number(next?.[scope]) || 0;
     if (revision > revisions[scope]) {
       const previousRevision = revisions[scope];
@@ -67,7 +92,7 @@ export function startExternalWriteBridge(): () => void {
 
   let unlisten: (() => void) | null = null;
   void listen<ExternalWriteEventDetail>(EXTERNAL_WRITE_EVENT, ({ payload }) => {
-    if (!payload?.scope) return;
+    if (!payload?.scope || !isExternalWriteScope(payload.scope)) return;
     const revision = Number(payload.revision) || 0;
     if (revision <= revisions[payload.scope]) return;
     revisions = { ...revisions, [payload.scope]: revision };

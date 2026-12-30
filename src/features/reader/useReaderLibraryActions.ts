@@ -1,5 +1,4 @@
 import { readParagraphTranslationStatus, type ParagraphTranslationLookup } from '../literature/paragraphTranslationStatus';
-import { canUseOriginal } from './readerAttachments';
 import {
   useCallback,
   useMemo,
@@ -60,6 +59,7 @@ import {
   writeLibraryTranslationCache,
 } from './readerLibraryPreview';
 import {
+  buildMineruCacheWritePayload,
   getMissingMineruCredentialMessage,
   PARSE_ENGINE_LABEL,
   runDocumentParseWithFallback,
@@ -81,11 +81,16 @@ import {
   subscribeTranslationCacheChanges,
   readTranslationCache,
 } from './readerTranslationCache';
-import { indexLibraryPaperMineruSource } from './libraryRagIndexing';
+import { scheduleLibraryItemRagIndexing as scheduleSharedLibraryItemRagIndexing } from './libraryRagIndexing';
 import { probePdfForMineruParse } from './pdfHealthProbe';
 import { assessMineruParseQuality } from './parseQuality';
 import type { UseReaderLibraryActionsOptions } from './readerLibraryActionTypes';
-import { useReaderLibraryBatchActions } from './useReaderLibraryBatchActions';
+import {
+  acquireMineruPaperLock,
+  releaseMineruPaperLock,
+  useReaderLibraryBatchActions,
+  type BatchActionTriggerOptions,
+} from './useReaderLibraryBatchActions';
 
 export interface UseReaderLibraryActionsResult {
   batchMineruPaused: boolean;
@@ -94,8 +99,8 @@ export interface UseReaderLibraryActionsResult {
   batchSummaryPaused: boolean;
   batchSummaryProgress: BatchProgressState;
   batchSummaryRunning: boolean;
-  handleBatchGenerateSummaries: (options?: { auto?: boolean }) => Promise<void>;
-  handleBatchMineruParse: (options?: { auto?: boolean }) => Promise<void>;
+  handleBatchGenerateSummaries: (options?: BatchActionTriggerOptions) => Promise<void>;
+  handleBatchMineruParse: (options?: BatchActionTriggerOptions) => Promise<void>;
   handleCancelBatchMineru: () => void;
   handleCancelBatchSummary: () => void;
   handleNativeLibraryGenerateSummary: (paper: LiteraturePaper) => void;
@@ -139,6 +144,7 @@ export function useReaderLibraryActions({
   libraryTranslationSnapshots,
   loadLibraryPreviewBlocks,
   mineruApiToken,
+  onBatchFeedbackAlreadyToasted,
   settings,
   setError,
   setLibraryPreviewStates,
@@ -149,6 +155,7 @@ export function useReaderLibraryActions({
   setSelectedLibraryItemId,
   setStandaloneItems,
   setStatusMessage,
+  standaloneItems,
   summaryConfigured,
   syncLibraryParsedState,
   translationModelPreset,
@@ -156,7 +163,10 @@ export function useReaderLibraryActions({
   updateSetting,
   saveLibraryMineruParseCache,
   openTab,
-}: UseReaderLibraryActionsOptions): UseReaderLibraryActionsResult {
+}: UseReaderLibraryActionsOptions & {
+  standaloneItems?: WorkspaceItem[];
+  onBatchFeedbackAlreadyToasted?: (message: string) => void;
+}): UseReaderLibraryActionsResult {
   const nativePaperActionStates = useMemo(() => {
     const nextStates: Record<string, LiteraturePaperTaskState | null | undefined> = {};
 
@@ -266,42 +276,43 @@ export function useReaderLibraryActions({
     [librarySettings?.storageDir, settings.translationTargetLanguage, readExistingLibraryTranslations, loadLibraryPreviewBlocks],
   );
 
-  // MinerU 解析成功后，把文献的 markdown 源后台纳入本地 RAG 知识库，
-  // 让文献不打开阅读器也能被知识库检索。索引依赖用户已启用本地 RAG
-  // 且配置了 embedding 服务；不满足条件或失败时静默跳过，不影响解析结果。
+  // MinerU 解析成功后，复用共享调度器将文献的 markdown 源后台纳入本地 RAG 知识库，
+  // 统一校验 ragAutoIndexAfterParse / canUseOriginal / ragEnabled，并支持 deliveredByPath。
   const scheduleLibraryItemRagIndexing = useCallback(
     (
       item: WorkspaceItem,
       parsedState: { blocks: PositionedMineruBlock[] },
       mineruPath: string,
-      markdownText?: string | null,
+      artifacts?: {
+        contentJsonPath?: string | null;
+        middleJsonPath?: string | null;
+        markdownText?: string | null;
+        markdownPath?: string | null;
+      },
     ) => {
-      if (!canUseOriginal(item) || item.ragEnabled === false || settings.ragAutoIndexAfterParse === false) {
-        return;
-      }
-
-      void indexLibraryPaperMineruSource({
+      void scheduleSharedLibraryItemRagIndexing({
         item,
         settings,
         embeddingApiKey,
         blocks: parsedState.blocks,
         mineruPath,
-        markdownText,
+        contentJsonPath: artifacts?.contentJsonPath,
+        middleJsonPath: artifacts?.middleJsonPath,
+        markdownText: artifacts?.markdownText,
+        markdownPath: artifacts?.markdownPath,
         l,
-      })
-        .then((result) => {
-          if (result.outcome === 'indexed') {
-            setStatusMessage(
-              l(
-                `已纳入本地知识库索引：${item.title}`,
-                `Indexed into the local knowledge base: ${item.title}`,
-              ),
-            );
-          }
-        })
-        .catch((indexError) => {
+        onIndexed: (indexedItem) => {
+          setStatusMessage(
+            l(
+              `已纳入本地知识库索引：${indexedItem.title}`,
+              `Indexed into the local knowledge base: ${indexedItem.title}`,
+            ),
+          );
+        },
+        onError: (indexError) => {
           console.warn('Failed to index parsed paper into local RAG', indexError);
-        });
+        },
+      });
     },
     [embeddingApiKey, l, setStatusMessage, settings],
   );
@@ -324,6 +335,16 @@ export function useReaderLibraryActions({
             error: message,
             statusMessage: message,
           },
+        );
+        return;
+      }
+
+      if (!acquireMineruPaperLock(item.itemKey)) {
+        setStatusMessage(
+          l(
+            '该文献正在执行 MinerU 解析，请等待当前解析完成。',
+            'MinerU parsing is already running for this paper. Wait for it to finish.',
+          ),
         );
         return;
       }
@@ -492,6 +513,7 @@ export function useReaderLibraryActions({
         const initialJsonPath =
           result.contentJsonPath ||
           result.middleJsonPath ||
+          parseResult.resolvedJsonPath ||
           (cachePaths
             ? result.contentJsonText?.trim()
               ? cachePaths.contentJsonPath
@@ -504,13 +526,14 @@ export function useReaderLibraryActions({
           l(`已完成 ${providerLabel} 解析`, `${providerLabel} parsing finished`),
         );
         const qualitySummary = assessMineruParseQuality(parsedState.pages);
+        const cacheWritePayload = buildMineruCacheWritePayload(result, cachePaths?.directory);
         const savedPaths = await saveLibraryMineruParseCache({
           item,
           pdfPath,
           sourceKind: 'cloud',
-          contentJsonText: result.contentJsonText,
-          middleJsonText: result.middleJsonText,
-          markdownText: result.markdownText,
+          contentJsonText: cacheWritePayload.contentJsonText,
+          middleJsonText: cacheWritePayload.middleJsonText,
+          markdownText: cacheWritePayload.markdownText,
           batchId: result.batchId,
           dataId: result.dataId,
           fileName: result.fileName,
@@ -526,6 +549,7 @@ export function useReaderLibraryActions({
         const resolvedJsonPath =
           result.contentJsonPath ||
           result.middleJsonPath ||
+          parseResult.resolvedJsonPath ||
           (savedPaths
             ? result.contentJsonText?.trim()
               ? savedPaths.contentJsonPath
@@ -538,12 +562,12 @@ export function useReaderLibraryActions({
             )
           : l(`已完成 ${providerLabel} 解析`, `${providerLabel} parsing finished`);
 
-        scheduleLibraryItemRagIndexing(
-          item,
-          parsedState,
-          resolvedJsonPath,
-          result.markdownText,
-        );
+        scheduleLibraryItemRagIndexing(item, parsedState, resolvedJsonPath, {
+          contentJsonPath: result.contentJsonPath,
+          middleJsonPath: result.middleJsonPath,
+          markdownText: result.markdownText,
+          markdownPath: result.markdownPath,
+        });
         updateLibraryPreviewOperation(
           item,
           createPaperTaskState(
@@ -596,6 +620,8 @@ export function useReaderLibraryActions({
             statusMessage: message,
           },
         }));
+      } finally {
+        releaseMineruPaperLock(item.itemKey);
       }
     },
     [
@@ -994,6 +1020,26 @@ export function useReaderLibraryActions({
       readExistingLibraryTranslations,
     ],
   );
+  const setBatchError = useCallback(
+    (message: string) => {
+      if (message.trim()) {
+        onBatchFeedbackAlreadyToasted?.(message);
+      }
+      setError(message);
+    },
+    [onBatchFeedbackAlreadyToasted, setError],
+  );
+
+  const setBatchStatusMessage = useCallback(
+    (message: string) => {
+      if (message.trim()) {
+        onBatchFeedbackAlreadyToasted?.(message);
+      }
+      setStatusMessage(message);
+    },
+    [onBatchFeedbackAlreadyToasted, setStatusMessage],
+  );
+
   const {
     batchMineruPaused,
     batchMineruProgress,
@@ -1015,12 +1061,15 @@ export function useReaderLibraryActions({
     generateLibraryPreview,
     itemParseStatusMap,
     l,
+    librarySettings,
     mineruApiToken,
     saveLibraryMineruParseCache,
-    setError,
+    setError: setBatchError,
     setPreferencesOpen,
-    setStatusMessage,
+    setPreferredPreferencesSection,
+    setStatusMessage: setBatchStatusMessage,
     settings,
+    standaloneItems,
     summaryConfigured,
     syncLibraryParsedState,
   });

@@ -67,10 +67,19 @@ export interface MetadataJobsOptions {
   onPdfNamingSync?: (paperIds: string[], kind: PdfNamingSyncKind) => void | Promise<void>;
 }
 
+export interface BulkMetadataFailureDetail {
+  paperId: string;
+  title: string;
+  reason: string;
+}
+
+const MAX_BULK_METADATA_FAILURE_DETAILS = 10;
+
 export interface MetadataJobsState {
   metadataWorking: boolean;
   setMetadataWorking: Dispatch<SetStateAction<boolean>>;
   bulkMetadataWorking: boolean;
+  bulkMetadataFailures: BulkMetadataFailureDetail[];
   metadataDialog: MetadataParseDialogState | null;
   setMetadataDialog: Dispatch<SetStateAction<MetadataParseDialogState | null>>;
   metadataDialogBusy: boolean;
@@ -85,6 +94,7 @@ export interface MetadataJobsState {
     excerptText: string | null | undefined;
   }) => Promise<MetadataLookupResult | null>;
   handleEnrichAllMetadata: () => Promise<void>;
+  handleCancelEnrichAllMetadata: () => void;
   handleSubmitMetadataDialog: () => Promise<void>;
   handleSavePaper: (request: UpdateLibraryPaperRequest, categoryIds?: string[]) => Promise<LiteraturePaper | void>;
   handleToggleFavorite: (paper: LiteraturePaper) => Promise<void>;
@@ -125,12 +135,22 @@ export function useMetadataJobs({
 
   const [metadataWorking, setMetadataWorking] = useState(false);
   const [bulkMetadataWorking, setBulkMetadataWorking] = useState(false);
+  const [bulkMetadataFailures, setBulkMetadataFailures] = useState<BulkMetadataFailureDetail[]>([]);
   const [metadataDialog, setMetadataDialog] = useState<MetadataParseDialogState | null>(null);
   const [metadataDialogBusy, setMetadataDialogBusy] = useState(false);
   const [tagDialogPaper, setTagDialogPaper] = useState<LiteraturePaper | null>(null);
   const [translatedPdfLanguageDraft, setTranslatedPdfLanguageDraft] = useState<TranslatedLanguageEditRequest | null>(null);
   const [translatedPdfAttachDraft, setTranslatedPdfAttachDraft] = useState<TranslatedPdfAttachDraft | null>(null);
   const paperSaveInFlightRef = useRef(false);
+  const bulkMetadataAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    bulkMetadataAbortRef.current?.abort();
+  }, []);
+
+  const handleCancelEnrichAllMetadata = useCallback(() => {
+    bulkMetadataAbortRef.current?.abort();
+  }, []);
 
   // 中文文献元数据 LLM 兑底：Crossref/OpenAlex 对中文论文覆盖有限，远程检索未命中时，
   // 使用配置的大模型从文献首页文本直接抽取标题、作者、期刊、摘要、关键词等字段。
@@ -195,11 +215,18 @@ export function useMetadataJobs({
       return;
     }
 
+    const controller = new AbortController();
+    bulkMetadataAbortRef.current = controller;
     setBulkMetadataWorking(true);
+    setBulkMetadataFailures([]);
     setError('');
 
     try {
       const allPapers = await fetchAllLibraryPapers();
+      if (controller.signal.aborted) {
+        setStatusMessage(l('已取消批量解析文献元数据。', 'Bulk metadata parsing cancelled.'));
+        return;
+      }
 
       if (allPapers.length === 0) {
         setStatusMessage(l('当前文库没有可解析的文献', 'There are no papers to parse.'));
@@ -210,9 +237,23 @@ export function useMetadataJobs({
       let unchangedCount = 0;
       let missedCount = 0;
       let failedCount = 0;
+      let conflictSkippedCount = 0;
       const updatedPaperIds: string[] = [];
+      const failureDetails: BulkMetadataFailureDetail[] = [];
+
+      const buildVersionedUpdate = (targetPaper: LiteraturePaper, metadata: MetadataLookupResult) => {
+        const patch = metadataUpdateForPaper(targetPaper, metadata);
+        if (!patch) return null;
+        return {
+          ...patch,
+          expectedUpdatedAt: targetPaper.updatedAt,
+        };
+      };
 
       for (const [index, paper] of allPapers.entries()) {
+        if (controller.signal.aborted) {
+          break;
+        }
         setStatusMessage(
           l(
             `正在解析元数据：${index + 1}/${allPapers.length} - ${paper.title}`,
@@ -222,38 +263,93 @@ export function useMetadataJobs({
 
         try {
           const metadata = await lookupPaperMetadata(paper, paper.title, paper.doi);
+          if (controller.signal.aborted) {
+            break;
+          }
 
           if (!metadata) {
             missedCount += 1;
             continue;
           }
 
-          const updateRequest = metadataUpdateForPaper(paper, metadata);
+          const initialUpdate = buildVersionedUpdate(paper, metadata);
 
-          if (!updateRequest) {
+          if (!initialUpdate) {
             unchangedCount += 1;
             continue;
           }
 
-          const updatedPaper = await updateLibraryPaper(updateRequest);
+          let updatedPaper: LiteraturePaper | null = null;
+          try {
+            updatedPaper = await updateLibraryPaper(initialUpdate);
+          } catch (writeError) {
+            const writeMessage = writeError instanceof Error ? writeError.message : String(writeError);
+            if (!writeMessage.includes('PAPER_CONFLICT')) {
+              throw writeError;
+            }
+            // 并发编辑冲突：重读最新版本并按非破坏性规则重新合并一次；若仍冲突则跳过不覆盖。
+            const latestPaper = await getLibraryPaper(paper.id);
+            if (!latestPaper || controller.signal.aborted) {
+              conflictSkippedCount += 1;
+              continue;
+            }
+            const mergedUpdate = buildVersionedUpdate(latestPaper, metadata);
+            if (!mergedUpdate) {
+              unchangedCount += 1;
+              continue;
+            }
+            try {
+              updatedPaper = await updateLibraryPaper(mergedUpdate);
+            } catch (retryError) {
+              const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+              if (retryMessage.includes('PAPER_CONFLICT')) {
+                conflictSkippedCount += 1;
+                continue;
+              }
+              throw retryError;
+            }
+          }
+
           updatedPaperIds.push(updatedPaper?.id ?? paper.id);
           updatedCount += 1;
-        } catch {
+        } catch (paperError) {
+          if (controller.signal.aborted) {
+            break;
+          }
           failedCount += 1;
+          if (failureDetails.length < MAX_BULK_METADATA_FAILURE_DETAILS) {
+            failureDetails.push({
+              paperId: paper.id,
+              title: paper.title || paper.id,
+              reason: paperError instanceof Error ? paperError.message : String(paperError),
+            });
+          }
         }
       }
 
+      setBulkMetadataFailures(failureDetails);
       await refreshAll();
 
-      const message = l(
-        `元数据解析完成：更新 ${updatedCount}，无需更新 ${unchangedCount}，未匹配 ${missedCount}，失败 ${failedCount}。`,
-        `Metadata parsing finished: ${updatedCount} updated, ${unchangedCount} unchanged, ${missedCount} not matched, ${failedCount} failed.`,
-      );
+      const conflictSuffix = conflictSkippedCount > 0
+        ? l(`，跳过并发冲突 ${conflictSkippedCount}`, `, ${conflictSkippedCount} skipped due to concurrent edits`)
+        : '';
+      const summary = controller.signal.aborted
+        ? l(
+            `已取消元数据解析：已更新 ${updatedCount}，无需更新 ${unchangedCount}，未匹配 ${missedCount}，失败 ${failedCount}${conflictSuffix}。`,
+            `Metadata parsing cancelled: ${updatedCount} updated, ${unchangedCount} unchanged, ${missedCount} not matched, ${failedCount} failed${conflictSuffix}.`,
+          )
+        : l(
+            `元数据解析完成：更新 ${updatedCount}，无需更新 ${unchangedCount}，未匹配 ${missedCount}，失败 ${failedCount}${conflictSuffix}。`,
+            `Metadata parsing finished: ${updatedCount} updated, ${unchangedCount} unchanged, ${missedCount} not matched, ${failedCount} failed${conflictSuffix}.`,
+          );
 
-      setStatusMessage(message);
+      setStatusMessage(summary);
 
       if (failedCount > 0) {
-        setError(message);
+        const detailLines = failureDetails
+          .map((item) => `${item.title}: ${item.reason}`)
+          .join('；');
+        setError(detailLines ? `${summary} ${detailLines}` : summary);
       }
       if (updatedPaperIds.length > 0) {
         void onPdfNamingSync?.(updatedPaperIds, 'metadata');
@@ -266,6 +362,9 @@ export function useMetadataJobs({
       setError(message);
       setStatusMessage(message);
     } finally {
+      if (bulkMetadataAbortRef.current === controller) {
+        bulkMetadataAbortRef.current = null;
+      }
       setBulkMetadataWorking(false);
     }
   };
@@ -715,6 +814,7 @@ export function useMetadataJobs({
     metadataWorking,
     setMetadataWorking,
     bulkMetadataWorking,
+    bulkMetadataFailures,
     metadataDialog,
     setMetadataDialog,
     metadataDialogBusy,
@@ -726,6 +826,7 @@ export function useMetadataJobs({
     setTranslatedPdfAttachDraft,
     resolveLlmMetadataFallback,
     handleEnrichAllMetadata,
+    handleCancelEnrichAllMetadata,
     handleSubmitMetadataDialog,
     handleSavePaper,
     handleToggleFavorite,

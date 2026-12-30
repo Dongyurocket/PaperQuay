@@ -19,19 +19,47 @@ function blockText(value) {
 }
 
 async function readMineru(context, paperId) {
-  const { store, pathPolicy } = context;
+  const { store, pathPolicy, appSettings } = context;
   const paper = store.getPaper(paperId);
   if (!paper) throw new Error(`Unknown paper: ${paperId}`);
   const cacheRoot = resolveEffectiveMineruCacheRoot(context);
-  const cached = store.getPaperProcessingStatus(paperId)?.mineruCacheDir;
+  const cached = store.getPaperProcessingStatus?.(paperId)?.mineruCacheDir;
   const mineruCacheDir = cached && (!pathPolicy || pathPolicy.isReadAllowed(cached)) ? cached : null;
-  const status = await probePaperMineruStatus({ ...paper, mineruCacheDir }, { cacheRoot, autoLoadSiblingJson: false });
+  let autoLoadSiblingJson = true;
+  try {
+    const publicSettings = appSettings?.getPublic?.()?.settings;
+    if (publicSettings && typeof publicSettings.autoLoadSiblingJson === 'boolean') {
+      autoLoadSiblingJson = publicSettings.autoLoadSiblingJson;
+    }
+  } catch {
+    autoLoadSiblingJson = true;
+  }
+  let storageDir = '';
+  try {
+    const libSettings = typeof store.loadSettings === 'function'
+      ? store.loadSettings()
+      : store.load?.()?.settings;
+    if (typeof libSettings?.storageDir === 'string') {
+      storageDir = libSettings.storageDir.trim();
+    }
+  } catch {
+    storageDir = '';
+  }
+  const status = await probePaperMineruStatus(
+    { ...paper, mineruCacheDir },
+    { cacheRoot, autoLoadSiblingJson, storageDir },
+  );
   const directory = status.mineruCacheDir;
   async function read(name) {
     if (!directory) return '';
     const file = resolveMineruAssetPath(directory, name).path;
     if (!file || (pathPolicy && !pathPolicy.isReadAllowed(file))) return '';
-    return fs.readFile(file, 'utf8');
+    try {
+      return await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return '';
+      throw error;
+    }
   }
   let blocks = [];
   for (const file of ['content_list_v2.json', 'content_list.json']) {

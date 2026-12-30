@@ -1,7 +1,9 @@
 'use strict';
 
+const fs = require('node:fs');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { UPDATABLE_PAPER_FIELDS } = require('../../backend/paperMetadataFields.cjs');
+const { defineOperation } = require('../../core/operationCatalog.cjs');
 const {
   cleanString,
   isVersionRequiredWrite,
@@ -9,6 +11,11 @@ const {
 } = require('./shared.cjs');
 
 const MAX_BATCH_PAPER_MUTATIONS = 200;
+
+/** @returns {any} */
+function loadRagStoreModule() {
+  return require('../../backend/ragStore.cjs');
+}
 
 /** @returns {any} */
 function loadLibraryDomain() {
@@ -247,9 +254,170 @@ function setPaperCategories(service, {
   return { updated, total: updated.length };
 }
 
+/**
+ * 按非系统分类（含全部后代分类）单事务无损切换 RAG 成员资格，不删已有索引；回传 sharedPaperCount。
+ * 对齐桌面端 `library_set_category_rag_membership`。
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function setCategoryRagEnabled(service, {
+  categoryId = '',
+  ragEnabled,
+  expectedUpdatedAt,
+  allowWhileAppRunning,
+} = {}) {
+  if (!service.writeGuard && typeof service.assertWritable === 'function') {
+    service.assertWritable(allowWhileAppRunning === true, { writeClass: 'B' });
+  }
+  const cleanCategoryId = cleanString(categoryId);
+  if (!cleanCategoryId) {
+    throw new Error('categoryId is required');
+  }
+  if (typeof ragEnabled !== 'boolean') {
+    throw new Error('ragEnabled must be a boolean');
+  }
+
+  const guard = service.writeGuard;
+  const store = service.getLibraryStore();
+  const scope = store.listCategorySubtreePaperScope(cleanCategoryId);
+
+  if (scope.paperIds.length === 0) {
+    return {
+      categoryId: scope.categoryId,
+      categoryName: scope.categoryName,
+      categoryIds: scope.categoryIds,
+      ragEnabled,
+      totalPapers: 0,
+      updatedCount: 0,
+      sharedPaperCount: 0,
+      sharedPaperIds: [],
+      updated: [],
+    };
+  }
+
+  const expectedVersions = readExpectedVersions(expectedUpdatedAt, scope.paperIds);
+  const updated = store.applyPaperChanges({
+    requireVersion: isVersionRequiredWrite(guard),
+    changes: scope.paperIds.map((/** @type {string} */ targetId) => ({
+      paperId: targetId,
+      expectedUpdatedAt: expectedVersions?.get(targetId),
+      ragEnabled,
+      change: null,
+    })),
+  }).map((/** @type {any} */ paper) => ({
+    id: paper.id,
+    title: paper.title,
+    ragEnabled: paper.ragEnabled !== false,
+    updatedAt: paper.updatedAt,
+  }));
+
+  if (!ragEnabled && service.appPaths?.ragDatabasePath && fs.existsSync(service.appPaths.ragDatabasePath)) {
+    /** @type {any} */
+    let ragStore = null;
+    try {
+      ragStore = loadRagStoreModule().createRagStore(service.appPaths, {
+        skipOrphanStagingCleanup: true,
+        deferVectorBackfill: true,
+      });
+      for (const paperId of scope.paperIds) {
+        try {
+          ragStore.discardStagedRebuild({ documentKey: paperId });
+        } catch {}
+      }
+    } catch (error) {
+      console.warn('[PaperQuay MCP] Failed to discard staged RAG rebuilds after category exclusion:', error);
+    } finally {
+      try {
+        ragStore?.close();
+      } catch {}
+    }
+  }
+
+  if (updated.length > 0) {
+    service.recordMutation?.();
+  }
+
+  return {
+    categoryId: scope.categoryId,
+    categoryName: scope.categoryName,
+    categoryIds: scope.categoryIds,
+    ragEnabled,
+    totalPapers: scope.paperIds.length,
+    updatedCount: updated.length,
+    sharedPaperCount: scope.sharedPaperIds.length,
+    sharedPaperIds: scope.sharedPaperIds,
+    updated,
+  };
+}
+
+const SET_CATEGORY_RAG_ENABLED_SCHEMA = {
+  type: 'object',
+  required: ['categoryId', 'ragEnabled'],
+  properties: {
+    categoryId: {
+      type: 'string',
+      description: 'Non-system category ID (includes all descendant categories).',
+    },
+    ragEnabled: {
+      type: 'boolean',
+      description: 'true to include all papers in the category subtree in RAG; false to exclude them losslessly.',
+    },
+    expectedUpdatedAt: {
+      type: ['number', 'object'],
+      description: 'Optional version snapshot (single number or { [paperId]: updatedAt }) required in strict parallel mode.',
+    },
+    allowWhileAppRunning: {
+      type: 'boolean',
+      default: false,
+      description: 'Allow a checked parallel write while PaperQuay desktop is running (default false).',
+    },
+  },
+};
+
+const SET_CATEGORY_RAG_ENABLED_OPERATION = defineOperation({
+  operationId: 'category.set_rag_enabled',
+  domain: 'papersWrite',
+  readOnly: false,
+  writeClass: 'B',
+  inputSchema: SET_CATEGORY_RAG_ENABLED_SCHEMA,
+  mcpMeta: {
+    name: 'set_category_rag_enabled',
+    description:
+      'Losslessly toggle RAG membership (ragEnabled) for every paper in a non-system category and all its descendant categories in a single transaction, preserving existing RAG indexes and returning sharedPaperCount.',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    profiles: ['full'],
+  },
+  cliMeta: {
+    path: ['category', 'rag'],
+    summary: 'Toggle RAG membership for a category subtree in one transaction',
+    supportsJsonl: false,
+  },
+  handler: (ctx, input) => setCategoryRagEnabled(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+});
+
+const SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION = Object.freeze({
+  name: 'set_category_rag_enabled',
+  domain: 'papersWrite',
+  method: 'setCategoryRagEnabled',
+  writeClass: 'B',
+  conditional: true,
+  annotations: SET_CATEGORY_RAG_ENABLED_OPERATION.mcpMeta.annotations,
+  description: SET_CATEGORY_RAG_ENABLED_OPERATION.mcpMeta.description,
+  inputSchema: SET_CATEGORY_RAG_ENABLED_SCHEMA,
+});
+
 module.exports = {
   MAX_BATCH_PAPER_MUTATIONS,
+  SET_CATEGORY_RAG_ENABLED_OPERATION,
+  SET_CATEGORY_RAG_ENABLED_SCHEMA,
+  SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION,
   batchUpdatePapers,
+  setCategoryRagEnabled,
   setPaperCategories,
   setPapersRagEnabled,
 };

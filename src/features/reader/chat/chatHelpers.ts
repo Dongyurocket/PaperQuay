@@ -167,6 +167,8 @@ export function formatRagStatusBadge(
   switch (status) {
     case 'ready':
       return { label: l('已索引', 'Ready'), tone: 'success' };
+    case 'lexical-only':
+      return { label: l('仅词法', 'Lexical'), tone: 'success' };
     case 'stale':
       return { label: l('待更新', 'Stale'), tone: 'warning' };
     case 'pending':

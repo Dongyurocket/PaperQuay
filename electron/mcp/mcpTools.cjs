@@ -77,6 +77,131 @@ const EXPECTED_UPDATED_AT_SCHEMA = {
 };
 
 const pdfAttachments = require('./domains/pdfAttachments.cjs');
+const { RAG_INDEX_TOOL_DEFINITIONS } = require('./domains/ragIndexWrite.cjs');
+const { SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION } = require('./domains/papersBatchWrite.cjs');
+const { INDEX_JOBS_TOOL_DEFINITIONS } = require('./domains/indexJobs.cjs');
+const { MINERU_WRITE_TOOL_DEFINITIONS } = require('./domains/mineruWrite.cjs');
+const { OVERVIEW_WRITE_TOOL_DEFINITIONS } = require('./domains/overviewWrite.cjs');
+const {
+  DIAGNOSTICS_TOOL_DEFINITIONS,
+  SERVER_CAPABILITIES_RESOURCE_DESCRIPTOR,
+  buildServerCapabilitiesResource,
+} = require('./domains/diagnostics.cjs');
+const { SETTINGS_AND_BACKUP_TOOL_DEFINITIONS } = require('./domains/settingsAndBackup.cjs');
+const { NOTES_GOVERNANCE_TOOL_DEFINITIONS } = require('./domains/notesGovernance.cjs');
+const { COMPARISON_MATRIX_TOOL_DEFINITIONS } = require('./domains/comparisonMatrix.cjs');
+const { PDF_BOOKMARKS_TOOL_DEFINITIONS } = require('./domains/pdfBookmarks.cjs');
+const { ANNOTATIONS_AND_QA_WRITE_TOOL_DEFINITIONS } = require('./domains/annotationsAndQaWrite.cjs');
+const { STORAGE_GOVERNANCE_TOOL_DEFINITIONS } = require('./domains/storageGovernance.cjs');
+const { LIBRARY_GOVERNANCE_TOOL_DEFINITIONS } = require('./domains/libraryGovernance.cjs');
+const { ATTACHMENT_EXTRAS_TOOL_DEFINITIONS } = require('./domains/attachmentExtras.cjs');
+const { ZOTERO_TOOL_DEFINITIONS } = require('./domains/zotero.cjs');
+const { SEARCH_KNOWLEDGE_BASE_RERANK_PARAM_SCHEMA } = require('./domains/rag.cjs');
+
+const MCP_PROFILES = Object.freeze(['full', 'core']);
+
+/**
+ * High-frequency core tool subset enabled when `PAPERQUAY_MCP_PROFILE=core`.
+ * Kept strictly aligned with `CANONICAL_TOOL_MAPPINGS` in `buildUnifiedCatalog.cjs`.
+ */
+const CORE_PROFILE_TOOL_NAMES = Object.freeze([
+  'search_papers',
+  'get_paper_details',
+  'get_paper_brief',
+  'get_paper_outline',
+  'read_paper_content',
+  'import_pdfs',
+  'update_paper',
+  'get_library_overview',
+  'list_categories',
+  'search_knowledge_base',
+  'list_rag_index_statuses',
+  'index_papers',
+  'trigger_mineru_parse',
+  'get_index_job_status',
+  'cancel_index_job',
+  'search_notes',
+  'get_note',
+  'create_note',
+  'update_note',
+  'inspect_runtime_diagnostics',
+  'get_app_settings',
+]);
+const CORE_PROFILE_TOOL_SET = new Set(CORE_PROFILE_TOOL_NAMES);
+
+/**
+ * Canonical writeClass fallback for baseline write tools that predate inline `writeClass`.
+ * @type {Readonly<Record<string, 'A' | 'B' | 'C'>>}
+ */
+const BASELINE_WRITE_CLASSES = Object.freeze({
+  create_note: 'A',
+  create_note_folder: 'A',
+  import_pdfs: 'A',
+  paperquay_sync_from_zotero: 'A',
+  attach_original_pdf: 'A',
+  attach_version_pdf: 'A',
+  attach_supplementary_pdf: 'A',
+  attach_translated_pdf: 'A',
+  manage_graph_relation: 'B',
+  manage_author_alias: 'B',
+  delete_note: 'B',
+  rename_note_folder: 'B',
+  delete_note_folder: 'B',
+  manage_category: 'B',
+  set_paper_categories: 'B',
+  set_papers_rag_enabled: 'B',
+  update_paper: 'B',
+  batch_update_papers: 'B',
+  relocate_attachment: 'B',
+  demote_original_pdf: 'B',
+  set_primary_pdf: 'B',
+  update_version_pdf: 'B',
+  remove_version_pdf: 'B',
+  remove_supplementary_pdf: 'B',
+  update_translated_pdf: 'B',
+  remove_translated_pdf: 'B',
+  update_note: 'C',
+  delete_papers: 'C',
+  replace_original_pdf: 'C',
+  remove_original_pdf: 'C',
+  swap_pdf_roles: 'C',
+  replace_translated_pdf: 'C',
+  normalize_pdf_filenames: 'C',
+});
+
+/**
+ * Resolve the active MCP tool profile (`full` default, or `core` via `PAPERQUAY_MCP_PROFILE=core`).
+ * @param {unknown} [explicitProfile]
+ * @returns {'full' | 'core'}
+ */
+function resolveMcpProfile(explicitProfile) {
+  const raw = typeof explicitProfile === 'string' && explicitProfile.trim()
+    ? explicitProfile.trim().toLowerCase()
+    : String(process.env.PAPERQUAY_MCP_PROFILE || '').trim().toLowerCase();
+  return raw === 'core' ? 'core' : 'full';
+}
+
+/**
+ * Map a mutating tool's domain & method to its canonical external-write notification scope.
+ * @param {string} domain
+ * @param {string} method
+ * @returns {'library' | 'notes' | 'graph' | 'rag' | 'settings'}
+ */
+function resolveWriteScope(domain, method) {
+  if (domain === 'notes' || domain === 'notesGovernance') return 'notes';
+  if (domain === 'annotationsAndQaWrite') {
+    return method === 'manageAnnotations' ? 'notes' : 'library';
+  }
+  if (domain === 'overviewWrite') {
+    return method === 'exportOverviewToNote' ? 'notes' : 'rag';
+  }
+  if (domain === 'ragIndexWrite' || domain === 'indexJobs' || domain === 'storageGovernance') {
+    return 'rag';
+  }
+  if (domain === 'settingsAndBackup') return 'settings';
+  if (method === 'manageGraphRelation') return 'graph';
+  return 'library';
+}
 const definitions = [
   {
     name: 'search_papers',
@@ -173,6 +298,27 @@ const definitions = [
         ragEnabled: {
           type: 'boolean',
           description: 'true only papers in the local RAG index; false only papers excluded from it.',
+        },
+        ragIndexStatus: {
+          type: ['string', 'array'],
+          items: {
+            type: 'string',
+            enum: ['none', 'lexical-only', 'pending', 'ready', 'stale', 'failed'],
+          },
+          description: "Filter by RAG index status (single value or array, including 'lexical-only').",
+        },
+        mineruStatus: {
+          type: ['string', 'array'],
+          items: {
+            type: 'string',
+            enum: ['parsed', 'missing', 'unknown'],
+          },
+          description: "Filter by MinerU parse status (single value or array: 'parsed', 'missing', or 'unknown').",
+        },
+        includeProcessingStatus: {
+          type: 'boolean',
+          default: false,
+          description: 'Include ragIndexStatus, mineruStatus, and sourceStatus fields on each returned paper.',
         },
         sort: {
           type: 'string',
@@ -480,7 +626,7 @@ const definitions = [
     method: 'searchKnowledgeBase',
     annotations: ANNOTATIONS_READ_EMBEDDING,
     description:
-      'Hybrid semantic + full-text + exact short-term/equation search across the PaperQuay RAG knowledge base, with optional range filters (pageStart/pageEnd, sectionIds, sectionPathPrefix, nodeId) for targeted long-document retrieval. Papers excluded from the local RAG index (ragEnabled: false) do not appear. When an embedding API is configured in PaperQuay reader settings, the query is vectorized and fused with FTS5 keyword and exact short-term/formula signals via reciprocal rank fusion (with per-paper diversity quota); otherwise it falls back to keyword-only search. Returns grounded text snippets with paper title, page number, block ID, sectionId/sectionPath/nodeId metadata, relevance score, locatorState, and the retrieval channels (vector/fts/exact/like) that matched each snippet.',
+      'Hybrid semantic + full-text + exact short-term/equation search across the PaperQuay RAG knowledge base, with optional range filters (pageStart/pageEnd, sectionIds, sectionPathPrefix, nodeId) for targeted long-document retrieval and optional rerank: true support (using the desktop-configured Rerank endpoint or LLM listwise fallback, degrading cleanly when unavailable). Papers excluded from the local RAG index (ragEnabled: false) do not appear. When an embedding API is configured in PaperQuay reader settings, the query is vectorized and fused with FTS5 keyword and exact short-term/formula signals via reciprocal rank fusion (with per-paper diversity quota); otherwise it falls back to keyword-only search. Returns grounded text snippets with paper title, page number, block ID, sectionId/sectionPath/nodeId metadata, relevance score, locatorState, and the retrieval channels (vector/fts/exact/like) that matched each snippet.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -538,6 +684,7 @@ const definitions = [
           type: 'string',
           description: 'Optional outline nodeId (from get_paper_outline) to restrict retrieval to that node and its descendant sections.',
         },
+        rerank: SEARCH_KNOWLEDGE_BASE_RERANK_PARAM_SCHEMA,
       },
       required: ['query'],
     },
@@ -1802,24 +1949,42 @@ const definitions = [
       },
     },
   },
+  ...RAG_INDEX_TOOL_DEFINITIONS,
+  SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION,
+  ...INDEX_JOBS_TOOL_DEFINITIONS,
+  ...MINERU_WRITE_TOOL_DEFINITIONS,
+  ...OVERVIEW_WRITE_TOOL_DEFINITIONS,
+  ...DIAGNOSTICS_TOOL_DEFINITIONS,
+  ...SETTINGS_AND_BACKUP_TOOL_DEFINITIONS,
+  ...NOTES_GOVERNANCE_TOOL_DEFINITIONS,
+  ...COMPARISON_MATRIX_TOOL_DEFINITIONS,
+  ...PDF_BOOKMARKS_TOOL_DEFINITIONS,
+  ...ANNOTATIONS_AND_QA_WRITE_TOOL_DEFINITIONS,
+  ...STORAGE_GOVERNANCE_TOOL_DEFINITIONS,
+  ...LIBRARY_GOVERNANCE_TOOL_DEFINITIONS,
+  ...ATTACHMENT_EXTRAS_TOOL_DEFINITIONS,
+  ...ZOTERO_TOOL_DEFINITIONS,
 ];
 
 const implementations = new WeakMap();
 
 // Keep legacy service methods callable without creating a second unguarded entry point.
 function bindToolImplementation(descriptor, execute) {
-  function invoke(args = {}) {
+  function invoke(args = {}, ctx = undefined) {
     if (descriptor.domain === 'pdfAttachments' || descriptor.domain === 'translatedPdfs') {
       args = applySchemaDefaults(descriptor.name, validateToolArguments(descriptor.name, args));
     }
-    return descriptor.handler(this, args);
+    return descriptor.handler(this, args, ctx);
   }
   implementations.set(invoke, execute);
   return invoke;
 }
 
-function guardWriteOperation(service, args, scope, conditional, execute) {
-  const guard = service.assertWritable(args.allowWhileAppRunning === true);
+function guardWriteOperation(service, args, scope, conditional, execute, writeClass, ctx) {
+  const guard = service.assertWritable(
+    args.allowWhileAppRunning === true,
+    writeClass && writeClass !== 'read' ? { writeClass } : undefined,
+  );
   let recorded = false;
   function recordMutation() {
     if (recorded) return;
@@ -1837,23 +2002,42 @@ function guardWriteOperation(service, args, scope, conditional, execute) {
     return guard.warning && result && typeof result === 'object' && !Array.isArray(result)
       ? { ...result, warning: guard.warning } : result;
   }
-  const result = execute(runtime, args);
+  const result = ctx !== undefined ? execute(runtime, args, ctx) : execute(runtime, args);
   return result && typeof result.then === 'function' ? result.then(complete) : complete(result);
 }
 
-const TOOL_DESCRIPTORS = Object.freeze(definitions.map(({ name, domain, method, annotations, inputSchema, description, conditional = false }) => {
+const TOOL_DESCRIPTORS = Object.freeze(definitions.map((/** @type {Record<string, any>} */ definition) => {
+  const {
+    name,
+    domain,
+    method,
+    annotations,
+    inputSchema,
+    description,
+    conditional = false,
+  } = definition;
   const mutating = !annotations.readOnlyHint;
-  const scope = domain === 'notes' ? 'notes' : method === 'manageGraphRelation' ? 'graph' : 'library';
+  const writeClass = mutating
+    ? (definition.writeClass && definition.writeClass !== 'read'
+      ? definition.writeClass
+      : (BASELINE_WRITE_CLASSES[name] || 'B'))
+    : 'read';
+  const scope = resolveWriteScope(domain, method);
   if (mutating !== Object.hasOwn(inputSchema.properties, 'allowWhileAppRunning')) {
     throw new Error('Inconsistent MCP write policy for ' + name);
   }
   return Object.freeze({
-    name, domain, method, annotations, mutating, description, schema: inputSchema,
-    handler(service, args = {}) {
+    name, domain, method, annotations, mutating, writeClass, scope, description, schema: inputSchema,
+    handler(service, args = {}, ctx = undefined) {
       const implementation = implementations.get(service[method]);
-      const execute = implementation || ((runtime, options) => runtime[method](options));
-      if (!mutating) return finishReadback(name, execute(service, args));
-      const runGuarded = () => guardWriteOperation(service, args, scope, conditional, execute);
+      const execute = implementation || ((runtime, options, callCtx) => (
+        callCtx !== undefined ? runtime[method](options, callCtx) : runtime[method](options)
+      ));
+      if (!mutating) {
+        const res = ctx !== undefined ? execute(service, args, ctx) : execute(service, args);
+        return finishReadback(name, res);
+      }
+      const runGuarded = () => guardWriteOperation(service, args, scope, conditional, execute, writeClass, ctx);
       return execute.constructor?.name === 'AsyncFunction'
         ? Promise.resolve().then(runGuarded)
         : runGuarded();
@@ -1904,6 +2088,54 @@ const TOOL_ANNOTATIONS = Object.freeze(Object.fromEntries(TOOL_DESCRIPTORS.map((
 const TOOLS = TOOL_DESCRIPTORS.map(({ name, description, schema, annotations }) => ({
   name, description, inputSchema: schema, annotations,
 }));
+
+/**
+ * Return the tool list exposed for the requested MCP profile (`full` or `core`).
+ * @param {'full' | 'core' | string} [profile]
+ */
+function getToolsForProfile(profile) {
+  const resolved = resolveMcpProfile(profile);
+  if (resolved === 'core') {
+    return TOOLS.filter((tool) => CORE_PROFILE_TOOL_SET.has(tool.name));
+  }
+  return TOOLS;
+}
+
+/**
+ * Build concise MCP `initialize` instructions tailored to the active profile.
+ * Never references tools excluded from the active profile.
+ *
+ * @param {{ serverVersion?: string; profile?: 'full' | 'core' | string; service?: any }} [options]
+ * @returns {string}
+ */
+function buildServerInstructions({
+  serverVersion = SERVER_VERSION,
+  profile = undefined,
+  service = undefined,
+} = {}) {
+  const activeProfile = resolveMcpProfile(profile);
+  const activeTools = getToolsForProfile(activeProfile);
+  let readOnlyCount = 0;
+  for (const tool of activeTools) {
+    if (TOOL_ANNOTATIONS[tool.name]?.readOnlyHint === true) readOnlyCount += 1;
+  }
+  const writeCount = activeTools.length - readOnlyCount;
+  const parallelMode = typeof service?.isAutonomousParallelWriteEnabled === 'function'
+    && service.isAutonomousParallelWriteEnabled()
+    ? 'autonomous'
+    : 'strict';
+  const scopeNote = activeProfile === 'core'
+    ? 'Core profile active (high-frequency search/read/index/parse/note/diagnostics subset); set PAPERQUAY_MCP_PROFILE=full for the complete toolset.'
+    : 'Full profile active across library, RAG/indexing, MinerU, notes, graph, Zotero, storage, settings, and encrypted backup.';
+
+  return [
+    `PaperQuay Knowledge MCP v${serverVersion} (profile: ${activeProfile}, ${activeTools.length} tools: ${readOnlyCount} read-only / ${writeCount} write).`,
+    scopeNote,
+    'Secrets boundary: never send or request plaintext API keys, tokens, or custom endpoint URLs; inspect 3-boolean readiness via inspect_runtime_diagnostics or get_app_settings and runtime state via paperquay://server/capabilities.',
+    `Parallel write guard (mode: ${parallelMode}): strict mode blocks writes while PaperQuay desktop is running unless allowWhileAppRunning: true is passed with fresh version tokens (expectedUpdatedAt/expectedRevision); PAPERQUAY_MCP_WRITE=off and pending backup restores always block writes.`,
+    'Note integrity: preserve every paperquay://anchor/<id> link and noteAnchorBlock when calling update_note.',
+  ].join(' ');
+}
 
 function createToolHandlers(service) {
   return Object.fromEntries(TOOL_DESCRIPTORS.map((tool) => [tool.name, (args) => handleToolCall(service, tool.name, args)]));
@@ -2122,6 +2354,7 @@ const RESOURCE_LIST = Object.freeze([
     description: 'PaperQuay Notes Charter: page types, anchor preservation, and evidence boundaries.',
     mimeType: 'text/markdown',
   },
+  SERVER_CAPABILITIES_RESOURCE_DESCRIPTOR,
 ]);
 
 const RESOURCE_TEMPLATES = Object.freeze([
@@ -2146,12 +2379,22 @@ function resourceNotFound(uri) {
   });
 }
 
-function readResource(service, uri) {
+function readResource(service, uri, options = {}) {
   if (uri === 'paperquay://library/overview') {
     return { uri, mimeType: 'application/json', text: JSON.stringify(service.getLibraryOverview(), null, 2) };
   }
   if (uri === 'paperquay://notes/charter') {
     return { uri, mimeType: 'text/markdown', text: NOTES_CHARTER };
+  }
+  if (uri === SERVER_CAPABILITIES_RESOURCE_DESCRIPTOR.uri) {
+    const activeProfile = resolveMcpProfile(options?.profile);
+    const activeTools = getToolsForProfile(activeProfile);
+    const capabilities = buildServerCapabilitiesResource(service, {
+      serverVersion: options?.serverVersion || SERVER_VERSION,
+      profile: activeProfile,
+      toolNames: activeTools.map((tool) => tool.name),
+    });
+    return { uri, mimeType: 'application/json', text: JSON.stringify(capabilities, null, 2) };
   }
   const match = /^paperquay:\/\/paper\/([^/]+)\/(brief|outline)$/.exec(String(uri || ''));
   if (match) {
@@ -2227,6 +2470,17 @@ function errorRecoveryHint(code) {
     STALE_SOURCE: 'Read the latest paper details and preview the change against the current source revision.',
     VERSION_CONFLICT: 'Read the current paper version and preview the intended change again.',
     RESOURCE_NOT_FOUND: 'Call resources/list or resources/templates/list and use a valid URI.',
+    SECRET_FIELD_FORBIDDEN: 'Remove secret keys, tokens, or custom endpoint URLs; configure credentials only in PaperQuay Settings.',
+    SECURE_CREDENTIAL_REQUIRED: 'Provide an opaque credentialRef (e.g. env:PAPERQUAY_BACKUP_PASSWORD) or run via pq backup export --password-stdin.',
+    SETTINGS_CONFLICT: 'Re-read get_app_settings to refresh expectedRevision, then retry update_app_settings.',
+    JOB_NOT_FOUND: 'Call get_index_job_status without jobId to inspect active and recent background jobs.',
+    PAPER_JOB_ACTIVE: 'Wait for the active background job on this paper to finish or cancel it via cancel_index_job.',
+    LEASE_HELD: 'Wait for the concurrent PaperQuay job to release its lease, then retry.',
+    MINERU_TOKEN_MISSING: 'Configure the MinerU API token in PaperQuay Settings, then retry.',
+    SECRET_MIGRATION_REQUIRED: 'Open PaperQuay desktop once to migrate legacy enc:v1: secrets to enc:v2:.',
+    SECRET_KEY_UNAVAILABLE: 'Verify PaperQuay-secrets.key is accessible in the data directory or re-save credentials in PaperQuay Settings.',
+    LLM_NOT_CONFIGURED: 'Configure a Summary or QA model preset in PaperQuay Settings, then retry.',
+    TOOL_NOT_IN_PROFILE: 'Switch PAPERQUAY_MCP_PROFILE=full to invoke tools outside the core profile.',
     TOOL_EXECUTION_ERROR: 'Inspect the message and details, then correct the source data or retry if the failure is transient.',
   }[code] || 'Inspect the message and details, then retry when the underlying condition is resolved.';
 }
@@ -2236,6 +2490,9 @@ function errorRetryable(code) {
     'NOTE_CONFLICT',
     'PAPER_CONFLICT',
     'GRAPH_RELATION_CONFLICT',
+    'SETTINGS_CONFLICT',
+    'LEASE_HELD',
+    'PAPER_JOB_ACTIVE',
     'PREVIEW_EXPIRED',
     'PREVIEW_CONFLICT',
     'PREVIEW_REQUIRED',
@@ -2285,6 +2542,7 @@ function supportsStructuredContent(protocolVersion) {
  *   serverVersion?: string,
  *   session?: { protocolVersion?: string },
  *   protocolVersion?: string,
+ *   profile?: 'full' | 'core' | string,
  * }} options
  */
 async function handleSingleMessage({
@@ -2295,6 +2553,7 @@ async function handleSingleMessage({
   serverVersion = SERVER_VERSION,
   session,
   protocolVersion,
+  profile,
 }) {
   if (!isPlainObject(message)) {
     sendError(null, -32600, 'Invalid Request');
@@ -2329,6 +2588,8 @@ async function handleSingleMessage({
     return;
   }
 
+  const activeProfile = resolveMcpProfile(profile);
+
   try {
     switch (method) {
       case 'initialize': {
@@ -2354,6 +2615,11 @@ async function handleSingleMessage({
             name: SERVER_NAME,
             version: serverVersion,
           },
+          instructions: buildServerInstructions({
+            serverVersion,
+            profile: activeProfile,
+            service,
+          }),
         });
         break;
       }
@@ -2364,7 +2630,7 @@ async function handleSingleMessage({
 
       case 'tools/list':
         sendResult(id, {
-          tools: TOOLS,
+          tools: getToolsForProfile(activeProfile),
         });
         break;
 
@@ -2395,7 +2661,9 @@ async function handleSingleMessage({
           break;
         }
         try {
-          sendResult(id, { contents: [readResource(service, uri)] });
+          sendResult(id, {
+            contents: [readResource(service, uri, { serverVersion, profile: activeProfile })],
+          });
         } catch (resourceError) {
           if (resourceError?.code === 'RESOURCE_NOT_FOUND') {
             sendError(id, -32002, resourceError.message, resourceError.details);
@@ -2419,6 +2687,12 @@ async function handleSingleMessage({
           break;
         }
         try {
+          if (activeProfile === 'core' && descriptors.has(name) && !CORE_PROFILE_TOOL_SET.has(name)) {
+            throw Object.assign(
+              new Error(`Tool "${name}" is not enabled in PAPERQUAY_MCP_PROFILE=core; set PAPERQUAY_MCP_PROFILE=full to enable it.`),
+              { code: 'TOOL_NOT_IN_PROFILE', details: { tool: name, profile: activeProfile } },
+            );
+          }
           const data = await handleToolCall(service, name, toolArgs || {});
           const currentProtocolVersion = session?.protocolVersion || protocolVersion || DEFAULT_PROTOCOL_VERSION;
           if (name === 'read_paper_figure' && data && typeof data === 'object' && data.base64) {
@@ -2491,6 +2765,7 @@ async function handleSingleMessage({
  *   serverVersion?: string,
  *   session?: { protocolVersion?: string },
  *   protocolVersion?: string,
+ *   profile?: 'full' | 'core' | string,
  * }} options
  */
 async function handleMessage({
@@ -2502,6 +2777,7 @@ async function handleMessage({
   serverVersion = SERVER_VERSION,
   session,
   protocolVersion,
+  profile,
 }) {
   if (Array.isArray(message)) {
     if (message.length === 0) {
@@ -2517,6 +2793,7 @@ async function handleMessage({
         serverVersion,
         session,
         protocolVersion,
+        profile,
         sendResult: (id, result) => {
           responses.push({ jsonrpc: '2.0', id, result });
         },
@@ -2553,6 +2830,7 @@ async function handleMessage({
     serverVersion,
     session,
     protocolVersion,
+    profile,
   });
 }
 
@@ -2561,6 +2839,11 @@ module.exports = {
   SERVER_VERSION,
   DEFAULT_PROTOCOL_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
+  MCP_PROFILES,
+  CORE_PROFILE_TOOL_NAMES,
+  resolveMcpProfile,
+  getToolsForProfile,
+  buildServerInstructions,
   resolveProtocolVersion,
   bindToolImplementation,
   TOOL_DESCRIPTORS,
@@ -2576,6 +2859,7 @@ module.exports = {
   parseStructuredErrorText,
   RESOURCE_LIST,
   RESOURCE_TEMPLATES,
+  readResource,
   handleToolCall,
   handleMessage,
 };

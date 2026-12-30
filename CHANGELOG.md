@@ -4,6 +4,27 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.14.0] - 2026-12-30
+
+本版本全面修复 PDF 自动解析与批量解析失效及其全仓同类缺陷，抽出共享纯 Node 全文索引引擎，将外部 Agent 接入升级为**单核心、双全量入口（105 项 MCP 工具 + `pq` CLI）**，并随安装包内置 Skills 与设置页一键同步机制。
+
+### PDF 自动解析、批量解析与全仓同类缺陷修复
+
+- **修复全库自动/批量解析与概览失效**：解除 `Reader.tsx` 与 `useReaderLibraryBatchActions.ts` 对已打开阅读标签页（`allKnownItems`）的依赖，改为按需枚举全库文献并逐篇绑定 `(paperId, sourceRevision, primaryAttachmentId)` 校验；贯通本地导入、拖拽导入与 Zotero 同步的 `LIBRARY_PAPERS_IMPORTED_EVENT` 及批进行中增量续扫。
+- **修复反馈黑洞、长文档交付与取消控制**：打通 `Reader.tsx` 的状态/错误反馈至 `toast` 与升级后的 `BatchProgressCard`（展示 `lastError` 与终态守恒计数）；在文献库多选栏新增「批量 MinerU 解析」入口；新增 `cancel_mineru_cloud_parse` IPC 即时中止在途云端/本地解析；修复 >200 页或 >2 MiB 长文档 `deliveredByPath: true` 契约断裂（不再误判空结果并二次 OCR 重试），并统一单卷云端与本地 MinerU 大产物交付策略；后台热刷新缓存时保护 RetainPDF 译版阅读态不被强切回原文。
+- **全仓同类缺陷与隐患清扫**：修复设置页“修复解析缓存图片引用”只扫已开标签假成功、`ragLibraryItems` 快照一次性冻结、`ragAutoIndexAfterParse` 开关双向漂移、`pdfAttachmentLifecycle.cjs` `jobAndCacheImpacts` 4 重叠加缺陷、`attachmentRebuild.ts` 漏传 `extractDir`、`mineruReferenceExtractor.cjs` `ENOENT`（连带修复对比矩阵抽取）、`preserveOriginalPath` 死开关、笔记 Vault 定时自动同步被懒挂载阻断，以及外部删除笔记直接 `closeTab()` 丢失未保存脏草稿（新增冲突横幅支持另存为新笔记/导出草稿/丢弃）；补齐批量元数据/参考文献/作者机构取消与单飞锁、删文/附件提交后 RAG 状态事件派发与跨组件设置同步。
+
+### 共享纯 Node 索引引擎、MCP 105 工具与 `pq` CLI 单核心双入口
+
+- **共享纯 Node 全文索引引擎与 `'lexical-only'` 状态**：抽离零 I/O 纯 CJS 分块核 `src/shared/ragChunker.cjs` 与共享双阶段引擎 `electron/backend/rag/indexPipeline.cjs`，支持默认 `'auto'`（已配 Embedding 完整跑词法 + 向量，对齐桌面端）、纯本地零费用 `'lexical'`（`LEXICAL_ONLY_MODEL_KEY`）与 `'hybrid'`；贯穿跨进程 SQLite 租约 + Intent 状态机 + RAG 写事务 `fencing_token` 核验；统一 `resolvePdfJsRuntime()` 修复打包态 `ELECTRON_RUN_AS_NODE=1` CMap/字形寻址；注入 `pdfRebuildRunner` 打通无头 `rebuild: true`。
+- **MCP 65 → 105 工具（52 只读 / 53 写入）与自主并行档**：新增批量全文索引、MinerU 解析与状态校准、长文档章节概览生成/导出、异步作业查询与取消、笔记治理（索引/回收站/修订/反链）、经 `noteStore.cjs` 的批注与 QA 写入、对比矩阵、PDF 书签、存储审计与安全回收、重复文献查重合并、参考文献提取与缺失被引、附件历史与候选检索、Zotero 关联笔记、已保存视图、`search_knowledge_base` `rerank`、运行诊断、非密钥公开设置读写与零密钥加密 `.pqbackup` 导出，并新增第 5 个资源 `paperquay://server/capabilities` 与 `PAPERQUAY_MCP_PROFILE=full|core`；按 ADR-0006 修订新增可选 `PAPERQUAY_MCP_ALLOW_PARALLEL=1` / `mcpAllowParallelWrite` 自主并行档，同时经 `electron/shared/mcpSecretGuard.cjs` 严守零明文密钥暴露/外泄与数据库物理安全两大底线。
+- **新增 `pq` CLI 薄壳**：通过传输无关 `OperationCatalog`（`electron/core/operationCatalog.cjs` / `buildUnifiedCatalog.cjs`）共享全部 105 项能力，产出独立 `packaging/mcp/cli.cjs`、Windows `pq.cmd`（支持 NSIS opt-in HKCU PATH 与精确卸载清理）与 Linux `pq` wrapper，支持人类可读、`--json`、`--jsonl` 流式进度、`--password-stdin` 与 `SIGINT` 优雅收尾。
+
+### 分发防漂移、内置 Skills 与设置页一键同步
+
+- 桌面安装包 `extraResources` 内置 `skills/`（`resources/paperquay-skills`）与 CLI wrappers；Linux AppImage 启动期自动刷新 `<dataDir>/mcp-runtime`（含 `server.cjs`/`cli.cjs`/`ragWorker.cjs`/`pdfjs`）。
+- 升级「MCP 接入」与更新设置页：展示打包 MCP 版本/工具集哈希、CLI 状态与外部客户端/Skills 漂移诊断，提供并行写总开关及逐目标原子「一键同步（写前自动留 `.bak` 备份）」；全量同步 5 套内置 Skills、3 份活文档、`mcp-doctor --ci` 与 Catalog ↔ MCP ↔ CLI 三方契约棘轮。
+
 ## [0.13.7] - 2026-12-30
 
 - Windows 下知识图谱关系文件遇到短暂打开冲突时会有限重试，降低并发更新期间的图谱读取失败，并保留持续错误的诊断信息。

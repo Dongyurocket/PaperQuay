@@ -2,6 +2,41 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
+const {
+  buildPromaDescription,
+  computeToolNamesHash,
+  detectExternalMcpClients,
+  detectLocalSkillTargets,
+  inspectCliStatus,
+  inspectMcpBundleManifest,
+  inspectSkillsSyncStatus,
+  resolveBundledSkillsSourceDir,
+  syncMcpClientConfigsAtomic,
+  syncSkillsTargetsAtomic,
+} = require('../shared/mcpClientDiagnostics.cjs');
+
+/** @returns {string} */
+function readAppPackageVersion() {
+  try {
+    const pkg = require('../../package.json');
+    return typeof pkg?.version === 'string' ? pkg.version : '';
+  } catch {
+    return '';
+  }
+}
+
+/** @returns {string[]} */
+function readRegisteredToolNames() {
+  try {
+    const { TOOLS } = require('../mcp/mcpTools.cjs');
+    if (Array.isArray(TOOLS)) {
+      return TOOLS.map((tool) => String(tool?.name || '')).filter(Boolean);
+    }
+  } catch {
+    // Fallback if mcpTools is unavailable in a minimal test harness.
+  }
+  return [];
+}
 
 // node:sqlite 需要 Node.js 22.13+（22.5 起有实验实现，但 22.13 才稳定可用）；
 // 测试与构建要求 22.18+（package.json engines）。这里按最低可运行版本判定，
@@ -308,6 +343,7 @@ function resolveInstalledCommand({ execPath, env = {} }) {
 /**
  * AppImage 的 resources 目录同样位于 /tmp/.mount_*。把 MCP bundle 复制到
  * 用户数据目录的固定位置，snippet 的 command 与 args 才能在重启后继续有效。
+ * 同时复制存在的 `cli.cjs` 与 `resources/pdfjs`（到 `<targetDir>/pdfjs`）。
  * 通过 bundle-manifest.json 判断是否需要重新复制。
  * 失败时返回可诊断的 reason（missing-target / missing-source / entry-missing），
  * 调用方据此告警并明确回退到挂载入口，而不是假装稳定。
@@ -316,6 +352,8 @@ function resolveInstalledCommand({ execPath, env = {} }) {
 function prepareMcpRuntimeDirectory({ resourcesPath, targetDir }) {
   const sourceDir = path.join(resourcesPath || '', 'paperquay-mcp');
   const sourceEntry = path.join(sourceDir, 'server.cjs');
+  const sourceCliEntry = path.join(sourceDir, 'cli.cjs');
+  const sourcePdfJsDir = path.join(resourcesPath || '', 'pdfjs');
   if (!targetDir) return { prepared: false, entry: sourceEntry, reason: 'missing-target' };
   if (!fs.existsSync(sourceEntry)) return { prepared: false, entry: sourceEntry, reason: 'missing-source' };
 
@@ -333,6 +371,16 @@ function prepareMcpRuntimeDirectory({ resourcesPath, targetDir }) {
     for (const name of fs.readdirSync(sourceDir)) {
       fs.cpSync(path.join(sourceDir, name), path.join(targetDir, name), { recursive: true });
     }
+  } else if (fs.existsSync(sourceCliEntry) && !fs.existsSync(path.join(targetDir, 'cli.cjs'))) {
+    // 保留已有 server.cjs，补齐新增的 cli.cjs。
+    fs.cpSync(sourceCliEntry, path.join(targetDir, 'cli.cjs'));
+  }
+
+  // 同步 resources/pdfjs -> <targetDir>/pdfjs（供 AppImage 外置 MCP/CLI 提字与中文 CMap）。
+  const targetPdfJsDir = path.join(targetDir, 'pdfjs');
+  if (fs.existsSync(sourcePdfJsDir) && (!current || !fs.existsSync(targetPdfJsDir))) {
+    fs.rmSync(targetPdfJsDir, { recursive: true, force: true });
+    fs.cpSync(sourcePdfJsDir, targetPdfJsDir, { recursive: true });
   }
 
   // manifest 相同不代表文件完整（可能被清理或复制中断）；入口缺失时回退到挂载目录。
@@ -340,7 +388,13 @@ function prepareMcpRuntimeDirectory({ resourcesPath, targetDir }) {
     return { prepared: false, entry: sourceEntry, reason: 'entry-missing' };
   }
 
-  return { prepared: true, entry: path.join(targetDir, 'server.cjs') };
+  const targetCliEntry = path.join(targetDir, 'cli.cjs');
+  return {
+    prepared: true,
+    entry: path.join(targetDir, 'server.cjs'),
+    cliEntry: fs.existsSync(targetCliEntry) ? targetCliEntry : null,
+    pdfjsDir: fs.existsSync(targetPdfJsDir) ? targetPdfJsDir : null,
+  };
 }
 
 function buildSnippets({ command, args, env }) {
@@ -397,6 +451,7 @@ function buildMcpClientConfig({
   runtimeReason = '',
   systemNodePath = undefined,
   platform = process.platform,
+  mcpAllowParallelWrite = false,
 } = {}) {
   const layout = resolveMcpLayout({ isPackaged, resourcesPath, appPath });
   const stableRuntime = Boolean(isPackaged && installedEntry);
@@ -418,7 +473,11 @@ function buildMcpClientConfig({
     ? resolveInstalledCommand({ execPath, env })
     : (detectedSystemNode?.path || 'node');
   const args = dataDir ? [resolvedLayout.entry, '--data-dir', dataDir] : [resolvedLayout.entry];
+  /** @type {Record<string, string>} */
   const launchEnv = installed ? { ELECTRON_RUN_AS_NODE: '1' } : {};
+  if (mcpAllowParallelWrite === true) {
+    launchEnv.PAPERQUAY_MCP_ALLOW_PARALLEL = '1';
+  }
   const probedSystemNode = detectedSystemNode?.version
     || (systemNodeVersion !== undefined
       ? systemNodeVersion
@@ -488,6 +547,7 @@ function buildMcpClientConfig({
     command,
     args,
     env: launchEnv,
+    mcpAllowParallelWrite: mcpAllowParallelWrite === true,
     /* AppImage 下 command 可能来自 APPIMAGE/APPDIR，和 process.execPath 不同。 */
     launchCommand: command,
     dataDir,
@@ -509,13 +569,172 @@ function buildMcpClientConfig({
 }
 
 /**
+ * 同步外部 Agent 客户端 MCP 配置（供 Merge 1c 注册 IPC `mcp_sync_client_configs`）。
+ * 逐目标校验路径与符号链接、写前留唯一已验证 `.bak`、原子替换，单目标失败不污损其他目标。
+ *
  * @param {{
- *   app?: { isPackaged?: boolean, getAppPath?: () => string },
+ *   targets?: Array<string | { configPath: string; label?: string; format?: 'proma-json' | 'mcpServers-json' | 'codex-toml' }>;
+ *   launchMode?: 'standard' | 'env-free';
+ *   allowParallelWrite?: boolean;
+ *   isPackaged?: boolean;
+ *   execPath?: string;
+ *   resourcesPath?: string;
+ *   appPath?: string;
+ *   dataDir?: string;
+ *   env?: Record<string, string | undefined>;
+ *   platform?: NodeJS.Platform;
+ *   homeDir?: string;
+ *   installedEntry?: string;
+ *   allowedRoots?: readonly string[];
+ *   createMissing?: boolean;
+ *   now?: Date | number | string;
+ * }} [options]
+ */
+function syncMcpClientConfigs(options = {}) {
+  const isPackaged = Boolean(options.isPackaged);
+  const resourcesPath = options.resourcesPath ?? process.resourcesPath ?? '';
+  const appPath = options.appPath || path.resolve(__dirname, '../..');
+  const dataDir = options.dataDir || '';
+  const env = options.env || process.env;
+  const platform = options.platform || process.platform;
+  const allowParallelWrite = options.allowParallelWrite === true;
+
+  let installedEntry = options.installedEntry || '';
+  if (!installedEntry && shouldPrepareMcpRuntime({ env, isPackaged, dataDir })) {
+    try {
+      const prepared = prepareMcpRuntimeDirectory({
+        resourcesPath,
+        targetDir: path.join(dataDir, 'mcp-runtime'),
+      });
+      if (prepared.prepared) installedEntry = prepared.entry;
+    } catch {
+      // Fall back to standard layout resolution.
+    }
+  }
+
+  const clientConfig = buildMcpClientConfig({
+    isPackaged,
+    execPath: options.execPath ?? process.execPath,
+    resourcesPath,
+    appPath,
+    dataDir,
+    env,
+    platform,
+    installedEntry,
+    mcpAllowParallelWrite: allowParallelWrite,
+  });
+
+  const useEnvFree = options.launchMode === 'env-free' && clientConfig.envFreeLauncher?.supported === true;
+  const desiredConfig = useEnvFree
+    ? {
+      command: clientConfig.envFreeLauncher.command,
+      args: [...clientConfig.envFreeLauncher.args],
+      env: {},
+    }
+    : {
+      command: clientConfig.command,
+      args: [...clientConfig.args],
+      env: { ...clientConfig.env },
+    };
+
+  const version = readAppPackageVersion();
+  const toolNames = readRegisteredToolNames();
+  const description = buildPromaDescription({ version, toolCount: toolNames.length });
+
+  const resolvedTargets = Array.isArray(options.targets) && options.targets.length > 0
+    ? options.targets.map((item) => (typeof item === 'string'
+      ? { configPath: item }
+      : {
+        configPath: String(item?.configPath || ''),
+        label: item?.label,
+        format: item?.format,
+      }))
+    : detectExternalMcpClients({
+      homeDir: options.homeDir,
+      env,
+      platform,
+      repoRoot: isPackaged ? '' : appPath,
+      expectedVersion: version,
+      expectedToolCount: toolNames.length,
+      expectedToolNames: toolNames,
+      expectedEntry: clientConfig.entry,
+      expectedCommand: clientConfig.command,
+      expectedParallelWrite: allowParallelWrite,
+    }).map((client) => ({
+      configPath: client.configPath,
+      label: client.label,
+      format: client.format,
+    }));
+
+  return syncMcpClientConfigsAtomic({
+    targets: resolvedTargets,
+    desiredConfig,
+    description,
+    allowParallelWrite: useEnvFree ? undefined : allowParallelWrite,
+    now: options.now,
+    allowedRoots: options.allowedRoots,
+    createMissing: options.createMissing === true,
+  });
+}
+
+/**
+ * 同步内置 `paperquay-skills` 到本机目标目录（供 Merge 1c 注册 IPC `mcp_sync_bundled_skills`）。
+ * 逐目标校验路径与符号链接、写前留唯一已验证 `.bak`、原子替换，单目标失败不污损其他目标。
+ *
+ * @param {{
+ *   targetDirs?: string[];
+ *   sourceDir?: string;
+ *   isPackaged?: boolean;
+ *   resourcesPath?: string;
+ *   appPath?: string;
+ *   repoRoot?: string;
+ *   version?: string;
+ *   homeDir?: string;
+ *   env?: Record<string, string | undefined>;
+ *   allowedRoots?: readonly string[];
+ *   createMissingDir?: boolean;
+ *   now?: Date | number | string;
+ * }} [options]
+ */
+function syncBundledSkills(options = {}) {
+  const isPackaged = Boolean(options.isPackaged);
+  const resourcesPath = options.resourcesPath ?? process.resourcesPath ?? '';
+  const appPath = options.appPath || path.resolve(__dirname, '../..');
+  const repoRoot = options.repoRoot || (isPackaged ? '' : appPath);
+  const version = options.version || readAppPackageVersion();
+  const sourceDir = options.sourceDir || resolveBundledSkillsSourceDir({
+    isPackaged,
+    resourcesPath,
+    appPath,
+    repoRoot,
+  });
+  const targetDirs = Array.isArray(options.targetDirs) && options.targetDirs.length > 0
+    ? options.targetDirs
+    : detectLocalSkillTargets({
+      homeDir: options.homeDir,
+      env: options.env,
+      repoRoot,
+    });
+
+  return syncSkillsTargetsAtomic({
+    sourceDir,
+    targetDirs,
+    version,
+    now: options.now,
+    allowedRoots: options.allowedRoots,
+    createMissingDir: options.createMissingDir === true,
+  });
+}
+
+/**
+ * @param {{
+ *   app?: { isPackaged?: boolean, getAppPath?: () => string, getVersion?: () => string },
  *   appPaths?: { dataDir?: string },
+ *   appSettings?: { getPublic?: () => { settings?: { mcpAllowParallelWrite?: boolean } }, getPublicSettings?: () => { settings?: { mcpAllowParallelWrite?: boolean } } },
  *   probeSystemNode?: () => Promise<SystemNodeProbeResult>,
  * }} context
  */
-function createMcpClientConfigCommands({ app, appPaths, probeSystemNode: customProbe }) {
+function createMcpClientConfigCommands({ app, appPaths, appSettings, probeSystemNode: customProbe }) {
   return {
     async mcp_get_client_config() {
       // AppImage（APPIMAGE 或 APPDIR）：把 bundle 固定到用户数据目录，避免 snippet 指向 /tmp/.mount_*。
@@ -561,7 +780,12 @@ function createMcpClientConfigCommands({ app, appPaths, probeSystemNode: customP
         ? { systemNodePath: null, systemNodeVersion: null }
         : await (typeof customProbe === 'function' ? customProbe() : probeSystemNodeCachedAsync());
 
-      return buildMcpClientConfig({
+      const publicSettings = typeof appSettings?.getPublic === 'function'
+        ? appSettings.getPublic()
+        : (typeof appSettings?.getPublicSettings === 'function' ? appSettings.getPublicSettings() : null);
+      const mcpAllowParallelWrite = Boolean(publicSettings?.settings?.mcpAllowParallelWrite === true);
+
+      const baseConfig = buildMcpClientConfig({
         isPackaged,
         execPath: process.execPath,
         resourcesPath: process.resourcesPath,
@@ -573,7 +797,83 @@ function createMcpClientConfigCommands({ app, appPaths, probeSystemNode: customP
         runtimeReason,
         systemNodePath: probed?.systemNodePath ?? null,
         systemNodeVersion: probed?.systemNodeVersion ?? null,
+        mcpAllowParallelWrite,
       });
+
+      const currentVersion = (typeof app?.getVersion === 'function' ? app.getVersion() : '') || readAppPackageVersion();
+      const expectedToolNames = readRegisteredToolNames();
+      const expectedToolNamesHash = computeToolNamesHash(expectedToolNames);
+      const bundleDir = installedEntry
+        ? path.dirname(installedEntry)
+        : (isPackaged
+          ? path.join(process.resourcesPath || '', 'paperquay-mcp')
+          : path.join(appPath, 'packaging', 'mcp'));
+
+      const hasBundleDir = Boolean(bundleDir && fs.existsSync(bundleDir));
+      const bundleInspection = hasBundleDir
+        ? inspectMcpBundleManifest({
+          bundleDir,
+          expectedVersion: currentVersion,
+          expectedToolNames: expectedToolNames.length > 0 ? expectedToolNames : undefined,
+          verifyFiles: isPackaged || fs.existsSync(path.join(bundleDir, 'bundle-manifest.json')),
+        })
+        : null;
+
+      const bundleProblems = isPackaged
+        ? [...(bundleInspection?.problems || ['packaged MCP bundle directory is missing']), ...(bundleInspection?.warnings || [])]
+        : (bundleInspection ? [...bundleInspection.problems, ...bundleInspection.warnings] : []);
+
+      const cliStatus = inspectCliStatus({
+        isPackaged,
+        resourcesPath: process.resourcesPath,
+        appPath,
+        execPath: process.execPath,
+        dataDir,
+        env: process.env,
+        platform: process.platform,
+      });
+
+      let detectedClients = /** @type {import('../shared/mcpClientDiagnostics.cjs').DetectedMcpClient[]} */ ([]);
+      try {
+        detectedClients = detectExternalMcpClients({
+          env: process.env,
+          platform: process.platform,
+          repoRoot: isPackaged ? '' : appPath,
+          expectedVersion: currentVersion,
+          expectedToolCount: expectedToolNames.length,
+          expectedToolNames,
+          expectedToolNamesHash,
+          expectedEntry: baseConfig.entry,
+          expectedCommand: baseConfig.command,
+          expectedParallelWrite: mcpAllowParallelWrite,
+        });
+      } catch {
+        detectedClients = [];
+      }
+
+      const skillsSourceDir = resolveBundledSkillsSourceDir({
+        isPackaged,
+        resourcesPath: process.resourcesPath,
+        appPath,
+        repoRoot: isPackaged ? '' : appPath,
+      });
+      const skillsStatus = inspectSkillsSyncStatus({
+        sourceDir: skillsSourceDir,
+        env: process.env,
+        repoRoot: isPackaged ? '' : appPath,
+        version: currentVersion,
+      });
+
+      return {
+        ...baseConfig,
+        bundleVersion: bundleInspection?.bundleVersion || currentVersion || null,
+        toolCount: bundleInspection?.toolCount ?? expectedToolNames.length,
+        toolNamesHash: bundleInspection?.toolNamesHash || expectedToolNamesHash,
+        bundleProblems,
+        cliStatus,
+        detectedClients,
+        skillsStatus,
+      };
     },
   };
 }
@@ -591,4 +891,6 @@ module.exports = {
   resolveInstalledCommand,
   resolveMcpRuntimeMount,
   shouldPrepareMcpRuntime,
+  syncBundledSkills,
+  syncMcpClientConfigs,
 };

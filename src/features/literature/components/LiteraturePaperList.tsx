@@ -44,6 +44,7 @@ export interface LiteraturePaperListStatus {
 /** 本地 RAG 索引聚合状态（与 src/services/ragIndexStatus.ts 的 RagAggregateStatus 对齐）。 */
 export type LiteraturePaperRagStatus =
   | 'ready'
+  | 'lexical-only'
   | 'stale'
   | 'pending'
   | 'failed'

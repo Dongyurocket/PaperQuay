@@ -1,4 +1,7 @@
-import { EXTERNAL_LIBRARY_WRITE_EVENT } from '../../services/externalWrite';
+import {
+  EXTERNAL_LIBRARY_WRITE_EVENT,
+  EXTERNAL_RAG_WRITE_EVENT,
+} from '../../services/externalWrite';
 import { resolvePdfLocator } from '../../services/pdfLocators';
 import { mapAnchorJump } from './readerAttachments';
 import {
@@ -74,6 +77,8 @@ import { createPaperSnapshotReads, newestPaperSnapshot, subscribeNativePaperSnap
 import {
   emitLibraryMetadataEnrichRequest,
   emitNativePaperUpdated,
+  LIBRARY_PAPERS_IMPORTED_EVENT,
+  NATIVE_PAPER_UPDATED_EVENT,
 } from '../literature/libraryEvents';
 import { readPdfPageCount } from '../literature/pdfPageCount';
 import ReaderPreferencesWindow from './ReaderPreferencesWindow';
@@ -103,6 +108,55 @@ import { toast } from '../../ui/toast';
 import { normalizeNotePaperTarget } from '../notes/notePaperTarget';
 
 const EMPTY_READER_QA_SESSIONS: DocumentChatSession[] = [];
+const NATIVE_MINERU_STATUS_UPDATED_EVENT = 'paperquay:native-mineru-status-updated';
+const READER_TOAST_DEDUP_WINDOW_MS = 1500;
+
+function resolvePaperSqlMineruStatus(
+  paper: LiteraturePaper,
+): 'parsed' | 'missing' | 'unknown' | null {
+  const status = (paper as LiteraturePaper & { mineruStatus?: unknown }).mineruStatus;
+  if (status === 'parsed' || status === 'available') return 'parsed';
+  if (status === 'missing') return 'missing';
+  if (status === 'unknown') return 'unknown';
+  return null;
+}
+
+function isTransientReaderStatusMessage(message: string): boolean {
+  const trimmed = message.trim();
+  if (!trimmed) return true;
+  if (
+    /^(?:正在|批量.+中[:：]|Checking\b|Parsing\b|Preparing\b|Translating\b|Testing\b|Loading\b|Indexing\b|Running\b)/i.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+  return /(?:\.\.\.|…)$/.test(trimmed);
+}
+
+function isStatusAlreadyToastedBySubHook(message: string): boolean {
+  return /(?:均与当前解析\/清洗结果一致，无需刷新|all match current parsed\/cleaned content; no refresh needed)/i.test(
+    message,
+  );
+}
+
+function resolveReaderStatusToastTone(message: string): 'error' | 'success' | 'info' {
+  if (
+    /(?:失败|错误|无法|缺少|没有找到|不可用|\bfailed\b|\berror\b|\bcannot\b|\bcould not\b|\bmissing\b|\bno openable\b|\bno paper\b|\bno usable\b)/i.test(
+      message,
+    )
+  ) {
+    return 'error';
+  }
+  if (
+    /(?:完成|成功|已导出|已更新|已纳入|已复用|已选择|已找到|已提交|已读取|已附加|\bfinished\b|\bcomplete\b|\bcompleted\b|\bconnected\b|\bexported\b|\bupdated\b|\bindexed\b|\breused\b|\bselected\b|\bfound\b|\bsubmitted\b|\bloaded\b|\battached\b|\bcompacted\b|\badopted\b)/i.test(
+      message,
+    )
+  ) {
+    return 'success';
+  }
+  return 'info';
+}
 
 interface ReaderProps {  workspaceActive?: boolean;
 }
@@ -381,10 +435,43 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   const openTab = useTabsStore((state) => state.openTab);
   const setHomeTabTitle = useTabsStore((state) => state.setHomeTabTitle);
 
-  const [, setStatusMessage] = useState('');
-  const [, setError] = useState('');
+  const [statusMessage, setStatusMessageState] = useState('');
+  const [error, setErrorState] = useState('');
+  const [statusSeq, setStatusSeq] = useState(0);
+  const [errorSeq, setErrorSeq] = useState(0);
+  const recentlyToastedBySubHookRef = useRef<Map<string, number>>(new Map());
+  const lastBridgedToastRef = useRef<{ kind: 'error' | 'status'; message: string; at: number } | null>(null);
+
+  const markFeedbackAlreadyToasted = useCallback((message: string) => {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    const now = Date.now();
+    const map = recentlyToastedBySubHookRef.current;
+    map.set(trimmed, now);
+    for (const [key, timestamp] of map.entries()) {
+      if (now - timestamp > 2500) {
+        map.delete(key);
+      }
+    }
+  }, []);
+
+  const setStatusMessage = useCallback((value: string) => {
+    setStatusMessageState(value);
+    if (value.trim()) {
+      setStatusSeq((seq) => seq + 1);
+    }
+  }, []);
+
+  const setError = useCallback((value: string) => {
+    setErrorState(value);
+    if (value.trim()) {
+      setErrorSeq((seq) => seq + 1);
+    }
+  }, []);
+
   const {
     configHydrated,
+    configLoadError,
     l,
     librarySettings,
     qaModelPresets,
@@ -406,6 +493,63 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     setError,
     setStatusMessage,
   });
+
+  // R3 & S3：将 Reader 级错误与关键终态状态桥接到全局 toast（位于设置弹窗之上），
+  // 避免重复弹屏，彻底消除 statusMessage / error 丢弃黑洞。
+  useEffect(() => {
+    const normalized = error.trim();
+    if (!normalized || errorSeq === 0) {
+      return;
+    }
+    if (configLoadError.trim() && normalized === configLoadError.trim()) {
+      return;
+    }
+    const now = Date.now();
+    const subHookAt = recentlyToastedBySubHookRef.current.get(normalized);
+    if (subHookAt !== undefined && now - subHookAt < 2500) {
+      return;
+    }
+    const previous = lastBridgedToastRef.current;
+    if (previous && previous.message === normalized && now - previous.at < READER_TOAST_DEDUP_WINDOW_MS) {
+      return;
+    }
+    lastBridgedToastRef.current = { kind: 'error', message: normalized, at: now };
+    toast.error(normalized, { key: 'reader-error' });
+  }, [configLoadError, error, errorSeq]);
+
+  useEffect(() => {
+    const normalized = statusMessage.trim();
+    if (!normalized || statusSeq === 0) {
+      return;
+    }
+    if (normalized === error.trim()) {
+      return;
+    }
+    if (configLoadError.trim() && normalized === configLoadError.trim()) {
+      return;
+    }
+    if (isTransientReaderStatusMessage(normalized) || isStatusAlreadyToastedBySubHook(normalized)) {
+      return;
+    }
+    const now = Date.now();
+    const subHookAt = recentlyToastedBySubHookRef.current.get(normalized);
+    if (subHookAt !== undefined && now - subHookAt < 2500) {
+      return;
+    }
+    const previous = lastBridgedToastRef.current;
+    if (previous && previous.message === normalized && now - previous.at < READER_TOAST_DEDUP_WINDOW_MS) {
+      return;
+    }
+    lastBridgedToastRef.current = { kind: 'status', message: normalized, at: now };
+    const tone = resolveReaderStatusToastTone(normalized);
+    if (tone === 'error') {
+      toast.error(normalized, { key: 'reader-status' });
+    } else if (tone === 'success') {
+      toast.success(normalized, { key: 'reader-status' });
+    } else {
+      toast.info(normalized, { key: 'reader-status' });
+    }
+  }, [configLoadError, error, statusMessage, statusSeq]);
 
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [preferredPreferencesSection, setPreferredPreferencesSection] = useState<PreferencesSectionKey | undefined>(undefined);
@@ -483,11 +627,17 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     if (fresh === undefined) return latestPapers.current[id] ?? null;
     return fresh && rememberPaper(fresh);
   }, [paperReads, rememberPaper]);
-  // 全库 RAG 候选：只有打开设置里的索引管理或执行批量任务时才加载，保持启动轻量。
+  // 全库 RAG 候选：每次打开设置弹窗或收到导入/文库/MinerU/外部写事件时刷新，
+  // 优先读取 SQLite paper_processing_status（paper.mineruStatus），避免一次性冻结与全库逐篇磁盘探针。
   const [ragLibraryItems, setRagLibraryItems] = useState<WorkspaceItem[]>([]);
   const [ragLibraryMineruParsed, setRagLibraryMineruParsed] =
     useState<Record<string, boolean | undefined>>({});
-  const ragLibraryLoadedRef = useRef(false);
+  const [ragLibraryRefreshVersion, setRagLibraryRefreshVersion] = useState(0);
+  const ragLibraryDirtyRef = useRef(true);
+  const ragLibraryGenerationRef = useRef(0);
+  const preferencesOpenRef = useRef(preferencesOpen);
+  preferencesOpenRef.current = preferencesOpen;
+  const repairingMineruImagesRef = useRef(false);
   const [ragStorageInfo, setRagStorageInfo] = useState<RagStorageStats | null>(null);
   const [ragCompacting, setRagCompacting] = useState(false);
   const notePaperCandidatesRequestedRef = useRef(false);
@@ -528,13 +678,58 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     setHomeTabTitle(getHomeTabTitle(settings.uiLanguage));
   }, [setHomeTabTitle, settings.uiLanguage]);
 
+  // S4：订阅文库导入、文献变更、MinerU 状态更新及外部 library/rag 写入，触发置脏刷新。
   useEffect(() => {
-    if (!preferencesOpen || !configHydrated || ragLibraryLoadedRef.current) {
+    let debounceTimer: number | undefined;
+    const scheduleDirtyRefresh = () => {
+      ragLibraryDirtyRef.current = true;
+      if (!preferencesOpenRef.current) {
+        return;
+      }
+      window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        setRagLibraryRefreshVersion((version) => version + 1);
+      }, 250);
+    };
+
+    const handleNativeMineruStatusUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ paperId?: string; mineruParsed?: boolean }>).detail;
+      if (detail?.paperId && typeof detail.mineruParsed === 'boolean') {
+        const workspaceId = `native-library:${detail.paperId}`;
+        setRagLibraryMineruParsed((current) =>
+          current[workspaceId] === detail.mineruParsed
+            ? current
+            : { ...current, [workspaceId]: detail.mineruParsed },
+        );
+      }
+      scheduleDirtyRefresh();
+    };
+
+    window.addEventListener(LIBRARY_PAPERS_IMPORTED_EVENT, scheduleDirtyRefresh);
+    window.addEventListener(NATIVE_PAPER_UPDATED_EVENT, scheduleDirtyRefresh);
+    window.addEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, scheduleDirtyRefresh);
+    window.addEventListener(EXTERNAL_RAG_WRITE_EVENT, scheduleDirtyRefresh);
+    window.addEventListener(NATIVE_MINERU_STATUS_UPDATED_EVENT, handleNativeMineruStatusUpdated);
+
+    return () => {
+      window.clearTimeout(debounceTimer);
+      window.removeEventListener(LIBRARY_PAPERS_IMPORTED_EVENT, scheduleDirtyRefresh);
+      window.removeEventListener(NATIVE_PAPER_UPDATED_EVENT, scheduleDirtyRefresh);
+      window.removeEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, scheduleDirtyRefresh);
+      window.removeEventListener(EXTERNAL_RAG_WRITE_EVENT, scheduleDirtyRefresh);
+      window.removeEventListener(NATIVE_MINERU_STATUS_UPDATED_EVENT, handleNativeMineruStatusUpdated);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!preferencesOpen || !configHydrated) {
       return undefined;
     }
 
-    ragLibraryLoadedRef.current = true;
+    const generation = ++ragLibraryGenerationRef.current;
+    ragLibraryDirtyRef.current = false;
     let cancelled = false;
+    const isStale = () => cancelled || generation !== ragLibraryGenerationRef.current;
 
     void (async () => {
       try {
@@ -551,10 +746,32 @@ function Reader({ workspaceActive = true }: ReaderProps) {
             Boolean(entry.item),
           );
 
-        if (cancelled) return;
+        if (isStale()) return;
         setRagLibraryItems(entries.map((entry) => entry.item));
 
-        const pathSets = entries.map((entry) =>
+        const parsed: Record<string, boolean | undefined> = {};
+        const unknownEntries: Array<{ paper: LiteraturePaper; item: WorkspaceItem }> = [];
+
+        for (const entry of entries) {
+          const sqlStatus = resolvePaperSqlMineruStatus(entry.paper);
+          if (sqlStatus === 'parsed') {
+            parsed[entry.item.workspaceId] = true;
+          } else if (sqlStatus === 'missing') {
+            parsed[entry.item.workspaceId] = false;
+          } else {
+            unknownEntries.push(entry);
+          }
+        }
+
+        if (unknownEntries.length === 0) {
+          setRagLibraryMineruParsed(parsed);
+          return;
+        }
+
+        // 先应用 SQLite 已知状态，仅对 unknown 项执行磁盘探针。
+        setRagLibraryMineruParsed((current) => ({ ...current, ...parsed }));
+
+        const pathSets = unknownEntries.map((entry) =>
           mineruOutputPathCandidatesForPaper(
             entry.paper,
             settings.mineruCacheDir,
@@ -570,19 +787,20 @@ function Reader({ workspaceActive = true }: ReaderProps) {
           const slice = allPaths.slice(index, index + batchSize);
           const found = await localPathsExist(slice);
           slice.forEach((path, pathIndex) => existence.set(path, found[pathIndex] === true));
-          if (cancelled) return;
+          if (isStale()) return;
         }
 
-        const parsed: Record<string, boolean | undefined> = {};
-        entries.forEach((entry, index) => {
+        unknownEntries.forEach((entry, index) => {
           parsed[entry.item.workspaceId] = pathSets[index].some(
             (path) => existence.get(path) === true,
           );
         });
-        setRagLibraryMineruParsed(parsed);
+        if (!isStale()) {
+          setRagLibraryMineruParsed(parsed);
+        }
       } catch {
-        // 允许下次打开设置时重试。
-        ragLibraryLoadedRef.current = false;
+        // 允许下次打开设置或事件到达时重试。
+        ragLibraryDirtyRef.current = true;
       }
     })();
 
@@ -593,6 +811,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     configHydrated,
     librarySettings?.storageDir,
     preferencesOpen,
+    ragLibraryRefreshVersion,
     settings.autoLoadSiblingJson,
     settings.mineruCacheDir,
   ]);
@@ -848,6 +1067,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     loadLibraryPreviewBlocks,
     libraryTranslationSnapshots,
     mineruApiToken,
+    onBatchFeedbackAlreadyToasted: markFeedbackAlreadyToasted,
     settings,
     setError,
     setLibraryPreviewStates,
@@ -858,6 +1078,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     setSelectedLibraryItemId,
     setStandaloneItems,
     setStatusMessage,
+    standaloneItems,
     summaryConfigured,
     syncLibraryParsedState,
     translationModelPreset,
@@ -874,6 +1095,13 @@ function Reader({ workspaceActive = true }: ReaderProps) {
    * 里的引用没有同步改写。后端幂等且按 mtime+size 记忆化，可随时重复执行。
    */
   const handleRepairMineruCacheImages = useCallback(async () => {
+    if (repairingMineruImagesRef.current) {
+      setStatusMessage(
+        l('正在检查解析缓存的图片引用，请等待完成。', 'Image reference repair is already running; wait for it to finish.'),
+      );
+      return;
+    }
+
     const cacheDir = settings.mineruCacheDir.trim();
 
     if (!cacheDir) {
@@ -886,43 +1114,125 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       return;
     }
 
+    repairingMineruImagesRef.current = true;
     setError('');
-    setStatusMessage(l('正在检查解析缓存的图片引用…', 'Checking image references in parse caches...'));
+    setStatusMessage(l('正在全库检查解析缓存的图片引用…', 'Checking image references across all parse caches...'));
 
-    let fixed = 0;
-    let unresolved = 0;
-    let changedDocuments = 0;
-    const seenDirectories = new Set<string>();
-
-    for (const item of allKnownItems) {
-      for (const cachePaths of buildMineruCachePathCandidates(cacheDir, item)) {
-        if (seenDirectories.has(cachePaths.directory)) continue;
-        seenDirectories.add(cachePaths.directory);
-
-        try {
-          const report = await repairMineruCacheImages(cachePaths.directory);
-
-          if (report.fixed > 0) {
-            fixed += report.fixed;
-            changedDocuments += 1;
-          }
-
-          unresolved += report.unresolved;
-        } catch {
-          // 不存在的候选目录或权限问题：跳过，不中断整库扫描。
+    try {
+      const libraryPapers = await listAllLibraryPapers({
+        sortBy: 'updatedAt',
+        sortDirection: 'desc',
+      });
+      const candidatesByWorkspaceId = new Map<string, WorkspaceItem>();
+      for (const paper of libraryPapers) {
+        const item = createNativeLibraryWorkspaceItem(paper, librarySettings?.storageDir);
+        if (item) {
+          candidatesByWorkspaceId.set(item.workspaceId, item);
         }
       }
+      for (const item of standaloneItems) {
+        if (!candidatesByWorkspaceId.has(item.workspaceId)) {
+          candidatesByWorkspaceId.set(item.workspaceId, item);
+        }
+      }
+      for (const item of allKnownItems) {
+        if (!candidatesByWorkspaceId.has(item.workspaceId)) {
+          candidatesByWorkspaceId.set(item.workspaceId, item);
+        }
+      }
+
+      const candidates = Array.from(candidatesByWorkspaceId.values());
+      const scannedDocuments = candidates.length;
+
+      if (scannedDocuments === 0) {
+        setStatusMessage(
+          l(
+            '图片引用检查完成：共扫描 0 份文献，修复 0 条引用（当前文库没有可扫描的 PDF 文献）',
+            'Image reference check finished: scanned 0 documents, fixed 0 references (no scan-eligible PDF documents in the library)',
+          ),
+        );
+        return;
+      }
+
+      let fixed = 0;
+      let unresolved = 0;
+      let changedDocuments = 0;
+      let succeededDirectories = 0;
+      let failedDirectories = 0;
+      let firstErrorMessage = '';
+      const seenDirectories = new Set<string>();
+
+      for (const item of candidates) {
+        let itemFixed = 0;
+
+        for (const cachePaths of buildMineruCachePathCandidates(cacheDir, item)) {
+          if (seenDirectories.has(cachePaths.directory)) continue;
+          seenDirectories.add(cachePaths.directory);
+
+          try {
+            const report = await repairMineruCacheImages(cachePaths.directory);
+            succeededDirectories += 1;
+
+            if (report.fixed > 0) {
+              itemFixed += report.fixed;
+              fixed += report.fixed;
+            }
+
+            unresolved += report.unresolved;
+          } catch (directoryError) {
+            failedDirectories += 1;
+            if (!firstErrorMessage) {
+              firstErrorMessage =
+                directoryError instanceof Error ? directoryError.message : String(directoryError);
+            }
+          }
+        }
+
+        if (itemFixed > 0) {
+          changedDocuments += 1;
+        }
+      }
+
+      if (succeededDirectories === 0 && failedDirectories > 0) {
+        const message = l(
+          `图片引用修复失败：共尝试扫描 ${scannedDocuments} 份文献，但缓存目录不可访问（${firstErrorMessage}）`,
+          `Image reference repair failed: attempted ${scannedDocuments} document(s), but the cache directory could not be accessed (${firstErrorMessage})`,
+        );
+        setError(message);
+        setStatusMessage(message);
+        return;
+      }
+
+      const summary = changedDocuments > 0
+        ? l(
+            `图片引用修复完成：共扫描 ${scannedDocuments} 份文献，修复 ${fixed} 条引用（涉及 ${changedDocuments} 份文献）${unresolved > 0 ? `，仍有 ${unresolved} 条无法定位` : ''}`,
+            `Image reference repair finished: scanned ${scannedDocuments} document(s), fixed ${fixed} reference(s) across ${changedDocuments} document(s)${unresolved > 0 ? `, ${unresolved} could not be resolved` : ''}`,
+          )
+        : l(
+            `图片引用检查完成：共扫描 ${scannedDocuments} 份文献，修复 0 条引用${unresolved > 0 ? `，仍有 ${unresolved} 条无法定位` : '（无需修复）'}`,
+            `Image reference check finished: scanned ${scannedDocuments} document(s), fixed 0 references${unresolved > 0 ? `, ${unresolved} could not be resolved` : ' (nothing to repair)'}`,
+          );
+
+      setStatusMessage(summary);
+    } catch (scanError) {
+      const message = l(
+        `图片引用检查失败：${scanError instanceof Error ? scanError.message : String(scanError)}`,
+        `Image reference check failed: ${scanError instanceof Error ? scanError.message : String(scanError)}`,
+      );
+      setError(message);
+      setStatusMessage(message);
+    } finally {
+      repairingMineruImagesRef.current = false;
     }
-
-    const summary = changedDocuments > 0
-      ? l(
-          `图片引用修复完成：修复 ${fixed} 条，涉及 ${changedDocuments} 份文献${unresolved > 0 ? `，仍有 ${unresolved} 条无法定位` : ''}`,
-          `Image reference repair finished: fixed ${fixed} across ${changedDocuments} document(s)${unresolved > 0 ? `, ${unresolved} could not be resolved` : ''}`,
-        )
-      : l('图片引用检查完成：没有需要修复的引用', 'Image reference check finished: nothing to repair');
-
-    setStatusMessage(summary);
-  }, [allKnownItems, l, settings.mineruCacheDir, setError, setStatusMessage]);
+  }, [
+    allKnownItems,
+    l,
+    librarySettings?.storageDir,
+    setError,
+    setStatusMessage,
+    settings.mineruCacheDir,
+    standaloneItems,
+  ]);
 
   const effectiveItemParseStatusMap = useMemo(() => {
     const merged: Record<string, boolean | undefined> = { ...itemParseStatusMap };
@@ -955,7 +1265,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     if (preferencesOpen) {
       void refreshRagStorageStats();
     }
-  }, [preferencesOpen, refreshRagStorageStats]);
+  }, [preferencesOpen, ragLibraryRefreshVersion, refreshRagStorageStats]);
 
   const handleCompactRagStorage = useCallback(async () => {
     if (ragCompacting) {
@@ -1490,6 +1800,13 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     };
   }, [activeReaderTabId, handleNotePaperClick, handleOpenStandalonePdf, openNoteAnchorJump]);
 
+  const handleLibraryBatchMineruParse = useCallback(
+    (paperIds: string[]) => {
+      void handleBatchMineruParse({ paperIds });
+    },
+    [handleBatchMineruParse],
+  );
+
   const handleLibraryBatchTranslatePaperTitles = useCallback(
     (papers: LiteraturePaper[]) => {
       void handleBatchTranslatePaperTitles(papers);
@@ -1552,6 +1869,13 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   return (
     <AppLocaleProvider value={settings.uiLanguage}>
       <div className="relative h-full min-h-0 overflow-hidden bg-[var(--pq-bg-secondary)] text-[var(--pq-text)]">
+        <div
+          className="sr-only"
+          role={error ? 'alert' : 'status'}
+          aria-live={error ? 'assertive' : 'polite'}
+        >
+          {error || statusMessage}
+        </div>
         <div className="flex h-full min-h-0 flex-col bg-[var(--pq-bg-primary)]">
           <main ref={readerMainRef} className="relative flex min-h-0 flex-1 overflow-hidden">
             <div data-reader-main-content className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -1572,6 +1896,8 @@ function Reader({ workspaceActive = true }: ReaderProps) {
                   onTranslatePaper={handleNativeLibraryTranslate}
                   onTranslatePaperTitle={handleNativeLibraryTranslatePaperTitle}
                   onGenerateSummary={handleNativeLibraryGenerateSummary}
+                  onBatchMineruParse={handleLibraryBatchMineruParse}
+                  batchMineruRunning={batchMineruRunning}
                   onBatchTranslatePaperTitles={handleLibraryBatchTranslatePaperTitles}
                   batchTitleTranslationRunning={batchTitleTranslationRunning}
                   onBatchExportBib={handleLibraryBatchExportBib}

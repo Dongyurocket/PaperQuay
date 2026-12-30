@@ -1,13 +1,14 @@
 'use strict';
 
-const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { pathToFileURL } = require('node:url');
 const { safeRealpathSync, isWithinRoot } = require('../shared/pathUtils.cjs');
-const { getElectronModule } = require('../shared/electronRuntime.cjs');
-const { resolvePdfJsAssetRoot } = require('../pdfJsAssets.cjs');
+const {
+  formatPdfJsAssetDirUrl,
+  resolvePdfJsRuntime,
+} = require('../pdfJsAssets.cjs');
 const { hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
 const {
   DEFAULT_PDF_RANGE_CHUNK_SIZE,
@@ -21,7 +22,8 @@ const HASH_CHUNK_BYTES = 64 * 1024;
 const cache = new Map();
 const searches = new WeakMap();
 
-let pdfJsModulePromise = null;
+/** @type {Map<string, Promise<any>>} */
+const pdfJsModulePromises = new Map();
 
 /** @param {unknown} value */
 const normalize = (value) => String(value ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
@@ -322,28 +324,37 @@ function checkedPath(context, raw) {
   }
 }
 
-function resolvePdfJsRoot() {
-  const isPackaged = Boolean(getElectronModule()?.app?.isPackaged);
-  const resolved = resolvePdfJsAssetRoot({
-    isPackaged,
-    resourcesPath: process.resourcesPath,
+/**
+ * @param {{ dataDir?: string | null }} [options]
+ */
+function resolveRuntime(options = {}) {
+  return resolvePdfJsRuntime({
+    baseDir: __dirname,
     appDir: path.join(__dirname, '..'),
+    dataDir: options.dataDir ?? null,
   });
-  if (resolved && fs.existsSync(path.join(resolved, 'legacy/build/pdf.mjs'))) return resolved;
-  const packaged = process.resourcesPath && path.join(process.resourcesPath, 'pdfjs');
-  if (packaged && fs.existsSync(path.join(packaged, 'legacy/build/pdf.mjs'))) return packaged;
-  return path.resolve(__dirname, '../../node_modules/pdfjs-dist');
 }
 
-function loadPdfJs() {
-  if (!pdfJsModulePromise) {
-    const root = resolvePdfJsRoot();
-    pdfJsModulePromise = import(pathToFileURL(path.join(root, 'legacy/build/pdf.mjs')).href).catch((error) => {
-      pdfJsModulePromise = null;
+/**
+ * @param {{ dataDir?: string | null }} [options]
+ */
+function loadPdfJs(options = {}) {
+  const runtime = resolveRuntime(options);
+  const modulePath = runtime.pdfModulePath;
+  if (!modulePath) {
+    return Promise.reject(new Error(
+      'PDF quality inspection is unavailable: pdfjs-dist legacy build was not found.',
+    ));
+  }
+  let pending = pdfJsModulePromises.get(modulePath);
+  if (!pending) {
+    pending = import(pathToFileURL(modulePath).href).catch((error) => {
+      pdfJsModulePromises.delete(modulePath);
       throw error;
     });
+    pdfJsModulePromises.set(modulePath, pending);
   }
-  return pdfJsModulePromise;
+  return pending;
 }
 
 /**
@@ -351,7 +362,7 @@ function loadPdfJs() {
  * @template T
  * @param {string} filePath
  * @param {(ctx: { pdfDocument: any; fileSizeBytes: number; transport: any }) => Promise<T>} task
- * @param {{ onRangeRead?: (event: { begin: number; end: number; length: number }) => void; rangeChunkSize?: number }} [options]
+ * @param {{ onRangeRead?: (event: { begin: number; end: number; length: number }) => void; rangeChunkSize?: number; dataDir?: string | null }} [options]
  * @returns {Promise<T>}
  */
 async function withStreamedPdfDocument(filePath, task, options = {}) {
@@ -373,8 +384,8 @@ async function withStreamedPdfDocument(filePath, task, options = {}) {
     const rangeChunkSize = Number.isInteger(options.rangeChunkSize) && /** @type {number} */ (options.rangeChunkSize) > 0
       ? /** @type {number} */ (options.rangeChunkSize)
       : DEFAULT_PDF_RANGE_CHUNK_SIZE;
-    const root = resolvePdfJsRoot();
-    const pdfjs = await loadPdfJs();
+    const runtime = resolveRuntime({ dataDir: options.dataDir ?? null });
+    const pdfjs = await loadPdfJs({ dataDir: options.dataDir ?? null });
     transport = createFileHandleRangeTransport(pdfjs, fileHandle, stat.size, {
       chunkSize: rangeChunkSize,
       onRangeRead: options.onRangeRead,
@@ -389,8 +400,8 @@ async function withStreamedPdfDocument(filePath, task, options = {}) {
       isEvalSupported: false,
       verbosity: 0,
       cMapPacked: true,
-      cMapUrl: path.join(root, 'cmaps') + path.sep,
-      standardFontDataUrl: path.join(root, 'standard_fonts') + path.sep,
+      cMapUrl: formatPdfJsAssetDirUrl(runtime.cmapsDir),
+      standardFontDataUrl: formatPdfJsAssetDirUrl(runtime.standardFontsDir),
     });
     pdfDocument = await loadingTask.promise;
     return await task({ pdfDocument, fileSizeBytes: stat.size, transport });
@@ -448,7 +459,7 @@ async function hashFileStreaming(filePath, beforeStat) {
  * Sample selected pages of a local PDF via range streaming.
  * @param {string} filePath
  * @param {'quick' | 'deep'} depth
- * @param {{ onRangeRead?: (event: { begin: number; end: number; length: number }) => void }} [options]
+ * @param {{ onRangeRead?: (event: { begin: number; end: number; length: number }) => void; dataDir?: string | null }} [options]
  */
 async function samplePdf(filePath, depth, options = {}) {
   return withStreamedPdfDocument(filePath, async ({ pdfDocument }) => {
@@ -529,7 +540,10 @@ async function inspectFile(context, paper, file, depth, attachment = null) {
   const fileFingerprint = `${contentHash}:${stat.size}`;
   const key = buildCacheKey(fileFingerprint, paper, depth);
   if (!cache.has(key)) {
-    const sample = await samplePdf(real, depth, { onRangeRead: context?.onRangeRead });
+    const sample = await samplePdf(real, depth, {
+      onRangeRead: context?.onRangeRead,
+      dataDir: context?.appPaths?.dataDir ?? null,
+    });
     const afterSample = await fsp.stat(real);
     if (stat.ino !== afterSample.ino || stat.mtimeMs !== afterSample.mtimeMs || stat.size !== afterSample.size) {
       throw Error('changed');

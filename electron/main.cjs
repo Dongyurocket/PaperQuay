@@ -25,6 +25,10 @@ const { perfMark, perfMeasure } = require('./perfTrace.cjs');
 const { removeDesktopRunMarker, writeDesktopRunMarker } = require('./backend/desktopRunMarker.cjs');
 const { createExternalWriteWatcher } = require('./backend/externalWriteWatch.cjs');
 const {
+  prepareMcpRuntimeDirectory,
+  shouldPrepareMcpRuntime,
+} = require('./backend/mcpClientConfig.cjs');
+const {
   registerLocalPdfProtocol,
   registerLocalPdfProtocolScheme,
 } = require('./localPdfProtocol.cjs');
@@ -576,6 +580,34 @@ app.whenReady().then(async () => {
   }
   perfMark('backend:ready');
   perfMeasure('startup:backend-init', 'app:ready');
+
+  // Linux AppImage 升级后在应用启动初始化阶段异步刷新 <dataDir>/mcp-runtime，
+  // 避免未打开 MCP 设置页时外部客户端继续执行旧版 server.cjs / cli.cjs / pdfjs。
+  if (
+    desktopMarkerDataDir &&
+    shouldPrepareMcpRuntime({
+      env: process.env,
+      isPackaged: app.isPackaged,
+      dataDir: desktopMarkerDataDir,
+    })
+  ) {
+    const runtimeTargetDir = path.join(desktopMarkerDataDir, 'mcp-runtime');
+    void Promise.resolve().then(() => {
+      try {
+        const prepared = prepareMcpRuntimeDirectory({
+          resourcesPath: process.resourcesPath,
+          targetDir: runtimeTargetDir,
+        });
+        if (!prepared.prepared) {
+          console.warn(
+            `[paperquay] Startup AppImage MCP runtime refresh skipped (${prepared.reason || 'unknown'}).`,
+          );
+        }
+      } catch (error) {
+        console.warn('[paperquay] Startup AppImage MCP runtime refresh failed.', error);
+      }
+    });
+  }
 
   if (desktopMarkerDataDir) {
     externalWriteWatcher = createExternalWriteWatcher({

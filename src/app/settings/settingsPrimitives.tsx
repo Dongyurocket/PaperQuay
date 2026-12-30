@@ -5,6 +5,7 @@ import { useRef } from 'react';
 import { useAppLocale, useLocaleText } from '../../i18n/uiLanguage';
 import { Button } from '../../ui/button';
 import {
+  normalizeBatchProgress,
   pickLocaleText,
   type BatchProgressState,
 } from '../../features/reader/readerShared';
@@ -455,35 +456,84 @@ export function BatchProgressCard({
   tone?: 'indigo' | 'emerald';
 }) {
   const locale = useAppLocale();
+  const normalized = normalizeBatchProgress(progress);
+  const hasError = Boolean(normalized.lastError);
+  const hasCancelled = normalized.cancelled > 0 || normalized.cancelRequested;
 
-  if (!progress.running && progress.total === 0) {
+  if (!normalized.running && normalized.total === 0 && !hasError && !hasCancelled) {
     return null;
   }
 
+  const statusLabel = normalized.running
+    ? normalized.paused
+      ? pickLocaleText(locale, '已暂停', 'Paused')
+      : normalized.cancelRequested
+        ? pickLocaleText(locale, '取消中', 'Cancelling')
+        : pickLocaleText(locale, '进行中', 'Running')
+    : normalized.cancelRequested || normalized.cancelled > 0
+      ? pickLocaleText(locale, '已取消', 'Cancelled')
+      : normalized.failed > 0 || hasError
+        ? pickLocaleText(locale, '已完成（含错误）', 'Finished with errors')
+        : pickLocaleText(locale, '已完成', 'Completed');
+
+  const summaryLine =
+    normalized.currentLabel ||
+    (!normalized.running && normalized.total > 0
+      ? pickLocaleText(
+          locale,
+          `共 ${normalized.total} 项：成功 ${normalized.succeeded}，跳过 ${normalized.skipped}，失败 ${normalized.failed}${normalized.cancelled > 0 ? `，取消 ${normalized.cancelled}` : ''}`,
+          `Total ${normalized.total}: ${normalized.succeeded} succeeded, ${normalized.skipped} skipped, ${normalized.failed} failed${normalized.cancelled > 0 ? `, ${normalized.cancelled} cancelled` : ''}`,
+        )
+      : '');
+
   return (
-    <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3">
+    <div
+      data-batch-progress-card
+      className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3"
+    >
       <div className="flex items-center justify-between gap-3 text-[13px]">
-        <div className="font-medium text-[var(--pq-text)]">{title}</div>
-        <div className="font-mono text-xs text-[var(--pq-text-muted)]">
-          {progress.completed}/{progress.total}
+        <div className="min-w-0 truncate font-medium text-[var(--pq-text)]">{title}</div>
+        <div className="flex shrink-0 items-center gap-2 font-mono text-xs text-[var(--pq-text-muted)]">
+          <span>{statusLabel}</span>
+          {normalized.total > 0 ? (
+            <span>
+              {normalized.completed}/{normalized.total}
+            </span>
+          ) : null}
         </div>
       </div>
-      <div className="mt-2.5">
-        <ProgressBar value={progress.completed} total={progress.total} tone={tone} />
-      </div>
+      {normalized.total > 0 ? (
+        <div className="mt-2.5">
+          <ProgressBar value={normalized.completed} total={normalized.total} tone={tone} />
+        </div>
+      ) : null}
       <div className="mt-2 flex flex-wrap gap-3 text-xs text-[var(--pq-text-muted)]">
-        <span>{pickLocaleText(locale, `成功 ${progress.succeeded}`, `Succeeded ${progress.succeeded}`)}</span>
-        <span>{pickLocaleText(locale, `跳过 ${progress.skipped}`, `Skipped ${progress.skipped}`)}</span>
-        <span>{pickLocaleText(locale, `失败 ${progress.failed}`, `Failed ${progress.failed}`)}</span>
-        {progress.paused ? (
-          <span>{pickLocaleText(locale, '已暂停', 'Paused')}</span>
+        <span>{pickLocaleText(locale, `成功 ${normalized.succeeded}`, `Succeeded ${normalized.succeeded}`)}</span>
+        <span>{pickLocaleText(locale, `跳过 ${normalized.skipped}`, `Skipped ${normalized.skipped}`)}</span>
+        <span className={normalized.failed > 0 ? 'font-medium text-[var(--pq-danger)]' : undefined}>
+          {pickLocaleText(locale, `失败 ${normalized.failed}`, `Failed ${normalized.failed}`)}
+        </span>
+        {hasCancelled ? (
+          <span>{pickLocaleText(locale, `已取消 ${normalized.cancelled}`, `Cancelled ${normalized.cancelled}`)}</span>
         ) : null}
-        {progress.cancelRequested ? (
-          <span>{pickLocaleText(locale, '取消中', 'Cancelling')}</span>
+        {normalized.running && normalized.inFlight > 0 ? (
+          <span>{pickLocaleText(locale, `进行中 ${normalized.inFlight}`, `In flight ${normalized.inFlight}`)}</span>
+        ) : null}
+        {normalized.running && normalized.queued > 0 ? (
+          <span>{pickLocaleText(locale, `排队中 ${normalized.queued}`, `Queued ${normalized.queued}`)}</span>
         ) : null}
       </div>
-      {progress.currentLabel ? (
-        <div className="mt-1.5 truncate text-xs text-[var(--pq-text-muted)]">{progress.currentLabel}</div>
+      {summaryLine ? (
+        <div className="mt-1.5 truncate text-xs text-[var(--pq-text-muted)]">{summaryLine}</div>
+      ) : null}
+      {normalized.lastError ? (
+        <div
+          role="alert"
+          data-batch-progress-error
+          className="mt-2 break-words rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_30%,transparent)] bg-[var(--pq-surface-1)] px-2.5 py-1.5 text-xs leading-5 text-[var(--pq-danger)]"
+        >
+          {pickLocaleText(locale, `最近错误：${normalized.lastError}`, `Last error: ${normalized.lastError}`)}
+        </div>
       ) : null}
     </div>
   );

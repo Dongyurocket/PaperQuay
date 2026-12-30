@@ -1,5 +1,5 @@
 import { Button } from '../ui/button';
-import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import {
   FilePlus2,
   GitBranch,
@@ -18,6 +18,7 @@ import Reader from '../features/reader/Reader';
 import TabBar from '../components/tabs/TabBar';
 import { perfMark, perfMeasure } from '../utils/perfTrace';
 import {
+  emitNoteChanged,
   emitOpenPreferences,
   emitOpenStandalonePdf,
   JUMP_TO_NOTE_ANCHOR_EVENT,
@@ -27,21 +28,42 @@ import {
   UI_LANGUAGE_CHANGED_EVENT,
 } from './appEvents';
 import { PAPERQUAY_ICON_URL } from './appIcon';
-import { AppLocaleProvider, applyDocumentLanguage } from '../i18n/uiLanguage';
+import { AppLocaleProvider, applyDocumentLanguage, useLocaleText } from '../i18n/uiLanguage';
 import { getCurrentWindow } from '../platform/electron/window';
 import { useThemeStore } from '../stores/useThemeStore';
 import { HOME_TAB_ID, useTabsStore } from '../stores/useTabsStore';
-import { Toaster } from '../ui/toast';
+import { useNotesStore } from '../stores/useNotesStore';
+import { Toaster, toast } from '../ui/toast';
 import { TaskCenter } from '../ui/taskCenter';
 import { ConfirmHost } from '../ui/confirmHost';
 import { CommandPalette } from '../ui/commandPalette';
 import { registerCommands, useGlobalShortcuts } from '../ui/commands';
 import { useWorkspaceRestore, type AppWorkspaceKey } from './useWorkspaceRestore';
 import { startExternalWriteBridge } from '../services/externalWrite';
-import { useExternalNoteSyncBridge } from '../features/notes/useExternalNoteSyncBridge';
+import {
+  EXTERNAL_NOTE_WRITE_SOURCE_ID,
+  useExternalNoteSyncBridge,
+} from '../features/notes/useExternalNoteSyncBridge';
 import { cleanupRetiredAgentLocalState } from '../services/retiredAgentCleanup';
 import { ensureQaSessionsMigratedToSqlite } from '../services/qaSessions';
 import { getAppSettingsSnapshot } from './settings/appSettingsCache';
+import { useAppSettingsSnapshot } from './settings/useAppSettings';
+import { loadSettings } from '../features/reader/readerShared';
+import { shouldRunVaultAutoSync } from '../features/notes/notesQuickWins';
+import {
+  buildVaultSyncDeferredMessage,
+  buildVaultSyncMessage,
+  noteErrorCode,
+  noteErrorMessage,
+} from '../features/notes/notesText';
+import {
+  cancelNotesVaultAutoSync,
+  getNotesVaultSettings,
+  syncNotesVaultNow,
+  type NotesVaultSyncStats,
+} from '../services/notes';
+
+export const VAULT_AUTO_SYNC_CONFLICTS_EVENT = 'paperquay:vault-auto-sync-conflicts';
 
 type UiLanguage = 'zh-CN' | 'en-US';
 
@@ -152,6 +174,84 @@ function loadUiLanguage(): UiLanguage {
   } catch {
     return 'zh-CN';
   }
+}
+
+/**
+ * S9：顶层笔记 Vault 定时自动同步宿主，与 `mountNotes` 懒加载解耦。
+ * 放在 `<AppLocaleProvider>` 内挂载，未打开“笔记”工作区时依然按计划运行。
+ */
+function AppVaultAutoSyncHost() {
+  const l = useLocaleText();
+  const appSettings = useAppSettingsSnapshot();
+  const legacySettings = useMemo(() => (appSettings ? null : loadSettings()), [appSettings]);
+  const enabled = appSettings
+    ? appSettings.settings.notesVaultAutoSyncEnabled
+    : Boolean(legacySettings?.notesVaultAutoSyncEnabled);
+  const intervalMinutes = appSettings
+    ? appSettings.settings.notesVaultAutoSyncIntervalMinutes
+    : (legacySettings?.notesVaultAutoSyncIntervalMinutes ?? 30);
+  const lastRunAtRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!enabled) return undefined;
+
+    let cancelled = false;
+    let pausedForUnauthorizedKey: string | null = null;
+
+    const runVaultSync = async () => {
+      let currentVaultKey: string | null = null;
+      try {
+        const vault = await getNotesVaultSettings();
+        if (!vault.dir) {
+          pausedForUnauthorizedKey = null;
+          return;
+        }
+        currentVaultKey = `${vault.dir}\0${vault.updatedAtMs ?? 0}`;
+        if (pausedForUnauthorizedKey === currentVaultKey) return;
+        if (!shouldRunVaultAutoSync({
+          now: Date.now(),
+          lastRunAt: lastRunAtRef.current,
+          intervalMinutes,
+        })) return;
+        lastRunAtRef.current = Date.now();
+        const stats = await syncNotesVaultNow({ background: true });
+        if (!cancelled && stats?.conflicts) {
+          toast.error(buildVaultSyncMessage(stats, l));
+          window.dispatchEvent(
+            new CustomEvent<NotesVaultSyncStats>(VAULT_AUTO_SYNC_CONFLICTS_EVENT, { detail: stats }),
+          );
+        }
+        if (!cancelled && stats?.removalConfirmationRequired) {
+          toast(buildVaultSyncDeferredMessage(stats, stats.pendingRemovals ?? 0, l));
+        }
+        pausedForUnauthorizedKey = null;
+        if (!cancelled) {
+          const notesStore = useNotesStore.getState();
+          await notesStore.loadNotes();
+          await notesStore.refreshTags();
+          emitNoteChanged({
+            action: 'updated',
+            noteId: 'folder:vault-auto-sync',
+            sourceId: EXTERNAL_NOTE_WRITE_SOURCE_ID,
+          });
+        }
+      } catch (error) {
+        if (noteErrorCode(error) === 'NOTE_VAULT_UNAUTHORIZED' && currentVaultKey) {
+          pausedForUnauthorizedKey = currentVaultKey;
+        }
+        if (!cancelled) toast.error(noteErrorMessage(error, l));
+      }
+    };
+
+    const timer = window.setInterval(() => void runVaultSync(), intervalMinutes * 60_000);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearInterval(timer);
+      void cancelNotesVaultAutoSync();
+    };
+  }, [enabled, intervalMinutes, l]);
+
+  return null;
 }
 
 function isMacPlatform() {
@@ -618,6 +718,7 @@ function App() {
         </div>
 
         <Toaster />
+        <AppVaultAutoSyncHost />
         <TaskCenter />
         <ConfirmHost />
         <CommandPalette open={commandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} />

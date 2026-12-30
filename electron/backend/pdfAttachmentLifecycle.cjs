@@ -412,19 +412,91 @@ function impacts(context, paper) {
 }
 
 /**
+ * Check whether `cross_process_job_leases` has an active lease matching `paperId` and `jobFamily`.
+ * Returns `null` when the database or lease table is unavailable so unknown states are never coerced to 0.
+ * @param {any} db
+ * @param {string} paperId
+ * @param {'rag' | 'mineru'} jobFamily
+ * @returns {number | null}
+ */
+function queryActiveLeaseCount(db, paperId, jobFamily) {
+  if (!db) return null;
+  try {
+    const tableRow = db
+      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='cross_process_job_leases'")
+      .get();
+    if (!tableRow) return null;
+    const rows = db
+      .prepare('SELECT lease_key, job_kind, metadata_json FROM cross_process_job_leases WHERE released_at IS NULL AND expires_at > ?')
+      .all(Date.now());
+    const nativeId = 'native-library:' + paperId;
+    for (const row of rows) {
+      const kind = String(row.job_kind || '').toLowerCase();
+      if (!kind.includes(jobFamily)) continue;
+      const leaseKey = String(row.lease_key || '');
+      const segments = leaseKey.split(':');
+      if (leaseKey === paperId || leaseKey === nativeId || segments.includes(paperId)) {
+        return 1;
+      }
+      if (typeof row.metadata_json === 'string' && row.metadata_json) {
+        try {
+          const meta = JSON.parse(row.metadata_json);
+          if (
+            meta?.paperId === paperId
+            || meta?.documentKey === paperId
+            || meta?.documentKey === nativeId
+            || (Array.isArray(meta?.paperIds) && meta.paperIds.includes(paperId))
+          ) {
+            return 1;
+          }
+        } catch {
+          // Ignore malformed metadata JSON.
+        }
+      }
+    }
+    return 0;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve an injected sync or async active-paper-id getter, falling back to `fallbackFn` when not injected.
+ * @param {(() => unknown) | null | undefined} getter
+ * @param {string} paperId
+ * @param {(() => number | null) | null} [fallbackFn]
+ * @returns {Promise<number | null>}
+ */
+async function resolveActiveJobCount(getter, paperId, fallbackFn = null) {
+  if (typeof getter === 'function') {
+    try {
+      const active = await Promise.resolve(getter());
+      if (active != null) {
+        const items = Array.from(/** @type {Iterable<unknown>} */ (active));
+        return Number(items.includes(paperId) || items.includes('native-library:' + paperId));
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof fallbackFn === 'function' ? fallbackFn() : null;
+}
+
+/**
  * Inspect affected caches, indexes, and running jobs without coercing unknown states to 0.
  * @param {any} context
  * @param {any} paper
  */
-function jobAndCacheImpacts(context, paper) {
+async function jobAndCacheImpacts(context, paper) {
   const paperId = paper.id;
   const db = context.store.getDatabase?.();
   let parseCacheCount = null;
   if (db) {
     try {
-      const row = db.prepare('SELECT status FROM paper_processing_status WHERE paper_id=?').get(paperId);
-      if (row && row.status === 'parsed') parseCacheCount = 1;
-      else if (row && row.status === 'unparsed') parseCacheCount = 0;
+      const row = db.prepare('SELECT mineru_status FROM paper_processing_status WHERE paper_id=?').get(paperId);
+      if (row && (row.mineru_status === 'parsed' || row.mineru_status === 'available')) parseCacheCount = 1;
+      else if (row && row.mineru_status === 'missing') parseCacheCount = 0;
     } catch {
       parseCacheCount = null;
     }
@@ -434,25 +506,50 @@ function jobAndCacheImpacts(context, paper) {
     indexCount = 0;
   } else if (context.ragStore?.available && typeof context.ragStore.getDocumentIndexStatus === 'function') {
     try {
-      const status = context.ragStore.getDocumentIndexStatus('native-library:' + paperId);
-      if (status && typeof status === 'object') {
-        indexCount = status.status === 'indexed' || Number(status.chunkCount) > 0 ? 1 : 0;
-      } else if (status === null) {
-        indexCount = 0;
+      const sourceStatuses = await Promise.all([
+        Promise.resolve(context.ragStore.getDocumentIndexStatus({ documentKey: paperId, sourceType: 'mineru-markdown' })),
+        Promise.resolve(context.ragStore.getDocumentIndexStatus({ documentKey: paperId, sourceType: 'pdf-text' })),
+      ]);
+      let known = false;
+      let indexedSources = 0;
+      for (const status of sourceStatuses) {
+        if (status && typeof status === 'object') {
+          known = true;
+          if (
+            status.status === 'ready'
+            || status.status === 'lexical-only'
+            || Number(status.chunkCount) > 0
+          ) {
+            indexedSources += 1;
+          }
+        } else if (status === null) {
+          known = true;
+        }
       }
+      if (known) indexCount = indexedSources;
     } catch {
       indexCount = null;
     }
   }
-  const activeRetain = context.getActiveRetainPdfPaperIds?.();
-  const activeRag = context.getActiveRagPaperIds?.();
-  const activeMineru = context.getActiveMineruPaperIds?.();
+  const [retainCount, ragCount, mineruCount] = await Promise.all([
+    resolveActiveJobCount(context.getActiveRetainPdfPaperIds, paperId),
+    resolveActiveJobCount(
+      context.getActiveRagPaperIds,
+      paperId,
+      () => queryActiveLeaseCount(db, paperId, 'rag'),
+    ),
+    resolveActiveJobCount(
+      context.getActiveMineruPaperIds,
+      paperId,
+      () => queryActiveLeaseCount(db, paperId, 'mineru'),
+    ),
+  ]);
   return [
     { type: 'parseCache', count: parseCacheCount },
     { type: 'index', count: indexCount },
-    { type: 'RetainPDF', count: activeRetain ? Number(Array.from(activeRetain).includes(paperId)) : null },
-    { type: 'RAG', count: activeRag ? Number(Array.from(activeRag).includes(paperId)) : null },
-    { type: 'MinerU', count: activeMineru ? Number(Array.from(activeMineru).includes(paperId)) : null },
+    { type: 'RetainPDF', count: retainCount },
+    { type: 'RAG', count: ragCount },
+    { type: 'MinerU', count: mineruCount },
   ];
 }
 
@@ -669,7 +766,7 @@ async function planChange(context, request, timestamp) {
   const blockedReasons = [];
   const affectedFiles = [];
   const affectedLocators = impacts(context, paper);
-  const affectedJobs = jobAndCacheImpacts(context, paper);
+  const affectedJobs = await jobAndCacheImpacts(context, paper);
   const isAmbiguousResolution = before.sourceStatus === 'ambiguous'
     && (action === 'set-primary' || action === 'resolve-primary');
   let after = before;
