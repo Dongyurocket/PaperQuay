@@ -1,6 +1,6 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.14.0`，2026-12-30。对象是 PaperQuay 随安装包发布的单核心 Operation Catalog、`paperquay-knowledge-mcp` 服务、`pq` CLI、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.14.1`，2026-12-30。对象是 PaperQuay 随安装包发布的单核心 Operation Catalog、`paperquay-knowledge-mcp` 服务、`pq` CLI、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
 > 主要入口：传输无关单核心 `electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`（统一 105 项操作）同时驱动两套薄壳入口——① **MCP stdio**：`bin/paperquay-mcp.cjs`（传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（105 工具注册、`full`/`core` Profile、严格校验、5 Resources / 7 Prompts 与 JSON-RPC 分发）；② **`pq` CLI**：`bin/paperquay-cli.cjs` → `electron/cli/cliAdapter.cjs` + `electron/cli/formatters.cjs`（105 命令、21 组、`--json`/`--jsonl` 与 `SIGINT` 优雅取消）→ 共享领域服务 `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`。客户端配置与桌面端一键同步由 `electron/backend/mcpClientConfig.cjs` 驱动，设置页在 `src/app/settings/McpSettingsSection.tsx`。
 

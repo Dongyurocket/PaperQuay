@@ -4,6 +4,10 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.14.1] - 2026-12-30
+
+本版是 0.14 系列首个 Windows x64 正式版（完整 0.14 功能更新见下方 0.14.0 条目）。新增 `.gitattributes` 强制锁定 `packaging/wrappers/pq` 为 LF、`packaging/wrappers/pq.cmd` 为 CRLF，修复 Windows CI 检出换行符导致包装脚本测试失败的问题。
+
 ## [0.14.0] - 2026-12-30
 
 本版本全面修复 PDF 自动解析与批量解析失效及其全仓同类缺陷，抽出共享纯 Node 全文索引引擎，将外部 Agent 接入升级为**单核心、双全量入口（105 项 MCP 工具 + `pq` CLI）**，并随安装包内置 Skills 与设置页一键同步机制。
