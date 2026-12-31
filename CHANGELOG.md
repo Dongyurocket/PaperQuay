@@ -4,6 +4,15 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.14.3] - 2027-01-01
+
+- **支持 `RetainPDF Lite` 独立纯翻译版自动发现与拉起**：在 `electron/backend/retainPdfIntegration.cjs` 的用户数据目录与可执行程序探测中新增 `retain-pdf-lite-desktop` / `RetainPDF Lite` 候选路径，100% 向下兼容老版 `RetainPDF`（Classic `v5.2.x`），优先连接当前正在运行的服务实例。
+- **修复 RetainPDF 桌面集成 5 项可靠性缺陷**：
+  - **消除重译 `TRANSLATION_CONFLICT` 回归**：重新发起翻译并回写 `zh-CN` 标准译版或双栏对照 PDF 时，自动匹配同语言/同变体的既有译版附件执行替换，不再因记录 ID 重置触发冲突。
+  - **补齐正文流超时与原子下载保护**：`fetchWithTimeout` 截止时间覆盖 JSON/PDF 响应体读取并自动清理 `.part` 临时文件；下载落盘前校验 `%PDF-` 文件头与完整性，失败时保留已有译版文件不受损。
+  - **加固取消与能力/阶段状态守卫**：在下载完成、附加前及乐观锁写回内复核取消意图防止迟到译版误挂回；对 `/api/v1/capabilities` 非对象响应拒绝误判为完整 API；`RetainPdfTranslationPanel` 按 `(paperId, jobId)` 绑定阶段动作响应，显式空 `stages: []` 不再误展示重试按钮。
+- **文档与 MCP Schema 同步**：修正 `attach_translated_pdf.language` 的 MCP schema 描述为默认 `zh-CN`（与 `v0.13.5+` 运行时行为一致），并更新用户手册与 MCP 联动指引中的 `RetainPDF Lite`、预览确认及 `pq` CLI 说明。
+
 ## [0.14.2] - 2026-12-30
 
 - **修复重加入知识库后立即建索误报问题**：修复文献移出本地知识库并重新加入后，立即触发单篇或批量建索仍误报“已移出本地知识库”的缺陷；打通知识库成员变更事件总线广播、`Reader` 全集合原地同步，并在索引入口优先以 SQLite 权威状态为准。

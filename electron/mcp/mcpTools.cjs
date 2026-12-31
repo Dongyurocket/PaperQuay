@@ -1804,7 +1804,7 @@ const definitions = [
         sourcePath: { type: 'string', description: 'Absolute path of the translated PDF to attach.' },
         language: {
           type: ['string', 'null'],
-          description: 'BCP 47 language tag. Omit for und or pass null for an unspecified language.',
+          description: 'BCP 47 language tag. Defaults to zh-CN when omitted; pass null for an unspecified language.',
         },
         variant: {
           type: 'string',

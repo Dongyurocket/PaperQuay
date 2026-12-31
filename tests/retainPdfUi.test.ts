@@ -1140,3 +1140,18 @@ test('R7: structured failure advice is localized and never renders raw suggestio
     assert.equal(state.failureAdvice, expected);
   }
 });
+
+test('PQ-1: explicit empty stage-actions stages array hides retry buttons instead of enabling them', async () => {
+  const harness = await mountPanel({
+    jobValue: job({ status: 'attached' }),
+    stageActionsValue: { available: true, jobId: 'job-1', stages: [] },
+  });
+  try {
+    await waitFor(() => harness.stageActionsCalls.length === 1, 'empty stage-actions fetched');
+    assert.equal(harness.hasButton('下载双栏对照 PDF'), true);
+    assert.equal(harness.hasButton('仅重新排版渲染'), false);
+    assert.equal(harness.hasButton('按当前设置重跑'), false);
+  } finally {
+    await harness.unmount();
+  }
+});

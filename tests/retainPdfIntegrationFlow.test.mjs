@@ -540,3 +540,124 @@ test('U8: zero-config fallback works without desktop-config.json using capabilit
   assert.equal(f.created[0].render.engine, 'rpr_fit');
   assert.equal(f.created[0].runtime.timeout_seconds, 1800);
 });
+
+test('PQ-1: regenerating over existing zh-CN standard and sbs translated PDFs replaces cleanly without TRANSLATION_CONFLICT', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paperquay-retainpdf-regen-'));
+  const sourcePath = path.join(root, 'source.pdf');
+  const existingStdPath = path.join(root, 'translated', 'prior-zh-std.pdf');
+  const existingSbsPath = path.join(root, 'translated', 'prior-zh-sbs.pdf');
+  const configPath = path.join(root, 'desktop-config.json');
+  const pdfBytes = Buffer.from(`%PDF-1.4\n${'translated-new '.repeat(200)}\n%%EOF\n`, 'utf8');
+  const sbsBytes = Buffer.from(`%PDF-1.4\n${'translated-sbs-new '.repeat(200)}\n%%EOF\n`, 'utf8');
+  await fs.mkdir(path.dirname(existingStdPath), { recursive: true });
+  await fs.writeFile(sourcePath, pdfBytes);
+  await fs.writeFile(existingStdPath, Buffer.from(`%PDF-1.4\n${'old-std '.repeat(200)}\n%%EOF\n`, 'utf8'));
+  await fs.writeFile(existingSbsPath, Buffer.from(`%PDF-1.4\n${'old-sbs '.repeat(200)}\n%%EOF\n`, 'utf8'));
+  await fs.writeFile(configPath, JSON.stringify({
+    ocrProvider: 'paddle',
+    paddleToken: 'paddle-token',
+    modelApiKey: 'model-key',
+    model: 'deepseek-flash',
+    baseUrl: 'https://api.deepseek.com/v1',
+  }));
+
+  const server = http.createServer(async (request, response) => {
+    const url = new URL(request.url || '/', 'http://127.0.0.1');
+    if (url.pathname === '/health') return sendJson(response, { code: 0, data: { status: 'up' } });
+    if (url.pathname === '/api/v1/capabilities') return sendJson(response, { code: 0, data: {} });
+    if (url.pathname === '/api/v1/uploads') {
+      await readRequestBody(request);
+      return sendJson(response, { code: 0, data: { upload_id: 'u-regen' } });
+    }
+    if (url.pathname === '/api/v1/jobs') {
+      await readRequestBody(request);
+      return sendJson(response, { code: 0, data: { job_id: 'job-regen-1', status: 'queued' } });
+    }
+    if (url.pathname === '/api/v1/jobs/job-regen-1') {
+      return sendJson(response, { code: 0, data: { job_id: 'job-regen-1', status: 'succeeded' } });
+    }
+    if (url.pathname === '/api/v1/jobs/job-regen-1/pdf') {
+      response.writeHead(200, { 'Content-Type': 'application/pdf' });
+      response.end(pdfBytes);
+      return;
+    }
+    if (url.pathname === '/api/v1/jobs/job-regen-1/pdf/side-by-side') {
+      response.writeHead(200, { 'Content-Type': 'application/pdf' });
+      response.end(sbsBytes);
+      return;
+    }
+    response.writeHead(404);
+    response.end('{}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(undefined)));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  const previousBase = process.env.RETAINPDF_API_BASE;
+  const previousConfig = process.env.RETAINPDF_DESKTOP_CONFIG_FILE;
+  process.env.RETAINPDF_API_BASE = `http://127.0.0.1:${address.port}`;
+  process.env.RETAINPDF_DESKTOP_CONFIG_FILE = configPath;
+  t.after(async () => {
+    try {
+      if (previousBase === undefined) delete process.env.RETAINPDF_API_BASE;
+      else process.env.RETAINPDF_API_BASE = previousBase;
+      if (previousConfig === undefined) delete process.env.RETAINPDF_DESKTOP_CONFIG_FILE;
+      else process.env.RETAINPDF_DESKTOP_CONFIG_FILE = previousConfig;
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+      await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  const paper = {
+    id: 'p-regen',
+    title: 'Regen Conflict Test',
+    authors: [{ name: 'Author' }],
+    year: '2026',
+    attachments: [
+      { id: 'orig-1', kind: 'pdf', storedPath: sourcePath, fileName: 'source.pdf', mimeType: 'application/pdf', missing: false },
+      { id: 'manual-zh-std', kind: 'translated-pdf', language: 'zh-CN', variant: 'standard', storedPath: existingStdPath, fileName: 'prior-zh-std.pdf', mimeType: 'application/pdf', missing: false },
+      { id: 'manual-zh-sbs', kind: 'translated-pdf', language: 'zh-CN', variant: 'sbs', storedPath: existingSbsPath, fileName: 'prior-zh-sbs.pdf', mimeType: 'application/pdf', missing: false },
+    ],
+    updatedAt: 1,
+  };
+  const settings = {
+    storageDir: path.join(root, 'storage'),
+    translatedPdfDir: path.join(root, 'translated'),
+    fileNamingRule: '{author}_{year}_{title}',
+  };
+  const store = {
+    getPaper: (paperId) => (paperId === paper.id ? structuredClone(paper) : null),
+    loadSettings: () => settings,
+    applyPaperChange({ paperId, expectedUpdatedAt, change }) {
+      assert.equal(paperId, paper.id);
+      assert.equal(expectedUpdatedAt, paper.updatedAt);
+      change(paper);
+      paper.updatedAt += 1;
+    },
+    findAttachmentsByStoredPath: () => [],
+  };
+
+  const commands = createRetainPdfIntegration({
+    store,
+    appPaths: { dataDir: root },
+    polling: { intervalMs: 1, delay: async () => {} },
+  });
+  await commands.retainpdf_start_translation({ paperId: 'p-regen' });
+  const done = await waitFor(async () => {
+    const job = await commands.retainpdf_get_translation({ paperId: 'p-regen' });
+    return ['attached', 'failed'].includes(job?.status) ? job : null;
+  }, 'regen standard done');
+  assert.equal(done.status, 'attached', done.error || 'expected attached without TRANSLATION_CONFLICT');
+
+  const stdTranslations = paper.attachments.filter((item) => item.kind === 'translated-pdf' && item.variant !== 'sbs');
+  assert.equal(stdTranslations.length, 1);
+  assert.equal(stdTranslations[0].language, 'zh-CN');
+
+  const sbsDone = await commands.retainpdf_download_side_by_side({ paperId: 'p-regen' });
+  assert.ok(sbsDone.sideBySideAttachmentId);
+  const sbsTranslations = paper.attachments.filter((item) => item.kind === 'translated-pdf' && item.variant === 'sbs');
+  assert.equal(sbsTranslations.length, 1);
+  assert.equal(sbsTranslations[0].language, 'zh-CN');
+});

@@ -129,8 +129,14 @@ export default function RetainPdfTranslationPanel({
   const [loading, setLoading] = useState(true);
   const [statusFailed, setStatusFailed] = useState(false);
   const [busy, setBusy] = useState<'start' | 'cancel' | 'retry' | 'sideBySide' | null>(null);
-  const [stageActions, setStageActions] = useState<RetainPdfStageActions | null>(null);
+  const [stageActionsState, setStageActionsState] = useState<{
+    paperId: string;
+    jobId: string;
+    data: RetainPdfStageActions | null;
+    failed: boolean;
+  } | null>(null);
   const stageActionsRequestRef = useRef('');
+  const stageActionsSeqRef = useRef(0);
   const [actionError, setActionError] = useState<RetainPdfErrorKind | null>(null);
   const requestRef = useRef(0);
   const statusRefreshRef = useRef(0);
@@ -164,6 +170,9 @@ export default function RetainPdfTranslationPanel({
     setBusy(null);
     setStatus(null);
     setJob(null);
+    setStageActionsState(null);
+    stageActionsRequestRef.current = '';
+    stageActionsSeqRef.current += 1;
 
     const [statusResult, jobResult] = await Promise.allSettled([
       getRetainPdfStatus(),
@@ -255,14 +264,29 @@ export default function RetainPdfTranslationPanel({
 
   useEffect(() => {
     const stablePhase = ui.phase === 'failed' || ui.phase === 'ready' || ui.phase === 'canceled';
-    const key = `${paperId}:${job?.jobId ?? ''}:${ui.phase}:${status?.running ? 'running' : 'installed'}`;
-    if (!serviceAvailable || !job?.jobId || !stablePhase || stageActionsRequestRef.current === key) return;
+    const currentJobId = job?.jobId ?? '';
+    const key = `${paperId}:${currentJobId}:${ui.phase}:${status?.running ? 'running' : 'installed'}`;
+    if (!serviceAvailable || !currentJobId || !stablePhase) {
+      if (stageActionsState && (stageActionsState.paperId !== paperId || stageActionsState.jobId !== currentJobId)) {
+        setStageActionsState(null);
+      }
+      return;
+    }
+    if (stageActionsRequestRef.current === key) return;
     stageActionsRequestRef.current = key;
+    const seq = stageActionsSeqRef.current + 1;
+    stageActionsSeqRef.current = seq;
     void Promise.resolve()
       .then(() => getRetainPdfStageActions(paperId))
-      .then(setStageActions)
-      .catch(() => {});
-  }, [job?.jobId, paperId, serviceAvailable, status?.running, ui.phase]);
+      .then((data) => {
+        if (stageActionsSeqRef.current !== seq) return;
+        setStageActionsState({ paperId, jobId: currentJobId, data, failed: false });
+      })
+      .catch(() => {
+        if (stageActionsSeqRef.current !== seq) return;
+        setStageActionsState({ paperId, jobId: currentJobId, data: null, failed: true });
+      });
+  }, [job?.jobId, paperId, serviceAvailable, stageActionsState, status?.running, ui.phase]);
 
   const refreshJob = useCallback(async () => {
     try {
@@ -305,13 +329,21 @@ export default function RetainPdfTranslationPanel({
     }
   };
 
+  const currentJobId = job?.jobId ?? '';
+  const boundStageActions = (
+    stageActionsState
+    && stageActionsState.paperId === paperId
+    && stageActionsState.jobId === currentJobId
+  ) ? stageActionsState : null;
+
   const stageAvailable = (stage: string, createNewJob: boolean) => {
-    if (stageActions?.available !== true) {
+    if (!boundStageActions || boundStageActions.failed || boundStageActions.data?.available !== true) {
       // RetainPDF 已安装但尚未启动时，无法预先请求实时 stage-actions，但 retryStage 会自动拉起服务。
       return Boolean(status?.installed && !status?.running);
     }
-    const values = stageActions?.stages ?? [];
-    if (!values.length) return true;
+    const values = boundStageActions.data?.stages;
+    if (!Array.isArray(values)) return true;
+    if (!values.length) return false;
     return values.some((item) => {
       if (typeof item === 'string') return item.includes(stage);
       if (!item || typeof item !== 'object') return false;

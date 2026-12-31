@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.14.2。更新日期：2026-12-30。
+> 适用版本：v0.14.3。更新日期：2026-12-30。
 
 PaperQuay 基于**单核心 Operation Catalog**（`electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`）同时提供两套全量外部接口：
 
@@ -331,13 +331,13 @@ Skills 只规定操作顺序和安全边界，参数以 `tools/list` 和本文�
 3. **作业步骤**：按步骤写清每一步调用哪个工具、关键参数和继续或停止的判断条件。
 4. **输出约束**：引用须含标题、作者、年份和页码；检索为空、Embedding 降级或文件缺失时如何回答。
 
-## 与 RetainPDF v5.2.0 MCP v2 联动
+## 与 RetainPDF（Lite / v5.2.0）MCP 联动
 
-PaperQuay MCP 与 RetainPDF v5.2.0 原生 MCP v2（`retainpdf`）职责正交：**PaperQuay MCP 专注本地文献库路径、元数据、知识库/笔记/图谱与译版回挂，不重复封装 PDF 翻译工具**；版面保留翻译、术语表管理、页级预览、原地重渲染与译版导出由 `retainpdf` MCP 承接。外部 Agent 同时挂载两个服务时按以下闭环协作：
+PaperQuay MCP 与 RetainPDF 原生 MCP（`retainpdf`，支持独立纯翻译版 `RetainPDF Lite` 与 Classic `v5.2.0`）职责正交：**PaperQuay MCP 专注本地文献库路径、元数据、知识库/笔记/图谱与译版回挂，不重复封装 PDF 翻译工具**；版面保留翻译、术语表管理、页级预览、原地重渲染与译版导出由 `retainpdf` MCP 承接。外部 Agent 同时挂载两个服务时按以下闭环协作：
 
 1. **定位原 PDF**：调用 PaperQuay `get_paper_details` 获取原文附件 `storedPath`（应用运行时一并记录文献 `updatedAt`）。
 2. **执行翻译与重渲染**：调用 `retainpdf` MCP 完成术语表准备、全文翻译、页级预览、原地重渲染与 PDF / 双栏对照 PDF 下载。
-3. **挂回 PaperQuay 文库**：先调用 PaperQuay `preview_attachment_change({ paperId, action: "attach-translation", sourcePath, language: "zh-CN", variant })`（双栏对照 PDF 传 `variant: "sbs"` 以沿用桌面端 `_sbs` 命名约定），核对预览无阻断后再携带 `previewVersion`、`expectedUpdatedAt`、`requestId` 调用 `attach_translated_pdf` 提交。桌面应用运行时遵循统一写入护栏（仅在用户明确授权时传 `allowWhileAppRunning: true` 并带齐 `expectedUpdatedAt`）。
+3. **挂回 PaperQuay 文库**：先调用 PaperQuay `preview_attachment_change({ paperId, action: "attach-translation", sourcePath, language: "zh-CN", variant })`（省略 `language` 默认记为 `zh-CN`，非中文译版务必显式传 BCP 47 标签；双栏对照 PDF 传 `variant: "sbs"`），核对预览无阻断后再携带 `previewVersion`、`expectedUpdatedAt`、`requestId` 调用 `attach_translated_pdf` 提交。严格模式下桌面运行中需用户授权传 `allowWhileAppRunning: true`；开启 `PAPERQUAY_MCP_ALLOW_PARALLEL=1`（ADR-0006 自主并行写）后 Class A 写入无需 `allowWhileAppRunning`，但仍强制执行 `preview_attachment_change` 确认流；若使用 `PAPERQUAY_MCP_PROFILE=core`，可切换 `full` 或直接调用 `pq attachment preview` + `pq attachment attach-translated`。
 
 ## 客户端配置
 

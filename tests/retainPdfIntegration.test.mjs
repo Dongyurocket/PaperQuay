@@ -1381,3 +1381,130 @@ test('U8: detectRetainPdf reads runtime-ports metadata and syntheticDesktopConfi
   assert.equal(normalized.render.engine, 'rpr_fit');
   assert.equal(normalized.runtime.timeout_seconds, 1800);
 });
+
+test('PQ-1: discovers RetainPDF Lite userData/executable and stays compatible with Classic', async (t) => {
+  clearCapabilitiesCache();
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paperquay-retainpdf-lite-'));
+  const appData = path.join(root, 'AppData');
+  const localAppData = path.join(root, 'LocalAppData');
+  const liteDir = path.join(appData, 'retain-pdf-lite-desktop');
+  const classicDir = path.join(appData, 'retain-pdf-desktop');
+  const liteExe = path.join(localAppData, 'Programs', 'RetainPDF Lite', 'RetainPDF Lite.exe');
+  await fs.mkdir(liteDir, { recursive: true });
+  await fs.mkdir(classicDir, { recursive: true });
+  await fs.mkdir(path.dirname(liteExe), { recursive: true });
+  await fs.writeFile(liteExe, 'stub');
+  await fs.writeFile(path.join(liteDir, 'runtime-ports.json'), JSON.stringify({
+    api_base: 'http://127.0.0.1:41123',
+    app_version: '1.0.0',
+    mcp_compatible: true,
+    edition: 'lite',
+  }));
+  await fs.writeFile(path.join(classicDir, 'runtime-ports.json'), JSON.stringify({
+    api_base: 'http://127.0.0.1:41124',
+    app_version: '5.2.0',
+    mcp_compatible: true,
+  }));
+
+  const savedEnv = {
+    APPDATA: process.env.APPDATA,
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+    RETAINPDF_API_BASE: process.env.RETAINPDF_API_BASE,
+    RETAINPDF_RUNTIME_PORTS_FILE: process.env.RETAINPDF_RUNTIME_PORTS_FILE,
+    RETAINPDF_USER_DATA_DIR: process.env.RETAINPDF_USER_DATA_DIR,
+    RETAINPDF_EXE: process.env.RETAINPDF_EXE,
+  };
+  process.env.APPDATA = appData;
+  process.env.LOCALAPPDATA = localAppData;
+  delete process.env.RETAINPDF_API_BASE;
+  delete process.env.RETAINPDF_RUNTIME_PORTS_FILE;
+  delete process.env.RETAINPDF_USER_DATA_DIR;
+  delete process.env.RETAINPDF_EXE;
+  t.after(async () => {
+    clearCapabilitiesCache();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const urlText = String(url);
+    if (!urlText.startsWith('http://127.0.0.1:41123')) throw new TypeError('offline');
+    if (urlText.endsWith('/health')) return new Response(JSON.stringify({ code: 0, data: { status: 'up' } }));
+    return new Response(JSON.stringify({ code: 0, data: { ...referenceCapabilities, edition: 'lite' } }));
+  });
+  const liteDetected = await detectRetainPdf({ bypassCache: true });
+  assert.equal(liteDetected.running, true);
+  assert.equal(liteDetected.apiBase, 'http://127.0.0.1:41123');
+  assert.equal(liteDetected.appVersion, '1.0.0');
+  assert.equal(liteDetected.executablePath, liteExe);
+
+  // If Lite is not running, falls back seamlessly to Classic.
+  t.mock.restoreAll();
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const urlText = String(url);
+    if (!urlText.startsWith('http://127.0.0.1:41124')) throw new TypeError('offline');
+    if (urlText.endsWith('/health')) return new Response(JSON.stringify({ code: 0, data: { status: 'up' } }));
+    return new Response(JSON.stringify({ code: 0, data: referenceCapabilities }));
+  });
+  const classicDetected = await detectRetainPdf({ bypassCache: true });
+  assert.equal(classicDetected.running, true);
+  assert.equal(classicDetected.apiBase, 'http://127.0.0.1:41124');
+  assert.equal(classicDetected.appVersion, '5.2.0');
+});
+
+test('PQ-1: probeRetainPdf rejects non-object capabilities, download validates PDF magic & preserves existing file, and body timeout aborts stalled stream', async (t) => {
+  clearCapabilitiesCache();
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paperquay-retainpdf-hardening-'));
+  t.after(async () => {
+    clearCapabilitiesCache();
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  // 1) Invalid capabilities JSON shape must not mark isFullApi = true.
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (String(url).endsWith('/health')) return new Response(JSON.stringify({ code: 0, data: { status: 'up' } }));
+    return new Response('not-json', { status: 200 });
+  });
+  const invalidProbe = await probeRetainPdf('http://127.0.0.1:41200', { bypassCache: true });
+  assert.equal(invalidProbe.reachable, true);
+  assert.equal(invalidProbe.isFullApi, false);
+  assert.match(invalidProbe.capabilitiesError, /invalid JSON/i);
+  t.mock.restoreAll();
+
+  // 2) Corrupt/non-PDF download rejects and preserves existing valid destination PDF untouched.
+  const destPath = path.join(root, 'existing.pdf');
+  const originalContent = `%PDF-1.4\n${'existing-valid '.repeat(120)}\n%%EOF\n`;
+  await fs.writeFile(destPath, originalContent, 'utf8');
+  t.mock.method(globalThis, 'fetch', async () => new Response('<html>error page</html>'.repeat(80), { status: 200 }));
+  await assert.rejects(
+    downloadRetainPdf('http://127.0.0.1:41200', 'job-bad-pdf', destPath),
+    /不完整|格式无效/,
+  );
+  assert.equal(await fs.readFile(destPath, 'utf8'), originalContent);
+  const leftoverParts = (await fs.readdir(root)).filter((f) => f.endsWith('.part') || f.endsWith('.bak'));
+  assert.deepEqual(leftoverParts, []);
+  t.mock.restoreAll();
+
+  // 3) Stalled response body triggers RETAINPDF_TIMEOUT and cleans up .part while preserving existing file.
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from('%PDF-1.4\n'));
+        init?.signal?.addEventListener('abort', () => {
+          controller.error(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        });
+      },
+    });
+    return new Response(stream, { status: 200 });
+  });
+  await assert.rejects(
+    downloadRetainPdf('http://127.0.0.1:41200', 'job-stall', destPath, { timeoutMs: 40 }),
+    (err) => /** @type {any} */ (err)?.code === 'RETAINPDF_TIMEOUT',
+  );
+  assert.equal(await fs.readFile(destPath, 'utf8'), originalContent);
+  const partsAfterTimeout = (await fs.readdir(root)).filter((f) => f.endsWith('.part') || f.endsWith('.bak'));
+  assert.deepEqual(partsAfterTimeout, []);
+});

@@ -4,20 +4,22 @@
 
 此版本适用于 Windows x64。
 
-- **修复重加入知识库后立即建索误报问题**：修复文献移出本地知识库再重新加入后，立即执行单篇或批量建索仍误报“已移出本地知识库”的缺陷；通过事件总线广播、`Reader` 全集合原地同步与索引入口优先读取 SQLite 权威源彻底消除状态滞后。
-- **全栈 25 项状态同步、陈旧缓存与并发一致性修复**：
-  - **前端（13 项）**：修复已打开阅读页热同步、QA 作用域缓存失效、`pageKind` 笔记防误关、7 处跨视图广播补全、智能视图与知识图谱刷新，以及删除文献触发的 `PAPER_NOT_FOUND` 竞态问题。
-  - **后端与 MCP（12 项）**：QA 工具箱以 SQLite 权威源为准、`removeDocumentIndex` 按 `sourceType` 精准清理、`ragStatusCache`/`graphSnapshotCache`/附件可用性缓存失效、查重合并清索引与重排笔记、`setPapersRagEnabled` 推进 `updated_at` 补齐 ADR-0006 乐观锁、`search_papers` 对齐 `sourceBarrier`，以及移出知识库同步清理 staged rebuild。
-- **回归测试与隔离实机验收**：补充 4 个回归测试文件，完成真实隔离 Electron 桌面端 4/4 实机验收（含单篇/批量重加入即建索与删文主进程 0 报错复验）。
+- **支持 `RetainPDF Lite` 独立纯翻译版自动发现与拉起**：自动探测本机安装的 `RetainPDF Lite`（`retain-pdf-lite-desktop` / `RetainPDF Lite.exe`）与老版 `RetainPDF`（Classic `v5.2.x`），优先连接正在运行的服务实例，无需额外配置。
+- **修复 RetainPDF 桌面集成 5 项可靠性缺陷**：
+  - **修复桌面重译 `TRANSLATION_CONFLICT` 回归**：在已有 `zh-CN` 标准或双栏译版时重新发起 RetainPDF 翻译，回写自动匹配同语言/同变体附件替换，不再因任务记录重置报错。
+  - **补齐响应体超时与下载原子保护**：超时控制覆盖 JSON/PDF 响应流读取并清理 `.part`；落盘前校验 `%PDF-` 文件头与完整性，失败保留旧版 PDF。
+  - **加固取消竞态与阶段状态校验**：取消后拦截下载/附加回写；拒绝非对象 `/api/v1/capabilities` 误判；面板按 `(paperId, jobId)` 绑定阶段动作并正确处理显式空 `stages: []`。
+- **文档与 MCP Schema 同步**：更新 `attach_translated_pdf.language` 默认 `zh-CN` 描述，并同步 `RetainPDF Lite`、附件预览及 `pq` CLI 说明。
 
-> 验证说明：源码与打包门禁（`version:check`、`mcp:bundle`、`mcp-doctor --ci`、`release:preflight`、隔离 Electron 桌面端实机回归，以及 GitHub Actions 构建、安装/升级检查）均已纳入本次发布验证；安装版交互式真机验收可由用户安装后核对。
+> 验证说明：本次发布已完成 `version:check`、`lint`、`build`、`mcp:bundle`、`mcp-doctor --ci`、`release:preflight` 与 RetainPDF/附件/状态同步专项回归（132/132 通过），以及 GitHub Actions 构建与 Windows 升级校验；安装版交互式真机验收可由用户安装后核对。
 
 ## English
 
 This release applies to Windows x64.
 
-- **Fixed Stale "Excluded from Knowledge Base" Indexing Error**: Resolved the issue where removing a paper from the local knowledge base, re-adding it, and immediately running single or batch indexing still failed with a stale exclusion error—fixed via event-bus broadcasts, in-place `Reader` collection synchronization, and reading authoritative state from SQLite at indexing entry points.
-- **25 Full-Stack State Sync, Stale Cache & Concurrency Fixes**:
-  - **Frontend (13 fixes)**: Hot-sync for already-open reader tabs, QA scope cache invalidation, `pageKind` note tab close protection, 7 cross-view event broadcasts, smart-view and knowledge-graph auto-refresh, and the `PAPER_NOT_FOUND` race when deleting papers.
-  - **Backend & MCP (12 fixes)**: Authoritative SQLite lookup in the QA retrieval toolbox, `sourceType`-scoped cleanup in `removeDocumentIndex`, invalidation of `ragStatusCache`/`graphSnapshotCache`/attachment availability caches, index cleanup and note re-ordering during duplicate merges, `updated_at` advancement in `setPapersRagEnabled` for ADR-0006 optimistic locking, `sourceBarrier` alignment in `search_papers`, and staged-rebuild cleanup when excluding papers from the knowledge base.
-- **Regression Tests & Isolated Desktop Verification**: Added 4 regression test suites and verified 4/4 real isolated Electron desktop scenarios (including immediate single/batch re-indexing after re-inclusion and zero main-process errors on paper deletion).
+- **Auto-Discovery & Launch for Standalone `RetainPDF Lite`**: Automatically discovers `RetainPDF Lite` (`retain-pdf-lite-desktop` / `RetainPDF Lite.exe`) alongside Classic `RetainPDF` (`v5.2.x`), preferring whichever full API instance is currently running.
+- **5 RetainPDF Desktop Integration Reliability Fixes**:
+  - **Resolved `TRANSLATION_CONFLICT` on Regeneration**: Re-running RetainPDF translation on a paper with an existing `zh-CN` standard or side-by-side translation now matches and replaces the same-language/same-variant edition cleanly.
+  - **Full Body/Stream Timeout & Atomic PDF Validation**: Timeouts now cover JSON and PDF body streams with `.part` cleanup; downloaded files are validated for `%PDF-` header integrity before swapping, preserving existing PDFs on failure.
+  - **Cancel Race & Capabilities/Stage-Action Hardening**: Mid-download cancellation now blocks late attachment writes; invalid non-object `/api/v1/capabilities` payloads are rejected; `RetainPdfTranslationPanel` binds stage actions by `(paperId, jobId)` and honors explicit empty `stages: []`.
+- **Docs & MCP Schema Alignment**: Updated `attach_translated_pdf.language` schema description to reflect the `zh-CN` default and synced `RetainPDF Lite`, attachment preview, and `pq` CLI guidance.

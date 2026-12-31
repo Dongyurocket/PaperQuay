@@ -181,6 +181,8 @@ function retainPdfUserDataDirs() {
 
   const appData = cleanString(process.env.APPDATA);
   if (appData) {
+    dirs.push(path.join(appData, 'retain-pdf-lite-desktop'));
+    dirs.push(path.join(appData, 'RetainPDF Lite'));
     dirs.push(path.join(appData, 'retain-pdf-desktop'));
     dirs.push(path.join(appData, 'RetainPDF'));
   }
@@ -223,14 +225,16 @@ function findRetainPdfExecutable() {
   const programFiles = cleanString(process.env.ProgramFiles);
   const programFilesX86 = cleanString(process.env['ProgramFiles(x86)']);
 
+  const appNames = ['RetainPDF Lite', 'retain-pdf-lite-desktop', 'RetainPDF', 'retain-pdf-desktop'];
   if (localAppData) {
-    for (const name of ['RetainPDF', 'retain-pdf-desktop']) {
+    for (const name of appNames) {
       candidates.push(path.join(localAppData, 'Programs', name, `${name}.exe`));
     }
   }
   for (const root of [programFiles, programFilesX86].filter(Boolean)) {
-    candidates.push(path.join(root, 'RetainPDF', 'RetainPDF.exe'));
-    candidates.push(path.join(root, 'retain-pdf-desktop', 'retain-pdf-desktop.exe'));
+    for (const name of appNames) {
+      candidates.push(path.join(root, name, `${name}.exe`));
+    }
   }
 
   return candidates.find((candidate) => fs.existsSync(candidate)) ?? '';
@@ -281,13 +285,26 @@ async function readRuntimePortsMetadata() {
   return { bases: [...new Set(bases)], metadataByBase };
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = RETAINPDF_REQUEST_TIMEOUT_MS) {
+/**
+ * @template T
+ * @param {string} url
+ * @param {RequestInit} [options]
+ * @param {number} [timeoutMs]
+ * @param {(response: Response) => Promise<T>} [consume]
+ */
+async function withFetchTimeout(url, options = {}, timeoutMs = RETAINPDF_REQUEST_TIMEOUT_MS, consume) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let response;
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    response = await fetch(url, { ...options, signal: controller.signal });
+    if (typeof consume === 'function') {
+      return await consume(response);
+    }
+    return /** @type {any} */ (response);
   } catch (error) {
-    if (error?.name === 'AbortError') {
+    await response?.body?.cancel?.().catch(() => {});
+    if (error?.name === 'AbortError' || controller.signal.aborted) {
       throw Object.assign(new Error('RetainPDF request timed out'), { code: 'RETAINPDF_TIMEOUT' });
     }
     throw error;
@@ -393,20 +410,21 @@ function resolveRetainPdfDownloadPath(downloadDir, jobId, variant = '') {
 async function requestJson(url, options = {}, timeoutMs = RETAINPDF_REQUEST_TIMEOUT_MS) {
   const { maxResponseBytes, maxBytes, ...fetchOptions } = options ?? {};
   const responseLimit = positiveInteger(maxResponseBytes ?? maxBytes, RETAINPDF_MAX_JSON_BYTES);
-  const response = await fetchWithTimeout(url, {
-    ...fetchOptions,
-    headers: {
-      'X-API-Key': RETAINPDF_API_KEY,
-      ...(fetchOptions.headers ?? {}),
+  const { response, text } = await withFetchTimeout(
+    url,
+    {
+      ...fetchOptions,
+      headers: {
+        'X-API-Key': RETAINPDF_API_KEY,
+        ...(fetchOptions.headers ?? {}),
+      },
     },
-  }, timeoutMs);
-  let text;
-  try {
-    text = await readTextLimited(response, 'RetainPDF JSON', responseLimit);
-  } catch (error) {
-    await response.body?.cancel?.().catch(() => {});
-    throw error;
-  }
+    timeoutMs,
+    async (res) => ({
+      response: res,
+      text: await readTextLimited(res, 'RetainPDF JSON', responseLimit),
+    }),
+  );
   let payload = null;
   if (text) {
     try {
@@ -473,6 +491,11 @@ async function probeRetainPdf(apiBase, options = {}) {
   }
   try {
     const capabilities = await requestJson(`${apiBase}/api/v1/capabilities`, {}, capabilitiesTimeoutMs);
+    if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) {
+      throw Object.assign(new Error('RetainPDF capabilities returned invalid JSON payload'), {
+        code: 'RETAINPDF_INVALID_CAPABILITIES',
+      });
+    }
     result.capabilities = capabilities;
     result.isFullApi = true;
     setCachedCapabilities(apiBase, capabilities);
@@ -1195,82 +1218,106 @@ async function downloadRetainPdfEndpoint(apiBase, jobId, suffix, destinationPath
   const validJobId = assertValidRetainPdfJobId(jobId);
   const maxBytes = positiveInteger(options?.maxBytes, RETAINPDF_MAX_DOWNLOAD_BYTES);
   const timeoutMs = positiveInteger(options?.timeoutMs, RETAINPDF_REQUEST_TIMEOUT_MS);
-  const response = await fetchWithTimeout(
-    `${apiBase}/api/v1/jobs/${encodeURIComponent(validJobId)}/${suffix}`,
-    { headers: { 'X-API-Key': RETAINPDF_API_KEY } },
-    timeoutMs,
-  );
-  if (!response.ok) {
-    const text = await readTextLimited(response, 'RetainPDF download', RETAINPDF_ERROR_BODY_MAX_BYTES)
-      .catch(async () => {
-        await response.body?.cancel?.().catch(() => {});
-        return '';
-      });
-    let message = text;
-    try {
-      message = cleanString(JSON.parse(text)?.message) || message;
-    } catch {}
-    throw new Error(`RetainPDF download HTTP ${response.status}: ${message.slice(0, 300)}`);
-  }
-  const declaredLength = Number(response.headers?.get?.('content-length'));
-  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-    await response.body?.cancel?.().catch(() => {});
-    throw Object.assign(
-      new Error(`RetainPDF download response exceeds the ${maxBytes} byte limit`),
-      { code: 'HTTP_RESPONSE_TOO_LARGE' },
-    );
-  }
-  if (!response.body) {
-    throw new Error('RetainPDF 返回的译版 PDF 为空');
-  }
 
   await fsp.mkdir(path.dirname(destinationPath), { recursive: true });
   const temporaryPath = `${destinationPath}.${process.pid}.${crypto.randomUUID()}.part`;
+  const backupPath = `${destinationPath}.${process.pid}.${crypto.randomUUID()}.bak`;
   /** @type {import('node:fs/promises').FileHandle | undefined} */
   let handle;
+  let movedExistingToBackup = false;
   try {
-    handle = await fsp.open(temporaryPath, 'wx', 0o600);
-    const reader = response.body.getReader();
-    let totalBytes = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
-        totalBytes += chunk.byteLength;
-        if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => {});
+    await withFetchTimeout(
+      `${apiBase}/api/v1/jobs/${encodeURIComponent(validJobId)}/${suffix}`,
+      { headers: { 'X-API-Key': RETAINPDF_API_KEY } },
+      timeoutMs,
+      async (response) => {
+        if (!response.ok) {
+          const text = await readTextLimited(response, 'RetainPDF download', RETAINPDF_ERROR_BODY_MAX_BYTES)
+            .catch(async () => {
+              await response.body?.cancel?.().catch(() => {});
+              return '';
+            });
+          let message = text;
+          try {
+            message = cleanString(JSON.parse(text)?.message) || message;
+          } catch {}
+          throw new Error(`RetainPDF download HTTP ${response.status}: ${message.slice(0, 300)}`);
+        }
+        const declaredLength = Number(response.headers?.get?.('content-length'));
+        if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+          await response.body?.cancel?.().catch(() => {});
           throw Object.assign(
             new Error(`RetainPDF download response exceeds the ${maxBytes} byte limit`),
             { code: 'HTTP_RESPONSE_TOO_LARGE' },
           );
         }
-        let offset = 0;
-        while (offset < chunk.byteLength) {
-          const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
-          offset += bytesWritten;
+        if (!response.body) {
+          throw new Error('RetainPDF 返回的译版 PDF 为空');
         }
-      }
-    } finally {
-      try { reader.releaseLock(); } catch {}
-    }
 
-    if (totalBytes < 1024) {
-      throw new Error('RetainPDF 返回的译版 PDF 不完整');
+        handle = await fsp.open(temporaryPath, 'wx', 0o600);
+        const reader = response.body.getReader();
+        let totalBytes = 0;
+        const headerChunks = [];
+        let headerCollected = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
+            totalBytes += chunk.byteLength;
+            if (totalBytes > maxBytes) {
+              await reader.cancel().catch(() => {});
+              throw Object.assign(
+                new Error(`RetainPDF download response exceeds the ${maxBytes} byte limit`),
+                { code: 'HTTP_RESPONSE_TOO_LARGE' },
+              );
+            }
+            if (headerCollected < 1024) {
+              const slice = chunk.subarray(0, Math.min(chunk.byteLength, 1024 - headerCollected));
+              headerChunks.push(Buffer.from(slice));
+              headerCollected += slice.byteLength;
+            }
+            let offset = 0;
+            while (offset < chunk.byteLength) {
+              const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
+              offset += bytesWritten;
+            }
+          }
+        } finally {
+          try { reader.releaseLock(); } catch {}
+        }
+
+        const headerPrefix = Buffer.concat(headerChunks).toString('latin1');
+        if (totalBytes < 1024 || !headerPrefix.includes('%PDF-')) {
+          throw new Error('RetainPDF 返回的译版 PDF 不完整或格式无效');
+        }
+        await handle.sync();
+        await handle.close();
+        handle = undefined;
+      },
+    );
+
+    const hadExisting = await fsp.access(destinationPath).then(() => true, () => false);
+    if (hadExisting) {
+      await fsp.rename(destinationPath, backupPath);
+      movedExistingToBackup = true;
     }
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    await fsp.rm(destinationPath, { force: true });
     await fsp.rename(temporaryPath, destinationPath);
+    if (movedExistingToBackup) {
+      await fsp.rm(backupPath, { force: true }).catch(() => {});
+      movedExistingToBackup = false;
+    }
   } catch (error) {
     if (handle) {
       await handle.close().catch(() => {});
       handle = undefined;
     }
     await fsp.rm(temporaryPath, { force: true }).catch(() => {});
-    await fsp.rm(destinationPath, { force: true }).catch(() => {});
+    if (movedExistingToBackup) {
+      await fsp.rename(backupPath, destinationPath).catch(() => {});
+    }
     throw error;
   } finally {
     if (handle) {
@@ -1406,11 +1453,17 @@ function createRetainPdfIntegration(context) {
   }
 
   async function persistTranslationWithFence(record, mutatedPaper, expectedUpdatedAt) {
+    if (record.cancelRequested) {
+      throw Object.assign(new Error('RetainPDF 翻译任务已取消'), { code: 'RETAINPDF_CANCELED' });
+    }
     if (typeof store.applyPaperChange === 'function') {
       store.applyPaperChange({
         paperId: record.paperId,
         expectedUpdatedAt,
         change(current) {
+          if (record.cancelRequested) {
+            throw Object.assign(new Error('RetainPDF 翻译任务已取消'), { code: 'RETAINPDF_CANCELED' });
+          }
           assertTranslationSource(record, current);
           current.attachments = mutatedPaper.attachments;
         },
@@ -1424,6 +1477,11 @@ function createRetainPdfIntegration(context) {
   }
 
   async function attachDownloadedPdf(record) {
+    if (record.cancelRequested) {
+      await fsp.rm(record.downloadedPath, { force: true }).catch(() => {});
+      cancelRecord(record);
+      return;
+    }
     assertTranslationSource(record);
     const paper = store.getPaper(record.paperId);
     if (!paper) {
@@ -1445,13 +1503,19 @@ function createRetainPdfIntegration(context) {
 
     const settings = store.loadSettings();
     const expectedUpdatedAt = paper.updatedAt;
-    const existingPrimary = cleanString(record.attachmentId)
+    const existingPrimary = (cleanString(record.attachmentId)
       ? (paper.attachments || []).find((item) => (
         item.id === record.attachmentId
         && item.kind === 'translated-pdf'
         && inferTranslatedPdfVariant(item) !== 'sbs'
       ))
-      : null;
+      : null)
+      ?? (paper.attachments || []).find((item) => (
+        item.kind === 'translated-pdf'
+        && inferTranslatedPdfVariant(item) !== 'sbs'
+        && cleanString(item.language).toLowerCase() === 'zh-cn'
+      ))
+      ?? null;
     const result = await addTranslatedPdfAttachment({
       paper,
       sourcePath: record.downloadedPath,
@@ -1495,12 +1559,21 @@ function createRetainPdfIntegration(context) {
   }
 
   async function downloadAndAttach(record, apiBase) {
+    if (record.cancelRequested) {
+      cancelRecord(record);
+      return;
+    }
     const validJobId = assertValidRetainPdfJobId(record?.jobId);
     record.status = 'downloading';
     record.stageDetail = '正在下载译版 PDF';
     touch(record);
     const destinationPath = resolveRetainPdfDownloadPath(downloadDir, validJobId);
     await downloadRetainPdf(apiBase, validJobId, destinationPath);
+    if (record.cancelRequested) {
+      await fsp.rm(destinationPath, { force: true }).catch(() => {});
+      cancelRecord(record);
+      return;
+    }
     record.downloadedPath = destinationPath;
     record.updatedAt = Date.now();
     void persistJobs();
@@ -1512,15 +1585,26 @@ function createRetainPdfIntegration(context) {
     const destinationPath = resolveRetainPdfDownloadPath(downloadDir, validJobId, 'side-by-side');
     await downloadRetainPdfSideBySide(apiBase, validJobId, destinationPath);
     try {
+      if (record.cancelRequested) {
+        throw Object.assign(new Error('RetainPDF 翻译任务已取消'), { code: 'RETAINPDF_CANCELED' });
+      }
       const paper = store.getPaper(record.paperId);
       if (!paper) throw new Error('文献不存在或已被删除，无法附加双栏对照 PDF');
       assertTranslationSource(record, paper);
       const expectedUpdatedAt = paper.updatedAt;
-      const existingSbs = cleanString(record.sideBySideAttachmentId)
+      const existingSbs = (cleanString(record.sideBySideAttachmentId)
         ? (paper.attachments || []).find((item) => (
-          item.id === record.sideBySideAttachmentId && item.kind === 'translated-pdf'
+          item.id === record.sideBySideAttachmentId
+          && item.kind === 'translated-pdf'
+          && inferTranslatedPdfVariant(item) === 'sbs'
         ))
-        : null;
+        : null)
+        ?? (paper.attachments || []).find((item) => (
+          item.kind === 'translated-pdf'
+          && inferTranslatedPdfVariant(item) === 'sbs'
+          && cleanString(item.language).toLowerCase() === 'zh-cn'
+        ))
+        ?? null;
       const result = await addTranslatedPdfAttachment({
         paper,
         sourcePath: destinationPath,
@@ -1658,12 +1742,23 @@ function createRetainPdfIntegration(context) {
 
       record.status = 'submitting';
       record.stageDetail = '正在创建 RetainPDF 翻译任务';
+      record.submissionOutcomeUnknown = false;
       touch(record);
-      const job = await createRetainPdfJob(
-        apiBase,
-        buildRetainPdfJobPayload(config, uploadId),
-        { idempotencyKey: stableIdempotencyKey(record.paperId, record.submissionAttemptKey) },
-      );
+      let job;
+      try {
+        job = await createRetainPdfJob(
+          apiBase,
+          buildRetainPdfJobPayload(config, uploadId),
+          { idempotencyKey: stableIdempotencyKey(record.paperId, record.submissionAttemptKey) },
+        );
+      } catch (submitError) {
+        if (!Number(submitError?.status) || submitError?.code === 'RETAINPDF_TIMEOUT') {
+          record.submissionOutcomeUnknown = true;
+          record.updatedAt = Date.now();
+          void persistJobs();
+        }
+        throw submitError;
+      }
       const rawJobId = cleanString(job?.job_id);
       if (!rawJobId) {
         throw new Error('RetainPDF 创建任务响应缺少 job_id');
@@ -1671,6 +1766,7 @@ function createRetainPdfIntegration(context) {
       const jobId = assertValidRetainPdfJobId(rawJobId);
 
       record.jobId = jobId;
+      record.submissionOutcomeUnknown = false;
       if (record.cancelRequested) {
         await cancelRetainPdfJob(apiBase, jobId).catch(() => {});
         cancelRecord(record);
@@ -1683,7 +1779,7 @@ function createRetainPdfIntegration(context) {
 
       await pollJob(record, apiBase);
     } catch (error) {
-      if (record.cancelRequested) {
+      if (record.cancelRequested || error?.code === 'RETAINPDF_CANCELED') {
         cancelRecord(record);
         return;
       }
@@ -1693,7 +1789,15 @@ function createRetainPdfIntegration(context) {
 
   async function resumeRecord(record) {
     try {
+      if (record.cancelRequested) {
+        cancelRecord(record);
+        return;
+      }
       const detected = await ensureFn();
+      if (record.cancelRequested) {
+        cancelRecord(record);
+        return;
+      }
       if (record.status === 'downloading' || record.status === 'attaching') {
         if (
           isStrictlyWithinDir(record.downloadedPath, downloadDir)
@@ -1713,6 +1817,10 @@ function createRetainPdfIntegration(context) {
       }
       failJob(record, new Error('上次 RetainPDF 任务未完成提交，请重新发起'));
     } catch (error) {
+      if (record.cancelRequested || error?.code === 'RETAINPDF_CANCELED') {
+        cancelRecord(record);
+        return;
+      }
       failJob(record, error);
     }
   }
