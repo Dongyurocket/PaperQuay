@@ -10,6 +10,7 @@ import { expandQuickTemplateCommand, resolveQaDirectives } from '../readerQaComm
 import { askDocumentOpenAICompatibleStream } from '../../../services/qa';
 import { rewriteQaQueryIfNeeded } from '../../../services/qaQueryRewrite';
 import { ragRetrieveKeywordChunksWithDiagnostics } from '../../../services/rag';
+import * as localRagService from '../../../services/localRag';
 import {
   resolveLocalRag,
   resolveScopedLocalRag,
@@ -99,18 +100,17 @@ export function useQaStreaming(
           effectiveRetrievalMode === 'adaptive' ? adaptiveSeedTopK : settings.localRagTopK),
       };
       const scopedQa = effectiveQaScopeMode !== 'current';
-
-      const { pdfDocumentText, mineruDocumentText } = await loadQaDocumentTexts({
-        settings,
-        scopedQa,
-        pdfSource,
-        loadCachedPdfDocumentText,
-        loadMineruMarkdownForSummary,
-        blockReparseEditCount: blockReparse.editCount,
-        effectiveBlocks: blockReparse.effectiveBlocks,
-        summaryBlockInputs,
-        l: lRef.current,
-      });
+      let documentTextsPromise: Promise<{ pdfDocumentText: string; mineruDocumentText: string }> | null = null;
+      const ensureDocumentTexts = () => {
+        if (!documentTextsPromise) {
+          documentTextsPromise = loadQaDocumentTexts({
+            settings, scopedQa, pdfSource, loadCachedPdfDocumentText, loadMineruMarkdownForSummary,
+            blockReparseEditCount: blockReparse.editCount, effectiveBlocks: blockReparse.effectiveBlocks,
+            summaryBlockInputs, l: lRef.current,
+          });
+        }
+        return documentTextsPromise;
+      };
 
       const { configured: embeddingConfigured, config: embedding } = buildQaEmbeddingConfig(settings, embeddingApiKey);
       const rerankApiKey = readerApiConfig?.rerankApiKey?.trim() || getAppSettingsSecretsSnapshot()?.rerankApiKey || '';
@@ -164,9 +164,14 @@ export function useQaStreaming(
           throw new Error(lRef.current('选定文献 / 全库问答需要配置 Embedding 模型；请先在设置中完成配置，或切回当前文献。', 'Selected-paper and whole-library QA require an embedding configuration. Configure it in Settings, or switch back to the current paper.'));
         }
 
-        const currentScopedDocument: ScopedRagDocument | undefined = currentDocument
-          ? { item: currentDocument, mineruBlocks: blockReparse.effectiveBlocks, mineruDocumentText, pdfDocumentText }
-          : undefined;
+        let currentScopedDocument: ScopedRagDocument | undefined;
+        if (effectiveQaScopeMode === 'selected' && currentDocument && qaScopePaperIds.includes(currentDocument.itemKey)) {
+          const currentReady = blockReparse.editCount === 0 && typeof localRagService.probeLocalRagReadySources === 'function'
+            ? (await localRagService.probeLocalRagReadySources({ item: currentDocument, settings: retrievalSettings, embedding, signal: options?.signal })).ready
+            : false;
+          const texts = currentReady ? { mineruDocumentText: '', pdfDocumentText: '' } : await ensureDocumentTexts();
+          currentScopedDocument = { item: currentDocument, mineruBlocks: blockReparse.effectiveBlocks, ...texts };
+        }
         const { documents, missing } = effectiveQaScopeMode === 'selected'
           ? await loadScopedRagDocuments({
               papers: notePaperCandidates,
@@ -208,7 +213,7 @@ export function useQaStreaming(
 
         if (scoped.resolution.kind === 'retrieved') {
           return {
-            blocks: summaryBlockInputs,
+            blocks: [],
             documentText: scoped.resolution.documentText,
             qaContext: attachRetrievalMetadataToQaContext(
               buildQaContext({
@@ -238,23 +243,22 @@ export function useQaStreaming(
       if (currentDocument?.ragEnabled === false) {
         ragResolution = { kind: 'excluded' };
       } else if (ragEnabledForQa && currentDocument && embeddingConfigured) {
-        ragResolution = await resolveLocalRag({
-          item: currentDocument,
-          settings: retrievalSettings,
-          embedding,
-          question: retrievalQuestion,
-          excerptText: selectedExcerpt?.text,
-          mineruBlocks: blockReparse.effectiveBlocks,
-          mineruDocumentText,
-          pdfDocumentText,
-          tokenBudget: options?.tokenBudget,
-          signal: options?.signal,
-          rangeFilter: options?.rangeFilter,
-          rerank: rerankConfig,
-          enableXrefExpansion: true,
-          enableAutoMerge: true,
-          contextBoundary: 'section',
-        });
+        const ragBaseInput = {
+          item: currentDocument, settings: retrievalSettings, embedding, question: retrievalQuestion,
+          excerptText: selectedExcerpt?.text, mineruBlocks: blockReparse.effectiveBlocks,
+          tokenBudget: options?.tokenBudget, signal: options?.signal, rangeFilter: options?.rangeFilter,
+          rerank: rerankConfig, enableXrefExpansion: true, enableAutoMerge: true, contextBoundary: 'section' as const,
+        };
+        if (blockReparse.editCount === 0) {
+          // SQLite RAG 已就绪时直接走本地索引检索，跳过 full.md 全书加载/重建与 20,000 块分块。
+          ragResolution = await resolveLocalRag({
+            ...ragBaseInput, mineruDocumentText: '', pdfDocumentText: '', skipFullTextWhenReady: true,
+          });
+        }
+        if (blockReparse.editCount > 0 || ragResolution.kind === 'no-sources') {
+          const { pdfDocumentText, mineruDocumentText } = await ensureDocumentTexts();
+          ragResolution = await resolveLocalRag({ ...ragBaseInput, mineruDocumentText, pdfDocumentText });
+        }
 
         if (ragResolution.kind === 'retrieved') {
           const baseQaContext = attachRetrievalMetadataToQaContext(
@@ -277,7 +281,7 @@ export function useQaStreaming(
             chapterScopeLabels: options?.chapterScopeLabels,
           });
           return {
-            blocks: summaryBlockInputs,
+            blocks: [],
             documentText: lockedApplied.documentText,
             qaContext: lockedApplied.qaContext,
             citations: lockedApplied.citations,
@@ -286,10 +290,11 @@ export function useQaStreaming(
         }
       }
 
+      const { pdfDocumentText, mineruDocumentText } = await ensureDocumentTexts();
       const pdfText = trimDocumentTextToTokenBudget(pdfDocumentText, options?.tokenBudget);
       if (settings.qaSourceMode === 'pdf-text') {
         return {
-          blocks: summaryBlockInputs,
+          blocks: pdfText.text.trim() ? [] : summaryBlockInputs,
           documentText: pdfText.text,
           qaContext: {
             ...buildQaContext({ origin: 'pdf-text', rag: ragResolution, scopeMode: 'current' }),
@@ -302,7 +307,7 @@ export function useQaStreaming(
 
       const mineruText = trimDocumentTextToTokenBudget(mineruDocumentText, options?.tokenBudget);
       return {
-        blocks: summaryBlockInputs,
+        blocks: mineruText.text.trim() ? [] : summaryBlockInputs,
         documentText: mineruText.text,
         qaContext: {
           ...buildQaContext({ origin: 'mineru-markdown', rag: ragResolution, scopeMode: 'current' }),

@@ -441,7 +441,7 @@ export async function loadQaDocumentTexts(params: {
   loadMineruMarkdownForSummary: () => Promise<string>;
   blockReparseEditCount: number;
   effectiveBlocks: PositionedMineruBlock[];
-  summaryBlockInputs: SummaryBlockInput[];
+  summaryBlockInputs?: SummaryBlockInput[];
   l: LocalizeFn;
 }): Promise<{ pdfDocumentText: string; mineruDocumentText: string }> {
   const {
@@ -508,7 +508,7 @@ export async function loadQaDocumentTexts(params: {
     !scopedQa
     && settings.qaSourceMode === 'mineru-markdown'
     && !mineruDocumentText.trim()
-    && summaryBlockInputs.length === 0
+    && (summaryBlockInputs?.length ?? 0) === 0
     && !canFallBackToPdfRag
   ) {
     throw new Error(l('请先加载 MinerU JSON，再进行基于 MinerU 内容的文档问答。', 'Load a MinerU JSON file before starting MinerU-based document QA.'));

@@ -1,4 +1,5 @@
 import {
+  localPathsExist,
   readLocalBinaryFile,
   readLocalTextFileIfExists,
   readMineruRepairPatch,
@@ -127,25 +128,29 @@ export async function hasExistingMineruOutput(
   options: {
     autoLoadSiblingJson: boolean;
     mineruCacheDir: string;
+    pathsExist?: (paths: string[]) => Promise<boolean[]>;
   },
 ): Promise<boolean> {
-  const candidatePaths = [
-    ...resolvePreviewJsonCandidatePaths(item, options),
-    ...resolvePreviewMarkdownCandidatePaths(item, options),
-  ];
+  const candidatePaths = Array.from(
+    new Set([
+      ...resolvePreviewJsonCandidatePaths(item, options),
+      ...resolvePreviewMarkdownCandidatePaths(item, options),
+    ]),
+  );
 
-  for (const candidatePath of candidatePaths) {
-    try {
-      const text = await readLocalTextFileIfExists(candidatePath);
-      if (text?.trim()) {
-        return true;
-      }
-    } catch {
-      continue;
-    }
+  if (candidatePaths.length === 0) {
+    return false;
   }
 
-  return false;
+  // 批量走主进程 stat（isFile && size > 0）探测存在性，严禁整包读取数十 MB JSON 仅判 boolean；
+  // 浏览器或无桌面桥接环境下 localPathsExist 会安全回退为全 false。
+  const probePathsExist = options.pathsExist ?? localPathsExist;
+  try {
+    const existsFlags = await probePathsExist(candidatePaths);
+    return Array.isArray(existsFlags) && existsFlags.some(Boolean);
+  } catch {
+    return false;
+  }
 }
 
 export async function readExistingMineruJson(

@@ -24,7 +24,7 @@ import {
   pickFlatContent,
 } from '../shared/mineruBlockAdapter.cjs';
 import {
-  dehyphenateLineBreaks,
+  dehyphenateAndNormalizeTypography,
   isPageDecorationBlockType,
   normalizeDisplayTypography,
 } from '../shared/typographyNormalize.cjs';
@@ -54,7 +54,21 @@ const STRUCTURAL_CONTENT_KEYS = new Set([
 ]);
 
 function joinReadableText(parts: string[]): string {
-  return joinTextParts(parts.map((part) => dehyphenateLineBreaks(part)));
+  return joinTextParts(parts.map((part) => dehyphenateAndNormalizeTypography(part)));
+}
+
+function joinAndNormalizeReadableText(parts: string[]): string {
+  if (parts.length === 0) {
+    return '';
+  }
+  if (parts.length === 1) {
+    const collapsed = dehyphenateAndNormalizeTypography(parts[0]).replace(/\s+/g, ' ').trim();
+    return collapsed.includes('- ') ? normalizeDisplayTypography(collapsed) : collapsed;
+  }
+  const joined = joinReadableText(parts);
+  return joined.includes('- ') || joined.includes('$')
+    ? normalizeDisplayTypography(joined)
+    : joined;
 }
 
 function collectTextParts(input: unknown): string[] {
@@ -181,16 +195,19 @@ function extractTypedContentText(
   if (!content) {
     return options.allowFallback === false
       ? ''
-      : sanitizeFakeSuperscripts(normalizeDisplayTypography(joinReadableText(collectTextParts(block.content))));
+      : sanitizeFakeSuperscripts(joinAndNormalizeReadableText(collectTextParts(block.content)));
   }
 
-  const preferredParts = preferredKeys.map((key) => joinReadableText(collectTextParts(content[key])))
+  const preferredParts = preferredKeys
+    .map((key) => joinAndNormalizeReadableText(collectTextParts(content[key])))
     .filter((text) => text.trim());
 
   if (preferredParts.length > 0) {
-    return sanitizeFakeSuperscripts(normalizeDisplayTypography(
-      options.mode === 'first' ? preferredParts[0] : joinReadableText(preferredParts),
-    ));
+    return sanitizeFakeSuperscripts(
+      options.mode === 'first'
+        ? preferredParts[0]
+        : joinAndNormalizeReadableText(preferredParts),
+    );
   }
 
   // 图注等语义字段必须支持严格模式：空 caption 不能回退到整个 content，
@@ -199,7 +216,7 @@ function extractTypedContentText(
     return '';
   }
 
-  return sanitizeFakeSuperscripts(normalizeDisplayTypography(joinReadableText(collectTextParts(block.content))));
+  return sanitizeFakeSuperscripts(joinAndNormalizeReadableText(collectTextParts(block.content)));
 }
 
 export function extractTypedInlineMarkdown(
@@ -278,7 +295,7 @@ export function extractMineruHeadingText(block: MineruBlockBase): string {
   const rawBlock = block as unknown as Record<string, unknown>;
   for (const fallback of [rawBlock.text, rawBlock.title]) {
     if (typeof fallback === 'string' && fallback.trim()) {
-      return sanitizeFakeSuperscripts(normalizeDisplayTypography(dehyphenateLineBreaks(fallback))).replace(/\s+/g, ' ').trim();
+      return sanitizeFakeSuperscripts(dehyphenateAndNormalizeTypography(fallback)).replace(/\s+/g, ' ').trim();
     }
   }
 
@@ -404,7 +421,7 @@ function renderInlineMarkdownPart(input: unknown, listContext = false): InlineMa
   if (typeof input === 'string' || typeof input === 'number' || typeof input === 'boolean') {
     // eslint-disable-next-line no-control-regex -- 将 MinerU 列表项中 NUL 占位符转为项目符号以便拆项
     const text = listContext ? String(input).replace(/\x00/g, '•') : String(input);
-    return { text: sanitizeFakeSuperscripts(normalizeDisplayTypography(dehyphenateLineBreaks(text))), startsWithKind: 'text', endsWithKind: 'text' };
+    return { text: sanitizeFakeSuperscripts(dehyphenateAndNormalizeTypography(text)), startsWithKind: 'text', endsWithKind: 'text' };
   }
 
   if (Array.isArray(input)) {
@@ -432,7 +449,7 @@ function renderInlineMarkdownPart(input: unknown, listContext = false): InlineMa
     // eslint-disable-next-line no-control-regex -- 将 MinerU 列表项中 NUL 占位符转为项目符号以便拆项
     const normalizedInput = listContext ? nested.text.replace(/\x00/g, '•') : nested.text;
     return {
-      text: sanitizeFakeSuperscripts(normalizeDisplayTypography(dehyphenateLineBreaks(normalizedInput))),
+      text: sanitizeFakeSuperscripts(dehyphenateAndNormalizeTypography(normalizedInput)),
       startsWithKind: nested.startsWithKind,
       endsWithKind: nested.endsWithKind,
     };
@@ -1726,7 +1743,9 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
     return [caption, lines.join('\n')].filter(Boolean).join('\n');
   }
 
-  return sanitizeDropCapArtifacts(sanitizeFakeSuperscripts(normalizeDisplayTypography(joinReadableText(collectTextParts(block.content)))));
+  return sanitizeDropCapArtifacts(
+    sanitizeFakeSuperscripts(joinAndNormalizeReadableText(collectTextParts(block.content))),
+  );
 }
 
 export function extractTranslatableMarkdownFromMineruBlock(
@@ -1745,9 +1764,15 @@ export function extractTranslatableMarkdownFromMineruBlock(
   return toMarkdownFragment(block, plainText);
 }
 
+interface RenderableBlockCacheEntry {
+  key: string;
+  value: RenderableMineruBlock;
+  extra?: Map<string, RenderableMineruBlock>;
+}
+
 const RENDERABLE_BLOCK_CACHE = new WeakMap<
   PositionedMineruBlock,
-  Map<string, RenderableMineruBlock>
+  RenderableBlockCacheEntry
 >();
 const MAX_RENDERABLE_PATH_VARIANTS_PER_BLOCK = 8;
 
@@ -1760,10 +1785,15 @@ export function buildRenderableBlocks(
   const cacheKey = usableMineruPath ?? '';
 
   return blocks.map((block) => {
-    let cachedByPath = RENDERABLE_BLOCK_CACHE.get(block);
-    const cached = cachedByPath?.get(cacheKey);
-    if (cached) {
-      return cached;
+    const entry = RENDERABLE_BLOCK_CACHE.get(block);
+    if (entry) {
+      if (entry.key === cacheKey) {
+        return entry.value;
+      }
+      const extraHit = entry.extra?.get(cacheKey);
+      if (extraHit) {
+        return extraHit;
+      }
     }
 
     const plainText = extractTextFromMineruBlock(block);
@@ -1802,13 +1832,16 @@ export function buildRenderableBlocks(
       isInteractive: isValidBBox(block.bbox),
     };
 
-    if (!cachedByPath) {
-      cachedByPath = new Map();
-      RENDERABLE_BLOCK_CACHE.set(block, cachedByPath);
-    } else if (cachedByPath.size >= MAX_RENDERABLE_PATH_VARIANTS_PER_BLOCK) {
-      cachedByPath.clear();
+    if (!entry) {
+      RENDERABLE_BLOCK_CACHE.set(block, { key: cacheKey, value: renderable });
+    } else {
+      if (!entry.extra) {
+        entry.extra = new Map();
+      } else if (entry.extra.size >= MAX_RENDERABLE_PATH_VARIANTS_PER_BLOCK - 1) {
+        entry.extra.clear();
+      }
+      entry.extra.set(cacheKey, renderable);
     }
-    cachedByPath.set(cacheKey, renderable);
 
     return renderable;
   });

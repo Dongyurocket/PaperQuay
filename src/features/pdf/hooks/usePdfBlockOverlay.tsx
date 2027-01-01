@@ -38,6 +38,9 @@ import {
   RESIZE_END_EVENT,
   isPaneResizeActive,
 } from '../../../ui/paneResizeSession';
+import { getHoveredBlockId, setHoveredBlock } from '../../../stores/useReaderHoverStore';
+
+const blockHasTextCache = new WeakMap<PositionedMineruBlock, boolean>();
 
 const OVERLAY_PAGE_RADIUS = 1;
 const PDF_FIT_SCALE_PRESETS = new Set(['page-width', 'page-fit', 'page-height', 'auto']);
@@ -156,6 +159,7 @@ interface UsePdfBlockOverlayOptions {
   activeHighlight: PdfHighlightTarget | null;
   activeRef: MutableRef<boolean>;
   annotations: PaperAnnotation[];
+  blockById?: ReadonlyMap<string, PositionedMineruBlock>;
   blockClickOpensQuickActions: boolean;
   blocks: PositionedMineruBlock[];
   clearPendingBlockSelect: () => void;
@@ -163,11 +167,11 @@ interface UsePdfBlockOverlayOptions {
   currentPage: number;
   documentInit: PdfJsDocumentInit | null;
   editorToolRef: MutableRef<AnnotationEditorTool>;
-  hoveredBlockId: string | null;
+  hoveredBlockId?: string | null;
   l: LocaleText;
   onAddBlockToNote?: (block: PositionedMineruBlock, selection: TextSelectionPayload) => void;
   onAskBlockInQa?: (block: PositionedMineruBlock) => void;
-  onBlockHover: (block: PositionedMineruBlock | null) => void;
+  onBlockHover?: (block: PositionedMineruBlock | null) => void;
   onBlockSelect: (block: PositionedMineruBlock, context?: PdfBlockSelectContext) => void;
   pageCount: number;
   pageSizes: Record<number, PageSize>;
@@ -183,6 +187,7 @@ interface UsePdfBlockOverlayOptions {
   retrySavedScrollRestoreRef: MutableRef<() => void>;
   sourceSignature: string;
   source: import('../../../types/reader').PdfSource;
+  tabId?: string;
   viewerRef: MutableRef<HTMLDivElement | null>;
 }
 
@@ -192,6 +197,7 @@ export function usePdfBlockOverlay({
   activeHighlight,
   activeRef,
   annotations,
+  blockById: externalBlockById,
   blockClickOpensQuickActions,
   blocks,
   clearPendingBlockSelect,
@@ -199,7 +205,7 @@ export function usePdfBlockOverlay({
   currentPage,
   documentInit,
   editorToolRef,
-  hoveredBlockId,
+  hoveredBlockId = null,
   l,
   onAddBlockToNote,
   onAskBlockInQa,
@@ -215,6 +221,7 @@ export function usePdfBlockOverlay({
   retrySavedScrollRestoreRef,
   sourceSignature,
   source,
+  tabId,
   viewerRef,
 }: UsePdfBlockOverlayOptions) {
   const [pageHosts, setPageHosts] = useState<Record<number, PageHostState>>({});
@@ -230,8 +237,11 @@ export function usePdfBlockOverlay({
   const observedPageElementsRef = useRef<Set<HTMLDivElement>>(new Set());
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
   const hoveredBlockIdRef = useRef<string | null>(hoveredBlockId);
+  const onBlockHoverRef = useRef(onBlockHover);
+  onBlockHoverRef.current = onBlockHover;
   const onAskBlockInQaRef = useRef(onAskBlockInQa);
   onAskBlockInQaRef.current = onAskBlockInQa;
+  const renderedPagesRef = useRef<Map<number, PageSize>>(new Map());
   const layoutViewportRef = useRef<PdfLayoutViewport | null>(null);
   const previewTransformRef = useRef<PdfPreviewTransform | null>(null);
   const layoutDirtyRef = useRef(false);
@@ -246,7 +256,11 @@ export function usePdfBlockOverlay({
     hoveredBlockIdRef.current = hoveredBlockId;
   }, [hoveredBlockId]);
 
-  const blockById = useMemo(() => {
+  const blockById = useMemo<ReadonlyMap<string, PositionedMineruBlock>>(() => {
+    if (externalBlockById) {
+      return externalBlockById;
+    }
+
     const map = new Map<string, PositionedMineruBlock>();
 
     for (const block of blocks) {
@@ -254,22 +268,32 @@ export function usePdfBlockOverlay({
     }
 
     return map;
-  }, [blocks]);
+  }, [blocks, externalBlockById]);
 
   const resolveBlockContentSource = useCallback(
-    (block: PositionedMineruBlock) => resolveMineruBlockContentSource(block, blockById),
+    (block: PositionedMineruBlock) =>
+      resolveMineruBlockContentSource(block, blockById as Map<string, PositionedMineruBlock>),
     [blockById],
   );
 
-  const hasTranslatableBlockText = useCallback(
-    (block: PositionedMineruBlock) => Boolean(extractTextFromMineruBlock(block).trim()),
-    [],
-  );
+  const hasTranslatableBlockText = useCallback((block: PositionedMineruBlock) => {
+    const cached = blockHasTextCache.get(block);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const computed = Boolean(extractTextFromMineruBlock(block).trim());
+    blockHasTextCache.set(block, computed);
+    return computed;
+  }, []);
 
   const blocksByPage = useMemo(() => {
     const map = new Map<number, PositionedMineruBlock[]>();
 
     for (const block of blocks) {
+      if (!blockHasTextCache.has(block)) {
+        blockHasTextCache.set(block, Boolean(extractTextFromMineruBlock(block).trim()));
+      }
+
       if (!shouldCreateHotspot(block)) {
         continue;
       }
@@ -281,6 +305,24 @@ export function usePdfBlockOverlay({
 
     return map;
   }, [blocks]);
+
+  const renderedPageByIndex = useMemo(() => {
+    const nextMap = new Map<number, PageSize>();
+    for (const [key, host] of Object.entries(pageHosts)) {
+      const pageIndex = Number(key);
+      if (!host || host.width <= 0 || host.height <= 0) {
+        continue;
+      }
+      const previous = renderedPagesRef.current.get(pageIndex);
+      if (previous && previous.width === host.width && previous.height === host.height) {
+        nextMap.set(pageIndex, previous);
+      } else {
+        nextMap.set(pageIndex, { width: host.width, height: host.height });
+      }
+    }
+    renderedPagesRef.current = nextMap;
+    return nextMap;
+  }, [pageHosts]);
 
   const activeBlock = activeBlockId ? blockById.get(activeBlockId) ?? null : null;
   const hoveredBlock = hoveredBlockId ? blockById.get(hoveredBlockId) ?? null : null;
@@ -1115,42 +1157,39 @@ export function usePdfBlockOverlay({
       return undefined;
     }
 
-    let pendingHoverBlock: PositionedMineruBlock | null = null;
-    let hoverAnimationFrame: number | null = null;
+    let pendingMove: {
+      target: EventTarget | null;
+      clientX: number;
+      clientY: number;
+    } | null = null;
+    let moveAnimationFrame: number | null = null;
 
-    const flushBlockHover = () => {
-      hoverAnimationFrame = null;
-
-      const block = pendingHoverBlock;
-      pendingHoverBlock = null;
+    const commitBlockHover = (block: PositionedMineruBlock | null) => {
       const nextBlockId = block?.blockId ?? null;
+
+      if (tabId) {
+        hoveredBlockIdRef.current = nextBlockId;
+        if (getHoveredBlockId(tabId) === nextBlockId) {
+          return;
+        }
+        setHoveredBlock(tabId, nextBlockId);
+        return;
+      }
 
       if (hoveredBlockIdRef.current === nextBlockId) {
         return;
       }
 
       hoveredBlockIdRef.current = nextBlockId;
-      onBlockHover(block);
+      onBlockHoverRef.current?.(block);
     };
 
-    const emitBlockHover = (block: PositionedMineruBlock | null) => {
-      const nextBlockId = block?.blockId ?? null;
-      const pendingBlockId = pendingHoverBlock?.blockId ?? null;
-
-      if (
-        (hoverAnimationFrame === null && hoveredBlockIdRef.current === nextBlockId) ||
-        (hoverAnimationFrame !== null && pendingBlockId === nextBlockId)
-      ) {
-        return;
+    const cancelPendingMove = () => {
+      if (moveAnimationFrame !== null) {
+        window.cancelAnimationFrame(moveAnimationFrame);
+        moveAnimationFrame = null;
       }
-
-      pendingHoverBlock = block;
-
-      if (hoverAnimationFrame !== null) {
-        return;
-      }
-
-      hoverAnimationFrame = window.requestAnimationFrame(flushBlockHover);
+      pendingMove = null;
     };
 
     const getPointerPageTarget = (event: PointerEvent | MouseEvent) =>
@@ -1161,7 +1200,7 @@ export function usePdfBlockOverlay({
         return null;
       }
 
-      return pageHosts[pageTarget.pageIndex] ?? getRenderedPageSize(pageTarget.pageElement);
+      return pageHostsRef.current[pageTarget.pageIndex] ?? getRenderedPageSize(pageTarget.pageElement);
     };
 
     const resolvePointerBlockHit = (event: MouseEvent | PointerEvent) => {
@@ -1216,12 +1255,76 @@ export function usePdfBlockOverlay({
       };
     };
 
+    const runPendingMoveHitTest = () => {
+      moveAnimationFrame = null;
+      const move = pendingMove;
+      pendingMove = null;
+
+      if (!move) {
+        return;
+      }
+
+      if (editorToolRef.current !== 'none') {
+        commitBlockHover(null);
+        return;
+      }
+
+      if (hasActiveTextSelection() || isAnnotationUiTarget(move.target)) {
+        return;
+      }
+
+      const pageTarget = getPageTargetFromEvent(
+        move.target,
+        move.clientX,
+        move.clientY,
+        viewer,
+      );
+
+      if (!pageTarget) {
+        commitBlockHover(null);
+        return;
+      }
+
+      const pageBlocks = blocksByPage.get(pageTarget.pageIndex) ?? [];
+      const renderedPage = getPointerRenderedPage(pageTarget);
+
+      if (!renderedPage) {
+        commitBlockHover(null);
+        return;
+      }
+
+      const originalPage = resolveOriginalPageForSources(
+        pageTarget.pageIndex,
+        renderedPage,
+        pageBlocks,
+      );
+
+      if (!originalPage) {
+        commitBlockHover(null);
+        return;
+      }
+
+      const hit = resolvePdfBlockHitByPoint(
+        move.clientX,
+        move.clientY,
+        pageTarget.pageElement,
+        pageBlocks,
+        originalPage,
+        renderedPage,
+        resolveBlockContentSource,
+        hasTranslatableBlockText,
+      );
+
+      commitBlockHover(hit?.block ?? null);
+    };
+
     const handlePointerDown = (event: PointerEvent) => {
       clearPendingBlockSelect();
 
       if (editorToolRef.current !== 'none') {
         pointerStartRef.current = null;
-        emitBlockHover(null);
+        cancelPendingMove();
+        commitBlockHover(null);
         return;
       }
 
@@ -1244,52 +1347,24 @@ export function usePdfBlockOverlay({
 
     const handlePointerMove = (event: PointerEvent) => {
       if (editorToolRef.current !== 'none') {
-        emitBlockHover(null);
+        cancelPendingMove();
+        commitBlockHover(null);
         return;
       }
 
-      if (event.buttons !== 0 || hasActiveTextSelection() || isAnnotationUiTarget(event.target)) {
+      if (event.buttons !== 0) {
         return;
       }
 
-      const pageTarget = getPointerPageTarget(event);
+      pendingMove = {
+        target: event.target,
+        clientX: event.clientX,
+        clientY: event.clientY,
+      };
 
-      if (!pageTarget) {
-        emitBlockHover(null);
-        return;
+      if (moveAnimationFrame === null) {
+        moveAnimationFrame = window.requestAnimationFrame(runPendingMoveHitTest);
       }
-
-      const pageBlocks = blocksByPage.get(pageTarget.pageIndex) ?? [];
-      const renderedPage = getPointerRenderedPage(pageTarget);
-
-      if (!renderedPage) {
-        emitBlockHover(null);
-        return;
-      }
-
-      const originalPage = resolveOriginalPageForSources(
-        pageTarget.pageIndex,
-        renderedPage,
-        pageBlocks,
-      );
-
-      if (!originalPage) {
-        emitBlockHover(null);
-        return;
-      }
-
-      const hit = resolvePdfBlockHitByPoint(
-        event.clientX,
-        event.clientY,
-        pageTarget.pageElement,
-        pageBlocks,
-        originalPage,
-        renderedPage,
-        resolveBlockContentSource,
-        hasTranslatableBlockText,
-      );
-
-      emitBlockHover(hit?.block ?? null);
     };
 
     const handlePointerUp = (event: PointerEvent) => {
@@ -1479,7 +1554,8 @@ export function usePdfBlockOverlay({
         return;
       }
 
-      emitBlockHover(null);
+      cancelPendingMove();
+      commitBlockHover(null);
     };
 
     viewer.addEventListener('pointerdown', handlePointerDown);
@@ -1490,14 +1566,15 @@ export function usePdfBlockOverlay({
     viewer.addEventListener('contextmenu', handleContextMenu, true);
 
     return () => {
-      if (hoverAnimationFrame !== null) {
-        window.cancelAnimationFrame(hoverAnimationFrame);
-      }
+      cancelPendingMove();
 
-      pendingHoverBlock = null;
       if (hoveredBlockIdRef.current !== null) {
         hoveredBlockIdRef.current = null;
-        onBlockHover(null);
+        if (tabId) {
+          setHoveredBlock(tabId, null);
+        } else {
+          onBlockHoverRef.current?.(null);
+        }
       }
 
       viewer.removeEventListener('pointerdown', handlePointerDown);
@@ -1513,19 +1590,19 @@ export function usePdfBlockOverlay({
     blocksByPage,
     clearPendingBlockSelect,
     editorToolRef,
-    onBlockHover,
     onBlockSelect,
     onAddBlockToNote,
-    pageHosts,
     pendingBlockSelectTimerRef,
     buildBlockPdfLocation,
     hasTranslatableBlockText,
     resolveBlockContentSource,
     resolveOriginalPageForSources,
+    tabId,
     viewerRef,
   ]);
 
   return {
+    activeBlock,
     annotationsByPage,
     blockById,
     blockContextMenu,
@@ -1533,9 +1610,11 @@ export function usePdfBlockOverlay({
     blocksByPage,
     commitPdfPagesInitLayout,
     finalizePdfZoomAction,
+    hoveredBlock,
     overlayPageIndexes,
     pageHosts,
     refreshPdfViewerLayout,
+    renderedPageByIndex,
     resetPageHosts,
     resolveOverlayPageOriginal,
     setBlockContextMenu,

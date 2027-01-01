@@ -316,7 +316,9 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
           return;
         }
 
-        const targetBlock = flatBlocks.find((block) => block.blockId === targetAnnotation.blockId);
+        const targetBlock = blockById
+          ? blockById.get(targetAnnotation.blockId)
+          : flatBlocks.find((block) => block.blockId === targetAnnotation.blockId);
 
         if (!targetBlock) {
           setStatusMessage(lRef.current('该批注对应的结构块已不存在', 'The block linked to this annotation no longer exists'));
@@ -335,6 +337,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
       [
         activateBlock,
         annotations,
+        blockById,
         flatBlocks,
         handleJumpToNote,
         handleJumpToNoteAnchor,

@@ -15,10 +15,13 @@ const TABLE_SLOT_MAX_CHARS_PER_REQUEST = 4_000;
 export type TranslationTextFn = (zh: string, en: string) => string;
 
 export interface IncrementalTranslationProgress {
+  /** 本批次新增成功的译文块（约 10 块），热路径优先消费此增量而非全量拷贝。 */
+  deltaTranslations: TranslationMap;
   failedBlockCount: number;
   pendingCount: number;
   totalBlocks: number;
   translatedCount: number;
+  /** 向后兼容的全量译文快照（惰性构造，仅在旧调用方访问该属性时生成）。 */
   translations: TranslationMap;
 }
 
@@ -307,10 +310,9 @@ export async function translateBlocksBestEffort({
   );
   const failedBlocksById = new Map<string, TranslationBlockInput>();
   const failureMessages: string[] = [];
-  const pendingBlocks = getPendingTranslationBlocks(
-    requestedBlocks,
-    Object.fromEntries(collectedTranslations),
-  );
+  // collectedTranslations 已由 buildAllowedTranslationMap 归一化，直接 O(N) 过滤待翻块，
+  // 避免初始化阶段再对全量译文执行 Object.fromEntries + 20,000 次正则校验。
+  const pendingBlocks = requestedBlocks.filter((block) => !collectedTranslations.has(block.blockId));
   const batches = chunkTranslationBlocks(pendingBlocks, batchSize);
 
   if (requestedBlocks.length === 0) {
@@ -325,29 +327,37 @@ export async function translateBlocksBestEffort({
   }
 
   let progressChain = Promise.resolve();
-  const emitProgress = () => {
+  const emitProgress = (deltaTranslations: TranslationMap = {}) => {
     if (!onProgress) {
       return progressChain;
     }
 
-    const translations = Object.fromEntries(collectedTranslations);
-    const translatedCount = Object.keys(translations).length;
+    const translatedCount = collectedTranslations.size;
+    const failedBlockCount = failedBlocksById.size;
+    const pendingCount = Math.max(0, requestedBlocks.length - translatedCount);
+    const totalBlocks = requestedBlocks.length;
+    let cachedTranslations: TranslationMap | null = null;
+    const progress: IncrementalTranslationProgress = {
+      deltaTranslations,
+      failedBlockCount,
+      pendingCount,
+      totalBlocks,
+      translatedCount,
+      get translations(): TranslationMap {
+        if (!cachedTranslations) {
+          cachedTranslations = Object.fromEntries(collectedTranslations);
+        }
+        return cachedTranslations;
+      },
+    };
 
-    progressChain = progressChain.then(() =>
-      onProgress({
-        failedBlockCount: failedBlocksById.size,
-        pendingCount: Math.max(0, requestedBlocks.length - translatedCount),
-        totalBlocks: requestedBlocks.length,
-        translatedCount,
-        translations,
-      }),
-    );
+    progressChain = progressChain.then(() => onProgress(progress));
 
     return progressChain;
   };
 
   if (batches.length === 0) {
-    await emitProgress();
+    await emitProgress({});
 
     const translations = Object.fromEntries(collectedTranslations);
 
@@ -356,7 +366,7 @@ export async function translateBlocksBestEffort({
       failedBlocks: [],
       failureMessages: [],
       totalBlocks: requestedBlocks.length,
-      translatedCount: Object.keys(translations).length,
+      translatedCount: collectedTranslations.size,
       translations,
     };
   }
@@ -453,7 +463,7 @@ export async function translateBlocksBestEffort({
           const reconstructed = reconstructTranslatedTablePayload(tablePayload, slotTranslations);
           collectedTranslations.set(structuredTableBlock.blockId, reconstructed);
           failedBlocksById.delete(structuredTableBlock.blockId);
-          await emitProgress();
+          await emitProgress({ [structuredTableBlock.blockId]: reconstructed });
         } catch (error) {
           if (signal?.aborted) {
             return;
@@ -465,7 +475,7 @@ export async function translateBlocksBestEffort({
           }
 
           failedBlocksById.set(structuredTableBlock.blockId, structuredTableBlock);
-          await emitProgress();
+          await emitProgress({});
         }
 
         continue;
@@ -515,10 +525,11 @@ export async function translateBlocksBestEffort({
             failedBlocksById.set(block.blockId, block);
           }
 
-          await emitProgress();
+          await emitProgress({});
           continue;
         }
 
+        const deltaTranslations: TranslationMap = {};
         for (const block of batch) {
           const translatedText = nextTranslations.get(block.blockId);
 
@@ -528,10 +539,11 @@ export async function translateBlocksBestEffort({
           }
 
           collectedTranslations.set(block.blockId, translatedText);
+          deltaTranslations[block.blockId] = translatedText;
           failedBlocksById.delete(block.blockId);
         }
 
-        await emitProgress();
+        await emitProgress(deltaTranslations);
       } catch (error) {
         if (signal?.aborted) {
           return;
@@ -547,7 +559,7 @@ export async function translateBlocksBestEffort({
           failedBlocksById.set(block.blockId, block);
         }
 
-        await emitProgress();
+        await emitProgress({});
       }
     }
   };

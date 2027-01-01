@@ -1,6 +1,6 @@
 import { Button, IconButton } from '../../ui/button';
 import { hasVisibleReaderLayer } from '../reader/readerEscape';
-import { useEffect, useRef, useState, type RefObject, type MutableRefObject } from 'react';
+import { memo, useEffect, useRef, useState, type RefObject, type MutableRefObject } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { createPortal } from 'react-dom';
 import { NOTE_CHANGED_EVENT } from '../../app/appEvents';
@@ -82,7 +82,7 @@ async function loadAnnotations(id:string) {
     .sort((a,b) => a.pdfLocation!.pageNumber - b.pdfLocation!.pageNumber);
 }
 
-export function PdfAnnotationLayer({ notes, original, rendered }: {
+export const PdfAnnotationLayer = memo(function PdfAnnotationLayer({ notes, original, rendered }: {
   notes:Note[]; original:PageSize; rendered:PageSize;
 }) {
   const l = useLocaleText();
@@ -100,7 +100,7 @@ export function PdfAnnotationLayer({ notes, original, rendered }: {
       </div>;
     })}
   </div>;
-}
+});
 
 export function PdfSelectionActions({ paperId, selection, name, container, dismiss, toolbarColor, highlightRef, host }: {
   paperId:string; selection:TextSelectionPayload; name:string; container:RefObject<HTMLDivElement | null>;

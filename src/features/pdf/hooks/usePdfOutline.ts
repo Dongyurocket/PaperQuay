@@ -148,6 +148,7 @@ type MutableRef<T> = { current: T };
 export type PdfSidebarTab = 'thumbnails' | 'outline';
 
 interface UsePdfOutlineOptions {
+  blockById?: ReadonlyMap<string, PositionedMineruBlock>;
   blocks: PositionedMineruBlock[];
   currentPageRef: MutableRef<number>;
   documentInit: PdfJsDocumentInit | null;
@@ -238,6 +239,7 @@ async function resolveOutlineDestinationPageIndex(
 }
 
 export function usePdfOutline({
+  blockById,
   blocks,
   currentPageRef,
   documentInit,
@@ -258,6 +260,8 @@ export function usePdfOutline({
   const [outlineError, setOutlineError] = useState('');
   // 仅作 canGoBack 的重渲染信号；真实栈在 outlineBackStackRef
   const [outlineBackCount, setOutlineBackCount] = useState(0);
+  const blockByIdRef = useRef<ReadonlyMap<string, PositionedMineruBlock> | undefined>(blockById);
+  blockByIdRef.current = blockById;
   const blocksRef = useRef<PositionedMineruBlock[]>(blocks);
   const mineruOutlineIndexRef = useRef(mineruOutlineIndex);
   mineruOutlineIndexRef.current = mineruOutlineIndex;
@@ -403,7 +407,8 @@ export function usePdfOutline({
 
       if (item.source === 'mineru-heading') {
         const block = item.blockId
-          ? blocksRef.current.find((entry) => entry.blockId === item.blockId)
+          ? blockByIdRef.current?.get(item.blockId) ??
+            blocksRef.current.find((entry) => entry.blockId === item.blockId)
           : undefined;
         if (block && onOutlineNavigateBlockRef.current) {
           onOutlineNavigateBlockRef.current(block);

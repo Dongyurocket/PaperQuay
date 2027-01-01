@@ -26,6 +26,7 @@ import {
   NATIVE_PAPER_UPDATED_EVENT,
 } from '../libraryEvents';
 import { toast } from '../../../ui/toast';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
 import type { LiteratureLibraryDemoState } from '../literatureLibraryUtils';
 import {
   computeDemoSmartViewCounts,
@@ -117,21 +118,37 @@ export function useSavedLibraryViews({
       EXTERNAL_LIBRARY_WRITE_EVENT,
       RAG_INDEX_STATUS_UPDATED_EVENT,
     ];
+    let pendingDuringResize = false;
     const schedule = () => {
+      if (isPaneResizeActive()) {
+        pendingDuringResize = true;
+        return;
+      }
       if (timer !== null) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = null;
+        if (isPaneResizeActive()) {
+          pendingDuringResize = true;
+          return;
+        }
         setMutationVersion((value) => value + 1);
       }, 120);
+    };
+    const handleResizeEnd = () => {
+      if (!pendingDuringResize || isPaneResizeActive()) return;
+      pendingDuringResize = false;
+      schedule();
     };
     for (const eventName of events) {
       window.addEventListener(eventName, schedule);
     }
+    window.addEventListener(RESIZE_END_EVENT, handleResizeEnd);
     return () => {
       if (timer !== null) clearTimeout(timer);
       for (const eventName of events) {
         window.removeEventListener(eventName, schedule);
       }
+      window.removeEventListener(RESIZE_END_EVENT, handleResizeEnd);
     };
   }, [demoMode]);
 

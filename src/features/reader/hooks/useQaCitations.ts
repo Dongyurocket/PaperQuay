@@ -62,7 +62,22 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     setStatusMessage,
     setWorkspaceStage,
   } = state;
-  const { activateBlock, pdfPageCount } = documentApi;
+  const { activateBlock, blockById, blocksByPage, pdfPageCount } = documentApi;
+
+  const resolveBlockById = useCallback(
+    (blockId: string) =>
+      blockById
+        ? blockById.get(blockId) ?? null
+        : flatBlocks.find((block) => block.blockId === blockId) ?? null,
+    [blockById, flatBlocks],
+  );
+  const resolveBlocksOnPage = useCallback(
+    (pageIndex: number) =>
+      blocksByPage
+        ? blocksByPage.get(pageIndex) ?? []
+        : flatBlocks.filter((block) => block.pageIndex === pageIndex),
+    [blocksByPage, flatBlocks],
+  );
 
   const [ragContextCitation, setRagContextCitation] = useState<DocumentChatCitation | null>(null);
   const capturingLocallyRef = useRef(false);
@@ -99,10 +114,10 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     (slice: RagChunkContextSlice) => {
       const samePageBlocks =
         slice.pageIndex !== null
-          ? flatBlocks.filter((block) => block.pageIndex === slice.pageIndex)
+          ? resolveBlocksOnPage(slice.pageIndex)
           : [];
       const targetBlock =
-        (slice.blockId ? flatBlocks.find((block) => block.blockId === slice.blockId) : null) ??
+        (slice.blockId ? resolveBlockById(slice.blockId) : null) ??
         samePageBlocks.find((block) => block.type !== 'title') ??
         samePageBlocks[0] ??
         null;
@@ -160,9 +175,10 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     },
     [
       activateBlock,
-      flatBlocks,
       lRef,
       pdfPageCount,
+      resolveBlockById,
+      resolveBlocksOnPage,
       setActiveBlockId,
       setActivePdfHighlight,
       setHoveredBlockId,
@@ -221,13 +237,13 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
       }
       const samePageBlocks =
         citation.pageIndex !== null && citation.pageIndex !== undefined
-          ? flatBlocks.filter((block) => block.pageIndex === citation.pageIndex)
+          ? resolveBlocksOnPage(citation.pageIndex)
           : [];
       const samePageBodyBlock =
         samePageBlocks.find((block) => block.type !== 'title') ?? samePageBlocks[0] ?? null;
       const targetBlock =
         (citation.blockId
-          ? flatBlocks.find((block) => block.blockId === citation.blockId)
+          ? resolveBlockById(citation.blockId)
           : null) ??
         samePageBodyBlock;
 
@@ -290,10 +306,11 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
       activateBlock,
       assistantDetached,
       currentDocument,
-      flatBlocks,
       handleOpenCitationInNewTab,
       lRef,
       pdfPageCount,
+      resolveBlockById,
+      resolveBlocksOnPage,
       setActiveBlockId,
       setActivePdfHighlight,
       setAssistantActivePanel,

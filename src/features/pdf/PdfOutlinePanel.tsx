@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Check,
   ChevronDown,
@@ -14,12 +14,16 @@ import {
 import type { RagOutlineTreeNode } from '../../types/reader';
 import { cn } from '../../utils/cn';
 import {
+  areVirtualWindowsEqual,
+  resolveVirtualWindow,
+  type VirtualWindow,
+} from '../../utils/virtualWindow';
+import {
   formatOutlineNodePageRange,
   resolveOutlineNodeZeroBasedPageRange,
 } from '../reader/longDocQaHelpers';
 import {
   filterOutline,
-  findActiveOutlineId,
   flattenOutline,
   type ReaderOutlineItem,
 } from './pdfOutline';
@@ -45,7 +49,95 @@ export interface PdfOutlinePanelProps {
   onToggleSectionScope?: (node: RagOutlineTreeNode) => void;
 }
 
-const OUTLINE_ROW_ESTIMATE_PX = 30;
+export const OUTLINE_ROW_ESTIMATE_PX = 30;
+export const OUTLINE_VIRTUAL_OVERSCAN = 10;
+const OUTLINE_VIEWPORT_FALLBACK_PX = 480;
+
+export interface OutlinePageLookup {
+  entries: Array<{ id: string; pageIndex: number }>;
+  isPageSorted: boolean;
+}
+
+export function resolveOutlineVirtualWindow(
+  itemCount: number,
+  scrollTop: number,
+  viewportHeight: number,
+  overscan = OUTLINE_VIRTUAL_OVERSCAN,
+): VirtualWindow {
+  return resolveVirtualWindow({
+    itemCount: Math.max(0, itemCount),
+    getItemSize: () => OUTLINE_ROW_ESTIMATE_PX,
+    scrollOffset: scrollTop,
+    viewportSize: viewportHeight,
+    overscan,
+  });
+}
+
+/**
+ * 一次性按先序遍历提取所有带页码的大纲条目并检测是否按页非递减有序，
+ * 使翻页时的当前章节高亮查找从 O(M) 整树遍历降至 O(log M) 二分查找。
+ */
+export function buildOutlinePageLookup(items: readonly ReaderOutlineItem[]): OutlinePageLookup {
+  const entries: Array<{ id: string; pageIndex: number }> = [];
+  let isPageSorted = true;
+  let previousPageIndex = Number.NEGATIVE_INFINITY;
+
+  const walk = (list: readonly ReaderOutlineItem[]) => {
+    for (const item of list) {
+      if (typeof item.pageIndex === 'number' && Number.isFinite(item.pageIndex)) {
+        if (item.pageIndex < previousPageIndex) {
+          isPageSorted = false;
+        }
+        previousPageIndex = item.pageIndex;
+        entries.push({ id: item.id, pageIndex: item.pageIndex });
+      }
+      if (item.children.length > 0) {
+        walk(item.children);
+      }
+    }
+  };
+
+  walk(items);
+  return { entries, isPageSorted };
+}
+
+/**
+ * 查找 `pageIndex <= currentPageIndex` 的最后一项（与 `findActiveOutlineId` 语义完全一致）。
+ * 当条目按页非递减有序时走 O(log M) 上界二分；极少数乱序原生书签回退线性扫描。
+ */
+export function findActiveOutlineIdBinarySearch(
+  lookup: OutlinePageLookup,
+  currentPageIndex: number,
+): string | null {
+  const { entries, isPageSorted } = lookup;
+  if (entries.length === 0) {
+    return null;
+  }
+
+  if (isPageSorted) {
+    let low = 0;
+    let high = entries.length - 1;
+    let matchIndex = -1;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      if (entries[mid].pageIndex <= currentPageIndex) {
+        matchIndex = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return matchIndex >= 0 ? entries[matchIndex].id : null;
+  }
+
+  let activeId: string | null = null;
+  for (let index = 0; index < entries.length; index += 1) {
+    if (entries[index].pageIndex <= currentPageIndex) {
+      activeId = entries[index].id;
+    }
+  }
+  return activeId;
+}
 
 function normalizeHeadingTitle(title: string): string {
   return title.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -125,7 +217,19 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
 }: PdfOutlinePanelProps) {
   const [query, setQuery] = useState('');
   const [expandedSummaryNodeId, setExpandedSummaryNodeId] = useState<string | null>(null);
+  const [scrollMetrics, setScrollMetrics] = useState({
+    scrollTop: 0,
+    viewportHeight: OUTLINE_VIEWPORT_FALLBACK_PX,
+  });
   const listRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusIndexRef = useRef<number | null>(null);
+  const lastWindowRef = useRef<VirtualWindow>({
+    startIndex: 0,
+    endIndex: 0,
+    paddingStart: 0,
+    paddingEnd: 0,
+    totalSize: 0,
+  });
 
   const effectiveItems = useMemo(() => {
     if (items.length > 0) return items;
@@ -160,29 +264,183 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
     () => flattenOutline(visibleItems, searching ? new Set<string>() : collapsedIds),
     [visibleItems, searching, collapsedIds],
   );
+  const rowIndexById = useMemo(() => {
+    const indexMap = new Map<string, number>();
+    for (let index = 0; index < rows.length; index += 1) {
+      indexMap.set(rows[index].item.id, index);
+    }
+    return indexMap;
+  }, [rows]);
+  const outlinePageLookup = useMemo(
+    () => buildOutlinePageLookup(effectiveItems),
+    [effectiveItems],
+  );
   const activeId = useMemo(
-    () => findActiveOutlineId(effectiveItems, Math.max(0, currentPage - 1)),
-    [effectiveItems, currentPage],
+    () => findActiveOutlineIdBinarySearch(outlinePageLookup, Math.max(0, currentPage - 1)),
+    [outlinePageLookup, currentPage],
   );
 
-  // 当前位置行滚动到可视区域（仅未搜索时跟随）
+  const outlineWindow = useMemo(
+    () =>
+      resolveOutlineVirtualWindow(
+        rows.length,
+        scrollMetrics.scrollTop,
+        scrollMetrics.viewportHeight,
+      ),
+    [rows.length, scrollMetrics.scrollTop, scrollMetrics.viewportHeight],
+  );
+  lastWindowRef.current = outlineWindow;
+
+  const syncScrollMetrics = useCallback(
+    (nextScrollTop?: number, nextViewportHeight?: number) => {
+      const scroller = listRef.current;
+      const scrollTop = nextScrollTop ?? scroller?.scrollTop ?? 0;
+      const viewportHeight =
+        nextViewportHeight ??
+        (scroller && scroller.clientHeight > 0
+          ? scroller.clientHeight
+          : OUTLINE_VIEWPORT_FALLBACK_PX);
+      const nextWindow = resolveOutlineVirtualWindow(rows.length, scrollTop, viewportHeight);
+      if (areVirtualWindowsEqual(lastWindowRef.current, nextWindow)) {
+        return;
+      }
+      setScrollMetrics({ scrollTop, viewportHeight });
+    },
+    [rows.length],
+  );
+
+  useEffect(() => {
+    const scroller = listRef.current;
+    if (!scroller) {
+      return undefined;
+    }
+
+    syncScrollMetrics(
+      scroller.scrollTop,
+      scroller.clientHeight || OUTLINE_VIEWPORT_FALLBACK_PX,
+    );
+
+    if (typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+
+    const observer = new ResizeObserver(() => {
+      syncScrollMetrics();
+    });
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [syncScrollMetrics]);
+
+  // 当前位置行滚动到可视区域（仅未搜索时跟随）：使用 index * 30 计算位置，避免 querySelector + offsetTop 强回流
   useEffect(() => {
     if (!activeId || searching) {
       return;
     }
 
+    const activeIndex = rowIndexById.get(activeId);
     const scroller = listRef.current;
-    const target = scroller?.querySelector<HTMLElement>(`[data-outline-id="${activeId}"]`);
-    if (!scroller || !target) {
+    if (activeIndex === undefined || !scroller) {
       return;
     }
 
+    const rowTop = activeIndex * OUTLINE_ROW_ESTIMATE_PX;
+    const rowBottom = rowTop + OUTLINE_ROW_ESTIMATE_PX;
+    const viewHeight = scroller.clientHeight || OUTLINE_VIEWPORT_FALLBACK_PX;
     const viewTop = scroller.scrollTop;
-    const viewBottom = viewTop + scroller.clientHeight;
-    if (target.offsetTop < viewTop || target.offsetTop + target.offsetHeight > viewBottom) {
-      scroller.scrollTop = Math.max(0, target.offsetTop - scroller.clientHeight / 3);
+    const viewBottom = viewTop + viewHeight;
+
+    if (rowTop < viewTop || rowBottom > viewBottom) {
+      const nextScrollTop = Math.max(0, rowTop - viewHeight / 3);
+      scroller.scrollTop = nextScrollTop;
+      syncScrollMetrics(nextScrollTop, viewHeight);
     }
-  }, [activeId, searching, rows.length]);
+  }, [activeId, rowIndexById, searching, syncScrollMetrics]);
+
+  useEffect(() => {
+    const targetIndex = pendingFocusIndexRef.current;
+    if (targetIndex === null) {
+      return;
+    }
+    if (targetIndex < outlineWindow.startIndex || targetIndex >= outlineWindow.endIndex) {
+      return;
+    }
+    pendingFocusIndexRef.current = null;
+    const button = listRef.current?.querySelector<HTMLButtonElement>(
+      `[data-outline-row-index="${targetIndex}"] button[data-outline-nav="true"]`,
+    );
+    button?.focus();
+  }, [outlineWindow.endIndex, outlineWindow.startIndex]);
+
+  const focusRowAtIndex = useCallback(
+    (targetIndex: number) => {
+      if (rows.length === 0) {
+        return;
+      }
+      const clampedIndex = Math.max(0, Math.min(rows.length - 1, targetIndex));
+      const scroller = listRef.current;
+      if (scroller) {
+        const rowTop = clampedIndex * OUTLINE_ROW_ESTIMATE_PX;
+        const rowBottom = rowTop + OUTLINE_ROW_ESTIMATE_PX;
+        const viewHeight = scroller.clientHeight || OUTLINE_VIEWPORT_FALLBACK_PX;
+        const viewTop = scroller.scrollTop;
+        const viewBottom = viewTop + viewHeight;
+        if (rowTop < viewTop) {
+          scroller.scrollTop = rowTop;
+          syncScrollMetrics(rowTop, viewHeight);
+        } else if (rowBottom > viewBottom) {
+          const nextScrollTop = Math.max(0, rowBottom - viewHeight);
+          scroller.scrollTop = nextScrollTop;
+          syncScrollMetrics(nextScrollTop, viewHeight);
+        }
+      }
+
+      const button = scroller?.querySelector<HTMLButtonElement>(
+        `[data-outline-row-index="${clampedIndex}"] button[data-outline-nav="true"]`,
+      );
+      if (button) {
+        pendingFocusIndexRef.current = null;
+        button.focus();
+      } else {
+        pendingFocusIndexRef.current = clampedIndex;
+      }
+    },
+    [rows.length, syncScrollMetrics],
+  );
+
+  const handleRowKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLButtonElement>, rowIndex: number) => {
+      const row = rows[rowIndex];
+      if (!row) {
+        return;
+      }
+
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        focusRowAtIndex(rowIndex + 1);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        focusRowAtIndex(rowIndex - 1);
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        focusRowAtIndex(0);
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        focusRowAtIndex(rows.length - 1);
+      } else if (event.key === 'ArrowRight' && row.hasChildren && row.collapsed) {
+        event.preventDefault();
+        onToggleCollapsed(row.item.id);
+      } else if (event.key === 'ArrowLeft' && row.hasChildren && !row.collapsed) {
+        event.preventDefault();
+        onToggleCollapsed(row.item.id);
+      }
+    },
+    [focusRowAtIndex, onToggleCollapsed, rows],
+  );
+
+  const visibleRowSlice = useMemo(
+    () => rows.slice(outlineWindow.startIndex, outlineWindow.endIndex),
+    [outlineWindow.endIndex, outlineWindow.startIndex, rows],
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -223,6 +481,7 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
         ref={listRef}
         data-wheel-scroll-target
         className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-1.5 py-2"
+        onScroll={() => syncScrollMetrics()}
       >
         {loading ? (
           <div className="px-2 py-6 text-center text-xs text-[var(--pq-text-faint)] dark:text-[var(--pq-text-faint)]">
@@ -240,8 +499,15 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
               : l('本文档没有可用目录', 'No outline available for this document')}
           </div>
         ) : (
+          <div
+            style={{
+              paddingTop: outlineWindow.paddingStart,
+              paddingBottom: outlineWindow.paddingEnd,
+            }}
+          >
           <ul className="space-y-0.5">
-            {rows.map(({ item, depth, hasChildren, collapsed }) => {
+            {visibleRowSlice.map(({ item, depth, hasChildren, collapsed }, offset) => {
+              const rowIndex = outlineWindow.startIndex + offset;
               const isActive = item.id === activeId;
               const matchedNode = nodeTree?.length
                 ? resolveMatchingOutlineNode(item, nodeById, nodesByTitle)
@@ -256,7 +522,11 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
               );
               const isScoped = Boolean(matchedNode && selectedNodeSet.has(matchedNode.nodeId));
               return (
-                <li key={item.id} className="pq-outline-row">
+                <li
+                  key={item.id}
+                  data-outline-row-index={rowIndex}
+                  className="pq-outline-row"
+                >
                   <div
                     data-outline-id={item.id}
                     data-node-id={matchedNode?.nodeId}
@@ -268,7 +538,10 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
                           ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-text)]'
                           : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)]',
                     )}
-                    style={{ paddingLeft: `${(depth - 1) * 12 + 2}px` }}
+                    style={{
+                      paddingLeft: `${(depth - 1) * 12 + 2}px`,
+                      minHeight: OUTLINE_ROW_ESTIMATE_PX,
+                    }}
                   >
                     {hasChildren ? (
                       <button
@@ -288,7 +561,9 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
                     )}
                     <button
                       type="button"
+                      data-outline-nav="true"
                       onClick={() => onNavigate(item)}
+                      onKeyDown={(event) => handleRowKeyDown(event, rowIndex)}
                       title={pageRangeLabel ? `${item.title} (${pageRangeLabel})` : item.title}
                       className={cn(
                         'min-w-0 flex-1 truncate py-1.5 text-left text-xs leading-5',
@@ -414,6 +689,7 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
               );
             })}
           </ul>
+          </div>
         )}
       </div>
     </div>

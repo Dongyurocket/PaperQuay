@@ -13,7 +13,12 @@ import {
   estimatePdfDocumentBytes,
 } from '../reader/readerResourceBudget';
 import { buildPdfJsDocumentInit, getPdfSourceSignature } from './pdfDocumentSource';
-import { releasePdfDocument, releasePdfLoadingTask, resolveBBoxBaseSize } from './pdfViewerUtils';
+import {
+  isPdfLifecycleCancellation,
+  releasePdfDocument,
+  releasePdfLoadingTask,
+  resolveBBoxBaseSize,
+} from './pdfViewerUtils';
 
 if (typeof window !== 'undefined' && GlobalWorkerOptions && workerUrl) {
   GlobalWorkerOptions.workerSrc = workerUrl;
@@ -183,6 +188,98 @@ interface CachedPdfDocEntry {
 
 type PdfPageProxy = Awaited<ReturnType<PDFDocumentProxy['getPage']>>;
 
+interface ActivePdfDocRegistration {
+  token: symbol;
+  doc: PDFDocumentProxy;
+}
+
+const activePdfDocRegistry = new Map<string, ActivePdfDocRegistration[]>();
+
+function resolveActivePdfRegistryKey(sourceOrKey: PdfSource | string): string {
+  if (typeof sourceOrKey === 'string') {
+    const trimmed = sourceOrKey.trim();
+    return trimmed || 'default-pdf';
+  }
+  return getPdfSourceSignature(sourceOrKey) || 'default-pdf';
+}
+
+function isActivePdfProxyUsable(doc: PDFDocumentProxy | null | undefined): doc is PDFDocumentProxy {
+  if (!doc || typeof doc.getPage !== 'function') {
+    return false;
+  }
+
+  const candidate = doc as PDFDocumentProxy & {
+    destroyed?: boolean;
+    _transport?: {
+      destroyed?: boolean;
+      messageHandler?: unknown;
+    };
+  };
+
+  if (candidate.destroyed === true) {
+    return false;
+  }
+
+  if (candidate._transport) {
+    return !candidate._transport.destroyed && Boolean(candidate._transport.messageHandler);
+  }
+
+  return true;
+}
+
+/**
+ * 注册主渲染器当前活跃的 PDFDocumentProxy，使局部切片渲染优先借用主文档实例，
+ * 避免为长书重复打开第二份 1,100 页 PDF。支持同一文档多窗格并发登记（引用栈）。
+ */
+export function registerActivePdfDocumentProxy(
+  sourceOrKey: PdfSource | string,
+  doc: PDFDocumentProxy,
+): () => void {
+  if (!doc) {
+    return () => {};
+  }
+
+  const sourceKey = resolveActivePdfRegistryKey(sourceOrKey);
+  const token = Symbol(sourceKey);
+  const stack = activePdfDocRegistry.get(sourceKey) ?? [];
+  stack.push({ token, doc });
+  activePdfDocRegistry.set(sourceKey, stack);
+
+  let unregistered = false;
+  return () => {
+    if (unregistered) {
+      return;
+    }
+    unregistered = true;
+    const currentStack = activePdfDocRegistry.get(sourceKey);
+    if (!currentStack) {
+      return;
+    }
+    const nextStack = currentStack.filter((entry) => entry.token !== token);
+    if (nextStack.length === 0) {
+      activePdfDocRegistry.delete(sourceKey);
+    } else {
+      activePdfDocRegistry.set(sourceKey, nextStack);
+    }
+  };
+}
+
+function getActivePdfDocumentProxy(sourceKey: string): PDFDocumentProxy | null {
+  const stack = activePdfDocRegistry.get(sourceKey);
+  if (!stack || stack.length === 0) {
+    return null;
+  }
+
+  for (let index = stack.length - 1; index >= 0; index -= 1) {
+    const candidate = stack[index]?.doc;
+    if (isActivePdfProxyUsable(candidate)) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
 const cropDataUrlCache = new ByteBudgetLruCache<string>({
   maxBytes: DEFAULT_CROP_CACHE_BUDGET_BYTES,
   computeBytes: (url) => estimateDataUrlBytes(url),
@@ -190,6 +287,7 @@ const cropDataUrlCache = new ByteBudgetLruCache<string>({
 
 const pdfDocCache = new ByteBudgetLruCache<CachedPdfDocEntry>({
   maxBytes: DEFAULT_PDF_DOC_CACHE_BUDGET_BYTES,
+  keepAtLeastOne: true,
   computeBytes: (entry) => estimatePdfDocumentBytes(entry.doc),
 });
 
@@ -206,6 +304,7 @@ export function getPdfBlockCropCacheStats() {
     pdfDocCacheBytes: pdfDocCache.getCurrentBytes(),
     pdfDocCacheSize: pdfDocCache.size(),
     pdfDocCacheMaxBytes: pdfDocCache.getMaxBytes(),
+    activeDocRegistrySize: activePdfDocRegistry.size,
   };
 }
 
@@ -301,11 +400,42 @@ async function withBorrowedPdfPage<T>(
     return null;
   }
 
+  const pageNumber = pageIndex + 1;
+  const activeDoc = getActivePdfDocumentProxy(sourceKey);
+  if (activeDoc) {
+    if (pageNumber < 1 || pageNumber > activeDoc.numPages) {
+      return null;
+    }
+
+    let activePage: PdfPageProxy | null = null;
+    try {
+      activePage = await activeDoc.getPage(pageNumber);
+    } catch (activeError) {
+      if (signal?.aborted) {
+        return null;
+      }
+      if (!isPdfLifecycleCancellation(activeError)) {
+        throw activeError;
+      }
+      // 主文档在并发切页/卸载过程中销毁时，无缝回退到独立缓存路径。
+      activePage = null;
+    }
+
+    if (activePage) {
+      if (signal?.aborted) {
+        return null;
+      }
+      // 借用主阅读器文档页：渲染完成后不销毁主文档，也不对主视图共享页做破坏性 cleanup。
+      return await task(activePage);
+    }
+  }
+
   const cachedEntry = getOrCreatePdfDocEntry(source, sourceKey);
   if (!cachedEntry) {
     return null;
   }
 
+  pdfDocCache.pinKey(sourceKey);
   const releaseBorrow = pdfDocCache.acquire(sourceKey);
   let pdfDoc: PDFDocumentProxy | null = null;
 
@@ -320,7 +450,6 @@ async function withBorrowedPdfPage<T>(
       return null;
     }
 
-    const pageNumber = pageIndex + 1;
     if (pageNumber < 1 || pageNumber > pdfDoc.numPages) {
       return null;
     }

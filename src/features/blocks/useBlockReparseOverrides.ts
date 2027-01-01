@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
   createBlockReparseStorageKey,
+  hasLegacyBlockReparseStorageEntries,
   loadBlockReparseOverrides,
+  markLegacyBlockReparseMigrationChecked,
   type BlockReparseOverrideApi,
   type BlockReparseOverrides,
 } from '../../services/blockReparseOverrides';
 import { readMineruParseEdits, writeMineruParseEdits } from '../../services/desktop';
 import {
+  EMPTY_MINERU_BLOCK_EDITS,
   applyMineruBlockEdits,
   computeMineruBlockFingerprint,
   resolveMineruBlockEdits,
@@ -23,6 +26,8 @@ interface UseBlockReparseOverridesOptions {
   /** 解析结果所属的稳定路径（目录或 JSON 路径），用于定位持久化编辑文件。 */
   parsePath: string;
   pdfSource?: PdfSource | null;
+  /** 可选外部块索引 Map，传入时直接复用避免 O(N) 重复构建。 */
+  blockById?: ReadonlyMap<string, PositionedMineruBlock>;
 }
 
 interface StorageScope {
@@ -37,12 +42,22 @@ interface BlockReparseOverrideState {
   error: string;
 }
 
-const EMPTY_EDITS: MineruBlockEdits = {};
 const EMPTY_BLOCKS: PositionedMineruBlock[] = [];
+const EMPTY_OVERRIDES: BlockReparseOverrides = Object.freeze({});
+const EMPTY_HIDDEN_BLOCK_IDS = new Set<string>();
 const EMPTY_RESOLVED_EDITS = {
-  edits: EMPTY_EDITS,
+  edits: EMPTY_MINERU_BLOCK_EDITS,
   staleBlockIds: [] as string[],
 };
+
+function normalizeEditsRecord(edits: MineruBlockEdits): MineruBlockEdits {
+  for (const key in edits) {
+    if (Object.prototype.hasOwnProperty.call(edits, key)) {
+      return edits;
+    }
+  }
+  return EMPTY_MINERU_BLOCK_EDITS;
+}
 
 const parsePathIoQueues = new Map<string, Promise<void>>();
 
@@ -91,6 +106,7 @@ export function useBlockReparseOverrides({
   mineruPath,
   parsePath,
   pdfSource,
+  blockById: externalBlockById,
 }: UseBlockReparseOverridesOptions): BlockReparseOverrideApi {
   const documentSource = getPdfSourceSignature(pdfSource ?? null, mineruPath);
   const storageScope = useMemo<StorageScope>(
@@ -100,21 +116,22 @@ export function useBlockReparseOverrides({
   const [state, setState] = useState<BlockReparseOverrideState>({
     scope: storageScope,
     ready: false,
-    edits: {},
+    edits: EMPTY_MINERU_BLOCK_EDITS,
     error: '',
   });
-  const editsRef = useRef<MineruBlockEdits>({});
+  const editsRef = useRef<MineruBlockEdits>(EMPTY_MINERU_BLOCK_EDITS);
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const storageScopeRef = useRef<StorageScope>(storageScope);
   const loadedScopeRef = useRef<StorageScope | null>(null);
   const legacyMigratedScopeRef = useRef<StorageScope | null>(null);
   const blocksRef = useRef<PositionedMineruBlock[]>(blocks);
   const documentSourceRef = useRef<string>(documentSource);
-  const blockById = useMemo(
-    () => new Map(blocks.map((block) => [block.blockId, block])),
-    [blocks],
+  const fallbackBlockById = useMemo(
+    () => (externalBlockById ? null : new Map(blocks.map((block) => [block.blockId, block]))),
+    [blocks, externalBlockById],
   );
-  const blockByIdRef = useRef(blockById);
+  const blockById: ReadonlyMap<string, PositionedMineruBlock> = externalBlockById ?? fallbackBlockById!;
+  const blockByIdRef = useRef<ReadonlyMap<string, PositionedMineruBlock>>(blockById);
 
   storageScopeRef.current = storageScope;
   blocksRef.current = blocks;
@@ -135,13 +152,13 @@ export function useBlockReparseOverrides({
 
     // 解析文档或存储路径切换后先清掉同步读取值，避免异步加载期间把上一份编辑带进新文档。
     loadedScopeRef.current = null;
-    editsRef.current = {};
+    editsRef.current = EMPTY_MINERU_BLOCK_EDITS;
 
     if (!trimmedParsePath) {
       setState({
         scope: currentScope,
         ready: false,
-        edits: {},
+        edits: EMPTY_MINERU_BLOCK_EDITS,
         error: '当前解析结果没有可用的编辑存储位置。',
       });
       return undefined;
@@ -157,12 +174,12 @@ export function useBlockReparseOverrides({
           return;
         }
 
-        let loadedEdits: MineruBlockEdits = {};
+        let loadedEdits: MineruBlockEdits = EMPTY_MINERU_BLOCK_EDITS;
         let loadError = '';
 
         try {
           const file = await readMineruParseEdits(currentParsePath);
-          loadedEdits = sanitizeMineruBlockEdits(file.blocks).edits;
+          loadedEdits = normalizeEditsRecord(sanitizeMineruBlockEdits(file.blocks).edits);
         } catch (error) {
           loadError = errorMessage(error);
         }
@@ -172,41 +189,52 @@ export function useBlockReparseOverrides({
         }
 
         // 一次性迁移：旧版 localStorage 修复按当前 blocks 的哈希键绑定，
-        // 迁移后写回同一份编辑文件，之后不再读写 localStorage。
+        // 迁移前先 O(1)/O(K_storage) 检查是否存在旧键，无旧键直接跳过 SHA-256。
         const currentBlocks = blocksRef.current;
         if (currentBlocks.length > 0 && typeof window !== 'undefined' && window.localStorage) {
           legacyMigratedScopeRef.current = currentScope;
           try {
-            const legacyKey = await createBlockReparseStorageKey(
-              documentSourceRef.current,
-              currentScope.mineruPath,
-              currentBlocks,
-            );
-            const legacyOverrides = loadBlockReparseOverrides(window.localStorage, legacyKey);
+            if (!hasLegacyBlockReparseStorageEntries(window.localStorage)) {
+              markLegacyBlockReparseMigrationChecked(window.localStorage);
+            } else {
+              const legacyKey = await createBlockReparseStorageKey(
+                documentSourceRef.current,
+                currentScope.mineruPath,
+                currentBlocks,
+              );
+              const legacyOverrides = loadBlockReparseOverrides(window.localStorage, legacyKey);
 
-            if (Object.keys(legacyOverrides).length > 0) {
-              const currentBlockById = new Map(currentBlocks.map((block) => [block.blockId, block]));
-              const migrated: MineruBlockEdits = { ...loadedEdits };
-              let changed = false;
+              if (Object.keys(legacyOverrides).length > 0) {
+                const currentBlockById =
+                  blocksRef.current === currentBlocks
+                    ? blockByIdRef.current
+                    : new Map(currentBlocks.map((block) => [block.blockId, block]));
+                const migrated: MineruBlockEdits = { ...loadedEdits };
+                let changed = false;
 
-              for (const [blockId, text] of Object.entries(legacyOverrides)) {
-                const block = currentBlockById.get(blockId);
+                for (const [blockId, text] of Object.entries(legacyOverrides)) {
+                  const block = currentBlockById.get(blockId);
 
-                if (!block || migrated[blockId]) {
-                  continue;
+                  if (!block || migrated[blockId]) {
+                    continue;
+                  }
+
+                  migrated[blockId] = {
+                    hash: computeMineruBlockFingerprint(block),
+                    text,
+                  };
+                  changed = true;
                 }
 
-                migrated[blockId] = {
-                  hash: computeMineruBlockFingerprint(block),
-                  text,
-                };
-                changed = true;
+                if (changed && !disposed && storageScopeRef.current === currentScope) {
+                  await writeMineruParseEdits(currentParsePath, migrated);
+                  loadedEdits = normalizeEditsRecord(migrated);
+                  window.localStorage.removeItem(legacyKey);
+                }
               }
 
-              if (changed && !disposed && storageScopeRef.current === currentScope) {
-                await writeMineruParseEdits(currentParsePath, migrated);
-                loadedEdits = migrated;
-                window.localStorage.removeItem(legacyKey);
+              if (!hasLegacyBlockReparseStorageEntries(window.localStorage)) {
+                markLegacyBlockReparseMigrationChecked(window.localStorage);
               }
             }
           } catch {
@@ -261,7 +289,7 @@ export function useBlockReparseOverrides({
             throw new Error('解析版本已变化或存储尚未就绪，请重新打开此文献。');
           }
 
-          const nextEdits = computeNextEdits(readEditsSnapshot(editsRef));
+          const nextEdits = normalizeEditsRecord(computeNextEdits(readEditsSnapshot(editsRef)));
 
           // 先落盘再更新内存：写入失败不能被界面当成已保存。
           await writeMineruParseEdits(targetParsePath, nextEdits);
@@ -295,6 +323,11 @@ export function useBlockReparseOverrides({
       return undefined;
     }
 
+    if (!hasLegacyBlockReparseStorageEntries(window.localStorage)) {
+      markLegacyBlockReparseMigrationChecked(window.localStorage);
+      return undefined;
+    }
+
     let disposed = false;
     const currentScope = storageScope;
     const snapshotBlocks = blocks;
@@ -309,10 +342,16 @@ export function useBlockReparseOverrides({
         );
         const legacyOverrides = loadBlockReparseOverrides(window.localStorage, legacyKey);
         if (disposed || storageScopeRef.current !== currentScope || Object.keys(legacyOverrides).length === 0) {
+          if (!hasLegacyBlockReparseStorageEntries(window.localStorage)) {
+            markLegacyBlockReparseMigrationChecked(window.localStorage);
+          }
           return;
         }
 
-        const snapshotBlockById = new Map(snapshotBlocks.map((block) => [block.blockId, block]));
+        const snapshotBlockById =
+          blocksRef.current === snapshotBlocks
+            ? blockByIdRef.current
+            : new Map(snapshotBlocks.map((block) => [block.blockId, block]));
         const toMigrate: Array<{ blockId: string; hash: string; text: string }> = [];
         for (const [blockId, text] of Object.entries(legacyOverrides)) {
           const block = snapshotBlockById.get(blockId);
@@ -340,6 +379,9 @@ export function useBlockReparseOverrides({
 
         if (persistedAny && !disposed && storageScopeRef.current === currentScope) {
           window.localStorage.removeItem(legacyKey);
+          if (!hasLegacyBlockReparseStorageEntries(window.localStorage)) {
+            markLegacyBlockReparseMigrationChecked(window.localStorage);
+          }
         }
       } catch {
         // 迁移失败不影响阅读：已加载的磁盘编辑仍然生效，旧 localStorage 保留待下次重试。
@@ -445,31 +487,44 @@ export function useBlockReparseOverrides({
   );
 
   const restoreAll = useCallback(async (): Promise<void> => {
-    await enqueuePersistEdits(() => ({}));
+    await enqueuePersistEdits(() => EMPTY_MINERU_BLOCK_EDITS);
   }, [enqueuePersistEdits]);
 
   const rawEdits = useMemo(
-    () => (state.scope === storageScope ? state.edits : EMPTY_EDITS),
+    () => (state.scope === storageScope ? state.edits : EMPTY_MINERU_BLOCK_EDITS),
     [state.edits, state.scope, storageScope],
   );
   const resolved = useMemo(
-    () => (blocks.length > 0 ? resolveMineruBlockEdits(blocks, rawEdits) : EMPTY_RESOLVED_EDITS),
-    [blocks, rawEdits],
+    () =>
+      blocks.length > 0
+        ? resolveMineruBlockEdits(blocks, rawEdits, blockById)
+        : EMPTY_RESOLVED_EDITS,
+    [blockById, blocks, rawEdits],
   );
   const edits = resolved.edits;
   const overrides = useMemo<BlockReparseOverrides>(() => {
+    if (edits === EMPTY_MINERU_BLOCK_EDITS) {
+      return EMPTY_OVERRIDES;
+    }
+
     const result: BlockReparseOverrides = {};
+    let hasEntries = false;
 
     for (const [blockId, edit] of Object.entries(edits)) {
       if (!edit.deleted && typeof edit.text === 'string' && edit.text.trim()) {
         result[blockId] = edit.text;
+        hasEntries = true;
       }
     }
 
-    return result;
+    return hasEntries ? result : EMPTY_OVERRIDES;
   }, [edits]);
 
   const hiddenBlockIds = useMemo(() => {
+    if (edits === EMPTY_MINERU_BLOCK_EDITS) {
+      return EMPTY_HIDDEN_BLOCK_IDS;
+    }
+
     const result = new Set<string>();
 
     for (const [blockId, edit] of Object.entries(edits)) {
@@ -478,7 +533,7 @@ export function useBlockReparseOverrides({
       }
     }
 
-    return result;
+    return result.size > 0 ? result : EMPTY_HIDDEN_BLOCK_IDS;
   }, [edits]);
   const effectiveBlocks = useMemo(
     () => applyMineruBlockEdits(blocks.length ? blocks : EMPTY_BLOCKS, edits).blocks,

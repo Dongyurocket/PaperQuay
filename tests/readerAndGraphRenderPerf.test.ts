@@ -488,30 +488,26 @@ test('U2: useReaderQa updates useReaderQaBridgeStore in place without tearing do
 // 2. BlockViewer full-list renderable memoization & BlockItem stable ref/figure
 // ============================================================================
 
-test('U2: BlockViewer memoizes buildRenderableBlocks over full visibleBlocks and preserves BlockItem identity across window slices', async () => {
+test('U2: BlockViewer lazily builds renderableBlocks for the active window slice and preserves BlockItem identity across window shifts', async () => {
   const { buildRenderableBlocks } = await loadBundledModule('src/services/mineru.ts');
   const { BlockItem, areBlockItemPropsEqual } = await loadBundledModule('src/features/blocks/blockViewerContent.tsx', {
     assets: 'export const loadMineruAssetDataUrl = async () => "";',
     pdfBlockCrop: 'export const usePdfBlockCrop = () => ({ dataUrl: null, loading: false, error: null });',
   });
 
-  // Verify BlockViewer source computes buildRenderableBlocks on full visibleBlocks before slicing.
+  // Verify BlockViewer computes buildRenderableBlocks lazily over the active window slice (B3-2)
+  // while relying on RENDERABLE_BLOCK_CACHE WeakMap identity across window shifts.
   const blockViewerSource = readFileSync(
     path.join(repoRoot, 'src/features/blocks/BlockViewer.tsx'),
     'utf8',
   );
   assert.match(
     blockViewerSource,
-    /const allRenderableBlocks = useMemo\(\s*\(\) => buildRenderableBlocks\(visibleBlocks, mineruPath\),\s*\[mineruPath, visibleBlocks\],\s*\);/,
-    'BlockViewer must memoize buildRenderableBlocks across full visibleBlocks',
-  );
-  assert.match(
-    blockViewerSource,
-    /const renderableBlocks = useMemo\(\s*\(\) => allRenderableBlocks\.slice\(blockWindow\.startIndex, blockWindow\.endIndex\),\s*\[allRenderableBlocks, blockWindow\.endIndex, blockWindow\.startIndex\],\s*\);/,
-    'BlockViewer must slice memoized allRenderableBlocks on scroll',
+    /const renderableBlocks = useMemo\(\s*\(\) =>\s*buildRenderableBlocks\(\s*visibleBlocks\.slice\(blockWindow\.startIndex, blockWindow\.endIndex\),\s*mineruPath,\s*\),\s*\[blockWindow\.endIndex, blockWindow\.startIndex, mineruPath, visibleBlocks\],\s*\);/,
+    'BlockViewer must lazily build renderableBlocks only for the active window slice',
   );
 
-  // Verify real sliding window slicing over memoized allRenderableBlocks causes 0 re-renders on already-visible BlockItems.
+  // Verify sliding window buildRenderableBlocks(slice, mineruPath) hits WeakMap cache and causes 0 re-renders on already-visible BlockItems.
   const allBlocks = Array.from({ length: 12 }, (_, idx) => makeBlock(idx));
   const mineruPath = 'C:/cache/test/content_list.json';
   const renderCounts = new Map<string, number>();
@@ -526,13 +522,9 @@ test('U2: BlockViewer memoizes buildRenderableBlocks over full visibleBlocks and
   const stableMultiSelect = () => false;
 
   function WindowedList({ start, end }: { start: number; end: number }) {
-    const allRenderableBlocks = React.useMemo(
-      () => buildRenderableBlocks(allBlocks, mineruPath),
-      [],
-    );
     const slice = React.useMemo(
-      () => allRenderableBlocks.slice(start, end),
-      [allRenderableBlocks, start, end],
+      () => buildRenderableBlocks(allBlocks.slice(start, end), mineruPath),
+      [start, end],
     );
     return React.createElement(
       'div',

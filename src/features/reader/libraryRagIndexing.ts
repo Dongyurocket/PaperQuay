@@ -1,5 +1,6 @@
 import type {
   PositionedMineruBlock,
+  RagChunkInput,
   RagDocumentIndexStatus,
   ReaderSettings,
   WorkspaceItem,
@@ -17,14 +18,195 @@ import {
   ensurePreparedSourceIndexed,
   extractLocalPdfDocumentText,
 } from '../../services/localRag';
-import { flattenMineruPages } from '../../services/mineru';
+import {
+  extractMineruHeadingLevel,
+  extractMineruHeadingText,
+  flattenMineruPages,
+} from '../../services/mineru';
 import { buildMineruMarkdownDocument, extractPdfTextByPdfJs } from '../../services/summarySource';
 import { loadMineruMarkdownDocument } from './documentReaderSummarySource';
 import { parseMineruPagesOffThread } from './mineruParseWorker';
-import { prepareReaderRagDocument } from './readerRag';
+import {
+  buildMineruRagChunks,
+  buildReaderRagDocumentKey,
+  formatChunkMetadataHeader,
+  MINERU_RAG_EXTRACTOR_VERSION,
+  prepareReaderRagDocument,
+} from './readerRag';
+import { textSignature } from './readerShared';
 import { buildMineruCachePaths } from '../../utils/mineruCache';
 import { applyPdfjsRepairPatchToBlocks } from '../../shared/pdfjsBlockRepairCore.cjs';
+import {
+  isPageDecorationBlockType,
+  normalizeDisplayTypography,
+} from '../../shared/typographyNormalize.cjs';
 import { canUseOriginal } from './readerAttachments';
+
+export const YIELDING_MINERU_RAG_CHUNK_BATCH_SIZE = 500;
+
+/**
+ * 让出渲染主线程一个宏任务时间片，避免超长书籍（15,000–25,000 块）RAG 分块连续冻结 UI 1.5–3.5s。
+ */
+export function yieldToMainThread(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (typeof setTimeout === 'function') {
+      setTimeout(resolve, 0);
+    } else {
+      Promise.resolve().then(resolve);
+    }
+  });
+}
+
+function normalizeTextForRagChunk(value: string): string {
+  return normalizeDisplayTypography(value)
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function rewriteChunkHeaderAndSection(
+  chunk: RagChunkInput,
+  sectionId: string | null,
+  sectionPath: string[] | null,
+  paperTitle: string,
+): RagChunkInput {
+  const sameSectionId = (chunk.sectionId ?? null) === sectionId;
+  const sameSectionPath =
+    (chunk.sectionPath ?? null)?.join('\u001f') === (sectionPath ?? null)?.join('\u001f');
+  if (sameSectionId && sameSectionPath) {
+    return chunk;
+  }
+
+  const body = chunk.text.replace(/^\[(?:Paper|Section):[^\n]*\]\s*/u, '').trim();
+  const nextHeader = paperTitle
+    ? formatChunkMetadataHeader({ paperTitle, sectionPath })
+    : '';
+  return {
+    ...chunk,
+    sectionId,
+    sectionPath,
+    text: nextHeader && body ? `${nextHeader}\n${body}` : chunk.text,
+  };
+}
+
+function dedupeAndReindexRagChunks(chunks: RagChunkInput[]): RagChunkInput[] {
+  const seen = new Set<string>();
+  const output: RagChunkInput[] = [];
+  for (const chunk of chunks) {
+    const sig = `${chunk.pageIndex ?? 'na'}::${chunk.blockId ?? 'na'}::${textSignature(chunk.text)}`;
+    if (seen.has(sig)) {
+      continue;
+    }
+    seen.add(sig);
+    output.push({ ...chunk, chunkIndex: output.length });
+  }
+  return output;
+}
+
+export interface BuildMineruRagChunksYieldingOptions {
+  paperTitle?: string;
+  batchSize?: number;
+  yieldToMain?: () => Promise<void>;
+}
+
+/**
+ * 分片让出主线程版本的 `buildMineruRagChunks`：
+ * 每处理 `batchSize`（默认 500）个结构块让出一次渲染主线程，并在切片边界完整保留
+ * `headingStack` / `sectionId` / `sectionPath` 与结构化检索头。
+ */
+export async function buildMineruRagChunksYielding(
+  blocks: PositionedMineruBlock[],
+  options: BuildMineruRagChunksYieldingOptions = {},
+): Promise<RagChunkInput[]> {
+  const batchSize = Math.max(1, options.batchSize ?? YIELDING_MINERU_RAG_CHUNK_BATCH_SIZE);
+  const paperTitle = options.paperTitle?.trim() || '';
+
+  if (blocks.length <= batchSize) {
+    return dedupeAndReindexRagChunks(buildMineruRagChunks(blocks, { paperTitle }));
+  }
+
+  const yieldFn = options.yieldToMain ?? yieldToMainThread;
+  const headingStack: Array<{ level: number; title: string }> = [];
+  let currentSectionId: string | null = null;
+  const blockSectionMeta = new Map<string, { sectionId: string | null; sectionPath: string[] | null }>();
+  const slices: Array<{ start: number; end: number; needsSectionPatch: boolean }> = [];
+
+  let sliceStart = 0;
+  let sliceNeedsPatch = false;
+  const preferredCutMin = Math.max(1, Math.floor(batchSize * 0.7));
+
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    const isTitle = !isPageDecorationBlockType(block.type) && block.type === 'title';
+
+    const sliceLen = index - sliceStart;
+    const isContinuation = Boolean(
+      block.continuationOfBlockId
+      && index > 0
+      && block.continuationOfBlockId === blocks[index - 1]?.blockId,
+    );
+    if (
+      sliceLen > 0
+      && (
+        (isTitle && sliceLen >= preferredCutMin)
+        || (sliceLen >= batchSize && !isContinuation)
+        || sliceLen >= batchSize + 8
+      )
+    ) {
+      slices.push({ start: sliceStart, end: index, needsSectionPatch: sliceNeedsPatch });
+      sliceStart = index;
+      sliceNeedsPatch = headingStack.length > 0;
+    }
+
+    if (isTitle) {
+      const level = extractMineruHeadingLevel(block) ?? 1;
+      while (headingStack.length > 0 && headingStack[headingStack.length - 1].level >= level) {
+        headingStack.pop();
+      }
+      const title = normalizeTextForRagChunk(extractMineruHeadingText(block)) || block.blockId;
+      headingStack.push({ level, title });
+      currentSectionId = block.blockId;
+    }
+
+    if (!isPageDecorationBlockType(block.type)) {
+      blockSectionMeta.set(block.blockId, {
+        sectionId: currentSectionId,
+        sectionPath: headingStack.length > 0 ? headingStack.map((entry) => entry.title) : null,
+      });
+    }
+  }
+
+  if (sliceStart < blocks.length) {
+    slices.push({ start: sliceStart, end: blocks.length, needsSectionPatch: sliceNeedsPatch });
+  }
+
+  const allChunks: RagChunkInput[] = [];
+  for (let sliceIndex = 0; sliceIndex < slices.length; sliceIndex += 1) {
+    const slice = slices[sliceIndex];
+    const sliceBlocks = blocks.slice(slice.start, slice.end);
+    const sliceChunks = buildMineruRagChunks(sliceBlocks, { paperTitle });
+    if (slice.needsSectionPatch) {
+      for (const chunk of sliceChunks) {
+        const expected = chunk.blockId ? blockSectionMeta.get(chunk.blockId) : undefined;
+        allChunks.push(
+          expected
+            ? rewriteChunkHeaderAndSection(chunk, expected.sectionId, expected.sectionPath, paperTitle)
+            : chunk,
+        );
+      }
+    } else {
+      for (const chunk of sliceChunks) {
+        allChunks.push(chunk);
+      }
+    }
+
+    if (sliceIndex + 1 < slices.length) {
+      await yieldFn();
+    }
+  }
+
+  return dedupeAndReindexRagChunks(allChunks);
+}
 
 /**
  * MinerU 解析完成后，把文献的 MinerU markdown 源纳入本地 RAG 知识库索引，
@@ -254,6 +436,8 @@ export interface PrepareLibraryMineruDeps {
   readParseEdits?: typeof readMineruParseEdits;
   readTextFile?: typeof readLocalTextFileIfExists;
   parseMineruPages?: typeof parseMineruPagesOffThread;
+  yieldToMain?: () => Promise<void>;
+  chunkBatchSize?: number;
 }
 
 function collectCandidateMineruDiskPaths(input: {
@@ -393,8 +577,25 @@ export async function prepareLibraryPaperMineruSource(input: {
         && patch.sourceSignature === sidecar.sourceSignature
         && sidecar.sourceSignature.startsWith(`${contentFileName}:`)
       ) {
-        effectiveBlocks = rawBlocks.map((block) =>
-          applyPdfjsRepairPatchToBlocks([block], patch, { pageIndex: block.pageIndex })[0]);
+        const yieldFn = input.deps?.yieldToMain ?? yieldToMainThread;
+        const batchSize = Math.max(1, input.deps?.chunkBatchSize ?? YIELDING_MINERU_RAG_CHUNK_BATCH_SIZE);
+        if (rawBlocks.length > batchSize) {
+          const patchedBlocks: PositionedMineruBlock[] = new Array(rawBlocks.length);
+          for (let offset = 0; offset < rawBlocks.length; offset += batchSize) {
+            const end = Math.min(rawBlocks.length, offset + batchSize);
+            for (let idx = offset; idx < end; idx += 1) {
+              const block = rawBlocks[idx];
+              patchedBlocks[idx] = applyPdfjsRepairPatchToBlocks([block], patch, { pageIndex: block.pageIndex })[0];
+            }
+            if (end < rawBlocks.length) {
+              await yieldFn();
+            }
+          }
+          effectiveBlocks = patchedBlocks;
+        } else {
+          effectiveBlocks = rawBlocks.map((block) =>
+            applyPdfjsRepairPatchToBlocks([block], patch, { pageIndex: block.pageIndex })[0]);
+        }
         hasPdfjsRepairPatch = effectiveBlocks.some((block, index) => block !== rawBlocks[index]);
       }
     } catch {
@@ -447,6 +648,41 @@ export async function prepareLibraryPaperMineruSource(input: {
               buildFallbackMarkdown: buildMineruMarkdownDocument,
               l: input.l,
             }).catch(() => '');
+
+  const batchSize = Math.max(1, input.deps?.chunkBatchSize ?? YIELDING_MINERU_RAG_CHUNK_BATCH_SIZE);
+  const sourceMode = input.settings.ragSourceMode as string;
+  const wantsMineru =
+    sourceMode === 'mineru-markdown'
+    || sourceMode === 'hybrid'
+    || sourceMode === 'mineru-preferred';
+
+  if (wantsMineru && effectiveBlocks.length > batchSize) {
+    const mineruSourceText = normalizeTextForRagChunk(mineruDocumentText);
+    const mineruChunks = mineruSourceText
+      ? await buildMineruRagChunksYielding(effectiveBlocks, {
+          paperTitle: input.item.title,
+          batchSize,
+          yieldToMain: input.deps?.yieldToMain,
+        })
+      : [];
+    const mineruSource =
+      mineruSourceText && mineruChunks.length > 0
+        ? {
+            sourceType: 'mineru-markdown' as const,
+            sourceSignature: textSignature(`${MINERU_RAG_EXTRACTOR_VERSION}\n${mineruSourceText}`),
+            extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
+            chunks: mineruChunks,
+          }
+        : null;
+
+    return {
+      documentKey: buildReaderRagDocumentKey(input.item),
+      title: input.item.title,
+      mineruSource,
+      hasPdfjsRepairPatch,
+      hasParseEdits,
+    };
+  }
 
   const preparedDocument = prepareReaderRagDocument({
     item: input.item,

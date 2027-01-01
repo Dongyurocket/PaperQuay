@@ -1,17 +1,34 @@
-import type { MineruPage, PaperSummary, WorkspaceItem } from '../../types/reader.ts';
+import type {
+  MineruPage,
+  PaperSummary,
+  PositionedMineruBlock,
+  WorkspaceItem,
+} from '../../types/reader.ts';
 import {
   buildMineruCachePathCandidates,
   buildMineruSummaryCachePathCandidates,
   getMineruJsonPathCandidates,
 } from '../../utils/mineruCache.ts';
 import { isMineruCacheManifest } from './documentReaderManifest.ts';
+import type {
+  ParseMineruOffThreadOptions,
+  ParseMineruResult,
+} from './mineruParseWorker.ts';
+import {
+  MINERU_PARSE_PAGE_BATCH,
+  splitMineruPagesIntoParts,
+  type MineruOutlineIndexItem,
+} from './mineruSegments.ts';
 type Localize = (zh: string, en: string) => string;
 
 type ReadLocalTextFileIfExists = (path: string) => Promise<string | null>;
 // 缓存 manifest 的 PDF 路径校验只需要存在性检查；此前用整份 PDF 读取做隐式校验，
 // 大文献每次打开都会全量读盘且字节未被复用。
 type LocalPathExists = (path: string) => Promise<boolean>;
-type ParseMineruPages = (payload: string | unknown) => MineruPage[] | Promise<MineruPage[]>;
+type ParseMineruPages = (
+  payload: string | unknown,
+  options?: ParseMineruOffThreadOptions,
+) => MineruPage[] | ParseMineruResult | Promise<MineruPage[] | ParseMineruResult>;
 type ParseMineruMarkdownPages = (markdownText: string) => MineruPage[];
 type SummaryCacheEnvelope = {
   sourceKey: string;
@@ -25,8 +42,20 @@ export interface SavedSummaryCacheResult {
 
 export interface SavedMineruPagesResult {
   pages: MineruPage[];
+  blocks?: PositionedMineruBlock[];
+  outlineIndex?: MineruOutlineIndexItem[];
+  hasReplacementChar?: boolean;
   path: string;
   message: string;
+}
+
+function isParseMineruResult(value: unknown): value is ParseMineruResult {
+  return Boolean(
+    value
+      && typeof value === 'object'
+      && !Array.isArray(value)
+      && Array.isArray((value as Partial<ParseMineruResult>).pages),
+  );
 }
 
 export function isMatchingSummaryCacheEnvelope(
@@ -110,6 +139,9 @@ export async function loadSavedMineruPages({
   parsePages,
   parseMarkdownPages,
   repairCacheImages,
+  onOutlineIndex,
+  onSegment,
+  onProgress,
 }: {
   item: WorkspaceItem;
   mineruCacheDir: string;
@@ -122,6 +154,9 @@ export async function loadSavedMineruPages({
    * 后端按 content_list 的 mtime+size 记忆化，重复调用不会重复解析大 JSON。
    */
   repairCacheImages?: (directory: string) => Promise<void>;
+  onOutlineIndex?: ParseMineruOffThreadOptions['onOutlineIndex'];
+  onSegment?: ParseMineruOffThreadOptions['onSegment'];
+  onProgress?: ParseMineruOffThreadOptions['onProgress'];
 }): Promise<SavedMineruPagesResult | null> {
   if (!mineruCacheDir.trim()) {
     return null;
@@ -139,8 +174,67 @@ export async function loadSavedMineruPages({
         const jsonText = await readText(candidatePath);
         if (!jsonText) continue;
 
+        let capturedOutlineIndex: MineruOutlineIndexItem[] | undefined;
+        let capturedBlocks: PositionedMineruBlock[] | undefined;
+        let capturedHasReplacementChar: boolean | undefined;
+        let sawOutlineCallback = false;
+        let sawSegmentCallback = false;
+
+        const parsed = await Promise.resolve(
+          parsePages(jsonText, {
+            sourcePath: candidatePath,
+            onOutlineIndex: (outline, metadata) => {
+              sawOutlineCallback = true;
+              capturedOutlineIndex = outline;
+              if (typeof metadata?.hasReplacementChar === 'boolean') {
+                capturedHasReplacementChar = Boolean(
+                  capturedHasReplacementChar || metadata.hasReplacementChar,
+                );
+              }
+              onOutlineIndex?.(outline, metadata);
+            },
+            onSegment: (segmentPages, progress) => {
+              sawSegmentCallback = true;
+              if (Array.isArray(progress.allBlocksSoFar)) {
+                capturedBlocks = progress.allBlocksSoFar;
+              } else if (Array.isArray(progress.blocks)) {
+                capturedBlocks = [...(capturedBlocks ?? []), ...progress.blocks];
+              }
+              if (typeof progress.hasReplacementChar === 'boolean') {
+                capturedHasReplacementChar = Boolean(
+                  capturedHasReplacementChar || progress.hasReplacementChar,
+                );
+              }
+              onSegment?.(segmentPages, progress);
+            },
+            onProgress,
+          }),
+        );
+
+        const pages = isParseMineruResult(parsed) ? parsed.pages : parsed;
+        const blocks = isParseMineruResult(parsed)
+          ? parsed.blocks
+          : sawSegmentCallback
+            ? (capturedBlocks ?? [])
+            : sawOutlineCallback && pages.length === 0
+              ? []
+              : undefined;
+        const outlineIndex = isParseMineruResult(parsed)
+          ? parsed.outlineIndex
+          : sawOutlineCallback
+            ? (capturedOutlineIndex ?? [])
+            : undefined;
+        const hasReplacementChar = isParseMineruResult(parsed)
+          ? parsed.hasReplacementChar
+          : (sawOutlineCallback || sawSegmentCallback)
+            ? Boolean(capturedHasReplacementChar)
+            : undefined;
+
         return {
-          pages: await Promise.resolve(parsePages(jsonText)),
+          pages,
+          ...(blocks !== undefined ? { blocks } : {}),
+          ...(outlineIndex !== undefined ? { outlineIndex } : {}),
+          ...(hasReplacementChar !== undefined ? { hasReplacementChar } : {}),
           path: candidatePath,
           message: l(
             `已从本地缓存恢复《${item.title}》的解析结果`,
@@ -165,8 +259,47 @@ export async function loadSavedMineruPages({
           continue;
         }
 
+        const parts = splitMineruPagesIntoParts(
+          pages,
+          MINERU_PARSE_PAGE_BATCH,
+          cachePaths.markdownPath,
+        );
+        const allBlocks: PositionedMineruBlock[] = [];
+        const hasReplacementChar = Boolean(parts.metadata.hasReplacementChar);
+        onOutlineIndex?.(parts.outlineIndex, parts.metadata);
+        for (const seg of parts.segments) {
+          if (seg.blocks.length > 0) {
+            allBlocks.push(...seg.blocks);
+          }
+          const pagesSoFar = pages.slice(0, seg.startPageIndex + seg.pageCount);
+          onSegment?.(seg.pages, {
+            segmentIndex: seg.segmentIndex,
+            totalSegments: seg.totalSegments,
+            done: seg.done,
+            allPagesSoFar: pagesSoFar,
+            blocks: seg.blocks,
+            allBlocksSoFar: allBlocks,
+            hasReplacementChar: seg.hasReplacementChar || hasReplacementChar,
+          });
+          onProgress?.({
+            metadata: parts.metadata,
+            outlineIndex: parts.outlineIndex,
+            newPages: seg.pages,
+            allPagesSoFar: pagesSoFar,
+            newBlocks: seg.blocks,
+            allBlocksSoFar: allBlocks,
+            hasReplacementChar: seg.hasReplacementChar || hasReplacementChar,
+            segmentIndex: seg.segmentIndex,
+            totalSegments: seg.totalSegments,
+            done: seg.done,
+          });
+        }
+
         return {
           pages,
+          blocks: allBlocks,
+          outlineIndex: parts.outlineIndex,
+          hasReplacementChar,
           path: cachePaths.markdownPath,
           message: l(
             `已从本地 MinerU Markdown 恢复《${item.title}》的结构块`,

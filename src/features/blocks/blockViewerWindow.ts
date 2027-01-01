@@ -1,4 +1,4 @@
-import type { VirtualWindow } from '../../utils/virtualWindow';
+import type { VirtualSizeIndex, VirtualWindow } from '../../utils/virtualWindow';
 
 export const BLOCK_ITEM_GAP_PX = 4;
 export const BLOCK_WINDOW_OVERSCAN = 8;
@@ -36,11 +36,12 @@ export function expandVirtualWindowForSelection(options: {
   window: VirtualWindow;
   itemCount: number;
   getItemSize: (index: number) => number;
+  sizeIndex?: Pick<VirtualSizeIndex, 'getOffset'>;
   anchorRange: { minIndex: number; maxIndex: number } | null;
   buffer?: number;
   maxPinnedSpan?: number;
 }): { window: VirtualWindow; spanCapped: boolean } {
-  const { window, getItemSize, anchorRange } = options;
+  const { window, getItemSize, sizeIndex, anchorRange } = options;
   const itemCount = Math.max(0, Math.floor(options.itemCount));
 
   if (!anchorRange || itemCount <= 0) {
@@ -112,9 +113,12 @@ export function expandVirtualWindowForSelection(options: {
     }
   }
 
-  const paddingStart = sumItemSizes(0, nextStart, getItemSize);
-  const renderedSize = sumItemSizes(nextStart, nextEnd, getItemSize);
-  const paddingEnd = Math.max(0, window.totalSize - paddingStart - renderedSize);
+  const paddingStart = sizeIndex
+    ? sizeIndex.getOffset(nextStart)
+    : sumItemSizes(0, nextStart, getItemSize);
+  const paddingEnd = sizeIndex
+    ? Math.max(0, window.totalSize - sizeIndex.getOffset(nextEnd))
+    : Math.max(0, window.totalSize - paddingStart - sumItemSizes(nextStart, nextEnd, getItemSize));
 
   return {
     window: {
@@ -193,12 +197,96 @@ const BASE_HEIGHTS: Record<string, number> = {
 };
 
 const VISUAL_BLOCK_TYPES = new Set(['image', 'table', 'equation']);
-const WIDE_CHAR_PATTERN = /[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]/g;
+
+export interface BlockTextMetrics {
+  trimmedLength: number;
+  effectiveChars: number;
+  explicitLineBreaks: number;
+}
+
+const EMPTY_TEXT_METRICS: BlockTextMetrics = Object.freeze({
+  trimmedLength: 0,
+  effectiveChars: 0,
+  explicitLineBreaks: 0,
+});
+
+interface CachedBlockTextMetrics {
+  plainText: string;
+  metrics: BlockTextMetrics;
+}
+
+const blockTextMetricsCache = new WeakMap<object, CachedBlockTextMetrics>();
+
+function isTrimWhitespace(code: number): boolean {
+  if (code <= 0x20) {
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  }
+  if (code < 0xa0) {
+    return false;
+  }
+  return (
+    code === 0xa0 ||
+    code === 0xfeff ||
+    code === 0x3000 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f
+  );
+}
+
+/**
+ * Single-pass charCodeAt scanner computing trimmed length, CJK/wide-aware effective
+ * character count, and explicit newline count with zero regex or substring allocations.
+ */
+export function extractBlockTextMetrics(plainText: string): BlockTextMetrics {
+  const length = plainText.length;
+  let start = 0;
+  while (start < length && isTrimWhitespace(plainText.charCodeAt(start))) {
+    start += 1;
+  }
+  if (start >= length) {
+    return EMPTY_TEXT_METRICS;
+  }
+
+  let end = length - 1;
+  while (end > start && isTrimWhitespace(plainText.charCodeAt(end))) {
+    end -= 1;
+  }
+
+  let wideCount = 0;
+  let explicitLineBreaks = 0;
+  for (let index = start; index <= end; index += 1) {
+    const code = plainText.charCodeAt(index);
+    if (code >= 0x3000) {
+      if (
+        code <= 0x9fff ||
+        (code >= 0xf900 && code <= 0xfaff) ||
+        (code >= 0xff00 && code <= 0xffef)
+      ) {
+        wideCount += 1;
+      }
+    } else if (code === 0x0a) {
+      explicitLineBreaks += 1;
+    }
+  }
+
+  const trimmedLength = end - start + 1;
+  return {
+    trimmedLength,
+    effectiveChars: trimmedLength + wideCount * 0.85,
+    explicitLineBreaks,
+  };
+}
 
 export interface BlockHeightEstimateInput {
   type: string;
   plainText?: string;
   textLength?: number;
+  effectiveChars?: number;
+  explicitLineBreaks?: number;
 }
 
 export interface BlockHeightEstimateOptions {
@@ -207,37 +295,78 @@ export interface BlockHeightEstimateOptions {
   bilingual: boolean;
 }
 
+/**
+ * Returns cached text metrics for a block object when `plainText` is present,
+ * invalidating automatically if `plainText` reference changes on the same object.
+ */
+export function getBlockTextMetrics(block: BlockHeightEstimateInput): BlockTextMetrics | null {
+  if (typeof block.effectiveChars === 'number' && Number.isFinite(block.effectiveChars)) {
+    const effectiveChars = Math.max(0, block.effectiveChars);
+    if (effectiveChars === 0) {
+      return EMPTY_TEXT_METRICS;
+    }
+    const explicitLineBreaks =
+      typeof block.explicitLineBreaks === 'number' && Number.isFinite(block.explicitLineBreaks)
+        ? Math.max(0, Math.floor(block.explicitLineBreaks))
+        : 0;
+    return {
+      trimmedLength: effectiveChars,
+      effectiveChars,
+      explicitLineBreaks,
+    };
+  }
+
+  if (typeof block.plainText === 'string') {
+    const cached = blockTextMetricsCache.get(block);
+    if (cached && cached.plainText === block.plainText) {
+      return cached.metrics;
+    }
+    const metrics = extractBlockTextMetrics(block.plainText);
+    blockTextMetricsCache.set(block, { plainText: block.plainText, metrics });
+    return metrics;
+  }
+
+  if (typeof block.textLength === 'number' && Number.isFinite(block.textLength)) {
+    const len = Math.max(0, block.textLength);
+    if (len === 0) {
+      return EMPTY_TEXT_METRICS;
+    }
+    return {
+      trimmedLength: len,
+      effectiveChars: len,
+      explicitLineBreaks: 0,
+    };
+  }
+
+  return null;
+}
+
 function estimateTextBaseHeight(block: BlockHeightEstimateInput): number | null {
-  const hasPlainText = typeof block.plainText === 'string';
-  const hasTextLength = typeof block.textLength === 'number' && Number.isFinite(block.textLength);
-  if (!hasPlainText && !hasTextLength) {
+  const { type } = block;
+  if (
+    type !== 'paragraph' &&
+    type !== 'list' &&
+    type !== 'caption' &&
+    type !== 'code' &&
+    type !== 'algorithm' &&
+    type !== 'title' &&
+    type !== 'heading'
+  ) {
     return null;
   }
 
-  let effectiveChars = 0;
-  let explicitLineBreaks = 0;
-  if (hasPlainText) {
-    const trimmed = block.plainText!.trim();
-    if (!trimmed) {
-      return null;
-    }
-    const wideMatches = trimmed.match(WIDE_CHAR_PATTERN);
-    const wideCount = wideMatches ? wideMatches.length : 0;
-    effectiveChars = trimmed.length + wideCount * 0.85;
-    explicitLineBreaks = (trimmed.match(/\n/g) ?? []).length;
-  } else {
-    const len = Math.max(0, block.textLength!);
-    if (len === 0) {
-      return null;
-    }
-    effectiveChars = len;
+  const metrics = getBlockTextMetrics(block);
+  if (!metrics || metrics.effectiveChars <= 0) {
+    return null;
   }
 
-  switch (block.type) {
+  const { effectiveChars, explicitLineBreaks } = metrics;
+
+  switch (type) {
     case 'paragraph':
     case 'list':
     case 'caption': {
-      const charsPerLine = block.type === 'list' ? 56 : 64;
+      const charsPerLine = type === 'list' ? 56 : 64;
       const lineHeight = 26.25;
       const verticalPadding = 24;
       const wrappedLines = Math.max(1, Math.ceil(effectiveChars / charsPerLine));

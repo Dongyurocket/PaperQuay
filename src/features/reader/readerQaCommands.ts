@@ -201,12 +201,52 @@ function extractPageTextFromPdfDocument(pdfDocumentText: string, pageNumber: num
   return (nextPage >= 0 ? rest.slice(0, nextPage) : rest).trim();
 }
 
-function extractPageTextFromBlocks(blocks: PositionedMineruBlock[], pageNumber: number): string {
+const blocksByPageIndexCache = new WeakMap<
+  readonly PositionedMineruBlock[],
+  Map<number, PositionedMineruBlock[]>
+>();
+
+function getBlocksByPageIndex(
+  blocks: readonly PositionedMineruBlock[],
+  provided?: ReadonlyMap<number, readonly PositionedMineruBlock[]>,
+): ReadonlyMap<number, readonly PositionedMineruBlock[]> {
+  if (provided) {
+    return provided;
+  }
+  const cached = blocksByPageIndexCache.get(blocks);
+  if (cached) {
+    return cached;
+  }
+  const map = new Map<number, PositionedMineruBlock[]>();
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    let pageBlocks = map.get(block.pageIndex);
+    if (!pageBlocks) {
+      pageBlocks = [];
+      map.set(block.pageIndex, pageBlocks);
+    }
+    pageBlocks.push(block);
+  }
+  blocksByPageIndexCache.set(blocks, map);
+  return map;
+}
+
+function extractPageTextFromBlocks(
+  blocksByPage: ReadonlyMap<number, readonly PositionedMineruBlock[]>,
+  pageNumber: number,
+): string {
   const pageIndex = pageNumber - 1;
-  const matched = blocks
-    .filter((block) => block.pageIndex === pageIndex)
-    .map((block) => extractTextFromMineruBlock(block).trim())
-    .filter(Boolean);
+  const pageBlocks = blocksByPage.get(pageIndex);
+  if (!pageBlocks || pageBlocks.length === 0) {
+    return '';
+  }
+  const matched: string[] = [];
+  for (let i = 0; i < pageBlocks.length; i += 1) {
+    const text = extractTextFromMineruBlock(pageBlocks[i]).trim();
+    if (text) {
+      matched.push(text);
+    }
+  }
   return matched.join('\n\n');
 }
 
@@ -278,6 +318,7 @@ function extractAnnotationsContext(annotations: PaperAnnotation[]): string {
 export function resolveQaDirectives(options: {
   input: string;
   blocks: PositionedMineruBlock[];
+  blocksByPage?: ReadonlyMap<number, readonly PositionedMineruBlock[]>;
   pdfDocumentText?: string;
   notes?: Note[];
   annotations?: PaperAnnotation[];
@@ -301,6 +342,14 @@ export function resolveQaDirectives(options: {
     };
   }
 
+  let resolvedBlocksByPage: ReadonlyMap<number, readonly PositionedMineruBlock[]> | null = null;
+  const getPageMap = () => {
+    if (!resolvedBlocksByPage) {
+      resolvedBlocksByPage = getBlocksByPageIndex(options.blocks, options.blocksByPage);
+    }
+    return resolvedBlocksByPage;
+  };
+
   const sections: string[] = [];
   const summaryLabels: string[] = [];
   const resolvedChapters: ResolvedChapterDirective[] = [];
@@ -309,11 +358,12 @@ export function resolveQaDirectives(options: {
 
   for (const directive of directives) {
     if (directive.kind === 'page' && directive.pageNumbers) {
+      const pageMap = getPageMap();
       for (const pageNumber of directive.pageNumbers) {
         if (seenPages.has(pageNumber)) continue;
         seenPages.add(pageNumber);
         const text =
-          extractPageTextFromBlocks(options.blocks, pageNumber) ||
+          extractPageTextFromBlocks(pageMap, pageNumber) ||
           extractPageTextFromPdfDocument(options.pdfDocumentText ?? '', pageNumber);
         if (text) {
           sections.push(`## Direct Context: Page ${pageNumber}\n${text.slice(0, 6_000)}`);
@@ -356,11 +406,12 @@ export function resolveQaDirectives(options: {
           chapterParts.push(`Summary: ${summaryBody}`);
         }
         if (displayRange) {
+          const pageMap = getPageMap();
           const maxSamplePages = Math.min(displayRange.endPage, displayRange.startPage + 3);
           const pageSnippets: string[] = [];
           for (let p = displayRange.startPage; p <= maxSamplePages; p += 1) {
             const pageText =
-              extractPageTextFromBlocks(options.blocks, p) ||
+              extractPageTextFromBlocks(pageMap, p) ||
               extractPageTextFromPdfDocument(options.pdfDocumentText ?? '', p);
             if (pageText) {
               pageSnippets.push(`### Page ${p}\n${pageText.slice(0, 3_000)}`);

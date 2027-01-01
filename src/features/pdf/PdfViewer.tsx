@@ -21,6 +21,7 @@ import {
 } from '../../app/settings/appSettingsCache';
 import { registerCommands } from '../../ui/commands';
 import type { MineruOutlineIndexItem } from '../reader/mineruSegments.ts';
+import type { Note } from '../../types/notes';
 import type {
   PaperAnnotation,
   PdfAreaCaptureResult,
@@ -33,6 +34,7 @@ import type {
   PositionedMineruBlock,
   TextSelectionPayload,
 } from '../../types/reader';
+import { setHoveredBlock } from '../../stores/useReaderHoverStore';
 import { cn } from '../../utils/cn';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { emitToast, emitToastDismiss } from '../../ui/toastBridge';
@@ -73,6 +75,10 @@ import { isPaneResizeActive, RESIZE_END_EVENT } from '../../ui/paneResizeSession
 
 let pdfViewerToastSequence = 0;
 
+const EMPTY_PAGE_BLOCKS: PositionedMineruBlock[] = [];
+const EMPTY_PAGE_ANNOTATIONS: PaperAnnotation[] = [];
+const EMPTY_PAGE_NOTES: Note[] = [];
+
 export interface PdfViewerZoomController {
   zoomIn: () => void;
   zoomOut: () => void;
@@ -81,6 +87,8 @@ export interface PdfViewerZoomController {
 
 interface PdfViewerProps {
   pane?: 'reader' | 'compare-original' | 'compare-translated';
+  tabId?: string;
+  blockById?: ReadonlyMap<string, PositionedMineruBlock>;
   onPageCountChange?: (pageCount: number) => void;
   onDocumentErrorChange?: (error: string) => void;
   /** 外部紧凑工具栏（如双 PDF 对照译文栏）使用的缩放控制句柄 */
@@ -107,7 +115,7 @@ interface PdfViewerProps {
   mineruOutlineIndex?: readonly MineruOutlineIndexItem[] | null;
   annotations: PaperAnnotation[];
   activeBlockId: string | null;
-  hoveredBlockId: string | null;
+  hoveredBlockId?: string | null;
   activeHighlight: PdfHighlightTarget | null;
   highlightScrollSignal?: number;
   selectedAnnotationId?: string | null;
@@ -119,7 +127,7 @@ interface PdfViewerProps {
   onReadingAppearanceChange?: (appearance: PdfReadingAppearance) => void;
   onCaptureAreaToQa?: (capture: PdfAreaCaptureResult) => void;
   onCaptureAreaToNote?: (capture: PdfAreaCaptureResult) => void;
-  onBlockHover: (block: PositionedMineruBlock | null) => void;
+  onBlockHover?: (block: PositionedMineruBlock | null) => void;
   onBlockSelect: (block: PositionedMineruBlock, context?: PdfBlockSelectContext) => void;
   /** 目录点击 MinerU 标题块时的跳转（父级复用结构块点击的激活+双侧同步逻辑） */
   onOutlineNavigateBlock?: (block: PositionedMineruBlock) => void;
@@ -139,6 +147,8 @@ interface PdfViewerProps {
 
 function PdfViewer({
   pane = 'reader',
+  tabId,
+  blockById: externalBlockById,
   onPageCountChange,
   onDocumentErrorChange,
   zoomControllerRef,
@@ -161,7 +171,7 @@ function PdfViewer({
   mineruOutlineIndex,
   annotations,
   activeBlockId,
-  hoveredBlockId,
+  hoveredBlockId = null,
   activeHighlight,
   highlightScrollSignal = 0,
   selectedAnnotationId = null,
@@ -333,6 +343,7 @@ function PdfViewer({
     activeHighlight,
     activeRef,
     annotations,
+    blockById: externalBlockById,
     blockClickOpensQuickActions,
     blocks,
     clearPendingBlockSelect: selection.clearPendingBlockSelect,
@@ -356,8 +367,17 @@ function PdfViewer({
     retrySavedScrollRestoreRef,
     sourceSignature,
     source,
+    tabId,
     viewerRef,
   });
+
+  const clearBlockHover = useCallback(() => {
+    if (tabId) {
+      setHoveredBlock(tabId, null);
+    } else {
+      onBlockHover?.(null);
+    }
+  }, [onBlockHover, tabId]);
 
   const scroll = usePdfScrollRestore({
     active,
@@ -409,7 +429,7 @@ function PdfViewer({
     eventBusRef: lifecycle.eventBusRef,
     hasSelectedEditor,
     lRef,
-    onBlockHover,
+    onBlockHover: clearBlockHover,
     onSaveSuccess,
     originalPdfPath,
     pdfDocumentRef: lifecycle.pdfDocumentRef,
@@ -421,7 +441,7 @@ function PdfViewer({
     source,
   });
 
-  async function sharePdf() {
+  const sharePdf = useCallback(async () => {
     const pdf = lifecycle.pdfDocumentRef.current;
     if (!pdf || exporting) return;
     setExporting(true);
@@ -435,7 +455,17 @@ function PdfViewer({
     } finally {
       setExporting(false);
     }
-  }
+  }, [
+    currentPdfName,
+    defaultSaveDirectory,
+    exporting,
+    l,
+    lifecycle.annotationEditorUiManagerRef,
+    lifecycle.pdfDocumentRef,
+    originalPdfPath,
+    paperId,
+    source,
+  ]);
 
   const thumbnails = usePdfThumbnails({
     active,
@@ -447,6 +477,7 @@ function PdfViewer({
   });
 
   const outline = usePdfOutline({
+    blockById: overlay.blockById,
     blocks,
     currentPageRef,
     documentInit,
@@ -463,6 +494,153 @@ function PdfViewer({
     sourceSignatureRef,
     thumbnailsCollapsed: thumbnails.thumbnailsCollapsed,
   });
+
+  const { setReadingHeatmapBarVisible, scrollToPage } = scroll;
+  const {
+    handleVisibleRangeChange,
+    setSidebarTab,
+    setThumbnailsCollapsed,
+    sidebarTab,
+    thumbnailsCollapsed,
+  } = thumbnails;
+  const { handleCreatePdfHighlight } = annotationsState;
+  const {
+    handleOutlineGoBack,
+    handleOutlineNavigate,
+    handleOutlineToggleCollapsed,
+    outlineBackCount,
+    outlineError,
+    outlineItems,
+    outlineLoading,
+  } = outline;
+
+  const handleCreateHighlight = useCallback(() => {
+    if (paperId) {
+      highlightRef.current?.();
+      return;
+    }
+    return handleCreatePdfHighlight();
+  }, [handleCreatePdfHighlight, paperId]);
+
+  const handleToggleReadingHeatmapBar = useCallback(() => {
+    setReadingHeatmapBarVisible((current) => !current);
+  }, [setReadingHeatmapBarVisible]);
+
+  const handleToggleThumbnailsCollapsed = useCallback(() => {
+    setThumbnailsCollapsed((current) => !current);
+  }, [setThumbnailsCollapsed]);
+
+  const notesByPage = useMemo(() => {
+    const map = new Map<number, Note[]>();
+    for (const note of notes) {
+      const pageNumber = note.pdfLocation?.pageNumber;
+      if (!pageNumber || pageNumber <= 0) {
+        continue;
+      }
+      const list = map.get(pageNumber);
+      if (list) {
+        list.push(note);
+      } else {
+        map.set(pageNumber, [note]);
+      }
+    }
+    return map;
+  }, [notes]);
+
+  const thumbnailStripExtra = useMemo(
+    () => (
+      <>
+        {exitControl}
+        <IconButton
+          onClick={() => {
+            setMarksOpen(false);
+            setSidebarTab('thumbnails');
+            setThumbnailsCollapsed(false);
+          }}
+          title={l('页面缩略图', 'Page thumbnails')}
+          aria-label={l('页面缩略图', 'Page thumbnails')}
+          aria-pressed={!thumbnailsCollapsed && !marksOpen && sidebarTab === 'thumbnails'}
+          className={cn(
+            'border transition',
+            !marksOpen && sidebarTab === 'thumbnails' && !thumbnailsCollapsed
+              ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
+              : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]',
+          )}
+        >
+          <Images className="h-4 w-4" strokeWidth={1.8} />
+        </IconButton>
+        <IconButton
+          onClick={() => {
+            setMarksOpen(false);
+            setSidebarTab('outline');
+            setThumbnailsCollapsed(false);
+          }}
+          title={l('文档目录', 'Document outline')}
+          aria-label={l('文档目录', 'Document outline')}
+          aria-pressed={!thumbnailsCollapsed && !marksOpen && sidebarTab === 'outline'}
+          className={cn(
+            'border transition',
+            !marksOpen && sidebarTab === 'outline' && !thumbnailsCollapsed
+              ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
+              : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]',
+          )}
+        >
+          <ListTree className="h-4 w-4" strokeWidth={1.8} />
+        </IconButton>
+        {paperId && <IconButton className="border border-[var(--pq-border)] aria-pressed:border-[var(--pq-accent-border)] aria-pressed:bg-[var(--pq-accent-bg)] aria-pressed:text-[var(--pq-accent)]"
+          aria-pressed={marksOpen && !thumbnailsCollapsed}
+          aria-label={l('批注与书签','Annotations and bookmarks')} title={l('批注与书签','Annotations and bookmarks')}
+          onClick={() => { setMarksOpen(true); setThumbnailsCollapsed(false); }}
+        >
+          <Bookmark aria-hidden="true" className="h-4 w-4" strokeWidth={1.8} />
+        </IconButton>}
+      </>
+    ),
+    [exitControl, l, marksOpen, paperId, setSidebarTab, setThumbnailsCollapsed, sidebarTab, thumbnailsCollapsed],
+  );
+
+  const thumbnailContentOverride = useMemo(
+    () =>
+      marksOpen && paperId ? (
+        <PdfAnnotationsBookmarksSidebar
+          key={paperId}
+          paperId={paperId}
+          notes={notes}
+          page={currentPage}
+          jump={scrollToPage}
+        />
+      ) : sidebarTab === 'outline' ? (
+        <PdfOutlinePanel
+          items={outlineItems ?? []}
+          loading={outlineLoading}
+          currentPage={currentPage}
+          collapsedIds={outlineCollapsedIds}
+          onToggleCollapsed={handleOutlineToggleCollapsed}
+          onNavigate={handleOutlineNavigate}
+          canGoBack={outlineBackCount > 0}
+          onGoBack={handleOutlineGoBack}
+          errorMessage={outlineError || undefined}
+          l={l}
+        />
+      ) : undefined,
+    [
+      currentPage,
+      handleOutlineGoBack,
+      handleOutlineNavigate,
+      handleOutlineToggleCollapsed,
+      l,
+      marksOpen,
+      notes,
+      outlineBackCount,
+      outlineCollapsedIds,
+      outlineError,
+      outlineItems,
+      outlineLoading,
+      paperId,
+      scrollToPage,
+      sidebarTab,
+    ],
+  );
 
   retrySavedScrollRestoreRef.current = scroll.retrySavedScrollRestore;
   const pendingPdfZoomActionsRef = useRef<Array<() => void>>([]);
@@ -811,15 +989,15 @@ function PdfViewer({
         loading={lifecycle.loading}
         onActiveColorToolChange={annotationsState.setActiveColorTool}
         onAnnotationToolColorChange={annotationsState.updateAnnotationToolColor}
-        onCreateHighlight={paperId ? () => highlightRef.current?.() : annotationsState.handleCreatePdfHighlight}
+        onCreateHighlight={handleCreateHighlight}
         onDeleteSelected={annotationsState.handleDeleteSelected}
         onEditorToolChange={annotationsState.setEditorTool}
         onReadingAppearanceChange={handleReadingAppearanceChange}
         onSave={sharePdf}
-        onScrollToPage={scroll.scrollToPage}
+        onScrollToPage={scrollToPage}
         onToggleAreaCrop={handleToggleAreaCrop}
         onToggleFind={handleToggleFind}
-        onToggleReadingHeatmapBar={() => scroll.setReadingHeatmapBarVisible((current) => !current)}
+        onToggleReadingHeatmapBar={handleToggleReadingHeatmapBar}
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}
         onZoomPresetChange={handleZoomPresetChange}
@@ -837,78 +1015,16 @@ function PdfViewer({
       <div className="relative flex min-h-0 flex-1">
         <PdfThumbnailSidebar
           ref={thumbnailSidebarRef}
-          collapsed={thumbnails.thumbnailsCollapsed}
+          collapsed={thumbnailsCollapsed}
           pageCount={lifecycle.pageCount}
           currentPage={currentPage}
           pageThumbnails={thumbnails.pageThumbnails}
-          onToggleCollapsed={() => thumbnails.setThumbnailsCollapsed((current) => !current)}
-          onScrollToPage={scroll.scrollToPage}
+          onToggleCollapsed={handleToggleThumbnailsCollapsed}
+          onScrollToPage={scrollToPage}
+          onVisibleRangeChange={handleVisibleRangeChange}
           onWheelCapture={thumbnails.handleThumbnailWheelCapture}
-          stripExtra={
-            <>
-              {exitControl}
-              <IconButton
-                onClick={() => {
-                  setMarksOpen(false);
-                  thumbnails.setSidebarTab('thumbnails');
-                  thumbnails.setThumbnailsCollapsed(false);
-                }}
-                title={l('页面缩略图', 'Page thumbnails')}
-                aria-label={l('页面缩略图', 'Page thumbnails')}
-                aria-pressed={!thumbnails.thumbnailsCollapsed && !marksOpen && thumbnails.sidebarTab === 'thumbnails'}
-                className={cn(
-                  'border transition',
-                  !marksOpen && thumbnails.sidebarTab === 'thumbnails' && !thumbnails.thumbnailsCollapsed
-                    ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
-                    : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]',
-                )}
-              >
-                <Images className="h-4 w-4" strokeWidth={1.8} />
-              </IconButton>
-              <IconButton
-                onClick={() => {
-                  setMarksOpen(false);
-                  thumbnails.setSidebarTab('outline');
-                  thumbnails.setThumbnailsCollapsed(false);
-                }}
-                title={l('文档目录', 'Document outline')}
-                aria-label={l('文档目录', 'Document outline')}
-                aria-pressed={!thumbnails.thumbnailsCollapsed && !marksOpen && thumbnails.sidebarTab === 'outline'}
-                className={cn(
-                  'border transition',
-                  !marksOpen && thumbnails.sidebarTab === 'outline' && !thumbnails.thumbnailsCollapsed
-                    ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
-                    : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]',
-                )}
-              >
-                <ListTree className="h-4 w-4" strokeWidth={1.8} />
-              </IconButton>
-              {paperId && <IconButton className="border border-[var(--pq-border)] aria-pressed:border-[var(--pq-accent-border)] aria-pressed:bg-[var(--pq-accent-bg)] aria-pressed:text-[var(--pq-accent)]"
-                aria-pressed={marksOpen && !thumbnails.thumbnailsCollapsed}
-                aria-label={l('批注与书签','Annotations and bookmarks')} title={l('批注与书签','Annotations and bookmarks')}
-                onClick={() => { setMarksOpen(true); thumbnails.setThumbnailsCollapsed(false); }}
-              >
-                <Bookmark aria-hidden="true" className="h-4 w-4" strokeWidth={1.8} />
-              </IconButton>}
-            </>
-          }
-          contentOverride={
-            marksOpen && paperId ? <PdfAnnotationsBookmarksSidebar key={paperId} paperId={paperId}
-              notes={notes} page={currentPage} jump={scroll.scrollToPage} /> : thumbnails.sidebarTab === 'outline' ? (
-              <PdfOutlinePanel
-                items={outline.outlineItems ?? []}
-                loading={outline.outlineLoading}
-                currentPage={currentPage}
-                collapsedIds={outlineCollapsedIds}
-                onToggleCollapsed={outline.handleOutlineToggleCollapsed}
-                onNavigate={outline.handleOutlineNavigate}
-                canGoBack={outline.outlineBackCount > 0}
-                onGoBack={outline.handleOutlineGoBack}
-                errorMessage={outline.outlineError || undefined}
-                l={l}
-              />
-            ) : undefined
-          }
+          stripExtra={thumbnailStripExtra}
+          contentOverride={thumbnailContentOverride}
           contentTitle={marksOpen && paperId ? l('批注与书签','Annotations and bookmarks') : l('文档目录', 'Document Outline')}
           l={l}
         />
@@ -945,22 +1061,27 @@ function PdfViewer({
 
           {overlay.overlayPageIndexes.map((pageIndex) => {
             const host = overlay.pageHosts[pageIndex];
-            const renderedPage = host
-              ? {
-              width: host.width,
-              height: host.height,
-                }
-              : null;
+            const renderedPage = overlay.renderedPageByIndex.get(pageIndex) ?? null;
 
             if (!host || !renderedPage || renderedPage.width <= 0 || renderedPage.height <= 0) {
               return null;
             }
 
-            const pageBlocks = overlay.blocksByPage.get(pageIndex) ?? [];
-            const pageAnnotations = overlay.annotationsByPage.get(pageIndex) ?? [];
-            const activeHighlightSource =
-              activeHighlight && activeHighlight.pageIndex === pageIndex
-                ? overlay.blockById.get(activeHighlight.blockId) ?? activeHighlight
+            const pageBlocks = overlay.blocksByPage.get(pageIndex) ?? EMPTY_PAGE_BLOCKS;
+            const pageAnnotations = overlay.annotationsByPage.get(pageIndex) ?? EMPTY_PAGE_ANNOTATIONS;
+            const pageNotes = notesByPage.get(pageIndex + 1) ?? EMPTY_PAGE_NOTES;
+            const pageActiveBlockId =
+              overlay.activeBlock?.pageIndex === pageIndex ? activeBlockId : null;
+            const pageHoveredBlockId =
+              !tabId && overlay.hoveredBlock?.pageIndex === pageIndex ? hoveredBlockId : null;
+            const pageActiveHighlight =
+              activeHighlight && activeHighlight.pageIndex === pageIndex ? activeHighlight : null;
+            const activeHighlightSource = pageActiveHighlight
+              ? overlay.blockById.get(pageActiveHighlight.blockId) ?? pageActiveHighlight
+              : null;
+            const pageSelectedAnnotationId =
+              selectedAnnotationId && pageAnnotations.some((item) => item.id === selectedAnnotationId)
+                ? selectedAnnotationId
                 : null;
             const originalPage = overlay.resolveOverlayPageOriginal(pageIndex, renderedPage);
 
@@ -971,17 +1092,18 @@ function PdfViewer({
             return createPortal(
               <>
               <PdfAnnotationLayer original={originalPage} rendered={renderedPage}
-                notes={notes.filter(note => note.pdfLocation?.pageNumber === pageIndex + 1)} />
+                notes={pageNotes} />
               <PdfPageOverlay
                 pageIndex={pageIndex}
                 originalPage={originalPage}
                 renderedPage={renderedPage}
                 pageBlocks={pageBlocks}
                 pageAnnotations={pageAnnotations}
-                activeBlockId={activeBlockId}
-                hoveredBlockId={hoveredBlockId}
-                selectedAnnotationId={selectedAnnotationId}
-                activeHighlight={activeHighlight}
+                activeBlockId={pageActiveBlockId}
+                hoveredBlockId={pageHoveredBlockId}
+                tabId={tabId}
+                selectedAnnotationId={pageSelectedAnnotationId}
+                activeHighlight={pageActiveHighlight}
                 activeHighlightSource={activeHighlightSource}
                 allowLinkedInteractions={allowLinkedInteractions}
                 onAnnotationSelect={onAnnotationSelect}

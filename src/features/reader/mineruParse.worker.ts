@@ -3,14 +3,28 @@ import { MINERU_PARSE_PAGE_BATCH, splitMineruPagesIntoParts } from './mineruSegm
 
 interface ParseRequest {
   id: number;
-  jsonText: string;
+  jsonText?: string;
+  jsonBytes?: Uint8Array;
   sourcePath?: string;
 }
 
+const utf8Decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+
+function decodeRequestPayload(data: ParseRequest): string {
+  if (typeof data.jsonText === 'string') {
+    return data.jsonText;
+  }
+  if (data.jsonBytes instanceof Uint8Array && utf8Decoder) {
+    return utf8Decoder.decode(data.jsonBytes);
+  }
+  return '';
+}
+
 self.onmessage = (event: MessageEvent<ParseRequest>) => {
-  const { id, jsonText, sourcePath } = event.data;
+  const { id, sourcePath } = event.data;
 
   try {
+    const jsonText = decodeRequestPayload(event.data);
     const pages = parseMineruPages(jsonText);
     const parts = splitMineruPagesIntoParts(pages, MINERU_PARSE_PAGE_BATCH, sourcePath);
 
@@ -22,9 +36,11 @@ self.onmessage = (event: MessageEvent<ParseRequest>) => {
       done: !hasSegments,
       metadata: parts.metadata,
       outlineIndex: parts.outlineIndex,
+      hasReplacementChar: Boolean(parts.metadata.hasReplacementChar),
       totalSegments: hasSegments ? parts.segments.length : 0,
       segmentIndex: -1,
       pages: [],
+      blocks: [],
     });
 
     if (hasSegments) {
@@ -38,6 +54,8 @@ self.onmessage = (event: MessageEvent<ParseRequest>) => {
           segmentIndex: i,
           totalSegments: parts.segments.length,
           pages: seg.pages,
+          blocks: seg.blocks,
+          hasReplacementChar: seg.hasReplacementChar,
         });
       }
     }

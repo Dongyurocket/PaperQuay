@@ -2,6 +2,19 @@
 // 输出 [paperquay:perf] 日志；默认仅保留 Map 写入开销。
 const marks = new Map<string, number>();
 
+export const PERF_TRACE_NAMES = {
+  MINERU_HYDRATE_START: 'mineru.hydrate.start',
+  MINERU_HYDRATE_FIRST_SEGMENT: 'mineru.hydrate.firstSegment',
+  MINERU_HYDRATE_TOTAL: 'mineru.hydrate.total',
+  VIRTUAL_WINDOW_RESOLVE: 'virtualWindow.resolve',
+  PARSE_EDITS_RESOLVE: 'parseEdits.resolve',
+  TRANSLATION_CACHE_FLUSH: 'translationCache.flush',
+  PDFJS_REPAIR_PATCH_APPLY: 'pdfjsRepair.patchApply',
+  HISTORY_SAVE_FLUSH: 'historySave.flush',
+} as const;
+
+export type PerfTraceName = (typeof PERF_TRACE_NAMES)[keyof typeof PERF_TRACE_NAMES];
+
 export function perfEnabled(): boolean {
   try {
     return globalThis.localStorage?.getItem('pq.perf') === '1';
@@ -28,6 +41,20 @@ export function perfMeasure(label: string, startName: string): number | null {
   }
 
   return elapsed;
+}
+
+export function perfMeasureSpan<T>(label: string, fn: () => T): T {
+  if (!perfEnabled()) {
+    return fn();
+  }
+
+  const start = performance.now();
+  try {
+    return fn();
+  } finally {
+    const elapsed = performance.now() - start;
+    console.debug(`[paperquay:perf] ${label}: ${elapsed.toFixed(1)}ms`);
+  }
 }
 
 // 一次性测量：同一 label 只记录一次（如首个 pagerendered），重复触发直接忽略。

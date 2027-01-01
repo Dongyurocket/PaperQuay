@@ -1,6 +1,6 @@
 import { Button, IconButton } from '../../ui/button';
 import { formatShortcut } from '../../ui/commands';
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
@@ -121,7 +121,7 @@ export function getPdfReadingAppearanceLabel(
   }
 }
 
-export function PdfViewerToolbar({
+export const PdfViewerToolbar = memo(function PdfViewerToolbar({
   activeColorTool,
   annotationColors,
   areaCropActive = false,
@@ -818,4 +818,4 @@ export function PdfViewerToolbar({
       ) : null}
     </div>
   );
-}
+});

@@ -19,6 +19,90 @@ const translationCacheFallbackRoots = new Map<string, string>();
 const translationCacheEpochs = new Map<string, number>();
 const clearedTranslationCacheKeys = new Set<string>();
 
+interface TranslationCacheBaselineSnapshot {
+  sessionKey: string;
+  generation: number;
+  updatedAt: number;
+  translations: TranslationMap;
+  sourceHashes: TranslationSourceHashes;
+}
+
+const TRANSLATION_CACHE_BASELINE_TTL_MS = 60_000;
+const MAX_TRANSLATION_CACHE_BASELINE_ENTRIES = 16;
+const DEFAULT_THROTTLED_CACHE_FLUSH_INTERVAL_MS = 5_000;
+const DEFAULT_THROTTLED_CACHE_FLUSH_BLOCK_THRESHOLD = 80;
+
+type ReadTextFn = (path: string) => Promise<string | null>;
+
+let translationCacheBaselineGlobalGeneration = 0;
+const translationCacheBaselinesByReader = new WeakMap<
+  ReadTextFn,
+  Map<string, TranslationCacheBaselineSnapshot>
+>();
+
+function getBaselineStore(readText: ReadTextFn): Map<string, TranslationCacheBaselineSnapshot> {
+  let store = translationCacheBaselinesByReader.get(readText);
+  if (!store) {
+    store = new Map();
+    translationCacheBaselinesByReader.set(readText, store);
+  }
+  return store;
+}
+
+function getCachedBaseline(
+  readText: ReadTextFn,
+  primaryPath: string,
+  sessionKey: string,
+): TranslationCacheBaselineSnapshot | null {
+  const store = translationCacheBaselinesByReader.get(readText);
+  const entry = store?.get(primaryPath);
+  if (!entry) {
+    return null;
+  }
+  const currentEpoch = translationCacheEpochs.get(sessionKey) ?? 0;
+  if (
+    entry.sessionKey !== sessionKey
+    || entry.generation !== translationCacheBaselineGlobalGeneration + currentEpoch
+    || Date.now() - entry.updatedAt > TRANSLATION_CACHE_BASELINE_TTL_MS
+  ) {
+    store!.delete(primaryPath);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedBaseline(
+  readText: ReadTextFn,
+  primaryPath: string,
+  sessionKey: string,
+  translations: TranslationMap,
+  sourceHashes: TranslationSourceHashes,
+): void {
+  const store = getBaselineStore(readText);
+  const currentEpoch = translationCacheEpochs.get(sessionKey) ?? 0;
+  store.delete(primaryPath);
+  store.set(primaryPath, {
+    sessionKey,
+    generation: translationCacheBaselineGlobalGeneration + currentEpoch,
+    updatedAt: Date.now(),
+    translations: { ...translations },
+    sourceHashes: { ...sourceHashes },
+  });
+  while (store.size > MAX_TRANSLATION_CACHE_BASELINE_ENTRIES) {
+    const oldestKey = store.keys().next().value;
+    if (oldestKey === undefined) break;
+    store.delete(oldestKey);
+  }
+}
+
+function deleteCachedBaseline(readText: ReadTextFn, primaryPath: string): void {
+  translationCacheBaselinesByReader.get(readText)?.delete(primaryPath);
+}
+
+export function invalidateTranslationCacheBaselines(): void {
+  translationCacheBaselineGlobalGeneration += 1;
+}
+
 async function defaultReadText(path: string): Promise<string | null> {
   const { readLocalTextFileIfExists } = await import('../../services/desktop.ts');
   return readLocalTextFileIfExists(path);
@@ -184,10 +268,11 @@ export function clearTranslationCacheClearedMarker(
   clearedTranslationCacheKeys.delete(translationCacheSessionKey(item, targetLanguage));
 }
 
-/** 测试用：清空会话内的 epoch / 清除标记。 */
+/** 测试用：清空会话内的 epoch / 清除标记 / 内存基线快照。 */
 export function resetTranslationCacheSessionState(): void {
   translationCacheEpochs.clear();
   clearedTranslationCacheKeys.clear();
+  translationCacheBaselineGlobalGeneration += 1;
 }
 
 function normalizeCacheRoot(value: string): string {
@@ -509,16 +594,25 @@ async function saveTranslationFiles({
     resolvedIdentity,
   );
 
-  // 同一缓存文件的写入都走这把进程内锁：锁内先读回磁盘上的旧译文，按块
-  // 合并后再写，因此全文翻译进度、单块重译和文库页翻译并发写入时不会互相
-  // 覆盖。限制：锁只覆盖当前渲染进程；多窗口或独立 MCP 进程同时写同一文件
-  // 时，原子替换只能保证文件不撕裂，后写者仍可能覆盖先写者刚写入的块。
+  // 同一缓存文件的写入都走这把进程内锁：首次写入或基线失效时才读回磁盘上的
+  // 旧译文，连续翻译期间直接复用内存中已合并的最新基线快照，避免每批重读 +
+  // JSON.parse 10–25 MB 文件。限制：锁与内存基线只覆盖当前渲染进程；多窗口
+  // 或独立 MCP 进程同时写同一文件时，原子替换只能保证文件不撕裂。
+  const sessionKey = translationCacheSessionKey(item, targetLanguage);
   return enqueueTranslationCacheWrite(primaryPath, async () => {
     // 用户刚清除缓存且磁盘删除失败时，会话清除标记仍在；此时不要把旧文件
     // 合并回来，否则下一次翻译会把刚清除的旧译文重新写进缓存。
-    const existingCache = hasTranslationCacheClearedMarker(item, targetLanguage)
-      ? null
-      : await readTranslationCache({
+    let existingTranslations: TranslationMap = {};
+    let existingSourceHashes: TranslationSourceHashes = {};
+    if (hasTranslationCacheClearedMarker(item, targetLanguage)) {
+      deleteCachedBaseline(readText, primaryPath);
+    } else {
+      const cachedBaseline = getCachedBaseline(readText, primaryPath, sessionKey);
+      if (cachedBaseline) {
+        existingTranslations = cachedBaseline.translations;
+        existingSourceHashes = cachedBaseline.sourceHashes;
+      } else {
+        const existingCache = await readTranslationCache({
           item,
           mineruCacheDir: primaryRoot,
           targetLanguage,
@@ -529,15 +623,19 @@ async function saveTranslationFiles({
           console.warn('Failed to read the translation cache before merging', error);
           return null;
         });
+        existingTranslations = existingCache?.translations ?? {};
+        existingSourceHashes = existingCache?.sourceHashes ?? {};
+      }
+    }
     const mergedTranslations: TranslationMap = {
-      ...(existingCache?.translations ?? {}),
+      ...existingTranslations,
       ...incomingTranslations,
     };
     // 旧版缓存没有指纹，只有本次新写入的块带指纹；合并时按块覆盖，
     // 并剪掉已经没有译文的块，避免缓存文件无限增长。本次重写的块即使
     // 没有携带指纹，也必须丢掉旧指纹，否则新译文会被旧指纹判成过期。
     const mergedSourceHashes: TranslationSourceHashes = {
-      ...(existingCache?.sourceHashes ?? {}),
+      ...existingSourceHashes,
     };
 
     for (const blockId of Object.keys(incomingTranslations)) {
@@ -545,15 +643,17 @@ async function saveTranslationFiles({
     }
 
     Object.assign(mergedSourceHashes, incomingSourceHashes);
+    const prunedSourceHashes = pruneSourceHashes(mergedSourceHashes, mergedTranslations);
     const payload: TranslationCacheEnvelope = {
       version: 2,
       sourceLanguage,
       targetLanguage,
       translatedAt: new Date().toISOString(),
       translations: mergedTranslations,
-      sourceHashes: pruneSourceHashes(mergedSourceHashes, mergedTranslations),
+      sourceHashes: prunedSourceHashes,
     };
-    const content = JSON.stringify(payload, null, 2);
+    // 紧凑 JSON 落盘（无缩进）：节省 ~25% 体积与序列化耗时，格式与既有 JSON 缓存 100% 兼容。
+    const content = JSON.stringify(payload);
     const preferredFallbackRoot = translationCacheFallbackRoots.get(primaryPath);
 
     if (preferredFallbackRoot) {
@@ -569,6 +669,7 @@ async function saveTranslationFiles({
           preferredFallbackPath,
           () => writeText(preferredFallbackPath, content),
         );
+        setCachedBaseline(readText, primaryPath, sessionKey, mergedTranslations, prunedSourceHashes);
         return preferredFallbackPath;
       } catch {
         translationCacheFallbackRoots.delete(primaryPath);
@@ -579,8 +680,10 @@ async function saveTranslationFiles({
       // 已经在 primaryPath 的写锁里，直接写，不能再 enqueue 同一路径。
       await writeText(primaryPath, content);
       translationCacheFallbackRoots.delete(primaryPath);
+      setCachedBaseline(readText, primaryPath, sessionKey, mergedTranslations, prunedSourceHashes);
       return primaryPath;
     } catch (primaryError) {
+      deleteCachedBaseline(readText, primaryPath);
       // 译文可能已经在缓存里（例如只读文件、重复点击全文翻译、上一次进度写入
       // 已完整落盘）。先读回比对，避免为了重写一份完全相同的数据而报错或再
       // 复制一份到备用目录。
@@ -600,6 +703,13 @@ async function saveTranslationFiles({
         console.warn(
           `Translation cache write failed under ${primaryPath}, but the existing cache already contains every translation.`,
           primaryError,
+        );
+        setCachedBaseline(
+          readText,
+          primaryPath,
+          sessionKey,
+          existingCacheAfterFailure.translations,
+          existingCacheAfterFailure.sourceHashes,
         );
         return existingCacheAfterFailure.path;
       }
@@ -626,6 +736,7 @@ async function saveTranslationFiles({
           () => writeText(fallbackPath, content),
         );
         translationCacheFallbackRoots.set(primaryPath, fallbackRoot);
+        setCachedBaseline(readText, primaryPath, sessionKey, mergedTranslations, prunedSourceHashes);
         console.warn(
           `Translation cache write failed under ${primaryPath}; saved to the default cache instead.`,
           primaryError,
@@ -638,6 +749,176 @@ async function saveTranslationFiles({
       }
     }
   });
+}
+
+export interface ThrottledTranslationCacheWriterOptions {
+  item: WorkspaceItem;
+  mineruCacheDir: string;
+  sourceLanguage: string;
+  targetLanguage: string;
+  identity?: TranslationCacheIdentity | null;
+  /** 节流时间间隔（毫秒），默认 5000 ms。 */
+  flushIntervalMs?: number;
+  /** 累计待落盘块数阈值，默认 80 块。 */
+  flushBlockThreshold?: number;
+  writeText?: (path: string, content: string) => Promise<void>;
+  readText?: (path: string) => Promise<string | null>;
+  resolveFallbackRoot?: () => Promise<string>;
+  resolveIdentity?: () => Promise<TranslationCacheIdentity | null>;
+  now?: () => number;
+  onError?: (error: unknown) => void;
+  onFlush?: (savedPath: string | null, flushedCount: number) => void;
+}
+
+export interface ThrottledTranslationCacheWriter {
+  enqueue: (
+    deltaTranslations: TranslationMap,
+    deltaSourceHashes?: TranslationSourceHashes | null,
+  ) => Promise<string | null>;
+  flush: () => Promise<string | null>;
+  getPendingCount: () => number;
+  getFlushCount: () => number;
+  dispose: () => void;
+}
+
+/**
+ * 节流/批量合并译文缓存写入器：
+ * 在全文翻译期间累积多批增量译文，按时间间隔（默认 5 秒）或块数阈值（默认 ≥80 块）
+ * 合并落盘，并在完成/取消/出错时通过 `flush()` 强制把剩余增量写盘，避免 2,000 批全量覆写。
+ */
+export function createThrottledTranslationCacheWriter(
+  options: ThrottledTranslationCacheWriterOptions,
+): ThrottledTranslationCacheWriter {
+  const flushIntervalMs = Math.max(100, options.flushIntervalMs ?? DEFAULT_THROTTLED_CACHE_FLUSH_INTERVAL_MS);
+  const flushBlockThreshold = Math.max(1, options.flushBlockThreshold ?? DEFAULT_THROTTLED_CACHE_FLUSH_BLOCK_THRESHOLD);
+  const nowFn = options.now ?? (() => Date.now());
+
+  let pendingTranslations: TranslationMap = {};
+  let pendingSourceHashes: TranslationSourceHashes = {};
+  let pendingCount = 0;
+  let flushCount = 0;
+  let lastFlushAt = nowFn();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let flushChain: Promise<string | null> = Promise.resolve(null);
+  let disposed = false;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const drainPending = async (): Promise<string | null> => {
+    let lastSavedPath: string | null = null;
+
+    while (pendingCount > 0) {
+      const batchTranslations = pendingTranslations;
+      const batchSourceHashes = pendingSourceHashes;
+      const batchSize = pendingCount;
+      pendingTranslations = {};
+      pendingSourceHashes = {};
+      pendingCount = 0;
+
+      try {
+        lastSavedPath = await writeTranslationCache({
+          item: options.item,
+          mineruCacheDir: options.mineruCacheDir,
+          sourceLanguage: options.sourceLanguage,
+          targetLanguage: options.targetLanguage,
+          translations: batchTranslations,
+          sourceHashes: batchSourceHashes,
+          identity: options.identity,
+          writeText: options.writeText,
+          readText: options.readText,
+          resolveFallbackRoot: options.resolveFallbackRoot,
+          resolveIdentity: options.resolveIdentity,
+        });
+        flushCount += 1;
+        lastFlushAt = nowFn();
+        options.onFlush?.(lastSavedPath, batchSize);
+      } catch (error) {
+        // 写盘失败时把尚未被更新覆盖的批次放回队列，确保下次 flush / 结束落盘不丢块。
+        for (const [blockId, text] of Object.entries(batchTranslations)) {
+          if (!(blockId in pendingTranslations)) {
+            pendingTranslations[blockId] = text;
+            if (batchSourceHashes[blockId]) {
+              pendingSourceHashes[blockId] = batchSourceHashes[blockId];
+            }
+          }
+        }
+        pendingCount = Object.keys(pendingTranslations).length;
+        options.onError?.(error);
+        throw error;
+      }
+    }
+
+    return lastSavedPath;
+  };
+
+  const flush = (): Promise<string | null> => {
+    clearTimer();
+    const run = flushChain.catch(() => null).then(() => drainPending());
+    flushChain = run;
+    return run;
+  };
+
+  const scheduleTimer = () => {
+    if (disposed || timer !== null || pendingCount === 0) {
+      return;
+    }
+    const elapsed = Math.max(0, nowFn() - lastFlushAt);
+    const delay = Math.max(1, flushIntervalMs - elapsed);
+    timer = setTimeout(() => {
+      timer = null;
+      if (pendingCount > 0) {
+        void flush().catch(() => undefined);
+      }
+    }, delay);
+  };
+
+  const enqueue = async (
+    deltaTranslations: TranslationMap,
+    deltaSourceHashes?: TranslationSourceHashes | null,
+  ): Promise<string | null> => {
+    const normalizedDelta = normalizeTranslationMap(deltaTranslations);
+    const deltaKeys = Object.keys(normalizedDelta);
+    if (deltaKeys.length === 0) {
+      return null;
+    }
+
+    for (const blockId of deltaKeys) {
+      pendingTranslations[blockId] = normalizedDelta[blockId];
+      const nextHash = deltaSourceHashes?.[blockId]?.trim();
+      if (nextHash) {
+        pendingSourceHashes[blockId] = nextHash;
+      } else {
+        delete pendingSourceHashes[blockId];
+      }
+    }
+    pendingCount = Object.keys(pendingTranslations).length;
+
+    const elapsed = nowFn() - lastFlushAt;
+    if (pendingCount >= flushBlockThreshold || elapsed >= flushIntervalMs) {
+      return flush();
+    }
+
+    scheduleTimer();
+    return null;
+  };
+
+  const dispose = () => {
+    disposed = true;
+    clearTimer();
+  };
+
+  return {
+    enqueue,
+    flush,
+    getPendingCount: () => pendingCount,
+    getFlushCount: () => flushCount,
+    dispose,
+  };
 }
 
 export interface TranslationCacheDeleteFailure {

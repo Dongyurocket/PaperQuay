@@ -6,6 +6,17 @@ import {
   normalizePdfJsTextItems,
   repairPageBlocksWithPdfItems,
 } from '../../shared/pdfjsBlockRepairCore.cjs';
+import { blockHasReplacementChar } from './mineruSegments.ts';
+
+export const DEFAULT_PDFJS_REPAIR_PATCH_BATCH_SIZE = 50;
+
+const NON_REPAIRABLE_DECORATION_TYPES = new Set([
+  'page_header',
+  'page_footer',
+  'page_number',
+  'page_footnote',
+  'page_aside_text',
+]);
 
 export interface PdfjsRepairPatch {
   schemaVersion: 1;
@@ -30,6 +41,8 @@ export interface RepairMineruPagesOptions {
   pdfFingerprint: string;
   priorityPageIndex?: number;
   perPageTimeoutMs?: number;
+  /** 合并批量页数：每修满若干候选页最多回调一次 onPatchUpdate，默认 50 页以减少大文档高频整树刷新。 */
+  patchUpdateBatchSize?: number;
   signal?: AbortSignal;
   onProgress?: (completed: number, total: number) => void;
   onPatchUpdate?: (patch: PdfjsRepairPatch) => void | Promise<void>;
@@ -58,19 +71,46 @@ function notifyPdfjsRepairPatchApplied(patch: PdfjsRepairPatch): void {
   }
 }
 
-function containsRepairableReplacement(page: MineruPage): boolean {
-  return page.some((block) => !['page_header', 'page_footer', 'page_number', 'page_footnote', 'page_aside_text'].includes(block.type)
-    && JSON.stringify(block.content).includes('\uFFFD'));
+export function pageHasRepairableReplacement(page: MineruPage): boolean {
+  for (let i = 0; i < page.length; i += 1) {
+    const block = page[i];
+    if (!block || NON_REPAIRABLE_DECORATION_TYPES.has(block.type)) {
+      continue;
+    }
+    if (blockHasReplacementChar(block)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function pagesHaveRepairableReplacement(pages: readonly MineruPage[]): boolean {
+  for (let i = 0; i < pages.length; i += 1) {
+    if (pageHasRepairableReplacement(pages[i])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function repairMineruPagesWithPdfJs(options: RepairMineruPagesOptions): Promise<PdfjsRepairPatch | null> {
-  const candidates = options.pages.map((page, index) => containsRepairableReplacement(page) ? index : -1).filter((index) => index >= 0);
+  const candidates: number[] = [];
+  for (let index = 0; index < options.pages.length; index += 1) {
+    if (pageHasRepairableReplacement(options.pages[index])) {
+      candidates.push(index);
+    }
+  }
   if (!candidates.length || options.signal?.aborted) return null;
   let document = options.pdfDocument;
   let ownsDocument = false;
   const blocks: PdfjsRepairPatch['blocks'] = {};
   const stats = { totalSlots: 0, recoveredSlots: 0, unrecoveredSlots: 0, splitWordsFixed: 0, fDropFixed: 0 };
-  let lastNotifiedPatchOffset = -1;
+  const batchSize = Math.max(
+    1,
+    Math.floor(options.patchUpdateBatchSize ?? DEFAULT_PDFJS_REPAIR_PATCH_BATCH_SIZE),
+  );
+  let lastFlushedBlockCount = 0;
+  let lastNotifiedBlockCount = 0;
   try {
     if (!document) {
       if (!options.pdfBytes) return null;
@@ -141,7 +181,12 @@ export async function repairMineruPagesWithPdfJs(options: RepairMineruPagesOptio
 
       if (options.signal?.aborted) break;
       options.onProgress?.(offset + 1, candidates.length);
-      if (options.onPatchUpdate && (offset + 1) % 10 === 0 && Object.keys(blocks).length) {
+      const currentBlockCount = Object.keys(blocks).length;
+      if (
+        options.onPatchUpdate
+        && (offset + 1) % batchSize === 0
+        && currentBlockCount > lastFlushedBlockCount
+      ) {
         const partialPatch: PdfjsRepairPatch = {
           schemaVersion: PDFJS_REPAIR_PATCH_SCHEMA_VERSION,
           sourceSignature: options.sourceSignature,
@@ -152,11 +197,13 @@ export async function repairMineruPagesWithPdfJs(options: RepairMineruPagesOptio
         };
         await options.onPatchUpdate(partialPatch);
         if (options.signal?.aborted) break;
-        lastNotifiedPatchOffset = offset;
+        lastFlushedBlockCount = currentBlockCount;
+        lastNotifiedBlockCount = currentBlockCount;
         notifyPdfjsRepairPatchApplied(partialPatch);
       }
     }
-    if (options.signal?.aborted || !Object.keys(blocks).length) return null;
+    const finalBlockCount = Object.keys(blocks).length;
+    if (options.signal?.aborted || !finalBlockCount) return null;
     const patch: PdfjsRepairPatch = {
       schemaVersion: PDFJS_REPAIR_PATCH_SCHEMA_VERSION,
       sourceSignature: options.sourceSignature,
@@ -165,11 +212,11 @@ export async function repairMineruPagesWithPdfJs(options: RepairMineruPagesOptio
       stats,
       blocks,
     };
-    if (options.onPatchUpdate && candidates.length % 10 !== 0) {
+    if (options.onPatchUpdate && finalBlockCount > lastFlushedBlockCount) {
       await options.onPatchUpdate(patch);
       if (options.signal?.aborted) return null;
     }
-    if (lastNotifiedPatchOffset !== candidates.length - 1) {
+    if (finalBlockCount > lastNotifiedBlockCount) {
       notifyPdfjsRepairPatchApplied(patch);
     }
     return patch;

@@ -33,10 +33,18 @@ export function MultiBlockSelectionBar({
   const previews = useMemo(() => new Map(payload.structuredBlocks.map(block => [
     block.blockId, block.text.replace(/\s+/g, ' ').trim().slice(0, 100),
   ])), [payload.structuredBlocks]);
-  const pages = selectedBlocks.map((block) => block.pageIndex + 1);
-  const start = Math.min(...pages);
-  const end = Math.max(...pages);
-  const pageLabel = pages.length ? start === end ? `P${start}` : `P${start}–P${end}` : '';
+  let start = Infinity;
+  let end = -Infinity;
+  for (let index = 0; index < selectedBlocks.length; index += 1) {
+    const page = selectedBlocks[index].pageIndex + 1;
+    if (page < start) start = page;
+    if (page > end) end = page;
+  }
+  const pageLabel = selectedBlocks.length
+    ? start === end
+      ? `P${start}`
+      : `P${start}–P${end}`
+    : '';
   const compactCharCount = formatCompactCharCount(payload.totalChars);
   const selectionSummary = [
     l(`已选 ${selectedBlocks.length} 块`, `${selectedBlocks.length} blocks selected`),

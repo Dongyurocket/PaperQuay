@@ -25,9 +25,17 @@ import {
   resolveMineruBlockContentSource,
 } from '../../../services/mineru';
 import { formatTranslationForMarkdownDisplay } from '../../../utils/tableTranslation';
-import { parseMineruPagesOffThread } from '../mineruParseWorker';
-import { extractMineruOutlineIndex, type MineruOutlineIndexItem } from '../mineruSegments.ts';
-import { applyPdfjsRepairPatchToPages } from '../../../shared/pdfjsBlockRepairCore.cjs';
+import { parseMineruPagesOffThread, type ParseMineruOffThreadOptions } from '../mineruParseWorker';
+import {
+  blockHasReplacementChar,
+  extractMineruOutlineIndex,
+  type MineruDocumentMetadata,
+  type MineruOutlineIndexItem,
+} from '../mineruSegments.ts';
+import {
+  applyPdfjsRepairPatchToBlocks,
+  applyPdfjsRepairPatchToPages,
+} from '../../../shared/pdfjsBlockRepairCore.cjs';
 import { repairMineruPagesWithPdfJs } from '../pdfjsBlockRepair';
 import { probePdfForMineruParse } from '../pdfHealthProbe';
 import { assessMineruParseQuality } from '../parseQuality';
@@ -40,7 +48,6 @@ import {
 import { scheduleLibraryItemRagIndexing } from '../libraryRagIndexing';
 import { startRetainPdfTranslationOnce } from '../../../services/retainPdf';
 import {
-  buildSummaryBlockInputs,
   extractPdfTextByPdfJs,
 } from '../../../services/summarySource';
 import {
@@ -76,7 +83,9 @@ import {
   savePaperHistory,
 } from '../../../utils/paperHistory';
 import { getFileNameFromPath } from '../../../utils/text';
-import { perfMark, perfMeasure } from '../../../utils/perfTrace';
+import { PERF_TRACE_NAMES, perfMark, perfMeasure } from '../../../utils/perfTrace';
+import { clearTabHover } from '../../../stores/useReaderHoverStore';
+import { estimateMineruParseBytes, estimatePdfDocumentBytes } from '../readerResourceBudget';
 import { getPdfSourceSignature } from '../../pdf/pdfDocumentSource';
 import {
   buildRemotePdfDownloadPath,
@@ -119,7 +128,8 @@ import {
   resolveSavedPdfPath,
 } from '../documentReaderCache';
 import {
-  computeMineruBlocksContentSignature,
+  getMineruContentSignature,
+  getSummaryBlockInputs,
 } from '../documentReaderSummarySource';
 import { formatReaderDocumentSource } from '../readerWorkspaceShared';
 import { computeReaderPathHotSync } from '../readerPdfPathSync.ts';
@@ -142,6 +152,50 @@ function requestDeferredReaderStartupWork(callback: () => void) {
 
 
 import type { ReaderTabState } from './readerTabContext';
+
+const EMPTY_SUMMARY_BLOCK_INPUTS: SummaryBlockInput[] = [];
+const HISTORY_SAVE_DEBOUNCE_MS = 800;
+const NON_REPAIRABLE_DECORATION_TYPES = new Set([
+  'page_header',
+  'page_footer',
+  'page_number',
+  'page_footnote',
+  'page_aside_text',
+]);
+
+/** 按文档解析目录引用计数，仅当最后一个持有该目录的阅读 Tab 卸载/切走时才回收 Blob 图片缓存。 */
+const activeMineruAssetDirRefs = new Map<string, number>();
+
+function pagesHaveRepairableReplacement(pages: readonly MineruPage[]): boolean {
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
+    const page = pages[pageIndex];
+    if (!Array.isArray(page)) continue;
+    for (let blockIndex = 0; blockIndex < page.length; blockIndex += 1) {
+      const block = page[blockIndex];
+      if (!block || NON_REPAIRABLE_DECORATION_TYPES.has(block.type)) {
+        continue;
+      }
+      if (blockHasReplacementChar(block)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function patchTouchesTitleBlock(
+  patchBlocks: Record<string, unknown> | undefined,
+  blocks: readonly PositionedMineruBlock[],
+): boolean {
+  if (!patchBlocks) return false;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (block.type === 'title' && Object.prototype.hasOwnProperty.call(patchBlocks, block.blockId)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * 解析编辑按「解析目录」归档：同一份 content_list 及其 Markdown 回退共享一份编辑。
@@ -167,7 +221,7 @@ function resolveParseEditPath(
 }
 
 export function useReaderDocument(state: ReaderTabState) {
-  const { activeBlockId, annotations, autoSummarySourceKeyRef, autoTranslatedSelectionKeyRef, cachedSummaryAttemptKeyRef, cachedSummaryRequestIdRef, currentDocument, document, documentOpenGenerationRef, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, isActive, l, lRef, lastCapturedSelectionRef, latestPaneWidthRatioRef, layoutRef, libraryOperation, mineruApiToken, mineruOutlineIndex, mineruPath, onAttachTranslatedPdf, onDocumentResolved, onLibraryPreviewSync, onOpenPreferences, onZoteroUserIdChange, paperOpenedAtRef, paperSummary, paperSummarySourceKey, pdfData, pdfDocumentErrorSnapshot, pdfPageCountSnapshot, pdfPath, pdfReadingHeatmapsRef, pdfScrollPositionsRef, pdfSource, pdfTextCacheRef, pendingHistoryActiveBlockIdRef, projectPdfFiles, qaHistoryReadyWorkspaceRef, qaSessions, qaSessionsRef, readerLocaleText, readingViewMode, restoredHistoryRef, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, selectionTranslationModelPreset, setActiveBlockId, setActivePdfHighlight, setAnnotations, setAttachTranslatedPdfBusy, setBlockScrollSignal, setCapturingScreenshot, setCurrentDocument, setError, setFlatBlocks, setHoveredBlockId, setIsDraggingSplitter, setLeftPaneWidthRatio, setLibraryOperation, setLoading, setMineruOutlineIndex, setMineruPages, setMineruPath, setPaperSummary, setPaperSummaryError, setPaperSummaryLoading, setPaperSummarySourceKey, setPdfData, setPdfHighlightSignal, setPdfOpenFailed, setPdfPath, setPdfSource, setProjectPdfFiles, setReadingViewMode, setRestoringDocumentBlocks, setSelectedAnnotationId, setSelectedExcerpt, setStatusMessage, setSummaryCacheLoading, setWorkspaceStage, setZoteroRelatedNotes, setZoteroRelatedNotesError, setZoteroRelatedNotesLoading, settings, startSplitResize, translationModelPreset, translationSnapshot, updateLibraryOperation, workspaceStage, zoteroApiKey, zoteroUserId } = state;
+  const { activeBlockId, annotations, autoSummarySourceKeyRef, autoTranslatedSelectionKeyRef, cachedSummaryAttemptKeyRef, cachedSummaryRequestIdRef, clearCurrentTabHover, clearMineruAssetCache, currentDocument, document, documentOpenGenerationRef, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, isActive, l, lRef, lastCapturedSelectionRef, latestPaneWidthRatioRef, layoutRef, libraryOperation, mineruApiToken, mineruOutlineIndex, mineruPages, mineruPath, onAttachTranslatedPdf, onDocumentResolved, onLibraryPreviewSync, onMemoryEstimateChange, onOpenPreferences, onZoteroUserIdChange, paperOpenedAtRef, paperSummary, paperSummarySourceKey, pdfData, pdfDocumentErrorSnapshot, pdfPageCountSnapshot, pdfPath, pdfReadingHeatmapsRef, pdfScrollPositionsRef, pdfSource, pdfTextCacheRef, pendingHistoryActiveBlockIdRef, projectPdfFiles, qaHistoryReadyWorkspaceRef, qaSessions, qaSessionsRef, readerLocaleText, readingViewMode, restoredHistoryRef, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, selectionTranslationModelPreset, setActiveBlockId, setActivePdfHighlight, setAnnotations, setAttachTranslatedPdfBusy, setBlockScrollSignal, setCapturingScreenshot, setCurrentDocument, setError, setFlatBlocks, setHoveredBlockId, setIsDraggingSplitter, setLeftPaneWidthRatio, setLibraryOperation, setLoading, setMineruOutlineIndex, setMineruPages, setMineruPath, setPaperSummary, setPaperSummaryError, setPaperSummaryLoading, setPaperSummarySourceKey, setPdfData, setPdfHighlightSignal, setPdfOpenFailed, setPdfPath, setPdfSource, setProjectPdfFiles, setReadingViewMode, setRestoringDocumentBlocks, setSelectedAnnotationId, setSelectedExcerpt, setStatusMessage, setSummaryCacheLoading, setWorkspaceStage, setZoteroRelatedNotes, setZoteroRelatedNotesError, setZoteroRelatedNotesLoading, settings, startSplitResize, tabId, translationModelPreset, translationSnapshot, updateLibraryOperation, workspaceStage, zoteroApiKey, zoteroUserId } = state;
   const repairGenerationRef = useRef(0);
   const repairAbortRef = useRef<AbortController | null>(null);
   const cancelDeferredStartupWorkRef = useRef<(() => void) | null>(null);
@@ -180,23 +234,39 @@ export function useReaderDocument(state: ReaderTabState) {
     mineruRestoreGenerationRef.current += 1;
     setRestoringDocumentBlocks(false);
   }, [setRestoringDocumentBlocks]);
-  const triggerBackgroundPdfjsRepair = useCallback(async ({ pages, directory, pdfPath: primaryPdfPath, sourceSignature, isCurrent }: {
+  const triggerBackgroundPdfjsRepair = useCallback(async ({ pages, baseBlocks, hasReplacementChar, directory, pdfPath: primaryPdfPath, sourceSignature, isCurrent }: {
     pages: MineruPage[];
+    baseBlocks?: PositionedMineruBlock[];
+    hasReplacementChar?: boolean;
     directory: string;
     pdfPath?: string;
     sourceSignature?: string;
     isCurrent: () => boolean;
   }) => {
-    const hasRepairSlots = pages.some((page) => page.some((block) =>
-      !['page_header', 'page_footer', 'page_number', 'page_footnote', 'page_aside_text'].includes(block.type)
-      && JSON.stringify(block.content).includes('\uFFFD')));
-    if (!hasRepairSlots) return;
+    if (hasReplacementChar === false) return;
+    if (!pagesHaveRepairableReplacement(pages)) return;
     repairAbortRef.current?.abort();
     const controller = new AbortController();
     repairAbortRef.current = controller;
     const runId = ++repairGenerationRef.current;
     const isCurrentRepair = () =>
       isCurrent() && !controller.signal.aborted && runId === repairGenerationRef.current;
+    const applyPatchState = (
+      patch: { schemaVersion?: number; blocks?: Record<string, unknown> },
+    ) => {
+      const patchedPages = applyPdfjsRepairPatchToPages(pages, patch);
+      setMineruPages(patchedPages);
+      if (baseBlocks && baseBlocks.length > 0) {
+        const patchedBlocks = applyPdfjsRepairPatchToBlocks(baseBlocks, patch) as PositionedMineruBlock[];
+        setFlatBlocks(patchedBlocks);
+        if (patchTouchesTitleBlock(patch.blocks, baseBlocks)) {
+          setMineruOutlineIndex(extractMineruOutlineIndex(patchedPages));
+        }
+      } else {
+        setFlatBlocks(flattenMineruPages(patchedPages));
+        setMineruOutlineIndex(extractMineruOutlineIndex(patchedPages));
+      }
+    };
     let repairState = await readMineruRepairPatch(directory, primaryPdfPath).catch(() => null);
     if (!repairState?.pdfFingerprint && repairState?.fallbackOriginPdfPath) {
       repairState = await readMineruRepairPatch(directory, repairState.fallbackOriginPdfPath).catch(() => repairState);
@@ -207,10 +277,7 @@ export function useReaderDocument(state: ReaderTabState) {
     const patchMatches = Boolean(savedPatch && savedPatch.sourceSignature === currentSignature
       && (!savedPatch.pdfFingerprint || savedPatch.pdfFingerprint === repairState?.pdfFingerprint));
     if (patchMatches && savedPatch) {
-      const patchedPages = applyPdfjsRepairPatchToPages(pages, savedPatch);
-      setMineruPages(patchedPages);
-      setFlatBlocks(flattenMineruPages(patchedPages));
-      setMineruOutlineIndex(extractMineruOutlineIndex(patchedPages));
+      applyPatchState(savedPatch);
       return;
     }
     if (!isCurrentRepair()) return;
@@ -222,6 +289,7 @@ export function useReaderDocument(state: ReaderTabState) {
       try { pdfBytes = await loadPdfBinary({ kind: 'local-path', path: repairState.fallbackOriginPdfPath }); } catch { pdfBytes = null; }
     }
     if (!pdfBytes || !isCurrentRepair()) return;
+    let lastAppliedBlockCount = 0;
     const generated = await repairMineruPagesWithPdfJs({
       pages,
       pdfBytes,
@@ -230,19 +298,20 @@ export function useReaderDocument(state: ReaderTabState) {
       signal: controller.signal,
       onPatchUpdate: async (partial) => {
         if (!isCurrentRepair()) return;
-        const patched = applyPdfjsRepairPatchToPages(pages, partial);
-        setMineruPages(patched);
-        setFlatBlocks(flattenMineruPages(patched));
-        setMineruOutlineIndex(extractMineruOutlineIndex(patched));
+        const nextCount = Object.keys(partial.blocks ?? {}).length;
+        if (nextCount > lastAppliedBlockCount) {
+          lastAppliedBlockCount = nextCount;
+          applyPatchState(partial);
+        }
         await writeMineruRepairPatch(directory, partial).catch(() => undefined);
       },
     });
     if (!generated || !isCurrentRepair()) return;
-    const repairedPages = applyPdfjsRepairPatchToPages(pages, generated);
-    setMineruPages(repairedPages);
-    setFlatBlocks(flattenMineruPages(repairedPages));
-    setMineruOutlineIndex(extractMineruOutlineIndex(repairedPages));
-    await writeMineruRepairPatch(directory, generated).catch(() => undefined);
+    const finalCount = Object.keys(generated.blocks ?? {}).length;
+    if (finalCount > lastAppliedBlockCount) {
+      applyPatchState(generated);
+      await writeMineruRepairPatch(directory, generated).catch(() => undefined);
+    }
   }, [setFlatBlocks, setMineruOutlineIndex, setMineruPages]);
   useEffect(() => () => {
     documentOpenGenerationRef.current.begin();
@@ -250,7 +319,12 @@ export function useReaderDocument(state: ReaderTabState) {
     cancelDeferredStartupWorkRef.current?.();
     cancelDeferredStartupWorkRef.current = null;
     mineruRestoreGenerationRef.current += 1;
-  }, [documentOpenGenerationRef]);
+    if (clearCurrentTabHover) {
+      clearCurrentTabHover();
+    } else if (tabId) {
+      clearTabHover(tabId);
+    }
+  }, [clearCurrentTabHover, documentOpenGenerationRef, tabId]);
 
   const hotSyncStateRef = useRef({
     currentDocument,
@@ -353,6 +427,41 @@ export function useReaderDocument(state: ReaderTabState) {
     () => resolveParseEditPath(mineruPath, currentDocument, settings.mineruCacheDir),
     [currentDocument, mineruPath, settings.mineruCacheDir],
   );
+  // 文档级 MinerU 图片 Blob URL 缓存按目录引用计数：多标签共享同一文档时不误清，
+  // 最后一个持有该目录的标签卸载或切文档时立即释放所有 Blob URL。
+  useEffect(() => {
+    const dir = parseEditPath.trim();
+    if (!dir || dir.startsWith('cloud:') || !clearMineruAssetCache) {
+      return undefined;
+    }
+    activeMineruAssetDirRefs.set(dir, (activeMineruAssetDirRefs.get(dir) ?? 0) + 1);
+    return () => {
+      const remaining = (activeMineruAssetDirRefs.get(dir) ?? 1) - 1;
+      if (remaining <= 0) {
+        activeMineruAssetDirRefs.delete(dir);
+        clearMineruAssetCache(dir);
+      } else {
+        activeMineruAssetDirRefs.set(dir, remaining);
+      }
+    };
+  }, [clearMineruAssetCache, parseEditPath]);
+  const blockById = useMemo(
+    () => new Map(flatBlocks.map((block) => [block.blockId, block])),
+    [flatBlocks],
+  );
+  const blocksByPage = useMemo(() => {
+    const map = new Map<number, PositionedMineruBlock[]>();
+    for (let i = 0; i < flatBlocks.length; i += 1) {
+      const block = flatBlocks[i];
+      let list = map.get(block.pageIndex);
+      if (!list) {
+        list = [];
+        map.set(block.pageIndex, list);
+      }
+      list.push(block);
+    }
+    return map;
+  }, [flatBlocks]);
   // 解析结果编辑与翻译共享同一份状态：BlockViewer 显示编辑文本，翻译按同一
   // 文本重译并按块级指纹判断译文是否过期。
   const blockReparse = useBlockReparseOverrides({
@@ -360,6 +469,7 @@ export function useReaderDocument(state: ReaderTabState) {
     mineruPath,
     parsePath: parseEditPath,
     pdfSource,
+    blockById,
   });
   useEffect(() => {
     // 当前块被隐藏后不能再作为激活块，否则 PDF 高亮和滚动目标会留在不存在的块上。
@@ -494,11 +604,28 @@ export function useReaderDocument(state: ReaderTabState) {
   const pdfScrollPosition = pdfScrollSourceKey
       ? effectiveScrollPositions[pdfScrollSourceKey] ?? null
       : null;
+  const estimatedMemoryBytes = useMemo(() => {
+    const pdfBytes = pdfPageCount > 0
+      ? estimatePdfDocumentBytes({ numPages: pdfPageCount })
+      : pdfSource
+        ? estimatePdfDocumentBytes({ numPages: 1 })
+        : 0;
+    const parseBytes = estimateMineruParseBytes(
+      mineruPages && mineruPages.length > 0 ? mineruPages : flatBlocks,
+    );
+    return pdfBytes + parseBytes;
+  }, [flatBlocks, mineruPages, pdfPageCount, pdfSource]);
+  useEffect(() => {
+    if (!tabId || !onMemoryEstimateChange) {
+      return;
+    }
+    onMemoryEstimateChange(tabId, estimatedMemoryBytes);
+  }, [estimatedMemoryBytes, onMemoryEstimateChange, tabId]);
   useEffect(() => {
     if (!canUseOriginal(currentDocument)) return;
     const documentKey = buildReaderRagDocumentKey(currentDocument);
     const currentActiveBlock = activeBlockId
-      ? flatBlocks.find((block) => block.blockId === activeBlockId) ?? null
+      ? blockById.get(activeBlockId) ?? null
       : null;
     const priorityPageIndex =
       currentActiveBlock && typeof currentActiveBlock.pageIndex === 'number'
@@ -510,7 +637,7 @@ export function useReaderDocument(state: ReaderTabState) {
     return () => {
       setActiveReadingPriorityHint(documentKey, null);
     };
-  }, [activeBlockId, currentDocument, flatBlocks, pdfScrollPosition?.page]);
+  }, [activeBlockId, blockById, currentDocument, pdfScrollPosition?.page]);
   const recordLibraryReadingPosition = useLibraryReadingTracking({
       document: currentDocument,
       expectedWorkspaceId: document.workspaceId,
@@ -525,7 +652,19 @@ export function useReaderDocument(state: ReaderTabState) {
   const sessionClosed = useRef(false);
   const hiddenAnnotations = useRef<typeof annotations>([]);
   const restoredAnnotations = useRef(false);
-  const saveCurrentPaperHistory = useCallback(
+  const historySaveTimerRef = useRef<number | null>(null);
+  const pendingHistorySaveRef = useRef<{
+    pdfScrollPositions: Record<string, PdfScrollPosition>;
+    pdfReadingHeatmaps: Record<string, PdfReadingHeatmap>;
+  } | null>(null);
+  const writePaperHistorySnapshotRef = useRef<
+    (
+      nextPdfScrollPositions?: Record<string, PdfScrollPosition>,
+      nextPdfReadingHeatmaps?: Record<string, PdfReadingHeatmap>,
+      force?: boolean,
+    ) => void
+  >(() => undefined);
+  const writeCurrentPaperHistoryNow = useCallback(
       (
         nextPdfScrollPositions = pdfScrollPositionsRef.current,
         nextPdfReadingHeatmaps = pdfReadingHeatmapsRef.current,
@@ -543,6 +682,7 @@ export function useReaderDocument(state: ReaderTabState) {
         }
 
         // 迁移到 SQLite 后，savePaperHistory 会自动剥离 qaSessions，仅在 localStorage 保留阅读位置/批注/选中 ID 等轻态状态。
+        perfMark(PERF_TRACE_NAMES.HISTORY_SAVE_FLUSH);
         savePaperHistory({
           version: 6,
           workspaceId: currentDocument.workspaceId,
@@ -589,12 +729,62 @@ export function useReaderDocument(state: ReaderTabState) {
         workspaceStage,
       ],
     );
+  writePaperHistorySnapshotRef.current = writeCurrentPaperHistoryNow;
+  const flushCurrentPaperHistory = useCallback(
+      (force = true) => {
+        if (historySaveTimerRef.current !== null) {
+          window.clearTimeout(historySaveTimerRef.current);
+          historySaveTimerRef.current = null;
+        }
+        const pending = pendingHistorySaveRef.current;
+        pendingHistorySaveRef.current = null;
+        writePaperHistorySnapshotRef.current(
+          pending?.pdfScrollPositions ?? pdfScrollPositionsRef.current,
+          pending?.pdfReadingHeatmaps ?? pdfReadingHeatmapsRef.current,
+          force,
+        );
+      },
+      [pdfReadingHeatmapsRef, pdfScrollPositionsRef],
+    );
+  const saveCurrentPaperHistory = useCallback(
+      (
+        nextPdfScrollPositions = pdfScrollPositionsRef.current,
+        nextPdfReadingHeatmaps = pdfReadingHeatmapsRef.current,
+        force = false,
+      ) => {
+        if (force) {
+          if (historySaveTimerRef.current !== null) {
+            window.clearTimeout(historySaveTimerRef.current);
+            historySaveTimerRef.current = null;
+          }
+          pendingHistorySaveRef.current = null;
+          writeCurrentPaperHistoryNow(nextPdfScrollPositions, nextPdfReadingHeatmaps, true);
+          return;
+        }
+
+        // 高频滚动与块点击合并为 800 ms 尾随防抖落盘，避免每次交互同步 JSON.stringify 300 条索引。
+        pendingHistorySaveRef.current = {
+          pdfScrollPositions: nextPdfScrollPositions,
+          pdfReadingHeatmaps: nextPdfReadingHeatmaps,
+        };
+        if (historySaveTimerRef.current !== null) {
+          window.clearTimeout(historySaveTimerRef.current);
+        }
+        historySaveTimerRef.current = window.setTimeout(() => {
+          historySaveTimerRef.current = null;
+          const pending = pendingHistorySaveRef.current;
+          pendingHistorySaveRef.current = null;
+          writePaperHistorySnapshotRef.current(
+            pending?.pdfScrollPositions ?? pdfScrollPositionsRef.current,
+            pending?.pdfReadingHeatmaps ?? pdfReadingHeatmapsRef.current,
+            false,
+          );
+        }, HISTORY_SAVE_DEBOUNCE_MS);
+      },
+      [pdfReadingHeatmapsRef, pdfScrollPositionsRef, writeCurrentPaperHistoryNow],
+    );
   forceSaveCurrentPaperHistoryRef.current = () => {
-      saveCurrentPaperHistory(
-        pdfScrollPositionsRef.current,
-        pdfReadingHeatmapsRef.current,
-        true,
-      );
+      flushCurrentPaperHistory(true);
     };
   const handlePdfScrollPositionChange = useCallback((position: PdfScrollPosition) => {
       if (sessionClosed.current) return;
@@ -703,10 +893,6 @@ export function useReaderDocument(state: ReaderTabState) {
       cancelled = true;
     };
   }, [annotationSaveDirectory, currentLocalPdfPath, document.source, setProjectPdfFiles]);
-  const blockById = useMemo(
-      () => new Map(flatBlocks.map((block) => [block.blockId, block])),
-      [flatBlocks],
-    );
   const activeBlock = useMemo(
       () => (activeBlockId ? blockById.get(activeBlockId) ?? null : null),
       [activeBlockId, blockById],
@@ -723,13 +909,16 @@ export function useReaderDocument(state: ReaderTabState) {
 
       return `${l(`第 ${activeBlock.pageIndex + 1} 页`, `Page ${activeBlock.pageIndex + 1}`)} · ${blockTypeLabel(activeBlock.type, l)}`;
     }, [activeBlock, l]);
-  const summaryBlockInputs = useMemo<SummaryBlockInput[]>(
-      () => buildSummaryBlockInputs(blockReparse.effectiveBlocks),
-      [blockReparse.effectiveBlocks],
+  // 概览输入与内容签名改为基于 WeakMap 的惰性 getter，阅读态打开 0 同步开销。
+  const effectiveBlocksForSummaryRef = useRef(blockReparse.effectiveBlocks);
+  effectiveBlocksForSummaryRef.current = blockReparse.effectiveBlocks;
+  const getLazySummaryBlockInputs = useCallback(
+      () => getSummaryBlockInputs(effectiveBlocksForSummaryRef.current),
+      [],
     );
-  const mineruContentSignature = useMemo(
-      () => computeMineruBlocksContentSignature(blockReparse.effectiveBlocks),
-      [blockReparse.effectiveBlocks],
+  const getLazyMineruContentSignature = useCallback(
+      () => getMineruContentSignature(effectiveBlocksForSummaryRef.current),
+      [],
     );
   const editedMineruOutlineIndex = useMemo(
       () => (mineruOutlineIndex
@@ -811,10 +1000,11 @@ export function useReaderDocument(state: ReaderTabState) {
           pdfPath?: string;
           pdfSource?: PdfSource;
           statusMessage?: string;
+          blocks?: PositionedMineruBlock[];
           outlineIndex?: MineruOutlineIndexItem[];
         },
       ) => {
-        const blocks = flattenMineruPages(pages);
+        const blocks = options?.blocks ?? flattenMineruPages(pages);
         const outlineIndex = options?.outlineIndex ?? extractMineruOutlineIndex(pages);
 
         setMineruPages(pages);
@@ -928,7 +1118,16 @@ export function useReaderDocument(state: ReaderTabState) {
       [settings.mineruCacheDir],
     );
   const tryLoadSavedMineruPages = useCallback(
-      async (item: WorkspaceItem) => {
+      async (
+        item: WorkspaceItem,
+        callbacks?: {
+          onOutlineIndex?: (
+            outline: MineruOutlineIndexItem[],
+            metadata?: MineruDocumentMetadata,
+          ) => void;
+          onSegment?: ParseMineruOffThreadOptions['onSegment'];
+        },
+      ) => {
         return loadSavedMineruPages({
           item,
           mineruCacheDir: settings.mineruCacheDir,
@@ -939,6 +1138,8 @@ export function useReaderDocument(state: ReaderTabState) {
           repairCacheImages: async (directory) => {
             await repairMineruCacheImages(directory);
           },
+          onOutlineIndex: callbacks?.onOutlineIndex,
+          onSegment: callbacks?.onSegment,
         });
       },
       [lRef, settings.mineruCacheDir],
@@ -1190,7 +1391,31 @@ export function useReaderDocument(state: ReaderTabState) {
                 return;
               }
 
-              const cachedMineru = await tryLoadSavedMineruPages(nextResolvedItem);
+              perfMark(PERF_TRACE_NAMES.MINERU_HYDRATE_START);
+              const cachedMineru = await tryLoadSavedMineruPages(nextResolvedItem, {
+                onOutlineIndex: (outline) => {
+                  if (isCurrentOpen()) {
+                    setMineruOutlineIndex(outline);
+                  }
+                },
+                onSegment: (_, progress) => {
+                  if (
+                    isCurrentOpen()
+                    && progress.segmentIndex === 0
+                    && progress.allPagesSoFar.length > 0
+                  ) {
+                    const firstBlocks = progress.allBlocksSoFar.length > 0
+                      ? progress.allBlocksSoFar
+                      : flattenMineruPages(progress.allPagesSoFar);
+                    setMineruPages(progress.allPagesSoFar);
+                    setFlatBlocks(firstBlocks);
+                    perfMeasure(
+                      PERF_TRACE_NAMES.MINERU_HYDRATE_FIRST_SEGMENT,
+                      PERF_TRACE_NAMES.MINERU_HYDRATE_START,
+                    );
+                  }
+                },
+              });
 
               if (!isCurrentOpen()) {
                 return;
@@ -1208,15 +1433,33 @@ export function useReaderDocument(state: ReaderTabState) {
                 const initialPages = sidecarMatches && cachedPatch
                   ? applyPdfjsRepairPatchToPages(cachedMineru.pages, cachedPatch)
                   : cachedMineru.pages;
+                const initialBlocks = sidecarMatches && cachedPatch
+                  ? (cachedMineru.blocks
+                    ? applyPdfjsRepairPatchToBlocks(cachedMineru.blocks, cachedPatch) as PositionedMineruBlock[]
+                    : undefined)
+                  : cachedMineru.blocks;
+                const initialOutline = sidecarMatches && cachedPatch
+                  ? (cachedMineru.blocks && !patchTouchesTitleBlock(cachedPatch.blocks, cachedMineru.blocks)
+                    ? cachedMineru.outlineIndex
+                    : undefined)
+                  : cachedMineru.outlineIndex;
                 const previewContext = resolvePreviewContext();
                 applyMineruPages(initialPages, cachedMineru.path, {
                   ...previewContext,
+                  blocks: initialBlocks,
+                  outlineIndex: initialOutline,
                   statusMessage: cachedMineru.message,
                 });
+                perfMeasure(
+                  PERF_TRACE_NAMES.MINERU_HYDRATE_TOTAL,
+                  PERF_TRACE_NAMES.MINERU_HYDRATE_START,
+                );
                 setStatusMessage(cachedMineru.message);
                 if (!sidecarMatches) {
                   void triggerBackgroundPdfjsRepair({
                     pages: cachedMineru.pages,
+                    baseBlocks: cachedMineru.blocks,
+                    hasReplacementChar: cachedMineru.hasReplacementChar,
                     directory: repairDirectory,
                     pdfPath: resolvedSource.kind === 'local-path' ? resolvedSource.path : undefined,
                     isCurrent: isCurrentOpen,
@@ -1239,15 +1482,25 @@ export function useReaderDocument(state: ReaderTabState) {
                     continue;
                   }
 
+                  let capturedSiblingBlocks: PositionedMineruBlock[] | undefined;
+                  let capturedSiblingOutline: MineruOutlineIndexItem[] | undefined;
                   const pages = await parseMineruPagesOffThread(jsonText, {
                     sourcePath: siblingJsonPath,
                     onOutlineIndex: (outline) => {
+                      capturedSiblingOutline = outline;
                       if (isCurrentOpen()) setMineruOutlineIndex(outline);
                     },
-                    onSegment: (_, { allPagesSoFar, segmentIndex }) => {
+                    onSegment: (_, { allPagesSoFar, allBlocksSoFar, segmentIndex }) => {
+                      if (allBlocksSoFar.length > 0) {
+                        capturedSiblingBlocks = allBlocksSoFar;
+                      }
                       if (isCurrentOpen() && segmentIndex === 0 && allPagesSoFar.length > 0) {
                         setMineruPages(allPagesSoFar);
-                        setFlatBlocks(flattenMineruPages(allPagesSoFar));
+                        setFlatBlocks(
+                          allBlocksSoFar.length > 0
+                            ? allBlocksSoFar
+                            : flattenMineruPages(allPagesSoFar),
+                        );
                         setMineruPath(siblingJsonPath);
                       }
                     },
@@ -1265,8 +1518,14 @@ export function useReaderDocument(state: ReaderTabState) {
                   const previewContext = resolvePreviewContext();
                   applyMineruPages(pages, siblingJsonPath, {
                     ...previewContext,
+                    blocks: capturedSiblingBlocks,
+                    outlineIndex: capturedSiblingOutline,
                     statusMessage: siblingStatusMessage,
                   });
+                  perfMeasure(
+                    PERF_TRACE_NAMES.MINERU_HYDRATE_TOTAL,
+                    PERF_TRACE_NAMES.MINERU_HYDRATE_START,
+                  );
                   setStatusMessage(siblingStatusMessage);
 
                   await saveMineruParseCache({
@@ -1557,17 +1816,27 @@ export function useReaderDocument(state: ReaderTabState) {
           return;
         }
 
+        let capturedManualBlocks: PositionedMineruBlock[] | undefined;
+        let capturedManualOutline: MineruOutlineIndexItem[] | undefined;
         const pages = await parseMineruPagesOffThread(jsonText, {
           sourcePath: path,
           onOutlineIndex: (outline) => {
+            capturedManualOutline = outline;
             if (isCurrentOpen()) {
               setMineruOutlineIndex(outline);
             }
           },
-          onSegment: (_, { allPagesSoFar, segmentIndex }) => {
+          onSegment: (_, { allPagesSoFar, allBlocksSoFar, segmentIndex }) => {
+            if (allBlocksSoFar.length > 0) {
+              capturedManualBlocks = allBlocksSoFar;
+            }
             if (isCurrentOpen() && segmentIndex === 0 && allPagesSoFar.length > 0) {
               setMineruPages(allPagesSoFar);
-              setFlatBlocks(flattenMineruPages(allPagesSoFar));
+              setFlatBlocks(
+                allBlocksSoFar.length > 0
+                  ? allBlocksSoFar
+                  : flattenMineruPages(allPagesSoFar),
+              );
               setMineruPath(path);
             }
           },
@@ -1580,6 +1849,8 @@ export function useReaderDocument(state: ReaderTabState) {
           item: currentDocument,
           pdfPath,
           pdfSource,
+          blocks: capturedManualBlocks,
+          outlineIndex: capturedManualOutline,
           statusMessage: lRef.current('已加载结构化 JSON', 'Loaded the structured JSON'),
         });
         if (currentDocument && pdfPath) {
@@ -1848,20 +2119,43 @@ export function useReaderDocument(state: ReaderTabState) {
           );
         }
 
-        const pages = await parseMineruPagesOffThread(jsonText, {
-          sourcePath: (result.contentJsonPath || result.middleJsonPath) ?? undefined,
-          onOutlineIndex: (outline) => {
-            if (isCurrentGeneration()) {
-              setMineruOutlineIndex(outline);
-            }
-          },
-          onSegment: (_, { allPagesSoFar, segmentIndex }) => {
-            if (isCurrentGeneration() && segmentIndex === 0 && allPagesSoFar.length > 0) {
-              setMineruPages(allPagesSoFar);
-              setFlatBlocks(flattenMineruPages(allPagesSoFar));
-            }
-          },
-        });
+        let capturedCloudBlocks: PositionedMineruBlock[] | undefined = parseResult.blocks;
+        let capturedCloudOutline: MineruOutlineIndexItem[] | undefined = parseResult.outlineIndex;
+        let capturedCloudReplacement: boolean | undefined = parseResult.hasReplacementChar;
+        const pages = parseResult.pages && parseResult.pages.length > 0
+          ? parseResult.pages
+          : await parseMineruPagesOffThread(jsonText, {
+              sourcePath: (result.contentJsonPath || result.middleJsonPath) ?? undefined,
+              onOutlineIndex: (outline, metadata) => {
+                capturedCloudOutline = outline;
+                if (typeof metadata?.hasReplacementChar === 'boolean') {
+                  capturedCloudReplacement = Boolean(
+                    capturedCloudReplacement || metadata.hasReplacementChar,
+                  );
+                }
+                if (isCurrentGeneration()) {
+                  setMineruOutlineIndex(outline);
+                }
+              },
+              onSegment: (_, { allPagesSoFar, allBlocksSoFar, hasReplacementChar, segmentIndex }) => {
+                if (allBlocksSoFar.length > 0) {
+                  capturedCloudBlocks = allBlocksSoFar;
+                }
+                if (typeof hasReplacementChar === 'boolean') {
+                  capturedCloudReplacement = Boolean(
+                    capturedCloudReplacement || hasReplacementChar,
+                  );
+                }
+                if (isCurrentGeneration() && segmentIndex === 0 && allPagesSoFar.length > 0) {
+                  setMineruPages(allPagesSoFar);
+                  setFlatBlocks(
+                    allBlocksSoFar.length > 0
+                      ? allBlocksSoFar
+                      : flattenMineruPages(allPagesSoFar),
+                  );
+                }
+              },
+            });
         const qualitySummary = assessMineruParseQuality(pages);
         let savedPaths: Awaited<ReturnType<typeof saveMineruParseCache>> = null;
         let nextStatusMessage = lRef.current(
@@ -1913,7 +2207,7 @@ export function useReaderDocument(state: ReaderTabState) {
           reparsePrepared = false;
         }
 
-        const parsedBlocks = flattenMineruPages(pages);
+        const parsedBlocks = capturedCloudBlocks ?? flattenMineruPages(pages);
 
         if (currentDocument) {
           void scheduleLibraryItemRagIndexing({
@@ -1949,12 +2243,16 @@ export function useReaderDocument(state: ReaderTabState) {
             item: currentDocument,
             pdfPath,
             pdfSource,
+            blocks: parsedBlocks,
+            outlineIndex: capturedCloudOutline,
             statusMessage: nextStatusMessage,
           });
           if (currentDocument && !nextMineruPath.startsWith('cloud:')) {
             const repairDirectory = nextMineruPath.replace(/[\\/][^\\/]*$/, '');
             void triggerBackgroundPdfjsRepair({
               pages,
+              baseBlocks: parsedBlocks,
+              hasReplacementChar: capturedCloudReplacement,
               directory: repairDirectory,
               pdfPath: pdfSource?.kind === 'local-path' ? pdfSource.path : undefined,
               isCurrent: isCurrentGeneration,
@@ -2102,11 +2400,18 @@ export function useReaderDocument(state: ReaderTabState) {
           const initialPages = sidecarMatches && cachedPatch
             ? applyPdfjsRepairPatchToPages(cachedMineru.pages, cachedPatch)
             : cachedMineru.pages;
+          const initialBlocks = sidecarMatches && cachedPatch
+            ? (cachedMineru.blocks
+              ? applyPdfjsRepairPatchToBlocks(cachedMineru.blocks, cachedPatch) as PositionedMineruBlock[]
+              : undefined)
+            : cachedMineru.blocks;
 
           applyMineruPages(initialPages, cachedMineru.path, {
             item: latestDoc,
             pdfPath: hotSyncStateRef.current.pdfPath,
             pdfSource: hotSyncStateRef.current.pdfSource,
+            blocks: initialBlocks,
+            outlineIndex: cachedMineru.outlineIndex,
             statusMessage: cachedMineru.message,
           });
           setStatusMessage(cachedMineru.message);
@@ -2357,7 +2662,7 @@ export function useReaderDocument(state: ReaderTabState) {
       return;
     }
 
-    const targetBlock = flatBlocks.find((block) => block.blockId === pendingBlockId);
+    const targetBlock = blockById.get(pendingBlockId);
     pendingHistoryActiveBlockIdRef.current = null;
 
     if (!targetBlock) {
@@ -2366,7 +2671,7 @@ export function useReaderDocument(state: ReaderTabState) {
 
     setActiveBlockId(targetBlock.blockId);
     setBlockScrollSignal((current) => current + 1);
-  }, [flatBlocks, pendingHistoryActiveBlockIdRef, setActiveBlockId, setBlockScrollSignal]);
+  }, [blockById, flatBlocks.length, pendingHistoryActiveBlockIdRef, setActiveBlockId, setBlockScrollSignal]);
   useEffect(() => {
     saveCurrentPaperHistory();
     if (pdfSource) restoredAnnotations.current = true;
@@ -2467,7 +2772,7 @@ export function useReaderDocument(state: ReaderTabState) {
     [latestPaneWidthRatioRef, layoutRef, persistPaneWidthRatio, setIsDraggingSplitter, startSplitResize],
   );
 
-  return { activateBlock, activeBlock, activeBlockSummary, annotationSaveDirectory, applyMineruPages, applySelectedExcerptTranslation, availablePdfOptions, blockById, blockReparse, blockTranslations, canOpenOriginalPdf, clearSelection, compareOriginalPath, createHighlightTarget, createSelectionHighlightTarget, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, documentSource, effectivePdfData, effectiveSourceKey, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleBlocksReparseApplied, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, hasDocument, legacyHandlePdfAnnotationSaveSuccess, loadCachedPdfDocumentText, mineruContentSignature, mineruOutlineIndex: editedMineruOutlineIndex, openDocumentItem, openWorkspaceDocument, originalPdfPath, pdfDocumentError, pdfPageCount, pdfReadingHeatmap, pdfScrollPosition, pdfScrollSourceKey, pdfTextSourceKey, persistPaneWidthRatio, recordLibraryReadingPosition, resetDocumentState, resetDocumentTranslationState, resetLayout, resetSelectedExcerptTranslationState, resolveBlockContentSource, restorePdfScrollPositionsForSource, runDocumentParse, saveCurrentPaperHistory, saveMineruParseCache, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, selectedSectionTitle, summaryBlockInputs, switchCurrentPdfFile, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal, tryLoadSavedMineruPages, tryResolveSavedPdfPath };
+  return { activateBlock, activeBlock, activeBlockSummary, annotationSaveDirectory, applyMineruPages, applySelectedExcerptTranslation, availablePdfOptions, blockById, blocksByPage, blockReparse, blockTranslations, canOpenOriginalPdf, clearSelection, compareOriginalPath, createHighlightTarget, createSelectionHighlightTarget, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, documentSource, effectivePdfData, effectiveSourceKey, estimatedMemoryBytes, flushCurrentPaperHistory, getMineruContentSignature: getLazyMineruContentSignature, getSummaryBlockInputs: getLazySummaryBlockInputs, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleBlocksReparseApplied, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, hasDocument, legacyHandlePdfAnnotationSaveSuccess, loadCachedPdfDocumentText, mineruOutlineIndex: editedMineruOutlineIndex, openDocumentItem, openWorkspaceDocument, originalPdfPath, pdfDocumentError, pdfPageCount, pdfReadingHeatmap, pdfScrollPosition, pdfScrollSourceKey, pdfTextSourceKey, persistPaneWidthRatio, recordLibraryReadingPosition, resetDocumentState, resetDocumentTranslationState, resetLayout, resetSelectedExcerptTranslationState, resolveBlockContentSource, restorePdfScrollPositionsForSource, runDocumentParse, saveCurrentPaperHistory, saveMineruParseCache, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, selectedSectionTitle, summaryBlockInputs: EMPTY_SUMMARY_BLOCK_INPUTS, switchCurrentPdfFile, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal, tryLoadSavedMineruPages, tryResolveSavedPdfPath };
 }
 
 export type ReaderDocumentApi = ReturnType<typeof useReaderDocument>;

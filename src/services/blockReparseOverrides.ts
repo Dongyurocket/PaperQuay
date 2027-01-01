@@ -2,8 +2,74 @@ import type { MineruBlockEdits } from './parseEdits';
 import type { PositionedMineruBlock } from '../types/reader';
 
 const STORAGE_PREFIX = 'paperquay:block-reparse:v1:';
+export const LEGACY_MIGRATION_DONE_KEY = 'paperquay:block-reparse:v1:migrated';
 export type BlockReparseOverrides = Record<string, string>;
 type OverrideStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+function resolveDefaultStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      return (globalThis as { localStorage?: Storage }).localStorage ?? null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Checks whether legacy `paperquay:block-reparse:v1:*` localStorage entries exist
+ * before paying the cost of serializing and SHA-256 hashing a full block list.
+ */
+export function hasLegacyBlockReparseStorageEntries(
+  storage?: Pick<Storage, 'length' | 'key' | 'getItem'> | null,
+): boolean {
+  const target = storage === undefined ? resolveDefaultStorage() : storage;
+  if (!target) {
+    return false;
+  }
+
+  try {
+    if (target.getItem(LEGACY_MIGRATION_DONE_KEY)) {
+      return false;
+    }
+
+    const totalKeys = typeof target.length === 'number' && target.length > 0 ? target.length : 0;
+    for (let index = 0; index < totalKeys; index += 1) {
+      const key = target.key(index);
+      if (
+        typeof key === 'string' &&
+        key.startsWith(STORAGE_PREFIX) &&
+        key !== LEGACY_MIGRATION_DONE_KEY
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
+
+/** Marks legacy block-reparse storage migration as checked so future opens short-circuit in O(1). */
+export function markLegacyBlockReparseMigrationChecked(
+  storage?: Pick<Storage, 'setItem'> | null,
+): void {
+  const target = storage === undefined ? resolveDefaultStorage() : storage;
+  if (!target) {
+    return;
+  }
+
+  try {
+    target.setItem(LEGACY_MIGRATION_DONE_KEY, '1');
+  } catch {
+    // Ignore quota or restricted-storage failures; next open can re-check cheaply.
+  }
+}
 
 /**
  * 渲染层共享的解析编辑状态。阅读器把它同时交给 BlockViewer 与翻译流程，

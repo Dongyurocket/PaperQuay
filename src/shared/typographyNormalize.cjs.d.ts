@@ -9,6 +9,7 @@ export function normalizeTextForSearch(text: string): string;
 export function repairClosedLigatureFDrop(text: string): string;
 export function tightenInlineCompoundHyphens(text: string): string;
 export function dehyphenateLineBreaks(text: string): string;
+export function dehyphenateAndNormalizeTypography(text: string): string;
 export function sanitizeHeadingTextLite(text: string): string;
 export function isCompoundHyphenPrefix(word: string): boolean;
 export function joinHyphenatedBreak(left: string, right: string): string;

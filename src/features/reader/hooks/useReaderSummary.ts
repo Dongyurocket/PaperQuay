@@ -50,11 +50,18 @@ import type { ReaderTabState } from './readerTabContext';
 import type { ReaderDocumentApi } from './useReaderDocument';
 
 export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocumentApi) {
-  const { autoSummarySourceKeyRef, cachedSummaryAttemptKeyRef, cachedSummaryRequestIdRef, currentDocument, flatBlocks, lRef, libraryOperation, libraryPreviewSummary, mineruPath, onLibraryPreviewSync, onOpenPreferences, paperSummary, paperSummaryError, paperSummaryLoading, paperSummarySourceKey, pdfPath, pdfSource, setPaperSummary, setPaperSummaryError, setPaperSummaryLoading, setPaperSummarySourceKey, setStatusMessage, setSummaryCacheLoading, settings, statusMessage, summaryCacheWriter, summaryConfigured, summaryModelPreset, summaryRequestIdRef, updateLibraryOperation } = state;
-  const { blockReparse, currentJsonName, currentPdfName, loadCachedPdfDocumentText, mineruContentSignature, summaryBlockInputs } = documentApi;
+  const { autoSummarySourceKeyRef, cachedSummaryAttemptKeyRef, cachedSummaryRequestIdRef, currentDocument, flatBlocks, lRef, libraryOperation, libraryPreviewSummary, mineruPath, onLibraryPreviewSync, onOpenPreferences, paperSummary, paperSummaryError, paperSummaryLoading, paperSummarySourceKey, pdfPath, pdfSource, setPaperSummary, setPaperSummaryError, setPaperSummaryLoading, setPaperSummarySourceKey, setStatusMessage, setSummaryCacheLoading, settings, summaryCacheWriter, summaryConfigured, summaryModelPreset, summaryRequestIdRef, updateLibraryOperation, workspaceStage } = state;
+  const { blockReparse, currentJsonName, currentPdfName, getMineruContentSignature, getSummaryBlockInputs, loadCachedPdfDocumentText } = documentApi;
 
-  const paperSummaryNextSourceKey = useMemo(() => {
-      return buildPaperSummarySourceKey({
+  // 概览内容签名与源键仅在进入概览视图、开启自动概览或正在生成/加载概览时惰性计算，阅读态打开 0 开销。
+  const needsSummarySourceKey =
+    workspaceStage === 'overview'
+    || settings.autoGenerateSummary
+    || paperSummaryLoading;
+
+  const resolvePaperSummaryNextSourceKey = useCallback(
+    () =>
+      buildPaperSummarySourceKey({
         item: currentDocument,
         promptVersion: SUMMARY_PROMPT_VERSION,
         summaryLanguage: resolveSummaryOutputLanguage({
@@ -63,20 +70,29 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
         }),
         summarySourceMode: settings.summarySourceMode,
         pdfSignature: pdfSource ? getPdfSourceSignature(pdfSource, pdfPath || currentPdfName) : '',
-        mineruContentSignature,
+        mineruContentSignature:
+          settings.summarySourceMode === 'pdf-text' ? '' : getMineruContentSignature(),
         modelKey: buildSummaryModelKey(summaryModelPreset),
-      });
-    }, [
+      }),
+    [
       currentDocument,
       currentPdfName,
-      mineruContentSignature,
-      pdfSource,
+      getMineruContentSignature,
       pdfPath,
+      pdfSource,
       settings.summaryOutputLanguage,
       settings.summarySourceMode,
       settings.uiLanguage,
       summaryModelPreset,
-    ]);
+    ],
+  );
+
+  const paperSummaryNextSourceKey = useMemo(() => {
+      if (!needsSummarySourceKey) {
+        return '';
+      }
+      return resolvePaperSummaryNextSourceKey();
+    }, [needsSummarySourceKey, resolvePaperSummaryNextSourceKey]);
   const paperSummaryLegacySourceKeys = useMemo(() => {
       return buildLegacyPaperSummarySourceKeys({
         item: currentDocument,
@@ -122,13 +138,23 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
       return;
     }
 
+    // 仅同步解析/概览终态，不再跟随点击结构块等高频瞬态 statusMessage 触发跨树同步。
+    const terminalStatusMessage =
+      libraryOperation?.message
+      || paperSummaryError
+      || (paperSummary
+        ? lRef.current('论文概览已就绪', 'Paper overview ready')
+        : flatBlocks.length > 0
+          ? lRef.current(`已加载 ${flatBlocks.length} 个结构块`, `Loaded ${flatBlocks.length} structured blocks`)
+          : '');
+
     const previewPayload: LibraryPreviewSyncPayload = {
       item: currentDocument,
       hasBlocks: flatBlocks.length > 0,
       blockCount: flatBlocks.length,
       currentPdfName,
       currentJsonName,
-      statusMessage,
+      statusMessage: terminalStatusMessage,
       sourceKey: libraryPreviewSourceKey,
       // 暂无概览时不带 summary 字段，避免用 null 覆盖文库侧已缓存的概览。
       ...previewSummarySyncField(paperSummary),
@@ -149,13 +175,13 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
     currentJsonName,
     currentPdfName,
     flatBlocks.length,
+    lRef,
     libraryOperation,
     libraryPreviewSourceKey,
     onLibraryPreviewSync,
     paperSummary,
     paperSummaryError,
     paperSummaryLoading,
-    statusMessage,
   ]);
   useEffect(() => () => {
     summaryRequestIdRef.current += 1;
@@ -242,22 +268,22 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
         }
 
         return {
-          blocks: summaryBlockInputs,
+          blocks: getSummaryBlockInputs(),
           documentText,
         };
       }
 
       return {
-        blocks: summaryBlockInputs,
+        blocks: getSummaryBlockInputs(),
         documentText: await loadMineruMarkdownForSummary(),
       };
     }, [
+      getSummaryBlockInputs,
       lRef,
       loadCachedPdfDocumentText,
       loadMineruMarkdownForSummary,
       pdfSource,
       settings.summarySourceMode,
-      summaryBlockInputs,
     ]);
   const handleGeneratePaperSummary = useCallback(
       async (openPreferencesOnMissingKey = true, force = false) => {
@@ -280,9 +306,10 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
         setPaperSummaryError('');
 
         try {
+          const targetSourceKey = paperSummaryNextSourceKey || resolvePaperSummaryNextSourceKey();
           // 先读本地缓存：命中时不需要模型配置，也不必抽取正文。
-          const cachedSummary = shouldReadOverviewCache(paperSummaryNextSourceKey, force)
-            ? await tryLoadSavedSummary(currentDocument, paperSummaryNextSourceKey, () => summaryRequestIdRef.current === requestId)
+          const cachedSummary = shouldReadOverviewCache(targetSourceKey, force)
+            ? await tryLoadSavedSummary(currentDocument, targetSourceKey, () => summaryRequestIdRef.current === requestId)
             : null;
 
           if (summaryRequestIdRef.current !== requestId) {
@@ -291,7 +318,7 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
 
           if (cachedSummary) {
             setPaperSummary(cachedSummary);
-            setPaperSummarySourceKey(paperSummaryNextSourceKey);
+            setPaperSummarySourceKey(targetSourceKey);
             const successMessage = lRef.current('已从本地缓存恢复论文概览', 'Restored the paper overview from the local cache');
             setStatusMessage(successMessage);
             updateLibraryOperation('overview', 'success', successMessage, 100, 100);
@@ -337,7 +364,9 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
             return;
           }
 
-          if (settings.summarySourceMode === 'mineru-markdown' && summaryBlockInputs.length === 0) {
+          const lazySummaryBlockInputs =
+            settings.summarySourceMode === 'mineru-markdown' ? getSummaryBlockInputs() : [];
+          if (settings.summarySourceMode === 'mineru-markdown' && lazySummaryBlockInputs.length === 0) {
             throw new Error(lRef.current('请先加载 MinerU JSON，再基于 MinerU Markdown 生成概览。', 'Load a MinerU JSON file before generating an overview from MinerU Markdown.'));
           }
 
@@ -374,8 +403,8 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
           }
 
           setPaperSummary(summary);
-          setPaperSummarySourceKey(paperSummaryNextSourceKey);
-          await saveSummaryCache(currentDocument, paperSummaryNextSourceKey, summary).catch(
+          setPaperSummarySourceKey(targetSourceKey);
+          await saveSummaryCache(currentDocument, targetSourceKey, summary).catch(
             () => undefined,
           );
           const successMessage = lRef.current('论文概览已生成', 'Paper overview generated');
@@ -402,11 +431,13 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
       [
         cachedSummaryRequestIdRef,
         currentDocument,
+        getSummaryBlockInputs,
         lRef,
         libraryOperation,
         onOpenPreferences,
         paperSummaryNextSourceKey,
         paperSummaryLoading,
+        resolvePaperSummaryNextSourceKey,
         resolveSummaryRequest,
         saveSummaryCache,
         setPaperSummary,
@@ -416,7 +447,6 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
         setStatusMessage,
         setSummaryCacheLoading,
         settings,
-        summaryBlockInputs.length,
         summaryModelPreset,
         summaryRequestIdRef,
         tryLoadSavedSummary,

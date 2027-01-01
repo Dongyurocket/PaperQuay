@@ -14,11 +14,19 @@ import {
   mineruApiRequiresToken,
 } from '../../services/mineru';
 import { isPageDecorationBlockType } from '../../shared/typographyNormalize.cjs';
-import type { MineruModelVersion, MineruOcrMode } from '../../types/reader';
+import type {
+  MineruModelVersion,
+  MineruOcrMode,
+  MineruPage,
+  PositionedMineruBlock,
+} from '../../types/reader';
+import type { ParseMineruOffThreadOptions, ParseMineruResult } from './mineruParseWorker';
+import type { MineruOutlineIndexItem } from './mineruSegments';
 import type { PdfTextHealthReport } from './pdfHealthProbe';
 
 export const DELIVERED_ARTIFACT_MISSING_CODE = 'DELIVERED_ARTIFACT_MISSING';
 export const DELIVERED_ARTIFACT_PATH_UNSAFE_CODE = 'DELIVERED_ARTIFACT_PATH_UNSAFE';
+export const LARGE_MINERU_JSON_THRESHOLD_BYTES = 1024 * 1024;
 
 export interface MineruParseWithFallbackResult {
   result: MineruCloudParseResult;
@@ -29,6 +37,19 @@ export interface MineruParseWithFallbackResult {
   modelVersion: MineruModelVersion;
   deliveredByPath?: boolean;
   resolvedJsonPath?: string | null;
+  pages?: MineruPage[];
+  blocks?: PositionedMineruBlock[];
+  outlineIndex?: MineruOutlineIndexItem[];
+  hasReplacementChar?: boolean;
+}
+
+export interface ValidMineruSourceSelection {
+  jsonText: string;
+  blockCount: number;
+  pages: MineruPage[];
+  blocks: PositionedMineruBlock[];
+  outlineIndex?: MineruOutlineIndexItem[];
+  hasReplacementChar?: boolean;
 }
 
 /** 当前唯一的结构识别引擎标签。缓存契约统一为 MinerU。 */
@@ -225,9 +246,88 @@ export interface MineruParseRequest {
   pollIntervalSecs?: number;
 }
 
+function hasFastMeaningfulText(block: PositionedMineruBlock): boolean {
+  const rawText = (block as { text?: unknown }).text;
+  if (typeof rawText === 'string' && rawText.trim().length > 0) {
+    return true;
+  }
+  const content = block.content;
+  if (typeof content === 'string') {
+    return content.trim().length > 0;
+  }
+  if (!content || typeof content !== 'object') {
+    return false;
+  }
+  const record = content as Record<string, unknown>;
+  if (typeof record.text === 'string' && record.text.trim().length > 0) {
+    return true;
+  }
+  if (typeof record.latex === 'string' && record.latex.trim().length > 0) {
+    return true;
+  }
+  if (typeof record.math_content === 'string' && record.math_content.trim().length > 0) {
+    return true;
+  }
+  for (const listKey of ['paragraph_content', 'title_content', 'list_items'] as const) {
+    const items = record[listKey];
+    if (!Array.isArray(items)) continue;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (typeof item === 'string' && item.trim().length > 0) {
+        return true;
+      }
+      if (item && typeof item === 'object') {
+        const entry = item as Record<string, unknown>;
+        if (
+          (typeof entry.content === 'string' && entry.content.trim().length > 0)
+          || (typeof entry.text === 'string' && entry.text.trim().length > 0)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function countMeaningfulBlocks(blocks: readonly PositionedMineruBlock[]): number {
+  let count = 0;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (isPageDecorationBlockType(block.type)) {
+      continue;
+    }
+    if (
+      hasFastMeaningfulText(block)
+      || Boolean(extractTableHtmlFromMineruBlock(block))
+      || Boolean(extractMineruAssetPathFromBlock(block))
+      || Boolean(extractTextFromMineruBlock(block).trim())
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+type OffThreadPayloadParser = (
+  payload: string | Uint8Array | unknown,
+  options?: ParseMineruOffThreadOptions,
+) => Promise<ParseMineruResult>;
+
+async function loadOffThreadPayloadParser(): Promise<OffThreadPayloadParser | null> {
+  try {
+    const mod = await import('./mineruParseWorker.ts');
+    return typeof mod.parseMineruPayloadOffThread === 'function'
+      ? mod.parseMineruPayloadOffThread
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function selectValidMineruSource(
   result: Pick<MineruCloudParseResult, 'contentJsonText' | 'middleJsonText' | 'markdownText'>,
-): { jsonText: string; blockCount: number } {
+): ValidMineruSourceSelection {
   const sources = [result.contentJsonText, result.middleJsonText, result.markdownText];
   for (const [index, source] of sources.entries()) {
     if (!source?.trim()) {
@@ -235,20 +335,122 @@ export function selectValidMineruSource(
     }
     try {
       const pages = index === 2 ? parseMineruMarkdownPages(source) : parseMineruPages(source);
-      const blockCount = flattenMineruPages(pages).filter((block) =>
-        !isPageDecorationBlockType(block.type) && Boolean(
-          extractTextFromMineruBlock(block).trim() ||
-          extractTableHtmlFromMineruBlock(block) || extractMineruAssetPathFromBlock(block),
-        ),
-      ).length;
+      const blocks = flattenMineruPages(pages);
+      const blockCount = countMeaningfulBlocks(blocks);
       if (blockCount > 0) {
-        return { jsonText: index === 2 ? JSON.stringify(pages) : source, blockCount };
+        return {
+          jsonText: index === 2 ? JSON.stringify(pages) : source,
+          blockCount,
+          pages,
+          blocks,
+        };
       }
     } catch {
       // A malformed or empty source can still have a usable sibling artifact.
       continue;
     }
   }
+  throw createEmptyResultError();
+}
+
+async function parseSingleCandidateAsync(
+  source: string,
+  kind: 'json' | 'markdown',
+  options?: {
+    sourcePath?: string;
+    preferWorker?: boolean;
+    parseOffThread?: OffThreadPayloadParser;
+  },
+): Promise<ValidMineruSourceSelection | null> {
+  if (!source.trim()) {
+    return null;
+  }
+  try {
+    if (kind === 'markdown') {
+      const pages = parseMineruMarkdownPages(source);
+      const blocks = flattenMineruPages(pages);
+      const blockCount = countMeaningfulBlocks(blocks);
+      if (blockCount > 0) {
+        return {
+          jsonText: JSON.stringify(pages),
+          blockCount,
+          pages,
+          blocks,
+        };
+      }
+      return null;
+    }
+
+    const shouldUseWorker =
+      Boolean(options?.parseOffThread)
+      || options?.preferWorker === true
+      || source.length >= LARGE_MINERU_JSON_THRESHOLD_BYTES;
+
+    if (shouldUseWorker) {
+      const offThreadParser = options?.parseOffThread ?? await loadOffThreadPayloadParser();
+      if (offThreadParser) {
+        const parsed = await offThreadParser(source, { sourcePath: options?.sourcePath });
+        const blockCount = countMeaningfulBlocks(parsed.blocks);
+        if (blockCount > 0) {
+          return {
+            jsonText: source,
+            blockCount,
+            pages: parsed.pages,
+            blocks: parsed.blocks,
+            outlineIndex: parsed.outlineIndex,
+            hasReplacementChar: parsed.hasReplacementChar,
+          };
+        }
+        return null;
+      }
+    }
+
+    const pages = parseMineruPages(source);
+    const blocks = flattenMineruPages(pages);
+    const blockCount = countMeaningfulBlocks(blocks);
+    if (blockCount > 0) {
+      return {
+        jsonText: source,
+        blockCount,
+        pages,
+        blocks,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * 异步校验并解析首个可用的 MinerU 产物：
+ * 对大体积（>= 1 MiB）或路径交付的 JSON 走 Worker 离线程一次性解析并透传 `pages`/`blocks`/`outlineIndex`，
+ * 避免主线程同步全量展平后再交由 Worker 二次解析。
+ */
+export async function selectValidMineruSourceAsync(
+  result: Pick<MineruCloudParseResult, 'contentJsonText' | 'middleJsonText' | 'markdownText'>,
+  options?: {
+    sourcePath?: string;
+    preferWorker?: boolean;
+    parseOffThread?: OffThreadPayloadParser;
+  },
+): Promise<ValidMineruSourceSelection> {
+  const candidates: Array<{ source: string | null | undefined; kind: 'json' | 'markdown' }> = [
+    { source: result.contentJsonText, kind: 'json' },
+    { source: result.middleJsonText, kind: 'json' },
+    { source: result.markdownText, kind: 'markdown' },
+  ];
+
+  for (const candidate of candidates) {
+    if (!candidate.source?.trim()) {
+      continue;
+    }
+    const selected = await parseSingleCandidateAsync(candidate.source, candidate.kind, options);
+    if (selected) {
+      return selected;
+    }
+  }
+
   throw createEmptyResultError();
 }
 
@@ -291,25 +493,30 @@ function shouldRetryWithOcr(error: unknown) {
   );
 }
 
-async function resolveDeliveredArtifactsFromDisk(
+function assertAuthorizedDeliveredArtifactPaths(
   result: MineruCloudParseResult,
   authorizedRoots: readonly (string | null | undefined)[],
-): Promise<{
-  hydratedSource: Pick<MineruCloudParseResult, 'contentJsonText' | 'middleJsonText' | 'markdownText'>;
-  resolvedJsonPath: string | null;
+): Array<{
+  field: 'contentJsonText' | 'middleJsonText' | 'markdownText';
+  kind: 'json' | 'markdown';
+  pathValue: string;
 }> {
   const candidateEntries: Array<{
     field: 'contentJsonText' | 'middleJsonText' | 'markdownText';
+    kind: 'json' | 'markdown';
     pathValue: string | null | undefined;
   }> = [
-    { field: 'contentJsonText', pathValue: result.contentJsonPath },
-    { field: 'middleJsonText', pathValue: result.middleJsonPath },
-    { field: 'markdownText', pathValue: result.markdownPath },
+    { field: 'contentJsonText', kind: 'json', pathValue: result.contentJsonPath },
+    { field: 'middleJsonText', kind: 'json', pathValue: result.middleJsonPath },
+    { field: 'markdownText', kind: 'markdown', pathValue: result.markdownPath },
   ];
 
   const nonEmptyEntries = candidateEntries.filter(
-    (entry): entry is { field: 'contentJsonText' | 'middleJsonText' | 'markdownText'; pathValue: string } =>
-      typeof entry.pathValue === 'string' && entry.pathValue.trim().length > 0,
+    (entry): entry is {
+      field: 'contentJsonText' | 'middleJsonText' | 'markdownText';
+      kind: 'json' | 'markdown';
+      pathValue: string;
+    } => typeof entry.pathValue === 'string' && entry.pathValue.trim().length > 0,
   );
 
   if (nonEmptyEntries.length === 0) {
@@ -335,41 +542,58 @@ async function resolveDeliveredArtifactsFromDisk(
     }
   }
 
-  const hydratedSource: {
-    contentJsonText: string | null;
-    middleJsonText: string | null;
-    markdownText: string | null;
-  } = {
-    contentJsonText: result.contentJsonText ?? null,
-    middleJsonText: result.middleJsonText ?? null,
-    markdownText: result.markdownText ?? null,
-  };
+  return nonEmptyEntries;
+}
+
+/**
+ * 按优先级惰性读取已授权磁盘产物并通过异步 Worker 校验：
+ * 一旦 `content_list_v2.json` 校验通过，立即停止读取 `middle.json` 与 `full.md`，
+ * 同时直接透传 Worker 已展平的 `pages`/`blocks`/`outlineIndex` 供下游复用。
+ */
+async function resolveAndSelectDeliveredArtifactFromDisk(
+  result: MineruCloudParseResult,
+  authorizedRoots: readonly (string | null | undefined)[],
+  preferWorker: boolean,
+): Promise<{
+  selection: ValidMineruSourceSelection;
+  resolvedJsonPath: string | null;
+}> {
+  const nonEmptyEntries = assertAuthorizedDeliveredArtifactPaths(result, authorizedRoots);
 
   let readAnyFile = false;
-  let resolvedJsonPath: string | null = null;
+  let firstReadableJsonPath: string | null = null;
 
   for (const entry of nonEmptyEntries) {
-    if (hydratedSource[entry.field]?.trim()) {
-      readAnyFile = true;
-      if (!resolvedJsonPath && entry.field !== 'markdownText') {
-        resolvedJsonPath = entry.pathValue;
+    let text: string | null = result[entry.field]?.trim() ? result[entry.field] : null;
+    if (!text) {
+      try {
+        text = await readLocalTextFileIfExists(entry.pathValue);
+      } catch {
+        text = null;
       }
+    }
+
+    if (!text?.trim()) {
       continue;
     }
 
-    let text: string | null = null;
-    try {
-      text = await readLocalTextFileIfExists(entry.pathValue);
-    } catch {
-      text = null;
+    readAnyFile = true;
+    if (!firstReadableJsonPath && entry.field !== 'markdownText') {
+      firstReadableJsonPath = entry.pathValue;
     }
 
-    if (text?.trim()) {
-      hydratedSource[entry.field] = text;
-      readAnyFile = true;
-      if (!resolvedJsonPath && entry.field !== 'markdownText') {
-        resolvedJsonPath = entry.pathValue;
-      }
+    const selection = await parseSingleCandidateAsync(text, entry.kind, {
+      sourcePath: entry.pathValue,
+      preferWorker,
+    });
+    if (selection) {
+      return {
+        selection,
+        resolvedJsonPath:
+          entry.field !== 'markdownText'
+            ? entry.pathValue
+            : (firstReadableJsonPath ?? result.contentJsonPath ?? result.middleJsonPath ?? null),
+      };
     }
   }
 
@@ -380,10 +604,7 @@ async function resolveDeliveredArtifactsFromDisk(
     );
   }
 
-  return {
-    hydratedSource,
-    resolvedJsonPath: resolvedJsonPath ?? result.contentJsonPath ?? result.middleJsonPath ?? null,
-  };
+  throw createEmptyResultError();
 }
 
 async function runAttempt(
@@ -409,29 +630,36 @@ async function runAttempt(
   const deliveredByPath = result.deliveredByPath === true;
   const needsPathHydration = deliveredByPath || (!hasInlineText && hasArtifactPaths);
 
-  let sourceForSelection: Pick<MineruCloudParseResult, 'contentJsonText' | 'middleJsonText' | 'markdownText'> = result;
+  let selection: ValidMineruSourceSelection;
   let resolvedJsonPath: string | null = result.contentJsonPath ?? result.middleJsonPath ?? null;
 
   if (needsPathHydration) {
-    const resolved = await resolveDeliveredArtifactsFromDisk(result, [
-      options.extractDir,
-      ...(allowedCacheRoots ?? []),
-    ]);
-    sourceForSelection = resolved.hydratedSource;
+    const resolved = await resolveAndSelectDeliveredArtifactFromDisk(
+      result,
+      [options.extractDir, ...(allowedCacheRoots ?? [])],
+      true,
+    );
+    selection = resolved.selection;
     resolvedJsonPath = resolved.resolvedJsonPath;
+  } else {
+    selection = await selectValidMineruSourceAsync(result, {
+      sourcePath: resolvedJsonPath ?? undefined,
+    });
   }
-
-  const { jsonText, blockCount } = selectValidMineruSource(sourceForSelection);
 
   return {
     result,
-    jsonText,
-    blockCount,
+    jsonText: selection.jsonText,
+    blockCount: selection.blockCount,
     usedOcr,
     resolvedLanguage: options.language ?? 'ch',
     modelVersion: options.modelVersion === 'pipeline' ? 'pipeline' : 'vlm',
     deliveredByPath,
     resolvedJsonPath,
+    pages: selection.pages,
+    blocks: selection.blocks,
+    outlineIndex: selection.outlineIndex,
+    hasReplacementChar: selection.hasReplacementChar,
   };
 }
 

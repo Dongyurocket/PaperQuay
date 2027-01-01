@@ -50,6 +50,7 @@ import {
 } from "./translationSource";
 import {
   beginTranslationCacheRestore,
+  createThrottledTranslationCacheWriter,
   createTranslationCacheIdentity,
   deleteTranslationCache,
   hasTranslationCacheClearedMarker,
@@ -82,6 +83,8 @@ function translationCacheFailureMessage(error: unknown): string {
 
 /** 旧测试/旧调用方可能没有传入 hiddenBlockIds；缺省视为没有隐藏块。 */
 const EMPTY_HIDDEN_BLOCK_IDS = new Set<string>();
+/** 全文翻译进度向 React 状态提交的节流窗口，避免每批（10 块）触发整棵阅读器重渲染。 */
+const TRANSLATION_UI_THROTTLE_MS = 300;
 
 interface UseDocumentTranslationOptions {
   currentDocument: WorkspaceItem;
@@ -157,10 +160,30 @@ export function useDocumentTranslation({
   const mountedRef = useRef(true);
   /** 当前内存译文对应的源文本指纹；与 blockTranslationsRef 同步更新。 */
   const translationSourceHashesRef = useRef<Record<string, string>>({});
+  /** 记录已完成对账的版本快照，翻译刚结束（translating: true -> false）时跳过全量重哈希。 */
+  const lastReconciledSnapshotRef = useRef<{
+    flatBlocks: PositionedMineruBlock[];
+    blockOverrides: Record<string, string>;
+    hiddenBlockIds: ReadonlySet<string>;
+    translations: TranslationMap;
+  } | null>(null);
+  const prevCustomSourceBlockIdsRef = useRef<ReadonlySet<string>>(EMPTY_HIDDEN_BLOCK_IDS);
+  const latestReconcileSourceRef = useRef<{
+    flatBlocks: PositionedMineruBlock[];
+    blockOverrides: Record<string, string>;
+    hiddenBlockIds: ReadonlySet<string>;
+    customSourceBlockIds: ReadonlySet<string>;
+  }>({
+    flatBlocks,
+    blockOverrides: blockReparse.overrides,
+    hiddenBlockIds: blockReparse.hiddenBlockIds ?? EMPTY_HIDDEN_BLOCK_IDS,
+    customSourceBlockIds: EMPTY_HIDDEN_BLOCK_IDS,
+  });
 
   const [blockTranslations, setBlockTranslations] = useState<TranslationMap>(
     {},
   );
+  const [translatedCount, setTranslatedCount] = useState(0);
   const [blockTranslationTargetLanguage, setBlockTranslationTargetLanguage] =
     useState("");
   const [translating, setTranslating] = useState(false);
@@ -174,11 +197,6 @@ export function useDocumentTranslation({
     useState(false);
   const [selectedExcerptError, setSelectedExcerptError] = useState("");
 
-  const translatedCount = useMemo(
-    () => countTranslatedBlocks(blockTranslations),
-    [blockTranslations],
-  );
-
   const {
     overrides: blockOverrides,
     getOverrideMarkdown,
@@ -190,6 +208,12 @@ export function useDocumentTranslation({
     () => new Set([...Object.keys(blockOverrides), ...hiddenBlockIds]),
     [blockOverrides, hiddenBlockIds],
   );
+  latestReconcileSourceRef.current = {
+    flatBlocks,
+    blockOverrides,
+    hiddenBlockIds,
+    customSourceBlockIds,
+  };
   const knownBlockIds = useMemo(
     () =>
       new Set(
@@ -232,10 +256,17 @@ export function useDocumentTranslation({
    * 否则下一次校验会把刚生成的译文当成过期。
    */
   const applyTranslationState = useCallback(
-    (translations: TranslationMap, sourceHashes: Record<string, string>) => {
+    (
+      translations: TranslationMap,
+      sourceHashes: Record<string, string>,
+      precomputedCount?: number,
+    ) => {
       blockTranslationsRef.current = translations;
       translationSourceHashesRef.current = sourceHashes;
       setBlockTranslations(translations);
+      setTranslatedCount(
+        precomputedCount !== undefined ? precomputedCount : Object.keys(translations).length,
+      );
     },
     [],
   );
@@ -244,14 +275,43 @@ export function useDocumentTranslation({
     (
       translations: TranslationMap | null | undefined,
       sourceHashes: Record<string, string> | null | undefined,
-    ) =>
-      reconcileTranslations({
-        translations,
+      options?: {
+        /** 仅对 customSourceBlockIds（被编辑/修补/隐藏的块）做差量哈希对账，避免打开超长书阻塞。 */
+        customOnly?: boolean;
+        /** 显式指定需要计算当前哈希的候选块 ID 集合。 */
+        candidateBlockIds?: Iterable<string>;
+      },
+    ) => {
+      const targetTranslations = translations ?? {};
+      let hashBlockIds: Iterable<string>;
+      if (options?.candidateBlockIds) {
+        const filtered: string[] = [];
+        for (const blockId of options.candidateBlockIds) {
+          if (blockId in targetTranslations) {
+            filtered.push(blockId);
+          }
+        }
+        hashBlockIds = filtered;
+      } else if (options?.customOnly) {
+        const filtered: string[] = [];
+        for (const blockId of customSourceBlockIds) {
+          if (blockId in targetTranslations) {
+            filtered.push(blockId);
+          }
+        }
+        hashBlockIds = filtered;
+      } else {
+        hashBlockIds = Object.keys(targetTranslations);
+      }
+
+      return reconcileTranslations({
+        translations: targetTranslations,
         storedHashes: sourceHashes,
-        currentHashes: buildCurrentHashesFor(Object.keys(translations ?? {})),
+        currentHashes: buildCurrentHashesFor(hashBlockIds),
         customSourceBlockIds,
         knownBlockIds,
-      }),
+      });
+    },
     [buildCurrentHashesFor, customSourceBlockIds, knownBlockIds],
   );
 
@@ -280,27 +340,70 @@ export function useDocumentTranslation({
     }
 
     const currentTranslations = blockTranslationsRef.current;
+    const currentTranslationCount = Object.keys(currentTranslations).length;
 
-    if (Object.keys(currentTranslations).length === 0) {
+    if (currentTranslationCount === 0) {
+      prevCustomSourceBlockIdsRef.current = customSourceBlockIds;
+      lastReconciledSnapshotRef.current = {
+        flatBlocks,
+        blockOverrides,
+        hiddenBlockIds,
+        translations: currentTranslations,
+      };
       return;
+    }
+
+    const lastSnapshot = lastReconciledSnapshotRef.current;
+    // 翻译刚完成（translating: true -> false）或同一版本已对账时，直接跳过对全量 20,000 块的冗余同步重哈希。
+    if (
+      lastSnapshot
+      && lastSnapshot.flatBlocks === flatBlocks
+      && lastSnapshot.blockOverrides === blockOverrides
+      && lastSnapshot.hiddenBlockIds === hiddenBlockIds
+      && lastSnapshot.translations === currentTranslations
+    ) {
+      return;
+    }
+
+    // 若 flatBlocks 引用未变，仅覆盖/隐藏集合发生变化，则只对涉及变更的块做 O(K) 差量哈希校验。
+    let reconcileOptions: { customOnly?: boolean; candidateBlockIds?: Iterable<string> } | undefined;
+    if (lastSnapshot && lastSnapshot.flatBlocks === flatBlocks) {
+      const changedIds = new Set<string>(customSourceBlockIds);
+      for (const prevId of prevCustomSourceBlockIdsRef.current) {
+        changedIds.add(prevId);
+      }
+      reconcileOptions = { candidateBlockIds: changedIds };
     }
 
     const reconciled = reconcileWithCurrentSources(
       currentTranslations,
       translationSourceHashesRef.current,
+      reconcileOptions,
     );
+    prevCustomSourceBlockIdsRef.current = customSourceBlockIds;
 
     if (sameTranslationMap(reconciled.translations, currentTranslations)) {
       translationSourceHashesRef.current = reconciled.sourceHashes;
+      lastReconciledSnapshotRef.current = {
+        flatBlocks,
+        blockOverrides,
+        hiddenBlockIds,
+        translations: currentTranslations,
+      };
       return;
     }
 
-    const staleCount =
-      Object.keys(currentTranslations).length -
-      Object.keys(reconciled.translations).length;
+    const reconciledCount = Object.keys(reconciled.translations).length;
+    const staleCount = currentTranslationCount - reconciledCount;
 
-    applyTranslationState(reconciled.translations, reconciled.sourceHashes);
-    setTranslationProgressCompleted(Object.keys(reconciled.translations).length);
+    applyTranslationState(reconciled.translations, reconciled.sourceHashes, reconciledCount);
+    setTranslationProgressCompleted(reconciledCount);
+    lastReconciledSnapshotRef.current = {
+      flatBlocks,
+      blockOverrides,
+      hiddenBlockIds,
+      translations: reconciled.translations,
+    };
 
     if (staleCount > 0) {
       setStatusMessage(
@@ -310,7 +413,17 @@ export function useDocumentTranslation({
         ),
       );
     }
-  }, [applyTranslationState, flatBlocks.length, reconcileWithCurrentSources, setStatusMessage, translating, lRef]);
+  }, [
+    applyTranslationState,
+    blockOverrides,
+    customSourceBlockIds,
+    flatBlocks,
+    hiddenBlockIds,
+    reconcileWithCurrentSources,
+    setStatusMessage,
+    translating,
+    lRef,
+  ]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -542,13 +655,16 @@ export function useDocumentTranslation({
         return;
       }
 
+      // 打开带译文缓存的书籍时，优先仅对 customSourceBlockIds（存在手动编辑/AI 重析覆盖的块）
+      // 做差量哈希校验，并经 knownBlockIds O(1) 过滤隐藏或不存在的块，避免打开即对 20,000 块同步重哈希。
       const restored = reconcileWithCurrentSources(
         cachedTranslationResult.translations,
         cachedTranslationResult.sourceHashes,
+        { customOnly: true },
       );
-      const restoredCount = countTranslatedBlocks(restored.translations);
+      const restoredCount = Object.keys(restored.translations).length;
       const staleCount =
-        countTranslatedBlocks(cachedTranslationResult.translations) - restoredCount;
+        Object.keys(cachedTranslationResult.translations).length - restoredCount;
 
       if (restoredCount === 0) {
         // 缓存全部过期（例如每段都修复过）：不要把空结果说成“已恢复 0 条”，
@@ -581,7 +697,15 @@ export function useDocumentTranslation({
             `Restored ${restoredCount} saved translations (${settings.translationTargetLanguage})`,
           );
 
-      applyTranslationState(restored.translations, restored.sourceHashes);
+      applyTranslationState(restored.translations, restored.sourceHashes, restoredCount);
+      const latestSource = latestReconcileSourceRef.current;
+      lastReconciledSnapshotRef.current = {
+        flatBlocks: latestSource.flatBlocks,
+        blockOverrides: latestSource.blockOverrides,
+        hiddenBlockIds: latestSource.hiddenBlockIds,
+        translations: restored.translations,
+      };
+      prevCustomSourceBlockIdsRef.current = latestSource.customSourceBlockIds;
       setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
       setStatusMessage(restoredMessage);
       updateLibraryOperation(
@@ -810,104 +934,184 @@ export function useDocumentTranslation({
 
       publishTranslationProgress(resumedCount, blocksToTranslate.length, true, taskProgressOptions);
 
-      const result = await translateBlocksBestEffort({
-        apiKey: translationModelPreset?.apiKey.trim() ?? "",
-        apiMode: translationModelPreset?.apiMode,
-        baseUrl: translationModelPreset?.baseUrl ?? "",
-        batchSize: Math.max(1, settings.translationBatchSize),
-        blocks: blocksToTranslate,
-        concurrency: Math.max(1, settings.translationConcurrency),
-        existingTranslations: resumedTranslations,
-        model: translationModelPreset?.model ?? "",
-        onProgress: async (progress) => {
-          if (
-            documentTranslationRequestIdRef.current !== requestId ||
-            abortController.signal.aborted
-          ) {
-            return;
-          }
+      // 增量合并工作表 + 节流 UI 刷新（300 ms） + 节流落盘（5 秒或累计 ≥80 块 flush 一次），
+      // 避免 2,000 批全文翻译每批全量拷贝 20,000 条并反复全量读写 10–25 MB 缓存文件。
+      const workingTranslations: TranslationMap = { ...resumedTranslations };
+      const workingSourceHashes: Record<string, string> = { ...resumedSourceHashes };
+      let latestTranslatedCount = resumedCount;
+      let uiFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      let uiDirty = false;
+      let lastUiFlushAt = Date.now();
 
-          if (mountedRef.current) {
-            applyTranslationState(
-              progress.translations,
-              withCurrentSourceHashes(progress.translations, blocksToTranslateHashes),
-            );
-            setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
-            setTranslationProgressCompleted(progress.translatedCount);
-          }
-          publishTranslationProgress(progress.translatedCount, progress.totalBlocks, false, taskProgressOptions);
+      const flushUiProgress = () => {
+        if (uiFlushTimer !== null) {
+          clearTimeout(uiFlushTimer);
+          uiFlushTimer = null;
+        }
+        if (!uiDirty || !mountedRef.current || documentTranslationRequestIdRef.current !== requestId) {
+          return;
+        }
+        uiDirty = false;
+        lastUiFlushAt = Date.now();
+        const snapshotTranslations = { ...workingTranslations };
+        const snapshotHashes = { ...workingSourceHashes };
+        applyTranslationState(snapshotTranslations, snapshotHashes, latestTranslatedCount);
+        setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
+        setTranslationProgressCompleted(latestTranslatedCount);
+        const progressMessage = lRef.current(
+          `正在翻译 ${latestTranslatedCount}/${blocksToTranslate.length} 个块`,
+          `Translating ${latestTranslatedCount}/${blocksToTranslate.length} blocks`,
+        );
+        setStatusMessage(progressMessage);
+        updateLibraryOperation(
+          "translation",
+          "running",
+          progressMessage,
+          latestTranslatedCount,
+          blocksToTranslate.length,
+        );
+      };
 
-          if (progress.translatedCount > 0) {
-            try {
-              await saveTranslationCache(
-                currentDocument,
-                progress.translations,
-                withCurrentSourceHashes(progress.translations, blocksToTranslateHashes),
-              );
-              cacheWriteError = null;
-            } catch (cacheError) {
-              cacheWriteError = cacheError;
-              console.error('Failed to save translation progress', cacheError);
-            }
-          }
+      const scheduleUiProgressFlush = () => {
+        uiDirty = true;
+        const elapsed = Date.now() - lastUiFlushAt;
+        if (elapsed >= TRANSLATION_UI_THROTTLE_MS) {
+          flushUiProgress();
+          return;
+        }
+        if (uiFlushTimer === null) {
+          uiFlushTimer = setTimeout(() => {
+            uiFlushTimer = null;
+            flushUiProgress();
+          }, Math.max(16, TRANSLATION_UI_THROTTLE_MS - elapsed));
+        }
+      };
 
-          if (mountedRef.current) {
-            const progressMessage = lRef.current(
-              `正在翻译 ${progress.translatedCount}/${progress.totalBlocks} 个块`,
-              `Translating ${progress.translatedCount}/${progress.totalBlocks} blocks`,
-            );
-            setStatusMessage(progressMessage);
-            updateLibraryOperation(
-              "translation",
-              "running",
-              progressMessage,
-              progress.translatedCount,
-              progress.totalBlocks,
-            );
-          }
-        },
-        maxOutputTokens: translationModelPreset?.maxOutputTokens,
-        reasoningEffort: getModelRuntimeConfig(settings, "translation")
-          .reasoningEffort,
-        requestsPerMinute: settings.translationRequestsPerMinute,
-        signal: abortController.signal,
+      const throttledCacheWriter = createThrottledTranslationCacheWriter({
+        item: currentDocument,
+        mineruCacheDir: settings.mineruCacheDir,
         sourceLanguage: settings.translationSourceLanguage,
         targetLanguage: settings.translationTargetLanguage,
-        temperature: getModelRuntimeConfig(settings, "translation").temperature,
-        paperTitle: currentDocument.title || undefined,
-        glossary: settings.translationGlossary || undefined,
-        styleRules: settings.translationStyleRules || undefined,
-        translateBatch: useMicrosoftFree
-          ? (options) =>
-              translateBlocksMicrosoftFree({
-                sourceLanguage: options.sourceLanguage,
-                targetLanguage: options.targetLanguage,
-                blocks: options.blocks,
-                signal: options.signal,
-              })
-          : translateBlocksOpenAICompatible,
+        identity: documentTranslationCacheIdentity,
+        onError: (cacheError) => {
+          cacheWriteError = cacheError;
+          console.error('Failed to save translation progress', cacheError);
+        },
+        onFlush: () => {
+          cacheWriteError = null;
+        },
       });
+
+      let result;
+      try {
+        result = await translateBlocksBestEffort({
+          apiKey: translationModelPreset?.apiKey.trim() ?? "",
+          apiMode: translationModelPreset?.apiMode,
+          baseUrl: translationModelPreset?.baseUrl ?? "",
+          batchSize: Math.max(1, settings.translationBatchSize),
+          blocks: blocksToTranslate,
+          concurrency: Math.max(1, settings.translationConcurrency),
+          existingTranslations: resumedTranslations,
+          model: translationModelPreset?.model ?? "",
+          onProgress: async (progress) => {
+            if (
+              documentTranslationRequestIdRef.current !== requestId ||
+              abortController.signal.aborted
+            ) {
+              return;
+            }
+
+            const deltaTranslations = progress.deltaTranslations;
+            const deltaSourceHashes: Record<string, string> = {};
+            let hasDelta = false;
+            for (const [blockId, translatedText] of Object.entries(deltaTranslations)) {
+              workingTranslations[blockId] = translatedText;
+              const blockHash = blocksToTranslateHashes[blockId];
+              if (blockHash) {
+                workingSourceHashes[blockId] = blockHash;
+                deltaSourceHashes[blockId] = blockHash;
+              }
+              hasDelta = true;
+            }
+            blockTranslationsRef.current = workingTranslations;
+            translationSourceHashesRef.current = workingSourceHashes;
+            latestTranslatedCount = progress.translatedCount;
+
+            if (mountedRef.current) {
+              scheduleUiProgressFlush();
+            }
+            publishTranslationProgress(progress.translatedCount, progress.totalBlocks, false, taskProgressOptions);
+
+            if (hasDelta) {
+              try {
+                await throttledCacheWriter.enqueue(deltaTranslations, deltaSourceHashes);
+              } catch (cacheError) {
+                cacheWriteError = cacheError;
+              }
+            }
+          },
+          maxOutputTokens: translationModelPreset?.maxOutputTokens,
+          reasoningEffort: getModelRuntimeConfig(settings, "translation")
+            .reasoningEffort,
+          requestsPerMinute: settings.translationRequestsPerMinute,
+          signal: abortController.signal,
+          sourceLanguage: settings.translationSourceLanguage,
+          targetLanguage: settings.translationTargetLanguage,
+          temperature: getModelRuntimeConfig(settings, "translation").temperature,
+          paperTitle: currentDocument.title || undefined,
+          glossary: settings.translationGlossary || undefined,
+          styleRules: settings.translationStyleRules || undefined,
+          translateBatch: useMicrosoftFree
+            ? (options) =>
+                translateBlocksMicrosoftFree({
+                  sourceLanguage: options.sourceLanguage,
+                  targetLanguage: options.targetLanguage,
+                  blocks: options.blocks,
+                  signal: options.signal,
+                })
+            : translateBlocksOpenAICompatible,
+        });
+      } finally {
+        if (uiFlushTimer !== null) {
+          clearTimeout(uiFlushTimer);
+          uiFlushTimer = null;
+        }
+        throttledCacheWriter.dispose();
+      }
 
       if (documentTranslationRequestIdRef.current !== requestId) {
         return;
       }
 
       const nextTranslations = result.translations;
-      const nextTranslatedCount = countTranslatedBlocks(nextTranslations);
+      const nextTranslatedCount = result.translatedCount;
       const nextSourceHashes = withCurrentSourceHashes(
         nextTranslations,
         blocksToTranslateHashes,
       );
 
       if (mountedRef.current) {
-        applyTranslationState(nextTranslations, nextSourceHashes);
+        applyTranslationState(nextTranslations, nextSourceHashes, nextTranslatedCount);
         setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
         setTranslationProgressCompleted(nextTranslatedCount);
       }
+      // 刚翻译完成的结果与当前源文本完全对齐，标记已对账版本号避免 translating: true -> false 触发全量重哈希。
+      lastReconciledSnapshotRef.current = {
+        flatBlocks,
+        blockOverrides,
+        hiddenBlockIds,
+        translations: nextTranslations,
+      };
+      prevCustomSourceBlockIdsRef.current = customSourceBlockIds;
 
       try {
-        await saveTranslationCache(currentDocument, nextTranslations, nextSourceHashes);
-        cacheWriteError = null;
+        if (throttledCacheWriter.getPendingCount() > 0) {
+          await throttledCacheWriter.flush();
+          cacheWriteError = null;
+        } else if (throttledCacheWriter.getFlushCount() === 0 && nextTranslatedCount > 0) {
+          await saveTranslationCache(currentDocument, nextTranslations, nextSourceHashes);
+          cacheWriteError = null;
+        }
       } catch (cacheError) {
         cacheWriteError = cacheError;
         console.error('Failed to save completed translation cache', cacheError);
@@ -1020,8 +1224,11 @@ export function useDocumentTranslation({
     }
   }, [
     applyTranslationState,
+    blockOverrides,
     blockTranslations,
     currentDocument,
+    customSourceBlockIds,
+    documentTranslationCacheIdentity,
     flatBlocks,
     getOverrideMarkdown,
     hiddenBlockIds,
@@ -1210,14 +1417,22 @@ export function useDocumentTranslation({
               return;
             }
 
-            const mergedTranslations = mergeReaderTranslations(
-              blockTranslationsRef.current,
-              progress.translations,
-            );
-            const mergedSourceHashes = withCurrentSourceHashes(
-              mergedTranslations,
-              mergeSourceHashes(translationSourceHashesRef.current, blockSourceHashes),
-            );
+            const deltaTranslations = progress.deltaTranslations;
+            const hasDelta = Object.keys(deltaTranslations).length > 0;
+            const mergedTranslations = hasDelta
+              ? { ...blockTranslationsRef.current, ...deltaTranslations }
+              : blockTranslationsRef.current;
+            const mergedSourceHashes = hasDelta
+              ? { ...translationSourceHashesRef.current }
+              : translationSourceHashesRef.current;
+            if (hasDelta) {
+              for (const blockId of Object.keys(deltaTranslations)) {
+                const nextHash = blockSourceHashes[blockId];
+                if (nextHash) {
+                  mergedSourceHashes[blockId] = nextHash;
+                }
+              }
+            }
 
             if (mountedRef.current) {
               applyTranslationState(mergedTranslations, mergedSourceHashes);
@@ -1226,12 +1441,18 @@ export function useDocumentTranslation({
             }
             publishTranslationProgress(progress.translatedCount, progress.totalBlocks, false, taskProgressOptions);
 
-            if (progress.translatedCount > 0) {
+            if (hasDelta) {
+              const deltaHashes: Record<string, string> = {};
+              for (const blockId of Object.keys(deltaTranslations)) {
+                if (blockSourceHashes[blockId]) {
+                  deltaHashes[blockId] = blockSourceHashes[blockId];
+                }
+              }
               try {
                 await saveTranslationCache(
                   currentDocument,
-                  mergedTranslations,
-                  mergedSourceHashes,
+                  deltaTranslations,
+                  deltaHashes,
                 );
                 cacheWriteError = null;
               } catch (cacheError) {
@@ -1282,6 +1503,13 @@ export function useDocumentTranslation({
           setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
           setTranslationProgressCompleted(retranslatedCount);
         }
+        lastReconciledSnapshotRef.current = {
+          flatBlocks,
+          blockOverrides,
+          hiddenBlockIds,
+          translations: nextTranslations,
+        };
+        prevCustomSourceBlockIdsRef.current = customSourceBlockIds;
         try {
           await saveTranslationCache(currentDocument, nextTranslations, nextSourceHashes);
           cacheWriteError = null;
@@ -1419,8 +1647,12 @@ export function useDocumentTranslation({
     },
     [
       applyTranslationState,
+      blockOverrides,
       currentDocument,
+      customSourceBlockIds,
+      flatBlocks,
       getOverrideMarkdown,
+      hiddenBlockIds,
       libraryOperationRunning,
       onOpenPreferences,
       saveTranslationCache,

@@ -29,6 +29,7 @@ export function estimatePdfDocumentBytes(doc?: { numPages?: number } | null): nu
 /**
  * MinerU 解析数据（mineruPages / flatBlocks）内存开销保守估算：
  * 包含块对象结构基础开销（384 字节）+ 文本字符（UTF-16 每个字符 2 字节）+ 每页开销（512 字节）。
+ * 同时兼容真正的 `MineruPage`（`MineruBlockBase[]` 数组）、`{ blocks?: unknown[] }` 页对象与 `PositionedMineruBlock[]`。
  */
 export function estimateMineruParseBytes(
   input?:
@@ -43,31 +44,41 @@ export function estimateMineruParseBytes(
   let totalBytes = 0;
 
   if (Array.isArray(input)) {
-    // 可能是 MineruPage[] 或 PositionedMineruBlock[]
+    // 可能是 MineruPage[]（MineruBlockBase[][]）、兼容对象页 { blocks: [...] }[] 或 PositionedMineruBlock[]
     for (const item of input) {
       if (!item || typeof item !== 'object') continue;
-      const blocks = (item as { blocks?: unknown }).blocks;
-      if (Array.isArray(blocks)) {
-        // 是 MineruPage
+      if (Array.isArray(item)) {
+        // 真正的 MineruPage = MineruBlockBase[]
         totalBytes += 512;
-        for (const block of blocks) {
+        for (const block of item) {
           totalBytes += estimateBlockBytes(block);
         }
       } else {
-        // 是单个块
-        totalBytes += estimateBlockBytes(item);
+        const blocks = (item as { blocks?: unknown }).blocks;
+        if (Array.isArray(blocks)) {
+          // 兼容 { blocks: [...] } 页对象
+          totalBytes += 512;
+          for (const block of blocks) {
+            totalBytes += estimateBlockBytes(block);
+          }
+        } else {
+          // PositionedMineruBlock / 单个块
+          totalBytes += estimateBlockBytes(item);
+        }
       }
     }
     return totalBytes;
   }
 
   const container = input as { pages?: readonly unknown[] | null; flatBlocks?: readonly unknown[] | null };
-  if (Array.isArray(container.pages)) {
+  if (Array.isArray(container.pages) && container.pages.length > 0) {
     for (const page of container.pages) {
       totalBytes += 512;
-      const pageBlocks = page && typeof page === 'object'
-        ? (page as { blocks?: unknown }).blocks
-        : undefined;
+      const pageBlocks = Array.isArray(page)
+        ? page
+        : page && typeof page === 'object'
+          ? (page as { blocks?: unknown }).blocks
+          : undefined;
       if (Array.isArray(pageBlocks)) {
         for (const block of pageBlocks) {
           totalBytes += estimateBlockBytes(block);
@@ -83,21 +94,52 @@ export function estimateMineruParseBytes(
   return totalBytes;
 }
 
+function estimateValueTextBytes(value: unknown, depth = 0): number {
+  if (value == null || depth > 5) {
+    return 0;
+  }
+  if (typeof value === 'string') {
+    return value.length * 2;
+  }
+  if (Array.isArray(value)) {
+    let bytes = value.length * 8;
+    for (let i = 0; i < value.length; i += 1) {
+      bytes += estimateValueTextBytes(value[i], depth + 1);
+    }
+    return bytes;
+  }
+  if (typeof value === 'object') {
+    let bytes = 64;
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (Object.prototype.hasOwnProperty.call(record, key)) {
+        bytes += estimateValueTextBytes(record[key], depth + 1);
+      }
+    }
+    return bytes;
+  }
+  return 0;
+}
+
 function estimateBlockBytes(block: unknown): number {
   if (!block || typeof block !== 'object') {
     return 0;
   }
-  const candidate = block as { text?: unknown; content?: { text?: unknown } | null };
+  const candidate = block as {
+    text?: unknown;
+    textOverride?: unknown;
+    content?: unknown;
+  };
   const structBytes = 384;
   let textBytes = 0;
   if (typeof candidate.text === 'string') {
-    textBytes = candidate.text.length * 2;
-  } else if (
-    candidate.content &&
-    typeof candidate.content === 'object' &&
-    typeof candidate.content.text === 'string'
-  ) {
-    textBytes = candidate.content.text.length * 2;
+    textBytes += candidate.text.length * 2;
+  }
+  if (typeof candidate.textOverride === 'string') {
+    textBytes += candidate.textOverride.length * 2;
+  }
+  if (candidate.content !== undefined && candidate.content !== null) {
+    textBytes += estimateValueTextBytes(candidate.content, 0);
   }
   return structBytes + textBytes;
 }
@@ -152,15 +194,25 @@ interface InternalCacheEntry<T> {
  */
 export class ByteBudgetLruCache<T> {
   private maxBytes: number;
+  private readonly maxEntries: number;
+  private readonly keepAtLeastOne: boolean;
   private currentBytes = 0;
+  private pinnedKey: string | null = null;
   private readonly entries = new Map<string, InternalCacheEntry<T>>();
   private readonly computeDefaultBytes?: (value: T, key: string) => number;
 
   constructor(options: {
     maxBytes: number;
+    maxEntries?: number;
+    keepAtLeastOne?: boolean;
     computeBytes?: (value: T, key: string) => number;
   }) {
     this.maxBytes = Math.max(1, Math.floor(options.maxBytes));
+    this.maxEntries =
+      typeof options.maxEntries === 'number' && Number.isFinite(options.maxEntries)
+        ? Math.max(1, Math.floor(options.maxEntries))
+        : Number.POSITIVE_INFINITY;
+    this.keepAtLeastOne = Boolean(options.keepAtLeastOne);
     this.computeDefaultBytes = options.computeBytes;
   }
 
@@ -183,6 +235,10 @@ export class ByteBudgetLruCache<T> {
 
   has(key: string): boolean {
     return this.entries.has(key);
+  }
+
+  keys(): string[] {
+    return Array.from(this.entries.keys());
   }
 
   get(key: string): T | undefined {
@@ -252,6 +308,7 @@ export class ByteBudgetLruCache<T> {
     }
     this.entries.clear();
     this.currentBytes = 0;
+    this.pinnedKey = null;
   }
 
   /**
@@ -279,13 +336,35 @@ export class ByteBudgetLruCache<T> {
     const entry = this.entries.get(key);
     if (entry && entry.refCount > 0) {
       entry.refCount -= 1;
-      if (this.currentBytes > this.maxBytes) {
+      if (this.isOverBudget()) {
         this.evictExcess();
       }
     }
   }
 
+  /**
+   * 指定当前活跃文档键并豁免其淘汰（即使单条目字节估算大于 maxBytes 也不在 release 后立即驱逐）。
+   * 切换活跃键或传入 null 解除豁免后，如仍超预算会立即淘汰不再受保护的旧条目。
+   */
+  pinKey(key: string | null): void {
+    const normalized = key && key.length > 0 ? key : null;
+    if (this.pinnedKey === normalized) {
+      return;
+    }
+    this.pinnedKey = normalized;
+    if (this.isOverBudget()) {
+      this.evictExcess();
+    }
+  }
+
+  getPinnedKey(): string | null {
+    return this.pinnedKey;
+  }
+
   isPinned(key: string): boolean {
+    if (this.pinnedKey === key) {
+      return true;
+    }
     const entry = this.entries.get(key);
     return Boolean(entry && (entry.pinned || entry.refCount > 0));
   }
@@ -294,10 +373,14 @@ export class ByteBudgetLruCache<T> {
     const entry = this.entries.get(key);
     if (entry) {
       entry.pinned = pinned;
-      if (!pinned && this.currentBytes > this.maxBytes) {
+      if (!pinned && this.isOverBudget()) {
         this.evictExcess();
       }
     }
+  }
+
+  private isOverBudget(): boolean {
+    return this.currentBytes > this.maxBytes || this.entries.size > this.maxEntries;
   }
 
   /**
@@ -305,18 +388,21 @@ export class ByteBudgetLruCache<T> {
    * 返回淘汰的条目数。
    */
   evictExcess(): number {
-    if (this.currentBytes <= this.maxBytes) {
+    if (!this.isOverBudget()) {
       return 0;
     }
 
     let evictedCount = 0;
     // Map 按插入与更新顺序遍历，最久未访问的在最前面
     for (const [key, entry] of this.entries) {
-      if (this.currentBytes <= this.maxBytes) {
+      if (!this.isOverBudget()) {
+        break;
+      }
+      if (this.keepAtLeastOne && this.entries.size <= 1) {
         break;
       }
       // 被借用或 pinned 的条目安全保留，跳过淘汰
-      if (entry.refCount > 0 || entry.pinned) {
+      if (entry.refCount > 0 || entry.pinned || key === this.pinnedKey) {
         continue;
       }
 

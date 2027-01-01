@@ -72,6 +72,7 @@ import type {
 } from '../../types/reader';
 
 interface ReaderWorkspaceProps {
+  tabId?: string;
   onPdfPageCountChange?: (pageCount: number, source: PdfSource, data: Uint8Array | null) => void;
   onPdfDocumentErrorChange?: (error: string, source: PdfSource) => void;
   active: boolean;
@@ -118,6 +119,7 @@ interface ReaderWorkspaceProps {
   onPdfScrollPositionChange: (position: PdfScrollPosition) => void;
   onPdfReadingHeatmapChange: (heatmap: PdfReadingHeatmap) => void;
   blocks: PositionedMineruBlock[];
+  blockById?: ReadonlyMap<string, PositionedMineruBlock>;
   mineruOutlineIndex?: readonly MineruOutlineIndexItem[] | null;
   translations: TranslationMap;
   /** AI 重解析覆盖与翻译共享的唯一状态。 */
@@ -127,7 +129,7 @@ interface ReaderWorkspaceProps {
   translationDisplayMode: TranslationDisplayMode;
   translationLanguageLabel: string;
   activeBlockId: string | null;
-  hoveredBlockId: string | null;
+  hoveredBlockId?: string | null;
   activePdfHighlight: PdfHighlightTarget | null;
   pdfHighlightSignal: number;
   blockScrollSignal: number;
@@ -152,7 +154,7 @@ interface ReaderWorkspaceProps {
   resizingSplit?: boolean;
   onStartResize: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onResetLayout: () => void;
-  onPdfBlockHover: (block: PositionedMineruBlock | null) => void;
+  onPdfBlockHover?: (block: PositionedMineruBlock | null) => void;
   onPdfBlockSelect: (block: PositionedMineruBlock, context?: PdfBlockSelectContext) => void;
   onBlockClick: (block: PositionedMineruBlock) => void;
   onAddBlockToNote: (block: PositionedMineruBlock, selection: TextSelectionPayload) => void;
@@ -285,12 +287,17 @@ interface ReaderWorkspaceProps {
   onForceOcrReparse?: () => void;
 }
 
+const NOOP_PDF_BLOCK_HOVER = () => undefined;
+
 export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: boolean; exitControl?: ReactNode }) {
   const l = useLocaleText();
   const {
+    tabId,
     blocks,
+    blockById,
     mineruOutlineIndex,
     translations,
+    translatedCount,
     translationDisplayMode,
     readingViewMode,
     activeBlockId,
@@ -354,6 +361,10 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     active,
   } = props;
   const immersiveVisibility = getReaderImmersiveVisibility(immersiveReading);
+  const effectiveBlockById = useMemo(
+    () => blockById ?? new Map(blocks.map((block) => [block.blockId, block])),
+    [blockById, blocks],
+  );
   const zoom = useAttachmentZoom(currentDocument.workspaceId, currentDocument.activeAttachmentId);
   const pdfCompareMode = readingViewMode === 'pdf-compare';
   const showDualPane = readingViewMode === 'dual-pane' || pdfCompareMode;
@@ -591,6 +602,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                 {l('原版 PDF 不可用', 'Original PDF unavailable')}
               </div>
             ) : <PdfViewer
+              tabId={tabId}
               exitControl={props.exitControl}
               zoomControllerRef={zoom.controller}
               onZoomLabelChange={zoom.onZoomLabelChange}
@@ -611,9 +623,10 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               translationProgressTotal={translationProgressTotal}
               hideToolbar={!immersiveVisibility.showPaneToolbars}
               blocks={blocks}
+              blockById={effectiveBlockById}
               mineruOutlineIndex={mineruOutlineIndex}
               activeBlockId={activeBlockId}
-              hoveredBlockId={hoveredBlockId}
+              hoveredBlockId={tabId ? null : (hoveredBlockId ?? null)}
               activeHighlight={activePdfHighlight}
               highlightScrollSignal={pdfHighlightSignal}
               smoothScroll={smoothScroll}
@@ -626,7 +639,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               onCaptureAreaToNote={props.onCaptureAreaToNote}
               annotations={pdfAnnotations}
               selectedAnnotationId={activeNoteAnnotationId ?? selectedAnnotationId}
-              onBlockHover={onPdfBlockHover}
+              onBlockHover={onPdfBlockHover ?? NOOP_PDF_BLOCK_HOVER}
               onBlockSelect={onPdfBlockSelect}
               onOutlineNavigateBlock={onBlockClick}
               onAddBlockToNote={onAddBlockToNote}
@@ -687,16 +700,19 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                   />
                 ) : (
                   <BlockViewer
+                  tabId={tabId}
                   paperId={currentDocument.itemKey}
                   workspaceId={currentDocument.workspaceId}
                   blocks={blocks}
+                  blockById={effectiveBlockById}
                   mineruPath={mineruPath}
                   pdfSource={pdfSource}
                   translations={translations}
+                  translatedCount={translatedCount}
                   translationDisplayMode={translationDisplayMode}
                   translationLanguageLabel={props.translationLanguageLabel}
                   activeBlockId={activeBlockId}
-                  hoveredBlockId={hoveredBlockId}
+                  hoveredBlockId={tabId ? null : (hoveredBlockId ?? null)}
                   scrollSignal={blockScrollSignal}
                   compactMode={compactReading}
                   readerFontFamily={props.readerFontFamily}
@@ -738,7 +754,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
 
       <SelectionQuickActions
         annotationHostRef={setAnnotationHost}
-        blockType={selectedExcerpt?.blockId ? blocks.find((block) => block.blockId === selectedExcerpt.blockId)?.type : undefined}
+        blockType={selectedExcerpt?.blockId ? effectiveBlockById.get(selectedExcerpt.blockId)?.type : undefined}
         selectedExcerpt={active ? selectedExcerpt : null}
         selectedExcerptTranslation={selectedExcerptTranslation}
         selectedExcerptTranslating={selectedExcerptTranslating}
@@ -749,7 +765,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
         onAskBlockInQa={
           onAskBlockInQa && selectedExcerpt?.blockId
             ? () => {
-                const targetBlock = blocks.find((block) => block.blockId === selectedExcerpt.blockId);
+                const targetBlock = effectiveBlockById.get(selectedExcerpt.blockId!);
                 if (targetBlock) {
                   onAskBlockInQa(targetBlock);
                   onClearSelectedExcerpt();
@@ -813,23 +829,10 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
   const [lastParseMeta, setLastParseMeta] = useState<ReaderWorkspaceProps['lastParseMeta']>(null);
   const [pdfjsRecoveredSlots, setPdfjsRecoveredSlots] = useState(0);
   const [repairPatchRevision, setRepairPatchRevision] = useState(0);
-  const prevRepairBlocksRef = useRef({ mineruPath: props.mineruPath, blocks: props.blocks });
 
   useEffect(() => subscribePdfjsRepairPatchApplied(() => {
     setRepairPatchRevision((current) => current + 1);
   }), []);
-
-  useEffect(() => {
-    const previous = prevRepairBlocksRef.current;
-    if (
-      previous.mineruPath === props.mineruPath
-      && previous.blocks !== props.blocks
-      && props.blocks.length > 0
-    ) {
-      setRepairPatchRevision((current) => current + 1);
-    }
-    prevRepairBlocksRef.current = { mineruPath: props.mineruPath, blocks: props.blocks };
-  }, [props.blocks, props.mineruPath]);
 
   useEffect(() => {
     let cancelled = false;

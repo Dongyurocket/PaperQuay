@@ -21,6 +21,7 @@ import {
   type PdfAnnotationToolColors,
 } from '../annotationColors';
 import type { AnnotationEditorTool } from '../PdfViewerToolbar';
+import * as pdfBlockCrop from '../pdfBlockCrop';
 import type { PdfJsDocumentInit } from '../pdfDocumentSource';
 import {
   detachPdfViewerDocument,
@@ -129,6 +130,90 @@ function setStringStateIfChanged(setter: StringStateSetter, value: string) {
 
 function setBooleanStateIfChanged(setter: BooleanStateSetter, value: boolean) {
   setter((current) => (current === value ? current : value));
+}
+
+const WHEEL_ZOOM_ANCHOR_NEIGHBOR_RADIUS = 2;
+
+function isPointInsideVerticalBounds(element: HTMLElement, clientY: number): boolean {
+  const rect = element.getBoundingClientRect();
+  return clientY >= rect.top && clientY <= rect.bottom;
+}
+
+/**
+ * O(1) 解析 Ctrl+Wheel 缩放锚点页：
+ * 1. 优先用 `document.elementFromPoint(clientX, clientY)?.closest('.page')` 直接命中；
+ * 2. 其次扫描 PDF.js `_getVisiblePages().views`（通常仅 1–3 个可见页）；
+ * 3. 最后仅检查当前页前后 ±2 页邻域，绝不对 1,100 个 `.page` 全量 `getBoundingClientRect()`。
+ */
+export function resolveWheelZoomAnchorPage(
+  viewer: HTMLDivElement | null,
+  pdfViewer: PdfJsLoose,
+  clientX: number,
+  clientY: number,
+  fallbackPageNumber?: number,
+): HTMLDivElement | null {
+  if (!viewer) {
+    return null;
+  }
+
+  if (typeof document !== 'undefined' && typeof document.elementFromPoint === 'function') {
+    const hitElement = document.elementFromPoint(clientX, clientY);
+    const closestPage =
+      hitElement instanceof Element ? hitElement.closest('.page') : null;
+    if (closestPage instanceof HTMLDivElement && viewer.contains(closestPage)) {
+      return closestPage;
+    }
+  }
+
+  const visiblePages = typeof pdfViewer?._getVisiblePages === 'function'
+    ? pdfViewer._getVisiblePages()
+    : null;
+  const visibleViews: Array<{ div?: unknown }> = Array.isArray(visiblePages?.views)
+    ? visiblePages.views
+    : [];
+  let firstVisibleDiv: HTMLDivElement | null = null;
+  for (const view of visibleViews) {
+    const div = view?.div;
+    if (!(div instanceof HTMLDivElement) || !viewer.contains(div)) {
+      continue;
+    }
+    if (!firstVisibleDiv) {
+      firstVisibleDiv = div;
+    }
+    if (isPointInsideVerticalBounds(div, clientY)) {
+      return div;
+    }
+  }
+
+  const anchorPageNumber = Math.max(
+    1,
+    Math.round(
+      Number(pdfViewer?._currentPageNumber ?? pdfViewer?.currentPageNumber ?? fallbackPageNumber ?? 1) || 1,
+    ),
+  );
+  let fallbackDiv: HTMLDivElement | null = firstVisibleDiv;
+  for (let delta = 0; delta <= WHEEL_ZOOM_ANCHOR_NEIGHBOR_RADIUS; delta += 1) {
+    const candidates = delta === 0 ? [anchorPageNumber] : [anchorPageNumber - delta, anchorPageNumber + delta];
+    for (const pageNumber of candidates) {
+      if (pageNumber < 1) {
+        continue;
+      }
+      const element = viewer.querySelector<HTMLDivElement>(
+        `.page[data-page-number="${pageNumber}"]`,
+      );
+      if (!element) {
+        continue;
+      }
+      if (!fallbackDiv) {
+        fallbackDiv = element;
+      }
+      if (isPointInsideVerticalBounds(element, clientY)) {
+        return element;
+      }
+    }
+  }
+
+  return fallbackDiv;
 }
 
 export function usePdfDocumentLifecycle({
@@ -347,6 +432,7 @@ export function usePdfDocumentLifecycle({
     perfMark('pdf:document-load-start');
 
     let unregisterAnnotationGuard: (() => void) | undefined;
+    let unregisterActivePdfDoc: (() => void) | undefined;
     let handleEditorModeChanged: ((event: { mode: number }) => void) | undefined;
     let eventBus: PdfJsLoose = null;
     let linkService: PdfJsLoose = null;
@@ -410,7 +496,7 @@ export function usePdfDocumentLifecycle({
           annotationEditorReadyRef.current = true;
           unregisterAnnotationGuard?.();
           annotationEditorUiManagerRef.current = event.uiManager ?? null;
-          if (event.uiManager) {
+          if (event.uiManager && typeof event.uiManager === 'object') {
             unregisterAnnotationGuard = registerPdfAnnotationUiManager(event.uiManager, {
               container, isActive: () => activeRef.current,
             });
@@ -553,6 +639,11 @@ export function usePdfDocumentLifecycle({
         }
 
         pdfDocumentRef.current = pdfDocument;
+        unregisterActivePdfDoc?.();
+        unregisterActivePdfDoc =
+          sourceSignature && typeof pdfBlockCrop.registerActivePdfDocumentProxy === 'function'
+            ? pdfBlockCrop.registerActivePdfDocumentProxy(sourceSignature, pdfDocument)
+            : undefined;
         setLoadedPageCount({ documentInit, revision: retryRevision, count: pdfDocument.numPages });
 
         if (!cancelled && pdfDocumentRef.current === pdfDocument) {
@@ -579,6 +670,8 @@ export function usePdfDocumentLifecycle({
 
     return () => {
       cancelled = true;
+      unregisterActivePdfDoc?.();
+      unregisterActivePdfDoc = undefined;
       unregisterAnnotationGuard?.();
       if (eventBus && handleEditorModeChanged) eventBus.off('annotationeditormodechanged', handleEditorModeChanged);
       annotationEditorReadyRef.current = false;
@@ -675,12 +768,13 @@ export function usePdfDocumentLifecycle({
         origin: [event.clientX, event.clientY],
         drawingDelay: PDF_WHEEL_ZOOM_DRAWING_DELAY_MS,
       };
-      const page = Array.from(
-        viewerRef.current?.querySelectorAll<HTMLDivElement>('.page') ?? [],
-      ).find((element) => {
-        const rect = element.getBoundingClientRect();
-        return event.clientY >= rect.top && event.clientY <= rect.bottom;
-      });
+      const page = resolveWheelZoomAnchorPage(
+        viewerRef.current,
+        pdfViewerRef.current,
+        event.clientX,
+        event.clientY,
+        currentPageRef.current,
+      );
       const before = page?.getBoundingClientRect();
       const anchor = before && before.width > 0 && before.height > 0
         ? {
@@ -710,7 +804,7 @@ export function usePdfDocumentLifecycle({
     return () => {
       container.removeEventListener('wheel', handleWheel);
     };
-  }, [active, containerRef, documentInit, viewerRef]);
+  }, [active, containerRef, currentPageRef, documentInit, viewerRef]);
 
   return {
     annotationEditorReadyRef,

@@ -95,6 +95,35 @@ export function extractStructuredBlocksPayload(options: StructuredBlocksPayloadO
   const maxChars = Math.max(0, Math.floor(options.maxChars ?? DEFAULT_STRUCTURED_BLOCKS_MAX_CHARS));
   const maxBlocks = Math.max(0, Math.floor(options.maxBlocks ?? Number.POSITIVE_INFINITY));
   const selectedIds = new Set(options.selectedBlockIds);
+  if (selectedIds.size === 0) {
+    const emptyPayload: StructuredBlocksPayload = {
+      text: '',
+      totalChars: 0,
+      blockIds: [],
+      structuredBlocks: [],
+      sectionPath: [],
+      pageRange: undefined,
+      pdfLocation: undefined,
+      selectedBlockCount: 0,
+      formulaCount: 0,
+      tableCount: 0,
+      truncated: false,
+      truncatedReason: undefined,
+      toSelectedExcerpt: () => ({
+        text: '',
+        source: 'blocks',
+        origin: 'pdf-block',
+        blockId: undefined,
+        blockIds: [],
+        structuredBlocks: [],
+        sectionPath: [],
+        pageRange: undefined,
+        pdfLocation: undefined,
+        createdAt: Date.now(),
+      }),
+    };
+    return emptyPayload;
+  }
   const selected = visibleBlocks.filter((block) => selectedIds.has(block.blockId));
   const firstIndex = selected.length ? visibleBlocks.indexOf(selected[0]) : 0;
   const headings: Array<{ level: number; text: string }> = [];
@@ -154,7 +183,13 @@ export function extractStructuredBlocksPayload(options: StructuredBlocksPayloadO
   const includedIds = new Set(blockIds);
   const included = selected.filter((block) => includedIds.has(block.blockId));
   const located = included.find((block) => isValidBBox(block.bbox));
-  const pages = included.map((block) => block.pageIndex + 1);
+  let startPage = Infinity;
+  let endPage = -Infinity;
+  for (let index = 0; index < included.length; index += 1) {
+    const page = included[index].pageIndex + 1;
+    if (page < startPage) startPage = page;
+    if (page > endPage) endPage = page;
+  }
   const blocksExceeded = selected.length > maxBlocks;
   const text = structuredBlocks.map((block) => block.text).filter(Boolean).join('\n\n');
   const payload: StructuredBlocksPayload = {
@@ -163,7 +198,7 @@ export function extractStructuredBlocksPayload(options: StructuredBlocksPayloadO
     blockIds,
     structuredBlocks,
     sectionPath: headings.map((heading) => heading.text),
-    pageRange: pages.length ? { startPage: Math.min(...pages), endPage: Math.max(...pages) } : undefined,
+    pageRange: included.length ? { startPage, endPage } : undefined,
     pdfLocation: located ? {
       pageNumber: located.pageIndex + 1,
       bbox: located.bbox,

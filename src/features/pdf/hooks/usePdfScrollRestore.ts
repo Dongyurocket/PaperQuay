@@ -34,6 +34,80 @@ const PDF_READING_HEATMAP_BAR_VISIBLE_STORAGE_KEY =
   'paperquay-pdf-reading-heatmap-bar-visible-v1';
 const USER_SCROLL_RESTORE_GUARD_MS = 700;
 const SCROLL_EMIT_TRAILING_MS = 360;
+export const READING_PROGRESS_QUANTIZE_STEPS = 500;
+
+export function quantizeReadingProgressRatio(ratio: number): number {
+  if (!Number.isFinite(ratio)) {
+    return 0;
+  }
+  const clamped = Math.min(1, Math.max(0, ratio));
+  return Math.round(clamped * READING_PROGRESS_QUANTIZE_STEPS) / READING_PROGRESS_QUANTIZE_STEPS;
+}
+
+function getPageDivFromPdfViewer(
+  viewer: HTMLDivElement,
+  pdfViewer: PdfJsLoose,
+  pageNumber: number,
+): HTMLDivElement | null {
+  if (!Number.isInteger(pageNumber) || pageNumber < 1) {
+    return null;
+  }
+  const directDiv = pdfViewer?._pages?.[pageNumber - 1]?.div;
+  if (directDiv && typeof directDiv === 'object' && 'offsetTop' in directDiv) {
+    return directDiv as HTMLDivElement;
+  }
+  return viewer.querySelector<HTMLDivElement>(`.page[data-page-number="${pageNumber}"]`);
+}
+
+function readFastPageHeight(pageElement: HTMLDivElement): number {
+  return pageElement.clientHeight || pageElement.offsetHeight || 0;
+}
+
+/**
+ * O(1) 优先从 `pdfViewer._currentPageNumber` 与对应 `.page` 的 `offsetTop`/`clientHeight`
+ * 解析当前滚动锚点页，避免每次滚动都触发 `document.elementsFromPoint` 和 `getBoundingClientRect`；
+ * 当大幅跳转导致 `_currentPageNumber` 尚未同步或 DOM 缺失时，再回退 `resolveScrollAnchorPage`。
+ */
+export function resolveFastScrollAnchorPage(
+  container: HTMLDivElement,
+  viewer: HTMLDivElement | null,
+  pdfViewer: PdfJsLoose,
+  fallbackPage: number,
+): {
+  page: number;
+  pageElement: HTMLDivElement | null;
+} {
+  const rawViewerPage = Number(pdfViewer?._currentPageNumber ?? pdfViewer?.currentPageNumber);
+  if (viewer && Number.isFinite(rawViewerPage) && rawViewerPage >= 1) {
+    const basePage = Math.round(rawViewerPage);
+    const scrollTop = Math.max(0, container.scrollTop);
+    const probePages = [basePage, basePage + 1, basePage - 1];
+
+    for (const candidatePage of probePages) {
+      if (candidatePage < 1) {
+        continue;
+      }
+      const pageElement = getPageDivFromPdfViewer(viewer, pdfViewer, candidatePage);
+      if (!pageElement) {
+        continue;
+      }
+      const height = readFastPageHeight(pageElement);
+      if (height <= 0) {
+        continue;
+      }
+      const top = pageElement.offsetTop;
+      const bottom = top + height;
+      if (scrollTop >= top - 24 && scrollTop <= bottom + 24) {
+        return {
+          page: candidatePage,
+          pageElement,
+        };
+      }
+    }
+  }
+
+  return resolveScrollAnchorPage(container, viewer, fallbackPage);
+}
 
 // pdfjs-dist 的运行时句柄与官方 .d.ts 存在差异，只在边界处集中用别名标注。
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- pdfjs 运行时 API 与类型声明不一致
@@ -48,7 +122,7 @@ type OutlineCollapsedIdsSetter = (
 interface UsePdfScrollRestoreOptions {
   active: boolean;
   activeHighlight: PdfHighlightTarget | null;
-  blockById: Map<string, PositionedMineruBlock>;
+  blockById: ReadonlyMap<string, PositionedMineruBlock>;
   containerRef: MutableRef<HTMLDivElement | null>;
   currentPage: number;
   currentPageRef: MutableRef<number>;
@@ -160,12 +234,15 @@ export function usePdfScrollRestore({
       return null;
     }
 
-    const { page, pageElement } = resolveScrollAnchorPage(
+    const { page, pageElement } = resolveFastScrollAnchorPage(
       container,
       viewer,
+      pdfViewerRef.current,
       currentPageRef.current || 1,
     );
-    const pageHeight = pageElement ? getPageElementHeight(pageElement) : 0;
+    const pageHeight = pageElement
+      ? pageElement.clientHeight || getPageElementHeight(pageElement)
+      : 0;
     const pageOffsetTop = pageElement
       ? Math.max(0, container.scrollTop - pageElement.offsetTop)
       : 0;
@@ -180,7 +257,7 @@ export function usePdfScrollRestore({
       pageHeight: pageHeight > 0 ? pageHeight : undefined,
       updatedAt: Date.now(),
     };
-  }, [containerRef, currentPageRef, sourceSignature, viewerRef]);
+  }, [containerRef, currentPageRef, pdfViewerRef, sourceSignature, viewerRef]);
 
   // 页数变化只更新进度计算，不能改变布局回调身份而触发同源 PDF 重载。
   const updateLocalScrollPosition = useCallback((options?: { syncPageState?: boolean }) => {
@@ -193,7 +270,9 @@ export function usePdfScrollRestore({
     scrollPositionRef.current = nextPosition;
     setNumberStateIfChanged(
       setReadingProgressRatio,
-      getPdfReadingProgressRatio(nextPosition, pageCountRef.current),
+      quantizeReadingProgressRatio(
+        getPdfReadingProgressRatio(nextPosition, pageCountRef.current),
+      ),
     );
 
     if (currentPageRef.current !== nextPosition.page) {
@@ -681,7 +760,7 @@ export function usePdfScrollRestore({
       });
       currentPageRef.current = targetPageIndex + 1;
       setNumberStateIfChanged(setCurrentPage, targetPageIndex + 1);
-      setNumberStateIfChanged(setReadingProgressRatio, safeRatio);
+      setNumberStateIfChanged(setReadingProgressRatio, quantizeReadingProgressRatio(safeRatio));
 
       window.setTimeout(() => {
         restoringScrollRef.current = false;
@@ -714,7 +793,9 @@ export function usePdfScrollRestore({
   useEffect(() => {
     setNumberStateIfChanged(
       setReadingProgressRatio,
-      getPdfReadingProgressRatio(scrollPositionRef.current, pageCount),
+      quantizeReadingProgressRatio(
+        getPdfReadingProgressRatio(scrollPositionRef.current, pageCount),
+      ),
     );
   }, [pageCount, sourceSignature]);
 

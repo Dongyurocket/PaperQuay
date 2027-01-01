@@ -30,6 +30,7 @@ import {
 } from '../../app/appEvents';
 import { localPathsExist, repairMineruCacheImages, selectDirectory, selectLocalPdfSource } from '../../services/desktop';
 import { ragCompactStorage, ragStorageStats } from '../../services/rag';
+import { evictPreparedRagDocumentCache } from '../../services/localRag';
 import { buildMineruCachePathCandidates } from '../../utils/mineruCache';
 import { formatFileSize } from '../../utils/files';
 import {
@@ -100,6 +101,7 @@ import {
   syncAssistantPanelWidthToHost,
 } from './readerWorkspaceShared';
 import { useReaderLayoutStore } from '../../stores/useReaderLayoutStore';
+import { clearTabHover } from '../../stores/useReaderHoverStore';
 import { removeReaderQaBridge, useReaderQaBridgeStore } from '../../stores/useReaderQaBridgeStore';
 import { createReaderQaTabActions, removeReaderQaTab, useReaderQaStore } from '../../stores/useReaderQaStore';
 import {
@@ -568,6 +570,16 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   const [selectedLibraryItemId, setSelectedLibraryItemId] = useState<string | null>(null);
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [readerBridges, setReaderBridges] = useState<Record<string, ReaderTabBridgeState>>({});
+  const [tabByteEstimates, setTabByteEstimates] = useState<Record<string, number>>({});
+  const handleTabMemoryEstimateChange = useCallback((tabId: string, bytes: number) => {
+    const safeBytes = Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes) : 0;
+    setTabByteEstimates((current) => {
+      if (current[tabId] === safeBytes) {
+        return current;
+      }
+      return { ...current, [tabId]: safeBytes };
+    });
+  }, []);
   const [pinnedEditors, setPinnedEditors] = useState<Record<string, WorkspaceItem>>({});
   const pinEditor = useCallback((tabId: string, view?: WorkspaceItem) => {
     setPinnedEditors(previous => {
@@ -954,18 +966,37 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     () => tabs.filter((tab): tab is ReaderTab => tab.type === 'reader'),
     [tabs],
   );
-  const previousReaderTabIdsRef = useRef<string[]>([]);
+  const previousReaderTabsRef = useRef<ReaderTab[]>([]);
   useEffect(() => {
-    const currentTabIds = readerTabs.map((tab) => tab.id);
-    const currentTabIdSet = new Set(currentTabIds);
-    for (const tabId of previousReaderTabIdsRef.current) {
-      if (!currentTabIdSet.has(tabId)) {
-        pinEditor(tabId);
-        removeReaderQaTab(tabId);
-        removeReaderQaBridge(tabId);
+    const currentTabIdSet = new Set(readerTabs.map((tab) => tab.id));
+    const currentDocumentIdSet = new Set(readerTabs.map((tab) => tab.documentId));
+    const closedTabIds: string[] = [];
+    for (const previousTab of previousReaderTabsRef.current) {
+      if (!currentTabIdSet.has(previousTab.id)) {
+        closedTabIds.push(previousTab.id);
+        pinEditor(previousTab.id);
+        removeReaderQaTab(previousTab.id);
+        removeReaderQaBridge(previousTab.id);
+        clearTabHover(previousTab.id);
+        if (previousTab.documentId && !currentDocumentIdSet.has(previousTab.documentId)) {
+          evictPreparedRagDocumentCache(previousTab.documentId);
+        }
       }
     }
-    previousReaderTabIdsRef.current = currentTabIds;
+    if (closedTabIds.length > 0) {
+      setTabByteEstimates((current) => {
+        let changed = false;
+        const next = { ...current };
+        for (const tabId of closedTabIds) {
+          if (tabId in next) {
+            delete next[tabId];
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+    }
+    previousReaderTabsRef.current = readerTabs;
   }, [pinEditor, readerTabs]);
   const mountedReaderTabIds = useMemo(
     () => chooseMountedReaderTabIds({
@@ -977,8 +1008,9 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         readerTabs.map((tab) => tab.id),
         readerBridges,
       ),
+      tabByteEstimates,
     }),
-    [activeTabId, readerBridges, readerTabs, recentReaderTabIds],
+    [activeTabId, readerBridges, readerTabs, recentReaderTabIds, tabByteEstimates],
   );
 
   useEffect(() => {
@@ -2052,6 +2084,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       onOpenStandalonePdf: handleReaderOpenStandalonePdf,
       onAttachTranslatedPdf: handleReaderAttachTranslatedPdf,
       onBridgeStateChange: handleBridgeStateChange,
+      onMemoryEstimateChange: handleTabMemoryEstimateChange,
       onTranslationDisplayModeChange: handleReaderTranslationDisplayModeChange,
       onReaderFontFamilyChange: handleReaderFontFamilyChange,
       onNotePaperClick: handleNotePaperClick,
@@ -2069,6 +2102,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       handleReaderQaActivePresetChange,
       handleReaderTranslationDisplayModeChange,
       handleReaderZoteroUserIdChange,
+      handleTabMemoryEstimateChange,
       handleWorkspaceItemResolved,
     ],
   );

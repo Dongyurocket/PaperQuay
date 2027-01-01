@@ -6,13 +6,62 @@ import {
   isPdfDocumentUsable,
   isPdfLifecycleCancellation,
   loadStoredBoolean,
+  MAX_EAGER_THUMBNAILS,
   releaseCanvas,
 } from '../pdfViewerUtils';
+import type { PdfThumbnailVisibleRange } from '../PdfThumbnailSidebar';
 import type { PdfSidebarTab } from './usePdfOutline';
 
 const PDF_THUMBNAILS_COLLAPSED_STORAGE_KEY = 'paperquay-pdf-thumbnails-collapsed-v2';
 const PDF_SIDEBAR_TAB_STORAGE_KEY = 'paperquay-pdf-sidebar-tab-v1';
 const THUMBNAIL_RENDER_IDLE_MS = 420;
+const THUMBNAIL_VISIBLE_RANGE_SETTLE_MS = 120;
+
+/**
+ * 构造优先渲染页索引列表（0-based）：
+ * 当缩略图虚拟窗口汇报了当前可见页范围时，优先渲染可见窗口内的页（使 1,100 页长书
+ * 手动拖动缩略图到远处时立即可见），再补充常规焦点邻域与首页，总数不超过 `MAX_EAGER_THUMBNAILS`。
+ */
+export function buildPrioritizedThumbnailPageIndexes(
+  pageCount: number,
+  focusPage: number,
+  visibleRange: PdfThumbnailVisibleRange | null,
+): number[] {
+  if (pageCount <= 0) {
+    return [];
+  }
+
+  const baseIndexes = buildThumbnailPageIndexes(pageCount, focusPage);
+  if (!visibleRange || visibleRange.endPage < visibleRange.startPage) {
+    return baseIndexes;
+  }
+
+  const startIndex = Math.max(0, Math.min(pageCount - 1, Math.floor(visibleRange.startPage) - 1));
+  const endIndex = Math.max(
+    startIndex,
+    Math.min(pageCount - 1, Math.floor(visibleRange.endPage) - 1),
+  );
+
+  const prioritized: number[] = [];
+  const seen = new Set<number>();
+
+  for (let pageIndex = startIndex; pageIndex <= endIndex && prioritized.length < MAX_EAGER_THUMBNAILS; pageIndex += 1) {
+    seen.add(pageIndex);
+    prioritized.push(pageIndex);
+  }
+
+  for (const pageIndex of baseIndexes) {
+    if (prioritized.length >= MAX_EAGER_THUMBNAILS) {
+      break;
+    }
+    if (!seen.has(pageIndex)) {
+      seen.add(pageIndex);
+      prioritized.push(pageIndex);
+    }
+  }
+
+  return prioritized;
+}
 
 // pdfjs-dist 的运行时句柄与官方 .d.ts 存在差异，只在边界处集中用别名标注。
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- pdfjs 运行时 API 与类型声明不一致
@@ -53,8 +102,48 @@ export function usePdfThumbnails({
   const [sidebarTab, setSidebarTab] = useState<PdfSidebarTab>(() => loadStoredSidebarTab());
   const [pageThumbnails, setPageThumbnails] = useState<Record<number, string>>({});
   const [thumbnailFocusPage, setThumbnailFocusPage] = useState(1);
+  const [visibleRange, setVisibleRange] = useState<PdfThumbnailVisibleRange | null>(null);
+  const visibleRangeTimerRef = useRef<number | null>(null);
   const pageThumbnailsRef = useRef<Record<number, string>>({});
   const handleThumbnailWheelCapture = useWheelScrollDelegate({ rootRef: thumbnailSidebarRef });
+
+  const handleVisibleRangeChange = useCallback((nextRange: PdfThumbnailVisibleRange | null) => {
+    if (visibleRangeTimerRef.current !== null) {
+      window.clearTimeout(visibleRangeTimerRef.current);
+      visibleRangeTimerRef.current = null;
+    }
+
+    if (!nextRange) {
+      setVisibleRange((current) => (current === null ? current : null));
+      return;
+    }
+
+    visibleRangeTimerRef.current = window.setTimeout(() => {
+      visibleRangeTimerRef.current = null;
+      setVisibleRange((current) =>
+        current &&
+        current.startPage === nextRange.startPage &&
+        current.endPage === nextRange.endPage
+          ? current
+          : nextRange,
+      );
+    }, THUMBNAIL_VISIBLE_RANGE_SETTLE_MS);
+  }, []);
+
+  useEffect(() => () => {
+    if (visibleRangeTimerRef.current !== null) {
+      window.clearTimeout(visibleRangeTimerRef.current);
+      visibleRangeTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (visibleRangeTimerRef.current !== null) {
+      window.clearTimeout(visibleRangeTimerRef.current);
+      visibleRangeTimerRef.current = null;
+    }
+    setVisibleRange(null);
+  }, [documentInit]);
 
   useEffect(() => {
     try {
@@ -93,6 +182,7 @@ export function usePdfThumbnails({
   const resetPageThumbnails = useCallback(() => {
     pageThumbnailsRef.current = {};
     setPageThumbnails({});
+    setVisibleRange(null);
   }, []);
 
   useEffect(() => {
@@ -121,11 +211,16 @@ export function usePdfThumbnails({
     const isCurrentDocument = () =>
       !cancelled && pdfDocumentRef.current === pdfDocument && isPdfDocumentUsable(pdfDocument);
 
-    const pageIndexes = buildThumbnailPageIndexes(pageCount, thumbnailFocusPage);
+    const pageIndexes = buildPrioritizedThumbnailPageIndexes(
+      pageCount,
+      thumbnailFocusPage,
+      visibleRange,
+    );
+    const keepIndexSet = new Set(pageIndexes);
 
     setPageThumbnails((current) => {
       const nextEntries = Object.entries(current).filter(([pageIndex]) =>
-        pageIndexes.includes(Number(pageIndex)),
+        keepIndexSet.has(Number(pageIndex)),
       );
 
       const next = Object.fromEntries(nextEntries);
@@ -238,10 +333,11 @@ export function usePdfThumbnails({
       }
       activePage = null;
     };
-  }, [active, documentInit, pageCount, pdfDocumentRef, thumbnailFocusPage, thumbnailsCollapsed]);
+  }, [active, documentInit, pageCount, pdfDocumentRef, thumbnailFocusPage, thumbnailsCollapsed, visibleRange]);
 
   return {
     handleThumbnailWheelCapture,
+    handleVisibleRangeChange,
     pageThumbnails,
     resetPageThumbnails,
     setSidebarTab,

@@ -1,5 +1,5 @@
-import { parseMineruPages } from '../../services/mineru.ts';
-import type { MineruPage } from '../../types/reader.ts';
+import { flattenMineruPages, parseMineruPages } from '../../services/mineru.ts';
+import type { MineruPage, PositionedMineruBlock } from '../../types/reader.ts';
 import {
   MINERU_PARSE_PAGE_BATCH,
   type MineruDocumentMetadata,
@@ -12,6 +12,8 @@ interface WorkerResponse {
   ok: boolean;
   done?: boolean;
   pages?: MineruPage[];
+  blocks?: PositionedMineruBlock[];
+  hasReplacementChar?: boolean;
   metadata?: MineruDocumentMetadata;
   outlineIndex?: MineruOutlineIndexItem[];
   segmentIndex?: number;
@@ -19,11 +21,32 @@ interface WorkerResponse {
   error?: string;
 }
 
+export interface ParseMineruResult {
+  metadata: MineruDocumentMetadata;
+  outlineIndex: MineruOutlineIndexItem[];
+  pages: MineruPage[];
+  blocks: PositionedMineruBlock[];
+  hasReplacementChar: boolean;
+}
+
+export interface MineruSegmentProgress {
+  segmentIndex: number;
+  totalSegments: number;
+  done: boolean;
+  allPagesSoFar: MineruPage[];
+  blocks: PositionedMineruBlock[];
+  allBlocksSoFar: PositionedMineruBlock[];
+  hasReplacementChar: boolean;
+}
+
 export interface MineruParseProgressEvent {
   metadata?: MineruDocumentMetadata;
   outlineIndex?: MineruOutlineIndexItem[];
   newPages: MineruPage[];
   allPagesSoFar: MineruPage[];
+  newBlocks: PositionedMineruBlock[];
+  allBlocksSoFar: PositionedMineruBlock[];
+  hasReplacementChar: boolean;
   segmentIndex: number;
   totalSegments: number;
   done: boolean;
@@ -31,17 +54,23 @@ export interface MineruParseProgressEvent {
 
 export interface ParseMineruOffThreadOptions {
   sourcePath?: string;
+  /** 当传入 Uint8Array 且独占底层 ArrayBuffer 时，以 Transferable 零拷贝移交 Worker。 */
+  transferBytes?: boolean;
   onProgress?: (event: MineruParseProgressEvent) => void;
   onOutlineIndex?: (outlineIndex: MineruOutlineIndexItem[], metadata: MineruDocumentMetadata) => void;
   onSegment?: (
     segmentPages: MineruPage[],
-    progress: {
-      segmentIndex: number;
-      totalSegments: number;
-      done: boolean;
-      allPagesSoFar: MineruPage[];
-    },
+    progress: MineruSegmentProgress,
   ) => void;
+}
+
+const fallbackUtf8Decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+
+function decodePayloadToSyncInput(payload: string | Uint8Array | unknown): string | unknown {
+  if (payload instanceof Uint8Array && fallbackUtf8Decoder) {
+    return fallbackUtf8Decoder.decode(payload);
+  }
+  return payload;
 }
 
 let worker: Worker | null = null;
@@ -50,10 +79,13 @@ const pending = new Map<
   number,
   {
     pages: MineruPage[];
+    blocks: PositionedMineruBlock[];
+    sawWorkerBlocks: boolean;
+    hasReplacementChar: boolean;
     metadata?: MineruDocumentMetadata;
     outlineIndex?: MineruOutlineIndexItem[];
     options?: ParseMineruOffThreadOptions;
-    resolve: (pages: MineruPage[]) => void;
+    resolve: (result: ParseMineruResult) => void;
     reject: (error: Error) => void;
   }
 >();
@@ -95,13 +127,28 @@ function getWorker(): Worker | null {
       return;
     }
 
+    if (message.hasReplacementChar === true || message.metadata?.hasReplacementChar === true) {
+      entry.hasReplacementChar = true;
+    }
+
     if (message.metadata || message.outlineIndex) {
-      if (message.metadata) entry.metadata = message.metadata;
+      if (message.metadata) {
+        entry.metadata = {
+          ...message.metadata,
+          hasReplacementChar: Boolean(
+            message.metadata.hasReplacementChar || entry.hasReplacementChar,
+          ),
+        };
+      }
       if (message.outlineIndex) entry.outlineIndex = message.outlineIndex;
       try {
         entry.options?.onOutlineIndex?.(
           entry.outlineIndex ?? [],
-          entry.metadata ?? { pageCount: 0, blockCount: 0 },
+          entry.metadata ?? {
+            pageCount: 0,
+            blockCount: 0,
+            hasReplacementChar: entry.hasReplacementChar,
+          },
         );
       } catch (err) {
         console.error('Error in onOutlineIndex callback:', err);
@@ -109,6 +156,14 @@ function getWorker(): Worker | null {
     }
 
     const hasNewPages = Array.isArray(message.pages) && message.pages.length > 0;
+    const segmentBlocks = Array.isArray(message.blocks) ? message.blocks : [];
+    if (Array.isArray(message.blocks)) {
+      entry.sawWorkerBlocks = true;
+      if (segmentBlocks.length > 0) {
+        entry.blocks.push(...segmentBlocks);
+      }
+    }
+
     if (hasNewPages) {
       entry.pages.push(...message.pages!);
       try {
@@ -117,6 +172,9 @@ function getWorker(): Worker | null {
           totalSegments: message.totalSegments ?? 1,
           done: Boolean(message.done),
           allPagesSoFar: entry.pages,
+          blocks: segmentBlocks,
+          allBlocksSoFar: entry.blocks,
+          hasReplacementChar: Boolean(message.hasReplacementChar || entry.hasReplacementChar),
         });
       } catch (err) {
         console.error('Error in onSegment callback:', err);
@@ -129,6 +187,9 @@ function getWorker(): Worker | null {
         outlineIndex: entry.outlineIndex,
         newPages: message.pages ?? [],
         allPagesSoFar: entry.pages,
+        newBlocks: segmentBlocks,
+        allBlocksSoFar: entry.blocks,
+        hasReplacementChar: Boolean(message.hasReplacementChar || entry.hasReplacementChar),
         segmentIndex: message.segmentIndex ?? 0,
         totalSegments: message.totalSegments ?? 1,
         done: Boolean(message.done),
@@ -139,7 +200,27 @@ function getWorker(): Worker | null {
 
     if (message.done) {
       pending.delete(message.id);
-      entry.resolve(entry.pages);
+      if (!entry.sawWorkerBlocks && entry.pages.length > 0) {
+        entry.blocks = flattenMineruPages(entry.pages);
+      }
+      const metadata: MineruDocumentMetadata = entry.metadata
+        ? { ...entry.metadata, hasReplacementChar: entry.hasReplacementChar }
+        : {
+            pageCount: entry.pages.length,
+            blockCount: entry.blocks.length,
+            sourcePath: entry.options?.sourcePath,
+            hasReplacementChar: entry.hasReplacementChar,
+          };
+      const outlineIndex =
+        entry.outlineIndex
+        ?? splitMineruPagesIntoParts(entry.pages, MINERU_PARSE_PAGE_BATCH, entry.options?.sourcePath).outlineIndex;
+      entry.resolve({
+        metadata,
+        outlineIndex,
+        pages: entry.pages,
+        blocks: entry.blocks,
+        hasReplacementChar: entry.hasReplacementChar,
+      });
     }
   };
 
@@ -150,40 +231,90 @@ function getWorker(): Worker | null {
   return worker;
 }
 
-export function parseMineruPagesOffThread(
-  payload: string | unknown,
+function parseSynchronously(
+  payload: string | Uint8Array | unknown,
   options?: ParseMineruOffThreadOptions,
-): Promise<MineruPage[]> {
-  const jsonText = typeof payload === 'string' ? payload : JSON.stringify(payload ?? '');
+): ParseMineruResult {
+  const pages = parseMineruPages(decodePayloadToSyncInput(payload));
+  const parts = splitMineruPagesIntoParts(pages, MINERU_PARSE_PAGE_BATCH, options?.sourcePath);
+  const allBlocks: PositionedMineruBlock[] = [];
+  let hasReplacementChar = Boolean(parts.metadata.hasReplacementChar);
+
+  try {
+    options?.onOutlineIndex?.(parts.outlineIndex, parts.metadata);
+    for (const seg of parts.segments) {
+      if (seg.blocks.length > 0) {
+        allBlocks.push(...seg.blocks);
+      }
+      if (seg.hasReplacementChar) {
+        hasReplacementChar = true;
+      }
+      const pagesSoFar = pages.slice(0, seg.startPageIndex + seg.pageCount);
+      options?.onSegment?.(seg.pages, {
+        segmentIndex: seg.segmentIndex,
+        totalSegments: seg.totalSegments,
+        done: seg.done,
+        allPagesSoFar: pagesSoFar,
+        blocks: seg.blocks,
+        allBlocksSoFar: allBlocks,
+        hasReplacementChar: seg.hasReplacementChar || hasReplacementChar,
+      });
+      options?.onProgress?.({
+        metadata: parts.metadata,
+        outlineIndex: parts.outlineIndex,
+        newPages: seg.pages,
+        allPagesSoFar: pagesSoFar,
+        newBlocks: seg.blocks,
+        allBlocksSoFar: allBlocks,
+        hasReplacementChar: seg.hasReplacementChar || hasReplacementChar,
+        segmentIndex: seg.segmentIndex,
+        totalSegments: seg.totalSegments,
+        done: seg.done,
+      });
+    }
+  } catch (callbackErr) {
+    console.error('Error in synchronous mineru fallback callbacks:', callbackErr);
+  }
+
+  return {
+    metadata: { ...parts.metadata, hasReplacementChar },
+    outlineIndex: parts.outlineIndex,
+    pages,
+    blocks: allBlocks,
+    hasReplacementChar,
+  };
+}
+
+/** 仅供单测重置模块级 Worker 单例。 */
+export function resetMineruParseWorkerForTests(): void {
+  if (worker) {
+    try {
+      worker.terminate();
+    } catch {
+      // ignore terminate errors in mock workers
+    }
+  }
+  worker = null;
+  pending.clear();
+}
+
+/**
+ * 富返回离线程解析接口：一步返回 `pages`、`blocks`（已展平）、`outlineIndex`、`metadata` 与 `hasReplacementChar`，
+ * 并在 `onSegment` 回调中流式推送每段预处理块，避免主线程二次 `flattenMineruPages`。
+ */
+export function parseMineruPayloadOffThread(
+  payload: string | Uint8Array | unknown,
+  options?: ParseMineruOffThreadOptions,
+): Promise<ParseMineruResult> {
   const current = getWorker();
   if (!current) {
-    const pages = parseMineruPages(payload);
-    const parts = splitMineruPagesIntoParts(pages, MINERU_PARSE_PAGE_BATCH, options?.sourcePath);
-    try {
-      options?.onOutlineIndex?.(parts.outlineIndex, parts.metadata);
-      for (const seg of parts.segments) {
-        const pagesSoFar = pages.slice(0, seg.startPageIndex + seg.pageCount);
-        options?.onSegment?.(seg.pages, {
-          segmentIndex: seg.segmentIndex,
-          totalSegments: seg.totalSegments,
-          done: seg.done,
-          allPagesSoFar: pagesSoFar,
-        });
-        options?.onProgress?.({
-          metadata: parts.metadata,
-          outlineIndex: parts.outlineIndex,
-          newPages: seg.pages,
-          allPagesSoFar: pagesSoFar,
-          segmentIndex: seg.segmentIndex,
-          totalSegments: seg.totalSegments,
-          done: seg.done,
-        });
-      }
-    } catch (callbackErr) {
-      console.error('Error in synchronous mineru fallback callbacks:', callbackErr);
-    }
-    return Promise.resolve(pages);
+    return Promise.resolve(parseSynchronously(payload, options));
   }
+
+  const isBytes = payload instanceof Uint8Array;
+  const jsonText = isBytes
+    ? undefined
+    : (typeof payload === 'string' ? payload : JSON.stringify(payload ?? ''));
 
   const id = nextId;
   nextId += 1;
@@ -191,51 +322,46 @@ export function parseMineruPagesOffThread(
   return new Promise((resolve, reject) => {
     pending.set(id, {
       pages: [],
+      blocks: [],
+      sawWorkerBlocks: false,
+      hasReplacementChar: false,
       options,
       resolve,
       reject,
     });
     try {
-      current.postMessage({ id, jsonText, sourcePath: options?.sourcePath });
+      if (isBytes) {
+        const message = { id, jsonBytes: payload, sourcePath: options?.sourcePath };
+        const canTransfer =
+          options?.transferBytes === true
+          && payload.byteOffset === 0
+          && payload.byteLength === payload.buffer.byteLength;
+        if (canTransfer) {
+          current.postMessage(message, [payload.buffer]);
+        } else {
+          current.postMessage(message);
+        }
+      } else {
+        current.postMessage({ id, jsonText, sourcePath: options?.sourcePath });
+      }
     } catch (error) {
       pending.delete(id);
-      resolve(parseMineruPages(jsonText));
+      resolve(parseSynchronously(payload, options));
       void error;
     }
   });
 }
 
-export async function parseMineruDocumentOffThread(
-  payload: string | unknown,
+export function parseMineruPagesOffThread(
+  payload: string | Uint8Array | unknown,
   options?: ParseMineruOffThreadOptions,
-): Promise<{
-  metadata: MineruDocumentMetadata;
-  outlineIndex: MineruOutlineIndexItem[];
-  pages: MineruPage[];
-}> {
-  let capturedMetadata: MineruDocumentMetadata | undefined;
-  let capturedOutline: MineruOutlineIndexItem[] | undefined;
+): Promise<MineruPage[]> {
+  return parseMineruPayloadOffThread(payload, options).then((result) => result.pages);
+}
 
-  const pages = await parseMineruPagesOffThread(payload, {
-    ...options,
-    onOutlineIndex: (outline, meta) => {
-      capturedOutline = outline;
-      capturedMetadata = meta;
-      options?.onOutlineIndex?.(outline, meta);
-    },
-  });
-
-  const metadata = capturedMetadata ?? {
-    pageCount: pages.length,
-    blockCount: pages.reduce((acc, p) => acc + (Array.isArray(p) ? p.length : 0), 0),
-    sourcePath: options?.sourcePath,
-  };
-
-  const outlineIndex = capturedOutline ?? splitMineruPagesIntoParts(pages, MINERU_PARSE_PAGE_BATCH).outlineIndex;
-
-  return {
-    metadata,
-    outlineIndex,
-    pages,
-  };
+export function parseMineruDocumentOffThread(
+  payload: string | Uint8Array | unknown,
+  options?: ParseMineruOffThreadOptions,
+): Promise<ParseMineruResult> {
+  return parseMineruPayloadOffThread(payload, options);
 }

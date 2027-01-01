@@ -67,6 +67,7 @@ const MAX_AGENT_LOG_STRING_LENGTH = 4096;
 const DEFAULT_ORPHAN_STAGING_MAX_AGE_MS = 24 * 3600_000;
 const DEFAULT_FAILED_REBUILD_STAGING_MAX_AGE_MS = 7 * 24 * 3600_000;
 const STAGED_COMMIT_BATCH_SIZE = 200;
+const LEXICAL_INDEX_BATCH_SIZE = 500;
 
 /**
  * 解析可选的跨进程租约 fencing 核验回调（支持放在 request.fencingCheck 或 options.fencingCheck）。
@@ -2046,14 +2047,16 @@ function indexDocumentLexical(db, request, options = null) {
   const rawChunks = Array.isArray(request?.chunks) ? request.chunks : [];
   const totalChunkCount = normalizeNonNegativeInteger(request?.totalChunkCount, rawChunks.length);
   const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion') || null;
+  const batchSize = Math.max(
+    1,
+    normalizeNonNegativeInteger(options?.lexicalBatchSize ?? request?.lexicalBatchSize, LEXICAL_INDEX_BATCH_SIZE)
+      || LEXICAL_INDEX_BATCH_SIZE,
+  );
   const normalizedChunks = rawChunks.map((rawChunk) =>
     normalizeLexicalChunk(rawChunk, embeddingModelKey, { generationId: request?.generationId }),
   );
 
-  return withTransaction(db, () => {
-    if (fencingCheck) {
-      fencingCheck();
-    }
+  const prepareLexicalState = () => {
     const now = Date.now();
     const existing = getStatus(db, documentKey, sourceType);
     const existingDim = Number(existing?.embeddingDimension) || 0;
@@ -2108,6 +2111,8 @@ function indexDocumentLexical(db, request, options = null) {
       existing.embeddingModelKey === embeddingModelKey &&
       (requestedDimension === 0 || existingDim === 0 || existingDim === requestedDimension),
     );
+    const resolvedTitle = title || (sameSnapshot ? getStoredIndexTitle(db, documentKey, sourceType) : '');
+    const resolvedExtractorVersion = extractorVersion ?? (sameSnapshot ? existing?.extractorVersion ?? null : null);
 
     if (!sameSnapshot) {
       deleteDocumentSourceData(db, documentKey, sourceType, { preserveStructureMeta: sourceType !== 'note' });
@@ -2129,6 +2134,30 @@ function indexDocumentLexical(db, request, options = null) {
       }
     }
 
+    let reuseVectorTable = null;
+    let reuseVectorQuantization = 'float32';
+    if (reuseDimension > 0 && reusableVectorByHash.size > 0) {
+      reuseVectorTable = ensureVectorTable(db, reuseDimension, { quantization: request?.quantization });
+      reuseVectorQuantization = getVectorTableSchemaInfo(db, reuseDimension).quantization;
+    }
+
+    return {
+      now,
+      reuseDimension,
+      reusableVectorByHash,
+      existingVectorizedByChunkId,
+      resolvedTitle,
+      resolvedExtractorVersion,
+      reuseVectorTable,
+      reuseVectorQuantization,
+      /** @type {string[]} */
+      reusedChunkIds: [],
+      /** @type {string[]} */
+      pendingChunkIds: [],
+    };
+  };
+
+  const upsertLexicalChunkBatch = (batch, state) => {
     const selectChunk = db.prepare(
       'SELECT id FROM rag_chunks WHERE document_key = ? AND source_type = ? AND chunk_id = ?',
     );
@@ -2165,28 +2194,20 @@ function indexDocumentLexical(db, request, options = null) {
     `);
     const ftsWriter = prepareFtsWriters(db);
 
-    let reuseVectorQuantization = 'float32';
     let insertReusedVector = null;
-    if (reuseDimension > 0 && reusableVectorByHash.size > 0) {
-      const vectorTable = ensureVectorTable(db, reuseDimension, { quantization: request?.quantization });
-      reuseVectorQuantization = getVectorTableSchemaInfo(db, reuseDimension).quantization;
-      insertReusedVector = reuseVectorQuantization === 'int8'
+    if (state.reuseVectorTable && state.reusableVectorByHash.size > 0) {
+      insertReusedVector = state.reuseVectorQuantization === 'int8'
         ? db.prepare(`
-            INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
+            INSERT INTO ${state.reuseVectorTable} (rowid, document_key, source_type, embedding)
             VALUES (?, ?, ?, vec_int8(?))
           `)
         : db.prepare(`
-            INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
+            INSERT INTO ${state.reuseVectorTable} (rowid, document_key, source_type, embedding)
             VALUES (?, ?, ?, ?)
           `);
     }
 
-    /** @type {string[]} */
-    const reusedChunkIds = [];
-    /** @type {string[]} */
-    const pendingChunkIds = [];
-
-    for (const chunk of normalizedChunks) {
+    for (const chunk of batch) {
       upsertChunk.run(
         documentKey,
         sourceType,
@@ -2209,35 +2230,38 @@ function indexDocumentLexical(db, request, options = null) {
         ftsWriter.upsert(chunkRowId, chunk.text, chunk.sectionPath);
       }
 
-      const existingVecEntry = existingVectorizedByChunkId.get(chunk.chunkId);
+      const existingVecEntry = state.existingVectorizedByChunkId.get(chunk.chunkId);
       if (existingVecEntry && existingVecEntry.rowId === chunkRowId && existingVecEntry.hash === chunk.contentHash) {
-        reusedChunkIds.push(chunk.chunkId);
+        state.reusedChunkIds.push(chunk.chunkId);
         continue;
       }
 
-      const reusableVector = reuseDimension > 0 ? reusableVectorByHash.get(chunk.contentHash) : null;
+      const reusableVector = state.reuseDimension > 0 ? state.reusableVectorByHash.get(chunk.contentHash) : null;
       if (reusableVector && insertReusedVector) {
         deleteVectorRowsByIds(db, [chunkRowId]);
         insertReusedVector.run(
           BigInt(chunkRowId),
           documentKey,
           sourceType,
-          reuseVectorQuantization === 'int8' ? quantizeFloat32ToInt8(reusableVector) : reusableVector,
+          state.reuseVectorQuantization === 'int8' ? quantizeFloat32ToInt8(reusableVector) : reusableVector,
         );
-        reusedChunkIds.push(chunk.chunkId);
+        state.reusedChunkIds.push(chunk.chunkId);
       } else {
         if (existingVecEntry) {
           deleteVectorRowsByIds(db, [chunkRowId]);
         }
-        pendingChunkIds.push(chunk.chunkId);
+        state.pendingChunkIds.push(chunk.chunkId);
       }
     }
+  };
 
+  const finalizeLexicalState = (state) => {
+    const finalizedAt = Date.now();
     const chunkCount = countChunks(db, documentKey, sourceType);
-    const vectorizedCount = !isLexicalOnly && reuseDimension > 0
-      ? countVectorizedChunks(db, documentKey, sourceType, reuseDimension)
+    const vectorizedCount = !isLexicalOnly && state.reuseDimension > 0
+      ? countVectorizedChunks(db, documentKey, sourceType, state.reuseDimension)
       : 0;
-    const activeDimension = vectorizedCount > 0 ? reuseDimension : 0;
+    const activeDimension = vectorizedCount > 0 ? state.reuseDimension : 0;
     const nextStatus = isLexicalOnly
       ? 'pending'
       : (totalChunkCount === 0 || (vectorizedCount >= totalChunkCount && chunkCount >= totalChunkCount)
@@ -2250,21 +2274,21 @@ function indexDocumentLexical(db, request, options = null) {
     upsertStatus(db, {
       documentKey,
       sourceType,
-      title: title || (sameSnapshot ? getStoredIndexTitle(db, documentKey, sourceType) : ''),
+      title: state.resolvedTitle,
       sourceSignature,
       embeddingModelKey,
       embeddingDimension: activeDimension,
       totalChunkCount,
       chunkCount,
       indexedChunkCount: vectorizedCount,
-      indexedAt: now,
-      lexicalReadyAt: now,
+      indexedAt: finalizedAt,
+      lexicalReadyAt: finalizedAt,
       status: nextStatus,
       lastError: null,
       failedAt: null,
       retryAfterMs: null,
       cooldownUntil: null,
-      extractorVersion: extractorVersion ?? (sameSnapshot ? existing?.extractorVersion ?? null : null),
+      extractorVersion: state.resolvedExtractorVersion,
       rebuildError: null,
       rebuildAttemptedAt: null,
     });
@@ -2283,7 +2307,7 @@ function indexDocumentLexical(db, request, options = null) {
         pageCount: request?.pageCount,
         itemType: request?.itemType,
         docType: request?.docType,
-        title: title || (sameSnapshot ? getStoredIndexTitle(db, documentKey, sourceType) : ''),
+        title: state.resolvedTitle,
       });
     }
 
@@ -2293,12 +2317,80 @@ function indexDocumentLexical(db, request, options = null) {
 
     return {
       status: reportedStatus,
-      lexicalReadyAt: now,
+      lexicalReadyAt: finalizedAt,
       totalChunkCount,
       indexedChunkCount: vectorizedCount,
-      reusedChunkIds,
-      pendingChunkIds,
+      reusedChunkIds: state.reusedChunkIds,
+      pendingChunkIds: state.pendingChunkIds,
     };
+  };
+
+  if (normalizedChunks.length <= batchSize) {
+    return withTransaction(db, () => {
+      if (fencingCheck) {
+        fencingCheck();
+      }
+      const state = prepareLexicalState();
+      upsertLexicalChunkBatch(normalizedChunks, state);
+      return finalizeLexicalState(state);
+    });
+  }
+
+  // 大文档（>500 chunks）：拆分为准备事务 + 每批 500 chunks 独立事务 + 原子收口事务，
+  // 避免 4,000 chunks 单事务长锁写通道 4s；写入完成前保持 lexicalReadyAt = null / status = 'pending'，
+  // 中途异常绝不遗留错误的 lexical_ready / ready 状态。
+  const state = withTransaction(db, () => {
+    if (fencingCheck) {
+      fencingCheck();
+    }
+    const prepared = prepareLexicalState();
+    upsertStatus(db, {
+      documentKey,
+      sourceType,
+      title: prepared.resolvedTitle,
+      sourceSignature,
+      embeddingModelKey,
+      embeddingDimension: prepared.reuseDimension,
+      totalChunkCount,
+      chunkCount: 0,
+      indexedChunkCount: 0,
+      indexedAt: prepared.now,
+      lexicalReadyAt: null,
+      status: 'pending',
+      lastError: null,
+      failedAt: null,
+      retryAfterMs: null,
+      cooldownUntil: null,
+      extractorVersion: prepared.resolvedExtractorVersion,
+      rebuildError: null,
+      rebuildAttemptedAt: null,
+    });
+    return prepared;
+  });
+
+  for (let offset = 0, batchIndex = 0; offset < normalizedChunks.length; offset += batchSize, batchIndex += 1) {
+    const batch = normalizedChunks.slice(offset, offset + batchSize);
+    withTransaction(db, () => {
+      if (fencingCheck) {
+        fencingCheck();
+      }
+      upsertLexicalChunkBatch(batch, state);
+    });
+    if (typeof options?.onLexicalBatchCommitted === 'function') {
+      options.onLexicalBatchCommitted({
+        batchIndex,
+        batchSize: batch.length,
+        writtenCount: Math.min(offset + batch.length, normalizedChunks.length),
+        totalCount: normalizedChunks.length,
+      });
+    }
+  }
+
+  return withTransaction(db, () => {
+    if (fencingCheck) {
+      fencingCheck();
+    }
+    return finalizeLexicalState(state);
   });
 }
 
@@ -4401,6 +4493,7 @@ module.exports = {
   DEFAULT_FAILED_REBUILD_STAGING_MAX_AGE_MS,
   DEFAULT_ORPHAN_STAGING_MAX_AGE_MS,
   DEFAULT_RAG_SOURCE_MODE,
+  LEXICAL_INDEX_BATCH_SIZE,
   LEXICAL_ONLY_MODEL_KEY,
   MAX_AGENT_LOG_STRING_LENGTH,
   MAX_STALE_TEXT_INDEX_CACHE_ENTRIES,

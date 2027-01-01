@@ -21,6 +21,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
+  type CSSProperties,
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
@@ -32,7 +34,12 @@ import remarkMath from 'remark-math';
 import 'katex/dist/katex.min.css';
 
 import { useLocaleText } from '../../i18n/uiLanguage';
-import { loadMineruAssetDataUrl } from '../../services/assets';
+import * as mineruAssets from '../../services/assets';
+import {
+  getHoveredBlockId,
+  setHoveredBlock,
+  useIsTabBlockHovered,
+} from '../../stores/useReaderHoverStore';
 import { writeFigureDragPayload, type NoteFigure } from '../notes/editor/figureDrag';
 import { renderListMarkdownContent, stripMathDelimitersForPlainText } from '../../services/mineru';
 import type {
@@ -172,6 +179,114 @@ export function getBlockContentResizeCoordinatorStats(): {
   return blockContentResizeCoordinator.getStats();
 }
 
+type SharedResizeCallback = (entry?: ResizeObserverEntry) => void;
+
+/**
+ * Module-level shared ResizeObserver hub for EquationContent overflow checks and
+ * BlockItem `.tag` width probes. Collapses 20–40 per-block ResizeObserver instances
+ * down to a single shared observer dispatched via WeakMap<Element, ...>.
+ */
+class SharedResizeObserverHub {
+  private observer: ResizeObserver | null = null;
+  private observerCtor: typeof ResizeObserver | null = null;
+  private readonly targetCallbacks = new WeakMap<Element, Set<SharedResizeCallback>>();
+  private readonly activeTargets = new Set<Element>();
+
+  private ensureObserver(): ResizeObserver | null {
+    if (typeof ResizeObserver === 'undefined') {
+      return null;
+    }
+    if (this.observer && this.observerCtor === ResizeObserver) {
+      return this.observer;
+    }
+    this.observer?.disconnect();
+    this.observerCtor = ResizeObserver;
+    this.observer = new ResizeObserver((entries) => {
+      if (entries.length === 0) {
+        for (const target of [...this.activeTargets]) {
+          const callbacks = this.targetCallbacks.get(target);
+          if (!callbacks) continue;
+          for (const cb of [...callbacks]) {
+            cb(undefined);
+          }
+        }
+        return;
+      }
+      for (const entry of entries) {
+        const callbacks = this.targetCallbacks.get(entry.target);
+        if (!callbacks) continue;
+        for (const cb of [...callbacks]) {
+          cb(entry);
+        }
+      }
+    });
+    for (const target of this.activeTargets) {
+      this.observer.observe(target);
+    }
+    return this.observer;
+  }
+
+  observe(
+    target: Element,
+    callback: SharedResizeCallback,
+    options?: ResizeObserverOptions,
+  ): () => void {
+    const observer = this.ensureObserver();
+    if (!observer) {
+      return () => undefined;
+    }
+    let callbacks = this.targetCallbacks.get(target);
+    const isNewTarget = !callbacks || callbacks.size === 0;
+    if (!callbacks) {
+      callbacks = new Set();
+      this.targetCallbacks.set(target, callbacks);
+    }
+    callbacks.add(callback);
+    if (isNewTarget) {
+      this.activeTargets.add(target);
+      observer.observe(target, options);
+    }
+    return () => {
+      const current = this.targetCallbacks.get(target);
+      if (!current) return;
+      current.delete(callback);
+      if (current.size === 0) {
+        this.targetCallbacks.delete(target);
+        this.activeTargets.delete(target);
+        this.observer?.unobserve(target);
+        if (this.activeTargets.size === 0 && this.observer) {
+          this.observer.disconnect();
+          this.observer = null;
+          this.observerCtor = null;
+        }
+      }
+    };
+  }
+
+  getStats(): { observerCount: number; observedTargetCount: number } {
+    return {
+      observerCount: this.observer ? 1 : 0,
+      observedTargetCount: this.activeTargets.size,
+    };
+  }
+}
+
+const sharedContentResizeObserver = new SharedResizeObserverHub();
+
+export function getSharedContentResizeObserverStats(): {
+  observerCount: number;
+  observedTargetCount: number;
+} {
+  return sharedContentResizeObserver.getStats();
+}
+
+function resolveOptionalAssetUrlToDataUrl(url: string): Promise<string> {
+  const resolver = (
+    mineruAssets as { resolveAssetUrlToDataUrl?: (input: string) => Promise<string> }
+  ).resolveAssetUrlToDataUrl;
+  return typeof resolver === 'function' ? resolver(url) : Promise.resolve(url);
+}
+
 function useMineruAssetDataUrl(
   assetPath?: string,
   assetCacheDir?: string,
@@ -195,7 +310,7 @@ function useMineruAssetDataUrl(
     setLoading(true);
     setError('');
 
-    void loadMineruAssetDataUrl(assetCacheDir, assetReference)
+    void mineruAssets.loadMineruAssetDataUrl(assetCacheDir, assetReference)
       .then((nextDataUrl) => {
         if (cancelled) {
           return;
@@ -324,10 +439,11 @@ function EquationContentComponent({
     } else {
       updateOverflow();
     }
-    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
-    observer?.observe(element);
+    const unobserveElement = sharedContentResizeObserver.observe(element, handleResize);
     const formula = element.querySelector('.katex-html');
-    if (formula) observer?.observe(formula, { box: 'border-box' });
+    const unobserveFormula = formula
+      ? sharedContentResizeObserver.observe(formula, handleResize, { box: 'border-box' })
+      : null;
     element.addEventListener('scroll', handleScroll, { passive: true });
     const unsubscribeResizeEnd = blockContentResizeCoordinator.subscribe({
       isPending: () => pending,
@@ -339,7 +455,8 @@ function EquationContentComponent({
     });
 
     return () => {
-      observer?.disconnect();
+      unobserveElement();
+      unobserveFormula?.();
       element.removeEventListener('scroll', handleScroll);
       unsubscribeResizeEnd();
       if (frame) {
@@ -534,6 +651,169 @@ function EquationContentComponent({
 
 const EquationContent = memo(EquationContentComponent);
 
+type ReactMarkdownProps = ComponentProps<typeof ReactMarkdown>;
+
+const MARKDOWN_PROSE_CLASS =
+  'prose prose-slate max-w-none prose-headings:tracking-tight prose-a:text-[var(--pq-accent)] prose-strong:text-[var(--pq-text)] dark:prose-invert dark:prose-strong:text-[var(--pq-text)] [&_.katex]:text-[var(--pq-text)] dark:[&_.katex]:text-[var(--pq-text)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:border [&_pre]:border-[var(--pq-border)] [&_pre]:bg-[var(--pq-surface-2)] [&_pre]:p-3.5 [&_pre]:font-mono [&_pre]:text-[0.86em] [&_pre]:leading-relaxed [&_pre]:text-[var(--pq-text)] [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:text-inherit';
+
+const MARKDOWN_BODY_STYLE: CSSProperties = {
+  fontSize: 'calc(15px * var(--reader-block-scale, 1))',
+  lineHeight: 'calc(var(--reader-line-height-base, 26.25px) * var(--reader-block-scale, 1))',
+};
+const MARKDOWN_H1_STYLE: CSSProperties = {
+  fontSize: 'calc(26px * var(--reader-block-scale, 1))',
+  lineHeight: 'calc(34px * var(--reader-block-scale, 1))',
+};
+const MARKDOWN_H2_STYLE: CSSProperties = {
+  fontSize: 'calc(21px * var(--reader-block-scale, 1))',
+  lineHeight: 'calc(29px * var(--reader-block-scale, 1))',
+};
+const MARKDOWN_H3_STYLE: CSSProperties = {
+  fontSize: 'calc(17.5px * var(--reader-block-scale, 1))',
+  lineHeight: 'calc(25px * var(--reader-block-scale, 1))',
+};
+const MARKDOWN_H4_STYLE: CSSProperties = {
+  fontSize: 'calc(15.5px * var(--reader-block-scale, 1))',
+  lineHeight: 'calc(23px * var(--reader-block-scale, 1))',
+};
+const MARKDOWN_TABLE_STYLE: CSSProperties = {
+  fontSize: 'calc(14px * var(--reader-block-scale, 1))',
+};
+
+const MARKDOWN_REMARK_PLUGINS: NonNullable<ReactMarkdownProps['remarkPlugins']> = [
+  [remarkGfm, { singleTilde: false }],
+  remarkMath,
+  remarkFixGluedLatex,
+  remarkPreprocessKatex,
+  remarkSuperscriptPlugin,
+];
+
+/**
+ * Wraps `rehypeKatex` with a fresh `createRehypeKatexOptions()` per AST transform
+ * so `REHYPE_PLUGINS` stays a stable module constant while KaTeX macros remain
+ * strictly isolated against `\gdef` / `\newcommand` cross-block leaks.
+ */
+function rehypeAcademicKatex() {
+  return (tree: unknown, file: unknown) => {
+    const transform = (
+      rehypeKatex as unknown as (
+        options: ReturnType<typeof createRehypeKatexOptions>,
+      ) => (root: unknown, vfile: unknown) => unknown
+    )(createRehypeKatexOptions());
+    return transform(tree, file);
+  };
+}
+
+const MARKDOWN_REHYPE_PLUGINS: NonNullable<ReactMarkdownProps['rehypePlugins']> = [
+  rehypeAcademicKatex,
+];
+
+const MARKDOWN_COMPONENTS: NonNullable<ReactMarkdownProps['components']> = {
+  sup: ({ children }) => (
+    <sup className="align-super text-[0.72em] font-medium leading-none text-[var(--pq-text)] dark:text-[var(--pq-text)]">
+      {children}
+    </sup>
+  ),
+  sub: ({ children }) => (
+    <sub className="align-sub text-[0.72em] font-medium leading-none text-[var(--pq-text)] dark:text-[var(--pq-text)]">
+      {children}
+    </sub>
+  ),
+  p: ({ children }) => (
+    <p
+      className="my-0 text-[var(--pq-reader-body)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden"
+      style={MARKDOWN_BODY_STYLE}
+    >
+      {children}
+    </p>
+  ),
+  ul: ({ children }) => (
+    <ul
+      className="my-0 list-disc space-y-1.5 pl-6 text-[var(--pq-reader-body)]"
+      style={MARKDOWN_BODY_STYLE}
+    >
+      {children}
+    </ul>
+  ),
+  ol: ({ children }) => (
+    <ol
+      className="my-0 list-decimal space-y-1.5 pl-6 text-[var(--pq-reader-body)]"
+      style={MARKDOWN_BODY_STYLE}
+    >
+      {children}
+    </ol>
+  ),
+  li: ({ children }) => (
+    <li className="text-[var(--pq-reader-body)]" style={MARKDOWN_BODY_STYLE}>
+      {children}
+    </li>
+  ),
+  h1: ({ children }) => (
+    <h1
+      className="my-0 font-bold tracking-tight text-[var(--pq-text)]"
+      style={MARKDOWN_H1_STYLE}
+    >
+      {children}
+    </h1>
+  ),
+  h2: ({ children }) => (
+    <h2
+      className="my-0 border-b border-[var(--pq-border)]/70 pb-1.5 font-semibold tracking-tight text-[var(--pq-text)]"
+      style={MARKDOWN_H2_STYLE}
+    >
+      {children}
+    </h2>
+  ),
+  h3: ({ children }) => (
+    <h3
+      className="my-0 font-semibold text-[var(--pq-text)]"
+      style={MARKDOWN_H3_STYLE}
+    >
+      {children}
+    </h3>
+  ),
+  h4: ({ children }) => (
+    <h4
+      className="my-0 font-semibold text-[var(--pq-text)]"
+      style={MARKDOWN_H4_STYLE}
+    >
+      {children}
+    </h4>
+  ),
+  blockquote: ({ children }) => (
+    <blockquote
+      className="my-0 border-l-2 border-[var(--pq-border)] pl-4 italic text-[var(--pq-text-muted)]"
+      style={MARKDOWN_BODY_STYLE}
+    >
+      {children}
+    </blockquote>
+  ),
+  table: ({ children }) => (
+    <div className="mineru-table-scroll my-2 rounded-[16px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
+      <div className="mineru-table min-w-max p-4" style={MARKDOWN_TABLE_STYLE}>
+        <table>{children}</table>
+      </div>
+    </div>
+  ),
+};
+
+const MemoizedReactMarkdown = memo(function MemoizedReactMarkdown({
+  normalizedMarkdown,
+}: {
+  normalizedMarkdown: string;
+}) {
+  return (
+    <ReactMarkdown
+      className={MARKDOWN_PROSE_CLASS}
+      remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+      rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
+      components={MARKDOWN_COMPONENTS}
+    >
+      {normalizedMarkdown}
+    </ReactMarkdown>
+  );
+});
+
 function MarkdownContentComponent({
   markdown,
   skipOcrHeuristics = false,
@@ -551,136 +831,26 @@ function MarkdownContentComponent({
     () => normalizeMarkdownMath(markdown, { skipOcrHeuristics }),
     [markdown, skipOcrHeuristics],
   );
-  const rehypeKatexOptions = useMemo(() => createRehypeKatexOptions(), []);
-  const bodyStyle = {
-    fontSize: `${15 * scale}px`,
-    lineHeight: `${(compactMode ? 24.75 : 26.25) * scale}px`,
-  };
+  const containerStyle = useMemo(
+    () =>
+      ({
+        '--reader-block-scale': String(scale),
+        '--reader-line-height-base': compactMode ? '24.75px' : '26.25px',
+      }) as CSSProperties,
+    [compactMode, scale],
+  );
 
   return (
-    <ReactMarkdown
-      className={cn(
-        'prose prose-slate max-w-none prose-headings:tracking-tight prose-a:text-[var(--pq-accent)] prose-strong:text-[var(--pq-text)] dark:prose-invert dark:prose-strong:text-[var(--pq-text)] [&_.katex]:text-[var(--pq-text)] dark:[&_.katex]:text-[var(--pq-text)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:border [&_pre]:border-[var(--pq-border)] [&_pre]:bg-[var(--pq-surface-2)] [&_pre]:p-3.5 [&_pre]:font-mono [&_pre]:text-[0.86em] [&_pre]:leading-relaxed [&_pre]:text-[var(--pq-text)] [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:text-inherit',
-        readerFontFamily === 'serif' && 'pq-reader-serif',
-      )}
-      remarkPlugins={[
-        [remarkGfm, { singleTilde: false }],
-        remarkMath,
-        remarkFixGluedLatex,
-        remarkPreprocessKatex,
-        remarkSuperscriptPlugin,
-      ]}
-      rehypePlugins={[[rehypeKatex, rehypeKatexOptions]]}
-      components={{
-        sup: ({ children }) => (
-          <sup className="align-super text-[0.72em] font-medium leading-none text-[var(--pq-text)] dark:text-[var(--pq-text)]">
-            {children}
-          </sup>
-        ),
-        sub: ({ children }) => (
-          <sub className="align-sub text-[0.72em] font-medium leading-none text-[var(--pq-text)] dark:text-[var(--pq-text)]">
-            {children}
-          </sub>
-        ),
-        p: ({ children }) => (
-          <p
-            className="my-0 text-[var(--pq-reader-body)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden"
-            style={bodyStyle}
-          >
-            {children}
-          </p>
-        ),
-        ul: ({ children }) => (
-          <ul
-            className="my-0 list-disc space-y-1.5 pl-6 text-[var(--pq-reader-body)]"
-            style={bodyStyle}
-          >
-            {children}
-          </ul>
-        ),
-        ol: ({ children }) => (
-          <ol
-            className="my-0 list-decimal space-y-1.5 pl-6 text-[var(--pq-reader-body)]"
-            style={bodyStyle}
-          >
-            {children}
-          </ol>
-        ),
-        li: ({ children }) => (
-          <li className="text-[var(--pq-reader-body)]" style={bodyStyle}>
-            {children}
-          </li>
-        ),
-        h1: ({ children }) => (
-          <h1
-            className="my-0 font-bold tracking-tight text-[var(--pq-text)]"
-            style={{
-              fontSize: `${26 * scale}px`,
-              lineHeight: `${34 * scale}px`,
-            }}
-          >
-            {children}
-          </h1>
-        ),
-        h2: ({ children }) => (
-          <h2
-            className="my-0 border-b border-[var(--pq-border)]/70 pb-1.5 font-semibold tracking-tight text-[var(--pq-text)]"
-            style={{
-              fontSize: `${21 * scale}px`,
-              lineHeight: `${29 * scale}px`,
-            }}
-          >
-            {children}
-          </h2>
-        ),
-        h3: ({ children }) => (
-          <h3
-            className="my-0 font-semibold text-[var(--pq-text)]"
-            style={{
-              fontSize: `${17.5 * scale}px`,
-              lineHeight: `${25 * scale}px`,
-            }}
-          >
-            {children}
-          </h3>
-        ),
-        h4: ({ children }) => (
-          <h4
-            className="my-0 font-semibold text-[var(--pq-text)]"
-            style={{
-              fontSize: `${15.5 * scale}px`,
-              lineHeight: `${23 * scale}px`,
-            }}
-          >
-            {children}
-          </h4>
-        ),
-        blockquote: ({ children }) => (
-          <blockquote
-            className="my-0 border-l-2 border-[var(--pq-border)] pl-4 italic text-[var(--pq-text-muted)]"
-            style={bodyStyle}
-          >
-            {children}
-          </blockquote>
-        ),
-        table: ({ children }) => (
-          <div className="mineru-table-scroll my-2 rounded-[16px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
-            <div
-              className="mineru-table min-w-max p-4"
-              style={{ fontSize: `${14 * scale}px` }}
-            >
-              <table>{children}</table>
-            </div>
-          </div>
-        ),
-      }}
+    <div
+      className={cn(readerFontFamily === 'serif' && 'pq-reader-serif')}
+      style={containerStyle}
     >
-      {normalizedMarkdown}
-    </ReactMarkdown>
+      <MemoizedReactMarkdown normalizedMarkdown={normalizedMarkdown} />
+    </div>
   );
 }
 
-const MarkdownContent = memo(MarkdownContentComponent);
+export const MarkdownContent = memo(MarkdownContentComponent);
 
 function AssetFigure({
   assetPath,
@@ -712,9 +882,53 @@ function AssetFigure({
   );
   const [previewOpen, setPreviewOpen] = useState(false);
   const dragEndedAtRef = useRef(0);
+  const resolvedDragDataUrlRef = useRef<{ sourceUrl: string; dataUrl: string } | null>(null);
+  const dragResolveSourceRef = useRef('');
+
+  useEffect(() => {
+    resolvedDragDataUrlRef.current = null;
+    dragResolveSourceRef.current = '';
+    return () => {
+      resolvedDragDataUrlRef.current = null;
+      dragResolveSourceRef.current = '';
+    };
+  }, [dataUrl]);
+
+  const warmFigureDragDataUrl = useCallback(() => {
+    if (!dataUrl || !dataUrl.startsWith('blob:')) {
+      return;
+    }
+    if (
+      resolvedDragDataUrlRef.current?.sourceUrl === dataUrl ||
+      dragResolveSourceRef.current === dataUrl
+    ) {
+      return;
+    }
+    const targetUrl = dataUrl;
+    dragResolveSourceRef.current = targetUrl;
+    void resolveOptionalAssetUrlToDataUrl(targetUrl)
+      .then((resolved) => {
+        if (dragResolveSourceRef.current === targetUrl && resolved) {
+          resolvedDragDataUrlRef.current = { sourceUrl: targetUrl, dataUrl: resolved };
+        }
+      })
+      .catch(() => {
+        if (dragResolveSourceRef.current === targetUrl) {
+          dragResolveSourceRef.current = '';
+        }
+      });
+  }, [dataUrl]);
+
   const handleFigureDragStart = (event: ReactDragEvent<HTMLElement>) => {
+    const resolvedSrc =
+      resolvedDragDataUrlRef.current?.sourceUrl === dataUrl
+        ? resolvedDragDataUrlRef.current.dataUrl
+        : dataUrl;
+    if (resolvedSrc.startsWith('blob:')) {
+      warmFigureDragDataUrl();
+    }
     writeFigureDragPayload(event.dataTransfer, {
-      src: dataUrl,
+      src: resolvedSrc,
       alt: plainLabel,
       title: plainLabel,
       caption: label,
@@ -762,7 +976,7 @@ function AssetFigure({
         className="overflow-hidden rounded-[22px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[0_12px_32px_rgba(15,23,42,0.05)]"
       >
         {dataUrl ? (
-          <div draggable onDragStart={handleFigureDragStart} onDragEnd={() => { dragEndedAtRef.current = Date.now(); }}
+          <div draggable onPointerDown={warmFigureDragDataUrl} onDragStart={handleFigureDragStart} onDragEnd={() => { dragEndedAtRef.current = Date.now(); }}
             className="group relative block w-full overflow-hidden bg-[var(--pq-surface-2)]">
             <img src={dataUrl} alt={plainLabel} draggable={false}
               onClick={(event) => {
@@ -816,7 +1030,7 @@ function AssetFigure({
               </button>
             </div>
             <div className="max-h-[calc(100vh-140px)] overflow-auto bg-[var(--pq-surface-2)] p-4">
-              <img src={dataUrl} alt={plainLabel} draggable onDragStart={handleFigureDragStart} className="mx-auto h-auto max-w-full object-contain" />
+              <img src={dataUrl} alt={plainLabel} draggable onPointerDown={warmFigureDragDataUrl} onDragStart={handleFigureDragStart} className="mx-auto h-auto max-w-full object-contain" />
             </div>
           </div>
         </Dialog>
@@ -1342,10 +1556,12 @@ const WIDE_BLOCK_TYPES = new Set(['table', 'image', 'code', 'algorithm']);
 
 interface BlockItemProps {
   renderable: RenderableMineruBlock;
+  tabId?: string;
   paperId?: string;
   workspaceId?: string;
   active: boolean;
-  hovered: boolean;
+  hovered?: boolean;
+  onBlockHover?: (blockId: string | null) => void;
   flashing: boolean;
   multiSelectMode: boolean;
   selectedOrder: number | null;
@@ -1369,10 +1585,12 @@ interface BlockItemProps {
 
 function BlockItemComponent({
   renderable,
+  tabId,
   paperId,
   workspaceId,
   active,
-  hovered,
+  hovered = false,
+  onBlockHover,
   flashing,
   multiSelectMode,
   selectedOrder,
@@ -1407,6 +1625,8 @@ function BlockItemComponent({
     assetCacheDir,
     assetReference,
   } = renderable;
+  const storeHovered = useIsTabBlockHovered(tabId ?? '', tabId ? block.blockId : '');
+  const isHovered = tabId ? storeHovered : hovered;
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
   const clickTimerRef = useRef<number | null>(null);
   const onTogglePdfCropRef = useRef(onTogglePdfCrop);
@@ -1494,20 +1714,22 @@ function BlockItemComponent({
         frame = window.requestAnimationFrame(update);
       }
     };
-    const observer = new ResizeObserver(() => {
+    const handleTagResize = () => {
       if (blockContentResizeCoordinator.isDeferring()) {
         pending = true;
         return;
       }
       scheduleUpdate();
-    });
+    };
 
     if (blockContentResizeCoordinator.isDeferring()) {
       pending = true;
     } else {
       update();
     }
-    tags.forEach((tag) => observer.observe(tag));
+    const unobserveTags = Array.from(tags, (tag) =>
+      sharedContentResizeObserver.observe(tag, handleTagResize),
+    );
     const unsubscribeResizeEnd = blockContentResizeCoordinator.subscribe({
       isPending: () => pending,
       clearPending: () => {
@@ -1517,7 +1739,9 @@ function BlockItemComponent({
       write: (measured) => writeWidths(measured as number[]),
     });
     return () => {
-      observer.disconnect();
+      for (const unobserve of unobserveTags) {
+        unobserve();
+      }
       unsubscribeResizeEnd();
       if (frame) {
         window.cancelAnimationFrame(frame);
@@ -1594,13 +1818,29 @@ function BlockItemComponent({
   const hasCropAction = Boolean(pdfSource && isValidBBox(block.bbox));
   const hasActionButtons = hasQaAction || Boolean(onOpenReparse) || hasCropAction;
   const showFloatingMeta = Boolean(customOverrideMarkdown) || (active && showBlockMeta);
-  const keepActionsVisible = active || hovered || showPdfCrop;
+  const keepActionsVisible = active || isHovered || showPdfCrop;
 
   return (
     <div
       ref={handleBlockElementRef}
       data-block-id={block.blockId}
       data-continuation-of={block.continuationOfBlockId}
+      onMouseEnter={() => {
+        if (tabId) {
+          setHoveredBlock(tabId, block.blockId);
+        } else {
+          onBlockHover?.(block.blockId);
+        }
+      }}
+      onMouseLeave={() => {
+        if (tabId) {
+          if (getHoveredBlockId(tabId) === block.blockId) {
+            setHoveredBlock(tabId, null);
+          }
+        } else {
+          onBlockHover?.(null);
+        }
+      }}
       onPointerDown={(event) => {
         if ((multiSelectMode || event.ctrlKey || event.metaKey)
           && !(event.target as Element).closest('button, input, textarea, select, a, [contenteditable="true"], [data-pq-selection-ignore="true"]')) {
@@ -1623,7 +1863,7 @@ function BlockItemComponent({
         isContinuationBlock && (compactMode ? '-mt-1 pt-1' : '-mt-1.5 pt-1.5'),
         active &&
           'bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-float)]',
-        hovered && !active && 'bg-[var(--pq-surface-2)]',
+        isHovered && !active && 'bg-[var(--pq-surface-2)]',
         flashing && 'ring-2 ring-[color-mix(in_srgb,var(--pq-accent)_40%,transparent)]',
         multiSelectMode && 'cursor-pointer',
         selectedOrder !== null && 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)]',
@@ -1654,7 +1894,7 @@ function BlockItemComponent({
         className={cn(
           'absolute bottom-2 left-0 top-2 w-1 rounded-full bg-transparent transition-colors duration-200',
           active && 'bg-[var(--pq-accent)]',
-          hovered && !active && 'bg-[var(--pq-surface-3)]',
+          isHovered && !active && 'bg-[var(--pq-surface-3)]',
         )}
       />
 
@@ -1949,11 +2189,13 @@ function BlockItemComponent({
 function areBlockItemPropsEqual(previous: BlockItemProps, next: BlockItemProps) {
   return (
     previous.renderable === next.renderable &&
+    previous.tabId === next.tabId &&
     previous.paperId === next.paperId &&
     previous.workspaceId === next.workspaceId &&
     previous.customOverrideMarkdown === next.customOverrideMarkdown &&
     previous.active === next.active &&
     previous.hovered === next.hovered &&
+    previous.onBlockHover === next.onBlockHover &&
     previous.flashing === next.flashing &&
     previous.multiSelectMode === next.multiSelectMode &&
     previous.selectedOrder === next.selectedOrder &&

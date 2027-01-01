@@ -127,14 +127,36 @@ function hasUnsafeSegments(normalizedPath) {
   return normalizedPath.split('/').some((segment) => segment === '..');
 }
 
+function normalizeLookupName(name) {
+  return process.platform === 'win32' ? String(name).toLowerCase() : String(name);
+}
+
+function getCachedDirectoryEntries(cacheDir, relDir, dirEntriesCache) {
+  const cacheKey = normalizeLookupName(relDir);
+  let entries = dirEntriesCache.get(cacheKey);
+  if (entries) return entries;
+
+  const targetDir = relDir ? path.join(cacheDir, ...relDir.split('/')) : cacheDir;
+  let rawEntries = [];
+  try {
+    rawEntries = fs.readdirSync(targetDir);
+  } catch {
+    rawEntries = [];
+  }
+
+  entries = new Set(rawEntries.map(normalizeLookupName));
+  dirEntriesCache.set(cacheKey, entries);
+  return entries;
+}
+
 /**
  * 解析单条图片引用：
  *  - 已经是本地绝对路径 / 远程 URL：原样返回
- *  - 目标文件存在：原样返回
+ *  - 目标文件存在：原样返回（基于预读目录 Set 做 O(1) 存在性检查，避免 1,500 次同步 existsSync）
  *  - 目标缺失但 images/ 下存在唯一的 part_<N>_<basename>：返回改写后的相对路径
  *  - 其余（真缺失或有多个候选）：返回 null
  */
-function resolveImageReference(rawPath, cacheDir, imageNamesByBasename) {
+function resolveImageReference(rawPath, cacheDir, imageNamesByBasename, dirEntriesCache) {
   const trimmed = String(rawPath ?? '').trim();
   if (!trimmed) return rawPath;
   if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('\\')) return rawPath;
@@ -143,7 +165,13 @@ function resolveImageReference(rawPath, cacheDir, imageNamesByBasename) {
   const normalized = trimmed.replace(/\\/g, '/');
   if (hasUnsafeSegments(normalized)) return null;
 
-  if (fs.existsSync(path.join(cacheDir, ...normalized.split('/')))) return rawPath;
+  const segments = normalized.split('/').filter((segment) => segment && segment !== '.');
+  if (segments.length > 0) {
+    const fileName = segments[segments.length - 1];
+    const relDir = segments.slice(0, -1).join('/');
+    const entries = getCachedDirectoryEntries(cacheDir, relDir, dirEntriesCache);
+    if (entries.has(normalizeLookupName(fileName))) return rawPath;
+  }
 
   const candidates = imageNamesByBasename.get(assetBasename(normalized));
   if (!candidates || candidates.length !== 1) return null;
@@ -221,6 +249,8 @@ async function repairMineruCacheImages({ directory }) {
   }
 
   const imageNames = await listDirectoryNames(path.join(resolvedDirectory, 'images'));
+  const existingImageNames = new Set(imageNames.map(normalizeLookupName));
+  const dirEntriesCache = new Map([[normalizeLookupName('images'), existingImageNames]]);
   const imageNamesByBasename = new Map();
 
   for (const name of imageNames) {
@@ -266,7 +296,12 @@ async function repairMineruCacheImages({ directory }) {
         if (!assetPaths.has(value)) return value;
 
         report.scannedRefs += 1;
-        const resolvedRef = resolveImageReference(value, resolvedDirectory, imageNamesByBasename);
+        const resolvedRef = resolveImageReference(
+          value,
+          resolvedDirectory,
+          imageNamesByBasename,
+          dirEntriesCache,
+        );
 
         if (resolvedRef === value) return value;
 
@@ -283,7 +318,7 @@ async function repairMineruCacheImages({ directory }) {
     });
 
     if (fileChanged && repaired) {
-      await writeTextFileAtomically(filePath, `${JSON.stringify(repaired, null, 2)}\n`);
+      await writeTextFileAtomically(filePath, JSON.stringify(repaired));
       report.changedFiles.push(fileName);
     }
   }

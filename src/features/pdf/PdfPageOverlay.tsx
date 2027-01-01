@@ -1,4 +1,5 @@
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
+import { useReaderHoverStore } from '../../stores/useReaderHoverStore';
 import type {
   PaperAnnotation,
   PdfHighlightTarget,
@@ -17,7 +18,8 @@ interface PdfPageOverlayProps {
   pageBlocks: PositionedMineruBlock[];
   pageAnnotations: PaperAnnotation[];
   activeBlockId: string | null;
-  hoveredBlockId: string | null;
+  hoveredBlockId?: string | null;
+  tabId?: string;
   selectedAnnotationId: string | null;
   activeHighlight: PdfHighlightTarget | null;
   activeHighlightSource: PdfHighlightTarget | PositionedMineruBlock | null;
@@ -33,7 +35,8 @@ export const PdfPageOverlay = memo(function PdfPageOverlay({
   pageBlocks,
   pageAnnotations,
   activeBlockId,
-  hoveredBlockId,
+  hoveredBlockId = null,
+  tabId,
   selectedAnnotationId,
   activeHighlight,
   activeHighlightSource,
@@ -41,10 +44,28 @@ export const PdfPageOverlay = memo(function PdfPageOverlay({
   onAnnotationSelect,
   l,
 }: PdfPageOverlayProps) {
+  const pageBlockIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const block of pageBlocks) {
+      set.add(block.blockId);
+    }
+    return set;
+  }, [pageBlocks]);
+
+  const storeHoveredBlockId = useReaderHoverStore((state) => {
+    if (!tabId) {
+      return null;
+    }
+    const currentHovered = state.hoveredBlockByTab[tabId] ?? null;
+    return currentHovered && pageBlockIdSet.has(currentHovered) ? currentHovered : null;
+  });
+
+  const effectiveHoveredBlockId = tabId ? storeHoveredBlockId : hoveredBlockId;
+
   return (
     <div className="paperquay-page-overlay relative h-full w-full pointer-events-none">
       {pageBlocks.map((block) => {
-        const isHovered = hoveredBlockId === block.blockId;
+        const isHovered = effectiveHoveredBlockId === block.blockId;
         const isActive = activeBlockId === block.blockId;
 
         if (!isHovered && !isActive) {

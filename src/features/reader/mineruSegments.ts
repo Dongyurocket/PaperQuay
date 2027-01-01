@@ -15,6 +15,7 @@ export interface MineruDocumentMetadata {
   blockCount: number;
   sourcePath?: string;
   title?: string;
+  hasReplacementChar?: boolean;
 }
 
 export interface MineruOutlineIndexItem {
@@ -31,6 +32,7 @@ export interface MineruPageSegment {
   pageCount: number;
   pages: MineruPage[];
   blocks: PositionedMineruBlock[];
+  hasReplacementChar: boolean;
   done: boolean;
 }
 
@@ -38,6 +40,47 @@ export interface MineruDocumentParts {
   metadata: MineruDocumentMetadata;
   outlineIndex: MineruOutlineIndexItem[];
   segments: MineruPageSegment[];
+}
+
+/**
+ * 递归扫描字符串字段是否包含 Unicode 替换字符（U+FFFD），严禁使用 JSON.stringify，
+ * 避免在 20,000+ 块超长书籍上产生数十 MB 临时序列化字符串与主线程阻塞。
+ */
+export function containsReplacementCharDeep(value: unknown, depth = 0): boolean {
+  if (value == null || depth > 12) return false;
+  if (typeof value === 'string') {
+    return value.includes('\uFFFD');
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (containsReplacementCharDeep(value[i], depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (
+        Object.prototype.hasOwnProperty.call(record, key)
+        && containsReplacementCharDeep(record[key], depth + 1)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function blockHasReplacementChar(
+  block: (Pick<MineruBlockBase, 'content'> & { text?: unknown }) | null | undefined,
+): boolean {
+  if (!block) return false;
+  if (typeof block.text === 'string' && block.text.includes('\uFFFD')) {
+    return true;
+  }
+  return containsReplacementCharDeep(block.content);
 }
 
 export function sliceMineruPages<T>(pages: readonly T[], start: number, count: number): T[] {
@@ -107,6 +150,7 @@ export function splitMineruPagesIntoParts(
     pageCount,
     blockCount: totalBlocks,
     sourcePath,
+    hasReplacementChar: false,
   };
 
   const outlineIndex = extractMineruOutlineIndex(pages);
@@ -122,9 +166,11 @@ export function splitMineruPagesIntoParts(
       pageCount: 0,
       pages: [],
       blocks: [],
+      hasReplacementChar: false,
       done: true,
     });
   } else {
+    let anyReplacementChar = false;
     const carryState: FlattenMineruPagesState = {
       lastTextParagraph: null,
       lastContentfulTable: null,
@@ -138,6 +184,17 @@ export function splitMineruPagesIntoParts(
         state: carryState,
       });
 
+      let segmentHasReplacementChar = false;
+      for (let b = 0; b < flattenedSlice.length; b += 1) {
+        if (blockHasReplacementChar(flattenedSlice[b])) {
+          segmentHasReplacementChar = true;
+          break;
+        }
+      }
+      if (segmentHasReplacementChar) {
+        anyReplacementChar = true;
+      }
+
       segments.push({
         segmentIndex: i,
         totalSegments,
@@ -145,9 +202,11 @@ export function splitMineruPagesIntoParts(
         pageCount: pageSlice.length,
         pages: pageSlice as MineruPage[],
         blocks: flattenedSlice,
+        hasReplacementChar: segmentHasReplacementChar,
         done: i === totalSegments - 1,
       });
     }
+    metadata.hasReplacementChar = anyReplacementChar;
   }
 
   return {

@@ -53,7 +53,7 @@ import {
   allocatePdfToolbarOverflow,
   type PdfToolbarOverflowItem,
 } from '../pdf/toolbar/pdfToolbarLogic';
-import { loadMineruAssetDataUrl } from '../../services/assets';
+import * as mineruAssets from '../../services/assets';
 import { hasActiveTextSelection } from '../../utils/domSelection';
 import {
   DEFAULT_AI_CROP_QUALITY,
@@ -74,8 +74,18 @@ import {
 import { isPageDecorationBlockType } from '../../shared/typographyNormalize.cjs';
 import { htmlTableToMarkdown } from '../../utils/markdown';
 import type { BlockReparseOverrideApi } from '../../services/blockReparseOverrides';
-import type { MineruParseQualitySummary } from '../reader/parseQuality';
-import { assessMineruParseQuality } from '../reader/parseQuality';
+import type {
+  MineruParseQualityAssessment,
+  MineruParseQualityIncrementalState,
+  MineruParseQualitySummary,
+} from '../reader/parseQuality';
+import {
+  assessMineruBlockListQuality,
+  assessMineruParseQualityChunked,
+  createEmptyParseQualitySummary,
+  finalizeParseQualityIncrementalState,
+  updateParseQualityIncrementalState,
+} from '../reader/parseQuality';
 import type {
   PdfSource,
   PositionedMineruBlock,
@@ -89,13 +99,15 @@ import type {
 import { isValidBBox } from '../../utils/bbox';
 import { cn } from '../../utils/cn';
 import {
+  VirtualSizeIndex,
   areVirtualWindowsEqual,
-  getVirtualOffset,
-  resolveVirtualWindow,
   type VirtualWindow,
 } from '../../utils/virtualWindow';
 import { BlockItem } from './blockViewerContent';
-import { extractStructuredBlocksPayload } from './blockSourceExtractor';
+import {
+  extractStructuredBlocksPayload,
+  type StructuredBlocksPayload,
+} from './blockSourceExtractor';
 import { MultiBlockSelectionBar } from './MultiBlockSelectionBar';
 import {
   collectSelectedBlockIds,
@@ -117,9 +129,13 @@ import {
   DEFAULT_MAX_PINNED_SELECTION_SPAN,
   estimateBlockHeight,
   expandVirtualWindowForSelection,
+  extractBlockTextMetrics,
+  getBlockTextMetrics,
   resolveBlockListScrollTransition,
   resolvePageBlockIds,
   resolveSectionBlockIds,
+  type BlockHeightEstimateInput,
+  type BlockTextMetrics,
 } from './blockViewerWindow';
 
 export const BLOCK_TOOLBAR_COMPACT_MAX_WIDTH = 680;
@@ -229,18 +245,25 @@ export function allocateBlockToolbarOverflow(
   };
 }
 
-interface BlockViewerProps {
+export interface BlockViewerProps {
   paperId?: string;
   workspaceId?: string;
+  /** 传入后由各 BlockItem 局部订阅悬停状态，避免父组件因鼠标悬停全树重渲染。 */
+  tabId?: string;
   blocks: PositionedMineruBlock[];
+  /** 可选外部块索引 Map，传入时直接复用避免重复建表。 */
+  blockById?: ReadonlyMap<string, PositionedMineruBlock>;
   mineruPath: string;
   parsePath?: string;
   pdfSource?: PdfSource;
   translations: TranslationMap;
+  /** 可选 O(1) 译文计数，传入时直接复用而不再扫描 translations 对象。 */
+  translatedCount?: number;
   translationDisplayMode: TranslationDisplayMode;
   translationLanguageLabel: string;
   activeBlockId: string | null;
-  hoveredBlockId: string | null;
+  hoveredBlockId?: string | null;
+  onBlockHover?: (blockId: string | null) => void;
   scrollSignal: number;
   compactMode: boolean;
   showBlockMeta: boolean;
@@ -279,7 +302,55 @@ const CONTENT_MIN_SCALE = 0.85;
 const CONTENT_MAX_SCALE = 1.45;
 const CONTENT_SCALE_STEP = 0.05;
 const AI_REPAIR_CONCURRENCY_OPTIONS = [1, 2, 3, 4] as const;
-const BLOCK_ESTIMATE_TEXT_CACHE = new WeakMap<PositionedMineruBlock, string>();
+const ASYNC_PARSE_QUALITY_BLOCK_THRESHOLD = 500;
+const VISUAL_RESIZE_INVARIANT_TYPES = new Set(['image', 'table', 'equation']);
+const SCALAR_ESTIMATE_SKIP_KEYS = new Set([
+  'type',
+  'raw_type',
+  'bbox',
+  'path',
+  'img_path',
+  'image_path',
+  'image_source',
+  'table_type',
+  'table_nest_level',
+  'level',
+  'text_level',
+  'math_type',
+  'list_type',
+  'item_type',
+  'bboxCoordinateSystem',
+  'bboxPageSize',
+]);
+const BLOCK_SCALAR_METRICS_CACHE = new WeakMap<PositionedMineruBlock, BlockTextMetrics>();
+const EMPTY_POSITIONED_BLOCKS: PositionedMineruBlock[] = [];
+const EMPTY_SELECTED_ORDER_MAP = new Map<string, number>();
+const EMPTY_STRUCTURED_BLOCKS_PAYLOAD: StructuredBlocksPayload = {
+  text: '',
+  totalChars: 0,
+  blockIds: [],
+  structuredBlocks: [],
+  sectionPath: [],
+  pageRange: undefined,
+  pdfLocation: undefined,
+  selectedBlockCount: 0,
+  formulaCount: 0,
+  tableCount: 0,
+  truncated: false,
+  truncatedReason: undefined,
+  toSelectedExcerpt: () => ({
+    text: '',
+    source: 'blocks',
+    origin: 'pdf-block',
+    blockId: undefined,
+    blockIds: [],
+    structuredBlocks: [],
+    sectionPath: [],
+    pageRange: undefined,
+    pdfLocation: undefined,
+    createdAt: Date.now(),
+  }),
+};
 
 interface FrozenTextSelection {
   startBlockId: string;
@@ -287,6 +358,121 @@ interface FrozenTextSelection {
   endBlockId: string;
   endOffset: number;
   activeRange: { minIndex: number; maxIndex: number } | null;
+}
+
+function resolveOptionalAssetUrlToDataUrl(url: string): Promise<string> {
+  const resolver = (
+    mineruAssets as { resolveAssetUrlToDataUrl?: (input: string) => Promise<string> }
+  ).resolveAssetUrlToDataUrl;
+  return typeof resolver === 'function' ? resolver(url) : Promise.resolve(url);
+}
+
+function accumulateRawContentMetrics(
+  input: unknown,
+  acc: { trimmedLength: number; effectiveChars: number; explicitLineBreaks: number; parts: number },
+): void {
+  if (input == null) return;
+  if (typeof input === 'string') {
+    if (!input) return;
+    const metrics = extractBlockTextMetrics(input);
+    if (metrics.trimmedLength > 0) {
+      if (acc.parts > 0) {
+        acc.trimmedLength += 1;
+        acc.effectiveChars += 1;
+      }
+      acc.trimmedLength += metrics.trimmedLength;
+      acc.effectiveChars += metrics.effectiveChars;
+      acc.explicitLineBreaks += metrics.explicitLineBreaks;
+      acc.parts += 1;
+    }
+    return;
+  }
+  if (typeof input === 'number' || typeof input === 'boolean') {
+    const str = String(input);
+    if (acc.parts > 0) {
+      acc.trimmedLength += 1;
+      acc.effectiveChars += 1;
+    }
+    acc.trimmedLength += str.length;
+    acc.effectiveChars += str.length;
+    acc.parts += 1;
+    return;
+  }
+  if (Array.isArray(input)) {
+    for (let index = 0; index < input.length; index += 1) {
+      accumulateRawContentMetrics(input[index], acc);
+    }
+    return;
+  }
+  if (typeof input === 'object') {
+    for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+      if (SCALAR_ESTIMATE_SKIP_KEYS.has(key)) continue;
+      accumulateRawContentMetrics(value, acc);
+    }
+  }
+}
+
+function getBlockHeightEstimateInput(
+  block: PositionedMineruBlock,
+  overrideMarkdown?: string,
+): BlockHeightEstimateInput {
+  if (overrideMarkdown?.trim()) {
+    const metrics = getBlockTextMetrics({ type: block.type, plainText: overrideMarkdown });
+    return metrics
+      ? {
+          type: block.type,
+          effectiveChars: metrics.effectiveChars,
+          explicitLineBreaks: metrics.explicitLineBreaks,
+        }
+      : { type: block.type, plainText: overrideMarkdown };
+  }
+  if (block.type === 'image' || block.type === 'table' || block.type === 'equation') {
+    return { type: block.type };
+  }
+  let cached = BLOCK_SCALAR_METRICS_CACHE.get(block);
+  if (!cached) {
+    if (block.textOverride?.trim()) {
+      cached = extractBlockTextMetrics(block.textOverride);
+    } else {
+      const acc = { trimmedLength: 0, effectiveChars: 0, explicitLineBreaks: 0, parts: 0 };
+      accumulateRawContentMetrics(block.content, acc);
+      cached = {
+        trimmedLength: acc.trimmedLength,
+        effectiveChars: acc.effectiveChars,
+        explicitLineBreaks: acc.explicitLineBreaks,
+      };
+    }
+    BLOCK_SCALAR_METRICS_CACHE.set(block, cached);
+  }
+  return {
+    type: block.type,
+    effectiveChars: cached.effectiveChars,
+    explicitLineBreaks: cached.explicitLineBreaks,
+  };
+}
+
+function computeBlockRowSize(
+  blocks: readonly PositionedMineruBlock[],
+  index: number,
+  heightMap: Record<string, number>,
+  blockOverrides: Record<string, string>,
+  scale: number,
+  compactMode: boolean,
+  bilingual: boolean,
+): number {
+  const block = blocks[index];
+  if (!block) {
+    return 0;
+  }
+  const measured = heightMap[block.blockId];
+  const content =
+    measured ??
+    estimateBlockHeight(getBlockHeightEstimateInput(block, blockOverrides[block.blockId]), {
+      scale,
+      compactMode,
+      bilingual,
+    });
+  return content + (index < blocks.length - 1 ? BLOCK_ITEM_GAP_PX : 0);
 }
 
 function resolveSelectionBlockElement(
@@ -344,25 +530,6 @@ function resolveElementPointAtTextOffset(
   return { node: element, offset: element.childNodes.length };
 }
 
-function getEstimatedBlockPlainText(
-  block: PositionedMineruBlock,
-  overrideMarkdown?: string,
-): string | undefined {
-  if (overrideMarkdown?.trim()) {
-    return overrideMarkdown;
-  }
-  if (block.type === 'image' || block.type === 'table' || block.type === 'equation') {
-    return undefined;
-  }
-  const cached = BLOCK_ESTIMATE_TEXT_CACHE.get(block);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const extracted = extractTextFromMineruBlock(block);
-  BLOCK_ESTIMATE_TEXT_CACHE.set(block, extracted);
-  return extracted;
-}
-
 function clampContentScale(nextScale: number) {
   return Math.min(CONTENT_MAX_SCALE, Math.max(CONTENT_MIN_SCALE, Number(nextScale.toFixed(2))));
 }
@@ -403,7 +570,13 @@ function getScopedSelectionPayload(
     }
   }
   const firstLocatedBlock = selectedBlocks.find((block) => isValidBBox(block.bbox));
-  const pages = selectedBlocks.map((block) => block.pageIndex + 1);
+  let startPage = Infinity;
+  let endPage = -Infinity;
+  for (let index = 0; index < selectedBlocks.length; index += 1) {
+    const page = selectedBlocks[index].pageIndex + 1;
+    if (page < startPage) startPage = page;
+    if (page > endPage) endPage = page;
+  }
   const rangeRect = range.getBoundingClientRect();
   const anchorClientX =
     rangeRect.width > 0 ? rangeRect.left + rangeRect.width / 2 : rangeRect.left;
@@ -434,8 +607,8 @@ function getScopedSelectionPayload(
           bboxPageSize: firstLocatedBlock.bboxPageSize,
         }
       : undefined,
-    pageRange: pages.length
-      ? { startPage: Math.min(...pages), endPage: Math.max(...pages) }
+    pageRange: selectedBlocks.length
+      ? { startPage, endPage }
       : undefined,
   };
 }
@@ -485,15 +658,19 @@ function selectionBelongsToContainer(container: HTMLElement | null) {
 
 function BlockViewer({
   paperId, workspaceId,
+  tabId,
   blocks,
+  blockById: _externalBlockById,
   mineruPath,
   parsePath,
   pdfSource,
   translations,
+  translatedCount: translatedCountProp,
   translationDisplayMode,
   translationLanguageLabel,
   activeBlockId,
-  hoveredBlockId,
+  hoveredBlockId = null,
+  onBlockHover,
   scrollSignal,
   compactMode,
   showBlockMeta,
@@ -554,6 +731,9 @@ function BlockViewer({
     () => new Map(visibleBlocks.map((block, index) => [block.blockId, index])),
     [visibleBlocks],
   );
+  const hasVisibleBlocks = visibleBlocks.length > 0;
+  const [contentScale, setContentScale] = useState(1);
+  const bilingualReading = translationDisplayMode === 'bilingual';
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [selectedBlockIds, setSelectedBlockIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedAnchorId, setLastSelectedAnchorId] = useState<string | null>(null);
@@ -565,8 +745,18 @@ function BlockViewer({
     y: number;
     anchor: HTMLButtonElement;
   } | null>(null);
-  const selectionStateRef = useRef({ multiSelectMode, lastSelectedAnchorId, visibleBlocks });
-  selectionStateRef.current = { multiSelectMode, lastSelectedAnchorId, visibleBlocks };
+  const selectionStateRef = useRef({
+    multiSelectMode,
+    lastSelectedAnchorId,
+    visibleBlocks,
+    visibleBlockIndexById,
+  });
+  selectionStateRef.current = {
+    multiSelectMode,
+    lastSelectedAnchorId,
+    visibleBlocks,
+    visibleBlockIndexById,
+  };
   const exitMultiSelect = useCallback(() => {
     setMultiSelectMode(false);
     setSelectedBlockIds(new Set());
@@ -581,22 +771,38 @@ function BlockViewer({
     spanCappedToastShownRef.current = false;
   }, [mineruPath, exitMultiSelect]);
   useEffect(() => {
-    const visibleIds = new Set(visibleBlocks.map((block) => block.blockId));
     setSelectedBlockIds((current) => {
-      const next = new Set([...current].filter((id) => visibleIds.has(id)));
-      return next.size === current.size ? current : next;
+      if (current.size === 0) return current;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of current) {
+        if (visibleBlockIndexById.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
     });
-    setLastSelectedAnchorId((current) => current && visibleIds.has(current) ? current : null);
-  }, [visibleBlocks]);
+    setLastSelectedAnchorId((current) =>
+      current && visibleBlockIndexById.has(current) ? current : null,
+    );
+  }, [visibleBlockIndexById]);
   const handleMultiSelectBlock = useCallback((block: PositionedMineruBlock, event: ReactMouseEvent): boolean => {
     const state = selectionStateRef.current;
-    const anchorIndex = state.visibleBlocks.findIndex((item) => item.blockId === state.lastSelectedAnchorId);
+    const anchorIndex = state.lastSelectedAnchorId
+      ? (state.visibleBlockIndexById
+          ? (state.visibleBlockIndexById.get(state.lastSelectedAnchorId) ?? -1)
+          : state.visibleBlocks.findIndex((item) => item.blockId === state.lastSelectedAnchorId))
+      : -1;
     const rangeSelect = event.shiftKey && anchorIndex >= 0;
     if (!state.multiSelectMode && !event.ctrlKey && !event.metaKey && !rangeSelect) return false;
     event.preventDefault();
     setMultiSelectMode(true);
     if (rangeSelect) {
-      const endIndex = state.visibleBlocks.findIndex((item) => item.blockId === block.blockId);
+      const endIndex = state.visibleBlockIndexById
+        ? (state.visibleBlockIndexById.get(block.blockId) ?? -1)
+        : state.visibleBlocks.findIndex((item) => item.blockId === block.blockId);
       if (endIndex >= 0) {
         const ids = state.visibleBlocks.slice(Math.min(anchorIndex, endIndex), Math.max(anchorIndex, endIndex) + 1)
           .map((item) => item.blockId);
@@ -622,94 +828,173 @@ function BlockViewer({
     setLastSelectedAnchorId((current) => current === blockId ? null : current);
   }, []);
   const selectedBlocks = useMemo(
-    () => visibleBlocks.filter((block) => selectedBlockIds.has(block.blockId)),
+    () => (
+      selectedBlockIds.size === 0
+        ? EMPTY_POSITIONED_BLOCKS
+        : visibleBlocks.filter((block) => selectedBlockIds.has(block.blockId))
+    ),
     [selectedBlockIds, visibleBlocks],
   );
   const selectedOrderById = useMemo(
-    () => new Map(selectedBlocks.map((block, index) => [block.blockId, index + 1])),
+    () => (
+      selectedBlocks.length === 0
+        ? EMPTY_SELECTED_ORDER_MAP
+        : new Map(selectedBlocks.map((block, index) => [block.blockId, index + 1]))
+    ),
     [selectedBlocks],
   );
   const multiSelectTranslations =
     multiSelectSource === 'original' ? undefined : translations;
-  const multiSelectPayload = useMemo(() => extractStructuredBlocksPayload({
-    visibleBlocks,
-    selectedBlockIds,
-    blockOverrides,
-    translations: multiSelectTranslations,
-    preferredSource: multiSelectSource,
-  }), [visibleBlocks, selectedBlockIds, blockOverrides, multiSelectTranslations, multiSelectSource]);
-  const hasSelectedTranslations = selectedBlocks.some((block) => Boolean(translations[block.blockId]?.trim()));
-  const diagnosticBlocks = useMemo(
-    () => visibleBlocks.filter((block) => !isPageDecorationBlockType(block.type)).map((block) => {
-      const override = blockOverrides[block.blockId] || block.textOverride;
-      return override ? { ...block, content: { text: override }, textOverride: override } : block;
-    }),
-    [blockOverrides, visibleBlocks],
-  );
-  const diagnosticQuality = useMemo(
-    () => assessMineruParseQuality([diagnosticBlocks], { pdfjsRecoveredSlots }),
-    [diagnosticBlocks, pdfjsRecoveredSlots],
-  );
-  const diagnosticTextById = useMemo(
-    () => new Map(diagnosticBlocks.map((block) => [block.blockId, extractTextFromMineruBlock(block)])),
-    [diagnosticBlocks],
-  );
-  const hasExoticCmapCluster = diagnosticQuality.exoticCmapCount >= 3;
-  const residualBlockIds = useMemo(
-    () => diagnosticBlocks
-      .filter((block) => {
-        const text = diagnosticTextById.get(block.blockId) ?? '';
-        // eslint-disable-next-line no-misleading-character-class -- count each broken-CMap Indic code point, including combining marks.
-        return text.includes('\uFFFD') || (hasExoticCmapCluster && /[\u0D80-\u0DFF\u0900-\u0D7F\u1200-\u137F]/u.test(text));
-      })
-      .map((block) => block.blockId),
-    [diagnosticBlocks, diagnosticTextById, hasExoticCmapCluster],
-  );
+  const multiSelectPayload = useMemo(() => {
+    if (selectedBlockIds.size === 0) {
+      return EMPTY_STRUCTURED_BLOCKS_PAYLOAD;
+    }
+    return extractStructuredBlocksPayload({
+      visibleBlocks,
+      selectedBlockIds,
+      blockOverrides,
+      translations: multiSelectTranslations,
+      preferredSource: multiSelectSource,
+    });
+  }, [visibleBlocks, selectedBlockIds, blockOverrides, multiSelectTranslations, multiSelectSource]);
+  const hasSelectedTranslations =
+    selectedBlocks.length > 0 && selectedBlocks.some((block) => Boolean(translations[block.blockId]?.trim()));
+
+  const syncQualityAssessment = useMemo<MineruParseQualityAssessment | null>(() => {
+    if (visibleBlocks.length > ASYNC_PARSE_QUALITY_BLOCK_THRESHOLD) {
+      return null;
+    }
+    return assessMineruBlockListQuality(visibleBlocks, {
+      blockOverrides,
+      pdfjsRecoveredSlots,
+      blockIndexById: visibleBlockIndexById,
+    });
+  }, [blockOverrides, pdfjsRecoveredSlots, visibleBlockIndexById, visibleBlocks]);
+
+  const [asyncQualityState, setAsyncQualityState] = useState<{
+    summary: MineruParseQualitySummary;
+    residualBlockIds: string[];
+    ready: boolean;
+  }>(() => ({
+    summary: createEmptyParseQualitySummary(pdfjsRecoveredSlots),
+    residualBlockIds: [],
+    ready: false,
+  }));
+  const incrementalQualityRef = useRef<{
+    visibleBlocks: PositionedMineruBlock[];
+    blockOverrides: Record<string, string>;
+    state: MineruParseQualityIncrementalState;
+  } | null>(null);
+
   useEffect(() => {
-    onResidualQualitySummaryChange?.(diagnosticQuality);
-  }, [diagnosticQuality, onResidualQualitySummaryChange]);
-  const [blockWindow, setBlockWindow] = useState<VirtualWindow>(() =>
-    resolveVirtualWindow({
-      itemCount: visibleBlocks.length,
-      getItemSize: (index) => {
-        const block = visibleBlocks[index];
+    if (visibleBlocks.length <= ASYNC_PARSE_QUALITY_BLOCK_THRESHOLD) {
+      incrementalQualityRef.current = null;
+      return undefined;
+    }
 
-        if (!block) {
-          return 0;
+    const existing = incrementalQualityRef.current;
+    if (existing && existing.visibleBlocks === visibleBlocks) {
+      const prevOverrides = existing.blockOverrides;
+      if (prevOverrides !== blockOverrides) {
+        const changedIds = new Set<string>();
+        for (const id of Object.keys(prevOverrides)) {
+          if (prevOverrides[id] !== blockOverrides[id]) changedIds.add(id);
         }
+        for (const id of Object.keys(blockOverrides)) {
+          if (prevOverrides[id] !== blockOverrides[id]) changedIds.add(id);
+        }
+        for (const id of changedIds) {
+          const index = visibleBlockIndexById.get(id);
+          if (index !== undefined) {
+            updateParseQualityIncrementalState(existing.state, visibleBlocks[index], blockOverrides[id]);
+          }
+        }
+        existing.blockOverrides = blockOverrides;
+      }
+      const finalized = finalizeParseQualityIncrementalState(existing.state, {
+        pdfjsRecoveredSlots,
+        blockIndexById: visibleBlockIndexById,
+      });
+      setAsyncQualityState({
+        summary: finalized.summary,
+        residualBlockIds: finalized.residualBlockIds,
+        ready: true,
+      });
+      return undefined;
+    }
 
-        return (
-          estimateBlockHeight(
-            {
-              type: block.type,
-              plainText: getEstimatedBlockPlainText(block, blockOverrides[block.blockId]),
-            },
-            {
-              scale: 1,
-              compactMode,
-              bilingual: translationDisplayMode === 'bilingual',
-            },
-          ) + BLOCK_ITEM_GAP_PX
-        );
-      },
+    incrementalQualityRef.current = null;
+    const controller = new AbortController();
+    void assessMineruParseQualityChunked(visibleBlocks, {
+      blockOverrides,
+      pdfjsRecoveredSlots,
+      signal: controller.signal,
+    }).then((assessment) => {
+      if (!assessment || controller.signal.aborted) {
+        return;
+      }
+      incrementalQualityRef.current = {
+        visibleBlocks,
+        blockOverrides,
+        state: assessment.state,
+      };
+      setAsyncQualityState({
+        summary: assessment.summary,
+        residualBlockIds: assessment.residualBlockIds,
+        ready: true,
+      });
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [blockOverrides, pdfjsRecoveredSlots, visibleBlockIndexById, visibleBlocks]);
+
+  const diagnosticQuality = syncQualityAssessment
+    ? syncQualityAssessment.summary
+    : asyncQualityState.summary;
+  const residualBlockIds = syncQualityAssessment
+    ? syncQualityAssessment.residualBlockIds
+    : asyncQualityState.residualBlockIds;
+  const qualityReady = syncQualityAssessment !== null || asyncQualityState.ready;
+  useEffect(() => {
+    if (!qualityReady) return;
+    onResidualQualitySummaryChange?.(diagnosticQuality);
+  }, [diagnosticQuality, onResidualQualitySummaryChange, qualityReady]);
+
+  const heightMapRef = useRef<Record<string, number>>({});
+  const sizeIndexRef = useRef<VirtualSizeIndex | null>(null);
+  const [blockWindow, setBlockWindow] = useState<VirtualWindow>(() => {
+    const initialIndex = new VirtualSizeIndex(visibleBlocks.length, (index) =>
+      computeBlockRowSize(
+        visibleBlocks,
+        index,
+        heightMapRef.current,
+        blockOverrides,
+        contentScale,
+        compactMode,
+        bilingualReading,
+      ),
+    );
+    sizeIndexRef.current = initialIndex;
+    return initialIndex.resolveWindow({
       scrollOffset: 0,
       viewportSize: BLOCK_WINDOW_VIEWPORT_FALLBACK_PX,
       overscan: BLOCK_WINDOW_OVERSCAN,
-    }),
-  );
-  const allRenderableBlocks = useMemo(
-    () => buildRenderableBlocks(visibleBlocks, mineruPath),
-    [mineruPath, visibleBlocks],
-  );
+    });
+  });
   const renderableBlocks = useMemo(
-    () => allRenderableBlocks.slice(blockWindow.startIndex, blockWindow.endIndex),
-    [allRenderableBlocks, blockWindow.endIndex, blockWindow.startIndex],
+    () =>
+      buildRenderableBlocks(
+        visibleBlocks.slice(blockWindow.startIndex, blockWindow.endIndex),
+        mineruPath,
+      ),
+    [blockWindow.endIndex, blockWindow.startIndex, mineruPath, visibleBlocks],
   );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const blockRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const heightMapRef = useRef<Record<string, number>>({});
   const itemResizeObserverRef = useRef<ResizeObserver | null>(null);
   const windowRafRef = useRef(0);
   const selectionChangeRafRef = useRef(0);
@@ -856,12 +1141,26 @@ function BlockViewer({
 
     return extractTextFromMineruBlock(block);
   }, []);
-  const residualTargetBlocks = useMemo(
-    () => visibleBlocks.filter((block) =>
-      residualBlockIds.includes(block.blockId) && Boolean(pdfSource && isValidBBox(block.bbox)),
-    ),
-    [pdfSource, residualBlockIds, visibleBlocks],
+  const residualBlockIdSet = useMemo(
+    () => new Set(residualBlockIds),
+    [residualBlockIds],
   );
+  const residualTargetBlocks = useMemo(() => {
+    if (!pdfSource || residualBlockIdSet.size === 0) {
+      return EMPTY_POSITIONED_BLOCKS;
+    }
+    const targets: PositionedMineruBlock[] = [];
+    for (const blockId of residualBlockIds) {
+      if (!residualBlockIdSet.has(blockId)) continue;
+      const index = visibleBlockIndexById.get(blockId);
+      if (index === undefined) continue;
+      const block = visibleBlocks[index];
+      if (block && isValidBBox(block.bbox)) {
+        targets.push(block);
+      }
+    }
+    return targets;
+  }, [pdfSource, residualBlockIdSet, residualBlockIds, visibleBlockIndexById, visibleBlocks]);
   const aiRepairBatchTargets = residualTargetBlocks.slice(0, 20);
   const diagnosticDismissed = dismissedDiagnosticPaths.has(mineruPath);
 
@@ -1155,8 +1454,6 @@ function BlockViewer({
       return next;
     });
   }, []);
-  const [contentScale, setContentScale] = useState(1);
-  const bilingualReading = translationDisplayMode === 'bilingual';
   const windowParamsRef = useRef({
     visibleBlocks,
     visibleBlockIndexById,
@@ -1173,6 +1470,24 @@ function BlockViewer({
     compactMode,
     bilingual: bilingualReading,
   };
+
+  const getSizeIndex = useCallback((): VirtualSizeIndex => {
+    if (!sizeIndexRef.current) {
+      const params = windowParamsRef.current;
+      sizeIndexRef.current = new VirtualSizeIndex(params.visibleBlocks.length, (index) =>
+        computeBlockRowSize(
+          params.visibleBlocks,
+          index,
+          heightMapRef.current,
+          params.blockOverrides,
+          params.contentScale,
+          params.compactMode,
+          params.bilingual,
+        ),
+      );
+    }
+    return sizeIndexRef.current;
+  }, []);
 
   const captureTextSelectionForResize = useCallback((): boolean => {
     if (pendingFrozenSelectionRef.current) {
@@ -1278,36 +1593,26 @@ function BlockViewer({
   }, []);
 
   const getItemSize = useCallback((index: number) => {
-    const params = windowParamsRef.current;
-    const block = params.visibleBlocks[index];
-
-    if (!block) {
-      return 0;
+    const sizeIndex = sizeIndexRef.current;
+    if (sizeIndex && index >= 0 && index < sizeIndex.length) {
+      return sizeIndex.getSize(index);
     }
-
-    const measured = heightMapRef.current[block.blockId];
-    const content =
-      measured ??
-      estimateBlockHeight(
-        {
-          type: block.type,
-          plainText: getEstimatedBlockPlainText(block, params.blockOverrides[block.blockId]),
-        },
-        {
-          scale: params.contentScale,
-          compactMode: params.compactMode,
-          bilingual: params.bilingual,
-        },
-      );
-
-    return content + (index < params.visibleBlocks.length - 1 ? BLOCK_ITEM_GAP_PX : 0);
+    const params = windowParamsRef.current;
+    return computeBlockRowSize(
+      params.visibleBlocks,
+      index,
+      heightMapRef.current,
+      params.blockOverrides,
+      params.contentScale,
+      params.compactMode,
+      params.bilingual,
+    );
   }, []);
 
   const updateListWindow = useCallback((scrollOffset?: number) => {
     const scroller = listRef.current;
-    const baseWindow = resolveVirtualWindow({
-      itemCount: windowParamsRef.current.visibleBlocks.length,
-      getItemSize,
+    const sizeIndex = getSizeIndex();
+    const baseWindow = sizeIndex.resolveWindow({
       scrollOffset: scrollOffset ?? scroller?.scrollTop ?? 0,
       viewportSize: scroller?.clientHeight || BLOCK_WINDOW_VIEWPORT_FALLBACK_PX,
       overscan: BLOCK_WINDOW_OVERSCAN,
@@ -1337,6 +1642,7 @@ function BlockViewer({
           window: baseWindow,
           itemCount: windowParamsRef.current.visibleBlocks.length,
           getItemSize,
+          sizeIndex,
           anchorRange,
         })
       : { window: baseWindow, spanCapped: false };
@@ -1355,15 +1661,15 @@ function BlockViewer({
 
     setBlockWindow((current) =>
       areVirtualWindowsEqual(current, expanded.window) ? current : expanded.window);
-  }, [captureTextSelectionForResize, getItemSize, l]);
+  }, [captureTextSelectionForResize, getItemSize, getSizeIndex, l]);
   const locateEditedBlock = useCallback((block: PositionedMineruBlock) => {
     const blockId = block.blockId;
     onBlockClick(block);
-    const index = visibleBlocks.findIndex((item) => item.blockId === blockId);
+    const index = visibleBlockIndexById.get(blockId);
     const scroller = listRef.current;
-    if (scroller && index >= 0) {
+    if (scroller && index !== undefined) {
       scroller.scrollTo({
-        top: getVirtualOffset(index, getItemSize),
+        top: getSizeIndex().getOffset(index),
         behavior: smoothScroll ? 'smooth' : 'auto',
       });
       updateListWindow();
@@ -1376,17 +1682,18 @@ function BlockViewer({
       });
     }
     setFlashBlockId(blockId);
-  }, [onBlockClick, visibleBlocks, getItemSize, smoothScroll, updateListWindow]);
+  }, [onBlockClick, visibleBlockIndexById, getSizeIndex, smoothScroll, updateListWindow]);
 
   const handleNextResidualBlock = useCallback(() => {
     if (!residualBlockIds.length) return;
     const nextIndex = residualCursor % residualBlockIds.length;
     const blockId = residualBlockIds[nextIndex];
-    const block = visibleBlocks.find((item) => item.blockId === blockId);
+    const visibleIndex = visibleBlockIndexById.get(blockId);
+    const block = visibleIndex !== undefined ? visibleBlocks[visibleIndex] : undefined;
     setResidualCursor((nextIndex + 1) % residualBlockIds.length);
     if (!block) return;
     locateEditedBlock(block);
-  }, [residualBlockIds, residualCursor, visibleBlocks, locateEditedBlock]);
+  }, [residualBlockIds, residualCursor, visibleBlockIndexById, visibleBlocks, locateEditedBlock]);
 
   const scheduleListWindowUpdate = useCallback(() => {
     if (windowRafRef.current) {
@@ -1399,9 +1706,23 @@ function BlockViewer({
     });
   }, [updateListWindow]);
 
+  const prevLayoutParamsRef = useRef({
+    scale: contentScale,
+    compactMode,
+    bilingual: bilingualReading,
+  });
+  const prevOverridesRef = useRef(blockOverrides);
+
   useLayoutEffect(() => {
     const documentChanged = documentKeyRef.current !== mineruPath;
     const blocksChanged = visibleBlocksIdentityRef.current !== visibleBlocks;
+    const prevLayout = prevLayoutParamsRef.current;
+    const layoutChanged =
+      prevLayout.scale !== contentScale ||
+      prevLayout.compactMode !== compactMode ||
+      prevLayout.bilingual !== bilingualReading;
+    const overridesChanged = prevOverridesRef.current !== blockOverrides;
+    const sizeIndex = getSizeIndex();
 
     if (documentChanged || blocksChanged) {
       const scroller = listRef.current;
@@ -1414,10 +1735,7 @@ function BlockViewer({
         heightMap: heightMapRef.current,
         estimateHeight: (block) =>
           estimateBlockHeight(
-            {
-              type: block.type,
-              plainText: getEstimatedBlockPlainText(block, blockOverrides[block.blockId]),
-            },
+            getBlockHeightEstimateInput(block, blockOverrides[block.blockId]),
             {
               scale: contentScale,
               compactMode,
@@ -1428,14 +1746,95 @@ function BlockViewer({
 
       heightMapRef.current = transition.nextHeightMap;
       if (transition.reset) {
-        blockRefs.current = {};
+        const liveRefs: Record<string, HTMLDivElement | null> = {};
+        for (const [id, el] of Object.entries(blockRefs.current)) {
+          if (el && el.isConnected && visibleBlockIndexById.has(id)) {
+            liveRefs[id] = el;
+          }
+        }
+        blockRefs.current = liveRefs;
         lastScrolledRequestRef.current = null;
       }
       documentKeyRef.current = mineruPath;
       visibleBlocksIdentityRef.current = visibleBlocks;
+      prevLayoutParamsRef.current = {
+        scale: contentScale,
+        compactMode,
+        bilingual: bilingualReading,
+      };
+      prevOverridesRef.current = blockOverrides;
+
+      sizeIndex.reset(visibleBlocks.length, (index) =>
+        computeBlockRowSize(
+          visibleBlocks,
+          index,
+          heightMapRef.current,
+          blockOverrides,
+          contentScale,
+          compactMode,
+          bilingualReading,
+        ),
+      );
 
       if (scroller && Math.abs(scroller.scrollTop - transition.nextScrollTop) > 0.5) {
         scroller.scrollTop = transition.nextScrollTop;
+      }
+    } else if (layoutChanged) {
+      const onlyScaleChanged =
+        prevLayout.compactMode === compactMode && prevLayout.bilingual === bilingualReading;
+      if (onlyScaleChanged && prevLayout.scale > 0 && contentScale > 0) {
+        const scaleRatio = contentScale / prevLayout.scale;
+        const scaledHeightMap: Record<string, number> = {};
+        for (const [id, measured] of Object.entries(heightMapRef.current)) {
+          scaledHeightMap[id] = Math.max(36, Math.round(measured * scaleRatio));
+        }
+        heightMapRef.current = scaledHeightMap;
+      } else {
+        heightMapRef.current = {};
+      }
+      prevLayoutParamsRef.current = {
+        scale: contentScale,
+        compactMode,
+        bilingual: bilingualReading,
+      };
+      prevOverridesRef.current = blockOverrides;
+      sizeIndex.reset(visibleBlocks.length, (index) =>
+        computeBlockRowSize(
+          visibleBlocks,
+          index,
+          heightMapRef.current,
+          blockOverrides,
+          contentScale,
+          compactMode,
+          bilingualReading,
+        ),
+      );
+    } else if (overridesChanged) {
+      const prevOverrides = prevOverridesRef.current;
+      prevOverridesRef.current = blockOverrides;
+      const changedIds = new Set<string>();
+      for (const id of Object.keys(prevOverrides)) {
+        if (prevOverrides[id] !== blockOverrides[id]) changedIds.add(id);
+      }
+      for (const id of Object.keys(blockOverrides)) {
+        if (prevOverrides[id] !== blockOverrides[id]) changedIds.add(id);
+      }
+      for (const id of changedIds) {
+        const index = visibleBlockIndexById.get(id);
+        if (index === undefined) continue;
+        delete heightMapRef.current[id];
+        sizeIndex.setSize(
+          index,
+          computeBlockRowSize(
+            visibleBlocks,
+            index,
+            heightMapRef.current,
+            blockOverrides,
+            contentScale,
+            compactMode,
+            bilingualReading,
+          ),
+        );
       }
     }
 
@@ -1445,10 +1844,12 @@ function BlockViewer({
     blockOverrides,
     compactMode,
     contentScale,
+    getSizeIndex,
     mineruPath,
     readerFontFamily,
     translationDisplayMode,
     updateListWindow,
+    visibleBlockIndexById,
     visibleBlocks,
   ]);
 
@@ -1564,10 +1965,11 @@ function BlockViewer({
       // changed height during the drag. Reconcile all mounted blocks once.
       const measureAll = pendingResize;
       pendingResize = false;
-      const { visibleBlocks: items, visibleBlockIndexById } = windowParamsRef.current;
+      const { visibleBlocks: items, visibleBlockIndexById: currentIndexById } = windowParamsRef.current;
       const width = article.clientWidth;
       if (!width) return;
-      const resized = width !== previousWidth;
+      const prevWidth = previousWidth;
+      const resized = width !== prevWidth;
       previousWidth = width;
       const measurements: Record<string, number> = {};
       const elements = resized || measureAll
@@ -1575,7 +1977,7 @@ function BlockViewer({
         : entries.map((entry) => entry.target as HTMLElement);
       for (const element of elements) {
         const id = element?.dataset.blockId;
-        if (!element || !id || !visibleBlockIndexById.has(id)) continue;
+        if (!element || !id || !currentIndexById.has(id)) continue;
         const height = element.getBoundingClientRect().height;
         const previous = heightMapRef.current[id];
         if (height > 0 && (resized || previous == null || Math.abs(previous - height) >= 0.5)) {
@@ -1592,27 +1994,60 @@ function BlockViewer({
         return;
       }
 
-      // Find the first visible block before changing any heights in this batch.
+      // Find the first visible block before changing any heights in this batch (O(log N)).
+      const sizeIndex = getSizeIndex();
       const scrollTop = scroller.scrollTop;
       const padding = parseFloat(getComputedStyle(scroller).paddingTop) || 0;
-      let index = 0;
-      let top = padding;
-      while (index < items.length - 1) {
-        const size = getItemSize(index);
-        if (top + size > scrollTop) break;
-        top += size;
-        index++;
-      }
+      const index = sizeIndex.findIndexAtOffset(Math.max(0, scrollTop - padding));
+      const top = padding + sizeIndex.getOffset(index);
 
       if (resized) {
-        // Offscreen measurements belong to the previous column width.
-        heightMapRef.current = measurements;
+        // Scale existing offscreen measured heights linearly by column width ratio
+        // instead of discarding the whole map; freshly measured mounted blocks override.
+        const rawRatio = prevWidth > 0 && width > 0 ? prevWidth / width : 1;
+        const widthRatio = Math.min(2.5, Math.max(0.4, rawRatio));
+        const nextHeightMap: Record<string, number> = {};
+        for (const [id, prevHeight] of Object.entries(heightMapRef.current)) {
+          if (id in measurements) continue;
+          const blockIndex = currentIndexById.get(id);
+          if (blockIndex === undefined) continue;
+          const block = items[blockIndex];
+          const scaledHeight =
+            block && !VISUAL_RESIZE_INVARIANT_TYPES.has(block.type)
+              ? Math.max(36, Math.round(prevHeight * widthRatio))
+              : prevHeight;
+          nextHeightMap[id] = scaledHeight;
+          sizeIndex.setSize(
+            blockIndex,
+            scaledHeight + (blockIndex < items.length - 1 ? BLOCK_ITEM_GAP_PX : 0),
+          );
+        }
+        for (const [id, measuredHeight] of Object.entries(measurements)) {
+          nextHeightMap[id] = measuredHeight;
+          const blockIndex = currentIndexById.get(id);
+          if (blockIndex !== undefined) {
+            sizeIndex.setSize(
+              blockIndex,
+              measuredHeight + (blockIndex < items.length - 1 ? BLOCK_ITEM_GAP_PX : 0),
+            );
+          }
+        }
+        heightMapRef.current = nextHeightMap;
       } else {
-        Object.assign(heightMapRef.current, measurements);
+        for (const [id, measuredHeight] of Object.entries(measurements)) {
+          heightMapRef.current[id] = measuredHeight;
+          const blockIndex = currentIndexById.get(id);
+          if (blockIndex !== undefined) {
+            sizeIndex.setSize(
+              blockIndex,
+              measuredHeight + (blockIndex < items.length - 1 ? BLOCK_ITEM_GAP_PX : 0),
+            );
+          }
+        }
       }
-      const lastPixel = Math.max(0, getItemSize(index) - BLOCK_ITEM_GAP_PX - 1);
+      const lastPixel = Math.max(0, sizeIndex.getSize(index) - BLOCK_ITEM_GAP_PX - 1);
       const withinBlock = Math.min(scrollTop - top, lastPixel);
-      const target = padding + getVirtualOffset(index, getItemSize) + withinBlock;
+      const target = padding + sizeIndex.getOffset(index) + withinBlock;
       if (resized || restoreSelectionWindow) {
         // Commit spacers asynchronously in React + flush scroll/selection in useLayoutEffect
         // (zero flushSync synchronous reflow on drag release).
@@ -1659,10 +2094,10 @@ function BlockViewer({
   }, [
     captureTextSelectionForResize,
     flushPendingPostWindowCommit,
-    getItemSize,
+    getSizeIndex,
+    hasVisibleBlocks,
     scheduleListWindowUpdate,
     updateListWindow,
-    visibleBlocks.length,
   ]);
 
   useEffect(() => {
@@ -1674,10 +2109,16 @@ function BlockViewer({
     };
   }, []);
 
-  const translatedCount = useMemo(
-    () => Object.values(translations).filter((value) => value.trim()).length,
-    [translations],
-  );
+  const translatedCount = useMemo(() => {
+    if (typeof translatedCountProp === 'number' && Number.isFinite(translatedCountProp)) {
+      return Math.max(0, Math.floor(translatedCountProp));
+    }
+    let count = 0;
+    for (const value of Object.values(translations)) {
+      if (value.trim()) count += 1;
+    }
+    return count;
+  }, [translatedCountProp, translations]);
   const hasAnyTranslations = translatedCount > 0;
   const activeDisplayMode = hasAnyTranslations ? translationDisplayMode : 'original';
   const displayModeOptions: Array<{
@@ -1757,7 +2198,7 @@ function BlockViewer({
       observer.disconnect();
       callbacks.delete(finishPaneResize);
     };
-  }, [hideToolbar, visibleBlocks.length]);
+  }, [hideToolbar, hasVisibleBlocks]);
 
   const multiSelectLabel = l('多选块', 'Select blocks');
   const fontLabel = readerFontFamily === 'serif' ? l('衬线', 'Serif') : l('无衬线', 'Sans');
@@ -2010,8 +2451,11 @@ function BlockViewer({
             try {
               const renderable = buildRenderableBlocks([contextMenu.block], mineruPath)[0];
               let src = renderable?.assetCacheDir && renderable.assetReference
-                ? await loadMineruAssetDataUrl(renderable.assetCacheDir, renderable.assetReference)
+                ? await mineruAssets.loadMineruAssetDataUrl(renderable.assetCacheDir, renderable.assetReference)
                 : '';
+              if (src && src.startsWith('blob:')) {
+                src = await resolveOptionalAssetUrlToDataUrl(src);
+              }
               if (!src && pdfSource) src = await getPdfBlockCropDataUrl(pdfSource, contextMenu.block) || '';
               if (!src) {
                 toast.error(l('无法读取图片资源', 'Unable to load the figure image'));
@@ -2176,6 +2620,8 @@ function BlockViewer({
     }, delay);
   }, [active, clearSelectionCommitTimer, emitSelectedText, onTextSelect]);
 
+  const hasActiveBlockInVisible = activeBlockId ? visibleBlockIndexById.has(activeBlockId) : false;
+
   useLayoutEffect(() => {
     if (!active || !activeBlockId) {
       if (!activeBlockId) {
@@ -2185,16 +2631,15 @@ function BlockViewer({
     }
 
     // 同一 (activeBlockId, scrollSignal) 仅定位一次：隐藏页眉或删除块导致
-    // visibleBlocks.length 变化时，绝不能把用户拽回很久之前点击过的 activeBlockId。
+    // visibleBlocks 变化时，绝不能把用户拽回很久之前点击过的 activeBlockId。
     const scrollRequestKey = `${mineruPath}::${activeBlockId}::${scrollSignal}`;
     if (lastScrolledRequestRef.current === scrollRequestKey) {
       return undefined;
     }
 
-    const items = windowParamsRef.current.visibleBlocks;
-    const index = items.findIndex((block) => block.blockId === activeBlockId);
+    const index = windowParamsRef.current.visibleBlockIndexById.get(activeBlockId);
 
-    if (index < 0) {
+    if (index === undefined) {
       return undefined;
     }
 
@@ -2203,7 +2648,7 @@ function BlockViewer({
     const scroller = listRef.current;
 
     if (scroller) {
-      const offset = getVirtualOffset(index, getItemSize);
+      const offset = getSizeIndex().getOffset(index);
       const target = Math.max(0, offset - scroller.clientHeight / 3);
 
       if (Math.abs(scroller.scrollTop - target) > 2) {
@@ -2255,7 +2700,7 @@ function BlockViewer({
       }
       window.clearTimeout(timer);
     };
-  }, [active, activeBlockId, getItemSize, mineruPath, scrollSignal, smoothScroll, updateListWindow, visibleBlocks.length]);
+  }, [active, activeBlockId, getSizeIndex, hasActiveBlockInVisible, mineruPath, scrollSignal, smoothScroll, updateListWindow]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -2844,13 +3289,15 @@ function BlockViewer({
                 <BlockItem
                   key={renderable.block.blockId}
                   renderable={renderable}
+                  tabId={tabId}
                   paperId={paperId}
                   workspaceId={workspaceId}
                   pdfSource={pdfSource}
                   showPdfCrop={cropBlockIds.has(renderable.block.blockId)}
                   onTogglePdfCrop={() => handleToggleBlockCrop(renderable.block.blockId)}
                   active={renderable.block.blockId === activeBlockId}
-                  hovered={renderable.block.blockId === hoveredBlockId}
+                  hovered={tabId ? false : renderable.block.blockId === hoveredBlockId}
+                  onBlockHover={tabId ? undefined : onBlockHover}
                   flashing={renderable.block.blockId === flashBlockId}
                   multiSelectMode={multiSelectMode}
                   selectedOrder={selectedOrderById.get(renderable.block.blockId) ?? null}

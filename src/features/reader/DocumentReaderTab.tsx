@@ -2,7 +2,7 @@ import { Button } from '../../ui/button';
 import { useReaderAnnotationGuard } from './hooks/useReaderAnnotationGuard';
 import { useReaderAttachment } from './hooks/useReaderAttachment';
 import { attachmentSource, canUseOriginal } from './readerAttachments';
-import { useCallback, useEffect, useMemo } from 'react';
+import { memo, useCallback, useEffect, useMemo } from 'react';
 import { resolveDirtyReaderEditor } from './dirtyReaderEditor';
 import ReaderWorkspace from './ReaderWorkspace';
 import {
@@ -51,6 +51,7 @@ interface DocumentReaderTabCallbacks {
   onOpenStandalonePdf: () => void;
   onAttachTranslatedPdf?: (document: WorkspaceItem) => Promise<boolean>;
   onBridgeStateChange: (tabId: string, bridge: ReaderTabBridgeState | null) => void;
+  onMemoryEstimateChange?: (tabId: string, bytes: number) => void;
   onTranslationDisplayModeChange: (mode: TranslationDisplayMode) => void;
   onReaderFontFamilyChange?: (fontFamily: ReaderSettings['readerFontFamily']) => void;
   onNotePaperClick?: (paperId: string) => void;
@@ -125,7 +126,7 @@ function ReaderDocumentSession(props: DocumentReaderTabProps & {
   release: () => Promise<boolean>;
 }) {
   const state = useReaderTabState(props);
-  const { activeBlockId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, hoveredBlockId, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onOpenPreferences, onOpenStandalonePdf, onReaderFontFamilyChange, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, pdfData, pdfHighlightSignal, pdfSource, qaAnswerRenderMode, qaAttachments, qaError, qaGlobalSessions, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRetrievalMode, retrievalCitations, retrievalMaxRounds, retrievalRound, retrievalSteps, retrievalTrace, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRetrievalMode, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, translationTargetLanguageLabel, workspaceStage } = state;
+  const { activeBlockId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onOpenPreferences, onOpenStandalonePdf, onReaderFontFamilyChange, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, pdfData, pdfHighlightSignal, pdfSource, qaAnswerRenderMode, qaAttachments, qaError, qaGlobalSessions, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRetrievalMode, retrievalCitations, retrievalMaxRounds, retrievalRound, retrievalSteps, retrievalTrace, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRetrievalMode, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, tabId, translationTargetLanguageLabel, workspaceStage } = state;
 
   useEffect(() => {
     localeRef.current = locale;
@@ -137,7 +138,7 @@ function ReaderDocumentSession(props: DocumentReaderTabProps & {
   const notesApi = useReaderNotes(state, documentApi);
   const annotationsApi = useReaderAnnotations(state, documentApi, notesApi);
   const qaApi = useReaderQa(state, documentApi, summaryApi, notesApi, annotationsApi);
-  const { activeBlockSummary, annotationSaveDirectory, availablePdfOptions, blockReparse, blockTranslations, canOpenOriginalPdf, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleBlocksReparseApplied, handleCancelDocumentTranslation, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, mineruOutlineIndex, originalPdfPath, pdfReadingHeatmap, pdfScrollPosition, resetLayout, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal } = documentApi;
+  const { activeBlockSummary, annotationSaveDirectory, availablePdfOptions, blockById, blockReparse, blockTranslations, canOpenOriginalPdf, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleBlocksReparseApplied, handleCancelDocumentTranslation, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, mineruOutlineIndex, originalPdfPath, pdfReadingHeatmap, pdfScrollPosition, resetLayout, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal } = documentApi;
   const { handleGeneratePaperSummary } = summaryApi;
   const { activeExcerptCard, canReidentifyDistillPreview, reidentifiableDistillBlockIds, commitDistillPreview, distillCommitting, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleDistillSelectionToNote, handleGenerateDistillPreview, handlePatchDistillPreview, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote } = notesApi;
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt, handleSelectAnnotation, handleTextSelect } = annotationsApi;
@@ -302,6 +303,7 @@ function ReaderDocumentSession(props: DocumentReaderTabProps & {
           </div>
         )}
         <ReaderWorkspace
+          tabId={tabId}
           onPdfPageCountChange={handlePdfPageCountChange}
           onPdfDocumentErrorChange={handlePdfDocumentErrorChange}
           active={isActive}
@@ -352,6 +354,7 @@ function ReaderDocumentSession(props: DocumentReaderTabProps & {
           onPdfScrollPositionChange={handlePdfScrollPositionChange}
           onPdfReadingHeatmapChange={handlePdfReadingHeatmapChange}
           blocks={flatBlocks}
+          blockById={blockById}
           mineruOutlineIndex={mineruOutlineIndex}
           translations={blockTranslations}
           blockReparse={blockReparse}
@@ -360,7 +363,6 @@ function ReaderDocumentSession(props: DocumentReaderTabProps & {
           translationDisplayMode={settings.translationDisplayMode}
           translationLanguageLabel={translationTargetLanguageLabel}
           activeBlockId={activeBlockId}
-          hoveredBlockId={hoveredBlockId}
           activePdfHighlight={activePdfHighlight}
           pdfHighlightSignal={pdfHighlightSignal}
           blockScrollSignal={blockScrollSignal}
@@ -384,7 +386,6 @@ function ReaderDocumentSession(props: DocumentReaderTabProps & {
           resizingSplit={isDraggingSplitter}
           onStartResize={handleSplitResizeStart}
           onResetLayout={resetLayout}
-          onPdfBlockHover={handlePdfBlockHover}
           onPdfBlockSelect={handlePdfBlockSelect}
           onBlockClick={handleBlockClick}
           onAddBlockToNote={handleAddBlockToNote}
@@ -531,5 +532,5 @@ function ReaderDocumentSession(props: DocumentReaderTabProps & {
     );
 }
 
-export default DocumentReaderTab;
+export default memo(DocumentReaderTab);
 

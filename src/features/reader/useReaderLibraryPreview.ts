@@ -8,7 +8,11 @@ import {
   type SetStateAction,
 } from 'react';
 
-import { readMineruParseEdits } from '../../services/desktop';
+import {
+  listLocalDirectoryFiles,
+  readLocalTextFileIfExists,
+  readMineruParseEdits,
+} from '../../services/desktop';
 import { updateLibraryPaper } from '../../services/library';
 import { applyMineruBlockEdits, sanitizeMineruBlockEdits } from '../../services/parseEdits';
 import {
@@ -29,6 +33,7 @@ import type {
   LiteraturePaperTaskState,
 } from '../../types/library';
 import { getFileNameFromPath } from '../../utils/text';
+import { buildMineruCachePathCandidates } from '../../utils/mineruCache';
 import { loadPaperHistory } from '../../utils/paperHistory';
 import {
   flattenMineruPages,
@@ -36,8 +41,10 @@ import {
 } from '../../services/mineru';
 import {
   resolveSummaryOutputLanguage,
+  SUMMARY_PROMPT_VERSION,
 } from '../../services/summarySource';
 import {
+  buildPaperSummarySourceKey,
   buildSummaryModelKey,
 } from './documentReaderSummarySource';
 import {
@@ -70,6 +77,40 @@ import {
 } from './readerShared';
 
 type LocaleTextFn = <T,>(zh: T, en: T) => T;
+
+function arePreviewOperationsEqual(
+  left: LiteraturePaperTaskState | null | undefined,
+  right: LiteraturePaperTaskState | null | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.kind === right.kind
+    && left.status === right.status
+    && left.message === right.message
+    && left.completed === right.completed
+    && left.total === right.total
+  );
+}
+
+function areLibraryPreviewStatesShallowEqual(
+  left: LibraryPreviewState | undefined,
+  right: LibraryPreviewState,
+): boolean {
+  if (!left) return false;
+  return (
+    left.summary === right.summary
+    && left.loading === right.loading
+    && left.error === right.error
+    && left.hasBlocks === right.hasBlocks
+    && left.blockCount === right.blockCount
+    && left.currentPdfName === right.currentPdfName
+    && left.currentJsonName === right.currentJsonName
+    && left.statusMessage === right.statusMessage
+    && left.sourceKey === right.sourceKey
+    && arePreviewOperationsEqual(left.operation, right.operation)
+  );
+}
 
 type CreatePaperTaskState = (
   kind: LiteraturePaperTaskKind,
@@ -173,6 +214,10 @@ export function useReaderLibraryPreview({
   const [libraryTranslationSnapshots, setLibraryTranslationSnapshots] = useState<
     Record<string, ReaderDocumentTranslationSnapshot>
   >({});
+  const libraryPreviewStatesRef = useRef(libraryPreviewStates);
+  libraryPreviewStatesRef.current = libraryPreviewStates;
+  const itemParseStatusMapRef = useRef(itemParseStatusMap);
+  itemParseStatusMapRef.current = itemParseStatusMap;
 
   useEffect(() => subscribeTranslationCacheChanges((item, language, cleared) => {
     if (!cleared) return;
@@ -289,7 +334,34 @@ export function useReaderLibraryPreview({
       ).catch(() => undefined);
     }
 
-    if (payload.item.source === 'native-library' && payload.hasBlocks) {
+    const workspaceId = payload.item.workspaceId;
+    const existingState = libraryPreviewStatesRef.current[workspaceId];
+    const hasSummary = Object.prototype.hasOwnProperty.call(payload, 'summary');
+    const hasLoading = Object.prototype.hasOwnProperty.call(payload, 'loading');
+    const hasError = Object.prototype.hasOwnProperty.call(payload, 'error');
+    const hasOperation = Object.prototype.hasOwnProperty.call(payload, 'operation');
+
+    const nextState: LibraryPreviewState = {
+      summary: hasSummary ? payload.summary ?? null : existingState?.summary ?? null,
+      loading: hasLoading ? Boolean(payload.loading) : false,
+      error: hasError ? payload.error ?? '' : '',
+      operation: hasOperation ? payload.operation ?? null : existingState?.operation ?? null,
+      hasBlocks: payload.hasBlocks,
+      blockCount: payload.blockCount,
+      currentPdfName: payload.currentPdfName,
+      currentJsonName: payload.currentJsonName,
+      statusMessage: payload.statusMessage,
+      sourceKey: payload.sourceKey,
+    };
+
+    const parseStatusChanged = itemParseStatusMapRef.current[workspaceId] !== payload.hasBlocks;
+    const previewStateChanged = !areLibraryPreviewStatesShallowEqual(existingState, nextState);
+
+    if (!parseStatusChanged && !previewStateChanged) {
+      return;
+    }
+
+    if (payload.item.source === 'native-library' && payload.hasBlocks && parseStatusChanged) {
       window.dispatchEvent(
         new CustomEvent('paperquay:native-mineru-status-updated', {
           detail: {
@@ -300,34 +372,36 @@ export function useReaderLibraryPreview({
       );
     }
 
-    setItemParseStatusMap((current) => ({
-      ...current,
-      [payload.item.workspaceId]: payload.hasBlocks,
-    }));
-
-    setLibraryPreviewStates((current) => {
-      const existingState = current[payload.item.workspaceId];
-      const hasSummary = Object.prototype.hasOwnProperty.call(payload, 'summary');
-      const hasLoading = Object.prototype.hasOwnProperty.call(payload, 'loading');
-      const hasError = Object.prototype.hasOwnProperty.call(payload, 'error');
-      const hasOperation = Object.prototype.hasOwnProperty.call(payload, 'operation');
-
-      return {
-        ...current,
-        [payload.item.workspaceId]: {
-          summary: hasSummary ? payload.summary ?? null : existingState?.summary ?? null,
-          loading: hasLoading ? Boolean(payload.loading) : false,
-          error: hasError ? payload.error ?? '' : '',
-          operation: hasOperation ? payload.operation ?? null : existingState?.operation ?? null,
-          hasBlocks: payload.hasBlocks,
-          blockCount: payload.blockCount,
-          currentPdfName: payload.currentPdfName,
-          currentJsonName: payload.currentJsonName,
-          statusMessage: payload.statusMessage,
-          sourceKey: payload.sourceKey,
-        },
+    if (parseStatusChanged) {
+      itemParseStatusMapRef.current = {
+        ...itemParseStatusMapRef.current,
+        [workspaceId]: payload.hasBlocks,
       };
-    });
+      setItemParseStatusMap((current) =>
+        current[workspaceId] === payload.hasBlocks
+          ? current
+          : {
+              ...current,
+              [workspaceId]: payload.hasBlocks,
+            },
+      );
+    }
+
+    if (previewStateChanged) {
+      libraryPreviewStatesRef.current = {
+        ...libraryPreviewStatesRef.current,
+        [workspaceId]: nextState,
+      };
+      setLibraryPreviewStates((current) => {
+        if (areLibraryPreviewStatesShallowEqual(current[workspaceId], nextState)) {
+          return current;
+        }
+        return {
+          ...current,
+          [workspaceId]: nextState,
+        };
+      });
+    }
   }, [persistNativeLibraryOverview]);
 
   const findExistingMineruJson = useCallback(
@@ -659,6 +733,91 @@ export function useReaderLibraryPreview({
     [settings.mineruCacheDir],
   );
 
+  /**
+   * 仅通过轻量元数据与磁盘已缓存概览文件探测概览（不读取 20,000 块 JSON、不构建 summaryBlockInputs），
+   * 专供文库单击选中（allowGenerate: false）零卡顿快路径使用。
+   */
+  const tryLoadCachedSummaryWithoutBlocks = useCallback(
+    async (
+      item: WorkspaceItem,
+      hintSourceKeys: string[],
+    ): Promise<{ summary: PaperSummary; matchedSourceKey: string } | null> => {
+      const summaryLanguage = resolveSummaryOutputLanguage(settings);
+      const modelKey = buildSummaryModelKey(summaryModelPreset);
+      const candidateKeys = new Set<string>();
+      for (const hint of hintSourceKeys) {
+        if (hint.trim()) {
+          candidateKeys.add(hint.trim());
+        }
+      }
+      if (settings.summarySourceMode === 'pdf-text' && item.localPdfPath?.trim()) {
+        const pdfKey = buildPaperSummarySourceKey({
+          item,
+          promptVersion: SUMMARY_PROMPT_VERSION,
+          summaryLanguage,
+          summarySourceMode: 'pdf-text',
+          pdfSignature: `local:${item.localPdfPath.trim()}`,
+          modelKey,
+        });
+        if (pdfKey) {
+          candidateKeys.add(pdfKey);
+        }
+      }
+
+      const keyList = Array.from(candidateKeys);
+      const primaryKey = keyList[0] ?? `${item.itemKey || item.workspaceId}::preview`;
+      const directHit = await tryLoadSavedPreviewSummary(
+        item,
+        primaryKey,
+        keyList.slice(1),
+      ).catch(() => null);
+      if (directHit) {
+        return directHit;
+      }
+
+      const cacheDir = settings.mineruCacheDir.trim();
+      if (!cacheDir) {
+        return null;
+      }
+
+      const expectedMode = settings.summarySourceMode === 'pdf-text' ? 'pdf-text' : 'mineru-markdown';
+      const expectedModelSuffix = modelKey ? `::model:${modelKey}` : '';
+      const validPrefixes = [item.itemKey?.trim(), item.workspaceId?.trim()].filter(Boolean) as string[];
+
+      for (const cachePaths of buildMineruCachePathCandidates(cacheDir, item)) {
+        const files = await listLocalDirectoryFiles(cachePaths.summariesDir, 'json').catch(() => []);
+        if (!files || files.length === 0) {
+          continue;
+        }
+        const sorted = [...files].sort((left, right) => (right.modifiedAtMs ?? 0) - (left.modifiedAtMs ?? 0));
+        for (const entry of sorted) {
+          try {
+            const raw = await readLocalTextFileIfExists(entry.path);
+            if (!raw) continue;
+            const parsed = JSON.parse(raw) as { sourceKey?: unknown; summary?: unknown } | null;
+            if (!parsed || typeof parsed !== 'object' || !parsed.summary || typeof parsed.sourceKey !== 'string') {
+              continue;
+            }
+            const key = parsed.sourceKey.trim();
+            if (!key) continue;
+            const matchesItem = validPrefixes.some((prefix) => key.startsWith(`${prefix}::`));
+            const matchesMeta =
+              key.includes(`::${SUMMARY_PROMPT_VERSION}::${summaryLanguage}::${expectedMode}::`)
+              && (!expectedModelSuffix || key.endsWith(expectedModelSuffix));
+            if (matchesItem && matchesMeta) {
+              return { summary: parsed.summary as PaperSummary, matchedSourceKey: key };
+            }
+          } catch {
+            continue;
+          }
+        }
+      }
+
+      return null;
+    },
+    [settings, summaryModelPreset, tryLoadSavedPreviewSummary],
+  );
+
   const generateLibraryPreview = useCallback(
     async (
       item: WorkspaceItem,
@@ -697,6 +856,111 @@ export function useReaderLibraryPreview({
 
       const requestId = (libraryPreviewRequestIdRef.current[item.workspaceId] ?? 0) + 1;
       libraryPreviewRequestIdRef.current[item.workspaceId] = requestId;
+
+      // 文库被动预览（allowGenerate: false）：严禁全量读取/展平 20,000 块或构建 summaryBlockInputs，
+      // 仅检查阅读历史、轻量磁盘概览缓存与 O(1) MinerU 存在性 stat。
+      if (!allowGenerate) {
+        try {
+          const pdfName = item.localPdfPath ? getFileNameFromPath(item.localPdfPath) : noPdfLoadedText;
+          const history = !item.sourceRevision ? loadPaperHistory(item.workspaceId) : null;
+          const knownParsed = itemParseStatusMapRef.current[item.workspaceId];
+          const hasMineruOutput = typeof knownParsed === 'boolean'
+            ? knownParsed
+            : await hasExistingMineruOutput(item, {
+                autoLoadSiblingJson: settings.autoLoadSiblingJson,
+                mineruCacheDir: settings.mineruCacheDir,
+              }).catch(() => false);
+
+          if (libraryPreviewRequestIdRef.current[item.workspaceId] !== requestId) {
+            return 'skipped';
+          }
+
+          const currentJsonName =
+            cachedState?.currentJsonName
+            || (history?.lastMineruPath ? getFileNameFromPath(history.lastMineruPath) : '')
+            || (hasMineruOutput ? 'content_list_v2.json' : (settings.autoLoadSiblingJson ? notLoadedText : noJsonLoadedText));
+
+          if (!force && history?.paperSummary) {
+            const sourceKey = history.paperSummarySourceKey || cachedState?.sourceKey || '';
+            setLibraryPreviewStates((current) => ({
+              ...current,
+              [item.workspaceId]: {
+                summary: history.paperSummary,
+                loading: false,
+                error: '',
+                operation: current[item.workspaceId]?.operation ?? null,
+                hasBlocks: hasMineruOutput || Boolean(history.lastMineruPath) || Boolean(cachedState?.hasBlocks),
+                blockCount: current[item.workspaceId]?.blockCount ?? 0,
+                currentPdfName: pdfName,
+                currentJsonName,
+                statusMessage: l('已从阅读历史恢复概览', 'Overview restored from reading history'),
+                sourceKey,
+              },
+            }));
+            void persistNativeLibraryOverview(item, history.paperSummary, sourceKey).catch(() => undefined);
+            return 'loaded';
+          }
+
+          const cachedSummaryResult = force
+            ? null
+            : await tryLoadCachedSummaryWithoutBlocks(item, [
+                history?.paperSummarySourceKey ?? '',
+                cachedState?.sourceKey ?? '',
+              ]);
+
+          if (libraryPreviewRequestIdRef.current[item.workspaceId] !== requestId) {
+            return 'skipped';
+          }
+
+          if (cachedSummaryResult?.summary) {
+            const matchedKey = cachedSummaryResult.matchedSourceKey || cachedState?.sourceKey || '';
+            setLibraryPreviewStates((current) => ({
+              ...current,
+              [item.workspaceId]: {
+                summary: cachedSummaryResult.summary,
+                loading: false,
+                error: '',
+                operation: current[item.workspaceId]?.operation ?? null,
+                hasBlocks: hasMineruOutput || Boolean(cachedState?.hasBlocks),
+                blockCount: current[item.workspaceId]?.blockCount ?? 0,
+                currentPdfName: pdfName,
+                currentJsonName,
+                statusMessage: l('已加载缓存概览', 'Loaded the cached overview'),
+                sourceKey: matchedKey,
+              },
+            }));
+            void persistNativeLibraryOverview(item, cachedSummaryResult.summary, matchedKey).catch(() => undefined);
+            return 'loaded';
+          }
+
+          setLibraryPreviewStates((current) => ({
+            ...current,
+            [item.workspaceId]: {
+              summary: null,
+              loading: false,
+              error: '',
+              operation: current[item.workspaceId]?.operation ?? null,
+              hasBlocks: hasMineruOutput,
+              blockCount: current[item.workspaceId]?.blockCount ?? 0,
+              currentPdfName: pdfName,
+              currentJsonName,
+              statusMessage: hasMineruOutput
+                ? l(
+                    '结构化内容已就绪，可以手动生成概览。',
+                    'Structured content is ready. You can generate the overview manually.',
+                  )
+                : l(
+                    '尚未检测到结构化结果，请手动选择 JSON 或执行 MinerU 解析。',
+                    'No structured result detected yet. Choose a JSON file or run MinerU parsing.',
+                  ),
+              sourceKey: current[item.workspaceId]?.sourceKey ?? '',
+            },
+          }));
+          return 'skipped';
+        } catch {
+          return 'skipped';
+        }
+      }
 
       setLibraryPreviewStates((current) => ({
         ...current,
@@ -1017,6 +1281,7 @@ export function useReaderLibraryPreview({
       l,
       libraryPreviewStates,
       loadLibraryPreviewBlocks,
+      noJsonLoadedText,
       noPdfLoadedText,
       notLoadedText,
       persistNativeLibraryOverview,
@@ -1026,6 +1291,7 @@ export function useReaderLibraryPreview({
       setPreferredPreferencesSection,
       settings,
       summaryModelPreset,
+      tryLoadCachedSummaryWithoutBlocks,
       tryLoadSavedPreviewSummary,
     ],
   );

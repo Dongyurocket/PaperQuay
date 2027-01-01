@@ -1,7 +1,28 @@
-import katex from 'katex';
-
-import { createAcademicKatexOptions, preprocessLatexForKatex } from './katexConfig.ts';
+import { renderAcademicKatex } from './katexConfig.ts';
 import { isLikelyCurrencySpan, normalizeRawLatexExpression } from './markdown.ts';
+
+const TABLE_HTML_CACHE_MAX_ENTRIES = 200;
+const TABLE_HTML_CACHE_MAX_INPUT_LENGTH = 512 * 1024;
+const tableHtmlCache = new Map<string, string>();
+
+let sharedDomParser: DOMParser | null = null;
+let sharedDomParserCtor: typeof DOMParser | null = null;
+
+function getSharedDomParser(): DOMParser | null {
+  if (typeof DOMParser === 'undefined') {
+    return null;
+  }
+  if (sharedDomParser && sharedDomParserCtor === DOMParser) {
+    return sharedDomParser;
+  }
+  sharedDomParserCtor = DOMParser;
+  sharedDomParser = new DOMParser();
+  return sharedDomParser;
+}
+
+export function clearTableHtmlCache(): void {
+  tableHtmlCache.clear();
+}
 
 const ALLOWED_TABLE_TAGS = new Set([
   'table',
@@ -193,11 +214,15 @@ function sanitizeNode(node: Node): void {
 }
 
 export function sanitizeMineruTableHtml(html: string): string {
-  if (!html.trim() || typeof window === 'undefined' || typeof DOMParser === 'undefined') {
+  if (!html.trim() || typeof window === 'undefined') {
     return '';
   }
 
-  const parser = new DOMParser();
+  const parser = getSharedDomParser();
+  if (!parser) {
+    return '';
+  }
+
   const documentNode = parser.parseFromString(escapeCellMathComparisons(html), 'text/html');
 
   for (const child of Array.from(documentNode.body.childNodes)) {
@@ -268,21 +293,14 @@ function escapeCellMathComparisons(html: string): string {
 }
 
 function renderSingleTableMathExpression(expression: string, displayMode: boolean): string {
-  const cleaned = preprocessLatexForKatex(normalizeRawLatexExpression(expression), { displayMode });
-  if (!cleaned) {
+  const normalized = normalizeRawLatexExpression(expression);
+  if (!normalized) {
     return '';
   }
-  return katex.renderToString(
-    cleaned,
-    createAcademicKatexOptions({
-      displayMode,
-      throwOnError: false,
-      trust: false,
-    }),
-  );
+  return renderAcademicKatex(normalized, { displayMode }).html;
 }
 
-function transformTextNodeMath(textNode: Text, parser: DOMParser): void {
+function transformTextNodeMath(textNode: Text, mathTemplate: HTMLTemplateElement): void {
   const rawText = textNode.nodeValue ?? '';
   if (!rawText || (!rawText.includes('$') && !rawText.includes('\\(') && !rawText.includes('\\['))) {
     return;
@@ -314,10 +332,8 @@ function transformTextNodeMath(textNode: Text, parser: DOMParser): void {
       fragment.appendChild(ownerDocument.createTextNode(rawText.slice(cursor, start)));
     }
 
-    const parsedMath = parser.parseFromString(renderedHtml, 'text/html');
-    for (const mathChild of Array.from(parsedMath.body.childNodes)) {
-      fragment.appendChild(ownerDocument.importNode(mathChild, true));
-    }
+    mathTemplate.innerHTML = renderedHtml;
+    fragment.appendChild(ownerDocument.importNode(mathTemplate.content, true));
 
     cursor = end;
     mutated = true;
@@ -339,7 +355,7 @@ function transformTextNodeMath(textNode: Text, parser: DOMParser): void {
  * 仅遍历 DOM 文本节点并跳过已渲染的 `.katex` 子树，避免 XSS 风险。
  */
 export function renderMathInSanitizedTableHtml(sanitizedHtml: string): string {
-  if (!sanitizedHtml.trim() || typeof window === 'undefined' || typeof DOMParser === 'undefined') {
+  if (!sanitizedHtml.trim() || typeof window === 'undefined') {
     return sanitizedHtml;
   }
 
@@ -347,8 +363,13 @@ export function renderMathInSanitizedTableHtml(sanitizedHtml: string): string {
     return sanitizedHtml;
   }
 
-  const parser = new DOMParser();
+  const parser = getSharedDomParser();
+  if (!parser) {
+    return sanitizedHtml;
+  }
+
   const documentNode = parser.parseFromString(sanitizedHtml, 'text/html');
+  const mathTemplate = documentNode.createElement('template');
 
   const textNodes: Text[] = [];
   const collectTextNodes = (node: Node) => {
@@ -370,7 +391,7 @@ export function renderMathInSanitizedTableHtml(sanitizedHtml: string): string {
   collectTextNodes(documentNode.body);
 
   for (const textNode of textNodes) {
-    transformTextNodeMath(textNode, parser);
+    transformTextNodeMath(textNode, mathTemplate);
   }
 
   return documentNode.body.innerHTML;
@@ -378,13 +399,37 @@ export function renderMathInSanitizedTableHtml(sanitizedHtml: string): string {
 
 /**
  * 严格遵循「先白名单 DOM 清洗 → 再仅对纯文本节点注入可信 KaTeX（trust: false）」顺序。
+ * 对清洗+公式渲染结果启用有界 LRU 缓存（上限 200 条）。
  */
 export function sanitizeAndRenderMineruTableHtml(rawHtml: string): string {
-  const sanitized = sanitizeMineruTableHtml(rawHtml);
-  if (!sanitized) {
+  if (!rawHtml || !rawHtml.trim() || typeof window === 'undefined' || typeof DOMParser === 'undefined') {
     return '';
   }
-  return renderMathInSanitizedTableHtml(sanitized);
+
+  const canCache = rawHtml.length <= TABLE_HTML_CACHE_MAX_INPUT_LENGTH;
+  if (canCache) {
+    const cached = tableHtmlCache.get(rawHtml);
+    if (cached !== undefined) {
+      tableHtmlCache.delete(rawHtml);
+      tableHtmlCache.set(rawHtml, cached);
+      return cached;
+    }
+  }
+
+  const sanitized = sanitizeMineruTableHtml(rawHtml);
+  const rendered = sanitized ? renderMathInSanitizedTableHtml(sanitized) : '';
+
+  if (canCache) {
+    if (tableHtmlCache.size >= TABLE_HTML_CACHE_MAX_ENTRIES) {
+      const oldestKey = tableHtmlCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        tableHtmlCache.delete(oldestKey);
+      }
+    }
+    tableHtmlCache.set(rawHtml, rendered);
+  }
+
+  return rendered;
 }
 
 const SANDBOX_FORBIDDEN_WITH_SUBTREE = new Set([
@@ -468,8 +513,8 @@ export function sanitizeHtmlAnswerFragment(rawHtml: string): string {
     return '';
   }
 
-  if (typeof DOMParser !== 'undefined') {
-    const parser = new DOMParser();
+  const parser = getSharedDomParser();
+  if (parser) {
     const doc = parser.parseFromString(`<!doctype html><html><body>${rawHtml}</body></html>`, 'text/html');
     sanitizeAnswerTree(doc.body);
     return doc.body.innerHTML;

@@ -16,10 +16,22 @@ function isEscaped(text, index) {
   return count % 2 === 1;
 }
 
+const PROSE_DELIMITER_TEST = /[`$\\]/;
+const CLEAN_TYPOGRAPHY_NEEDED_TEST = /[^\t\n\r\x20-\x7E]/;
+const SYMBOL_PUA_TEST = /[\uF020-\uF0FF]/;
+const ADOBE_BRACKET_TEST = /[\uF8EB-\uF8FE]/;
+const LIGATURE_TEST = /[ﬁﬂﬀﬃﬄﬅﬆ]/;
+const LIGATURE_PATTERN = /[ﬁﬂﬀﬃﬄﬅﬆ]/g;
+const TRUNCATED_MATH_TEST = /[\uD400-\uD7A3]/;
+const DETACHED_ACCENT_TEST = /[\u0300-\u0308\u030A\u030C]/;
+
 /** Apply a transform only outside matched code and math delimiters.
  * @param {string} text @param {(value: string) => string} transform @returns {string}
  */
 function transformProse(text, transform) {
+  if (!text || !PROSE_DELIMITER_TEST.test(text)) {
+    return transform(text);
+  }
   let output = '';
   let start = 0;
   let index = 0;
@@ -134,6 +146,7 @@ const ADOBE_BRACKETS = Object.freeze({
 });
 
 function restoreTruncatedMathAlphanumerics(text) {
+  if (!TRUNCATED_MATH_TEST.test(text)) return text;
   if ((text.match(/[\uAC00-\uD3FF]/g)?.length ?? 0) >= 2) return text;
   return text.replace(/[\uD400-\uD7A3]/g, (ch, offset) => {
     if (/[\uAC00-\uD3FF]/.test(text.slice(Math.max(0, offset - 3), offset + 4))) return ch;
@@ -143,30 +156,58 @@ function restoreTruncatedMathAlphanumerics(text) {
   });
 }
 
-/** @param {string} text @returns {string} */
-function cleanTypography(text) {
-  const cleaned = text.replace(/(^|\n)([ \t]*)[\uF06C\uF075\uF076\uF0A7\uF0A8\uF0B7\uF0D8\uF0FC][ \t]+(?=\S)/g, '$1$2• ')
-    .replace(/([\p{L}\p{N}])([ \t]*)<sup>[\uF0E0\uF0DE\uF0DF\uF0E8]<\/sup>([ \t]*)(?=[\p{L}\p{N}])/gu, '$1$2<sup>→</sup>$3')
-    .replace(/([\p{L}\p{N}])([ \t]*)[\uF0E0\uF0DE\uF0DF\uF0E8]([ \t]*)(?=[\p{L}\p{N}])/gu, '$1$2→$3')
-    .replace(/[\uF020-\uF0FF]/g, (ch) => SYMBOL_GLYPHS[ch] || ch)
-    .replace(/[\uF8EB-\uF8FE]/g, (ch) => ADOBE_BRACKETS[ch] || ch)
-    .replace(/[ﬁﬂﬀﬃﬄﬅﬆ]/g, (ch) => LIGATURES[ch])
+/** Core glyph/noise cleanup without C7 prose re-scanning.
+ * @param {string} text @returns {string}
+ */
+function cleanTypographyCore(text) {
+  if (!text || !CLEAN_TYPOGRAPHY_NEEDED_TEST.test(text)) {
+    return text;
+  }
+
+  let current = text;
+  if (SYMBOL_PUA_TEST.test(current)) {
+    current = current
+      .replace(/(^|\n)([ \t]*)[\uF06C\uF075\uF076\uF0A7\uF0A8\uF0B7\uF0D8\uF0FC][ \t]+(?=\S)/g, '$1$2• ')
+      .replace(/([\p{L}\p{N}])([ \t]*)<sup>[\uF0E0\uF0DE\uF0DF\uF0E8]<\/sup>([ \t]*)(?=[\p{L}\p{N}])/gu, '$1$2<sup>→</sup>$3')
+      .replace(/([\p{L}\p{N}])([ \t]*)[\uF0E0\uF0DE\uF0DF\uF0E8]([ \t]*)(?=[\p{L}\p{N}])/gu, '$1$2→$3')
+      .replace(/[\uF020-\uF0FF]/g, (ch) => SYMBOL_GLYPHS[ch] || ch);
+  }
+  if (ADOBE_BRACKET_TEST.test(current)) {
+    current = current.replace(/[\uF8EB-\uF8FE]/g, (ch) => ADOBE_BRACKETS[ch] || ch);
+  }
+  if (LIGATURE_TEST.test(current)) {
+    current = current.replace(LIGATURE_PATTERN, (ch) => LIGATURES[ch]);
+  }
+  current = current
     .replace(/[\u00A0\u2000-\u200A\u202F\u205F]/g, ' ')
     // eslint-disable-next-line no-misleading-character-class -- noncharacters and variation selectors are intentionally removed
     .replace(/[\uFDD0-\uFDEF\uFFFE\uFFFF\uFE00]/g, '');
-  const restored = restoreTruncatedMathAlphanumerics(cleaned);
-  const normalized = restored
-    .replace(/(\s)([\u0300-\u0308\u030A\u030C])([A-Za-z\u0370-\u03FF\u{1D400}-\u{1D7FF}])/gu, '$1$3$2')
-    // eslint-disable-next-line no-control-regex -- 剥离 PDF/OCR 泄漏的软连字符、零宽字符与非空白控制字符
-    .replace(/[\u00AD\u200B-\u200D\uFEFF\u2060\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
-  return tightenInlineCompoundHyphens(repairClosedLigatureFDrop(normalized));
+  if (TRUNCATED_MATH_TEST.test(current)) {
+    current = restoreTruncatedMathAlphanumerics(current);
+  }
+  if (DETACHED_ACCENT_TEST.test(current)) {
+    current = current.replace(/(\s)([\u0300-\u0308\u030A\u030C])([A-Za-z\u0370-\u03FF\u{1D400}-\u{1D7FF}])/gu, '$1$3$2');
+  }
+  // eslint-disable-next-line no-control-regex -- 剥离 PDF/OCR 泄漏的软连字符、零宽字符与非空白控制字符
+  return current.replace(/[\u00AD\u200B-\u200D\uFEFF\u2060\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+}
+
+/** @param {string} text @returns {string} */
+function cleanTypography(text) {
+  return applyClosedC7Prose(cleanTypographyCore(text));
+}
+
+function cleanAndApplyClosedC7ProseSegment(prose) {
+  return mapOutsideLinks(cleanTypographyCore(prose), applyClosedC7Values);
 }
 
 /** @param {string} text @returns {string} */
 function normalizeDisplayTypography(text) {
-  return tightenInlineCompoundHyphens(
-    repairClosedLigatureFDrop(transformProse(text, cleanTypography)),
-  );
+  if (!text) return text;
+  if (text.indexOf('$') >= 0 && CURRENCY_PER_UNIT_TEST.test(text)) {
+    return applyClosedC7Prose(transformProse(text, cleanTypographyCore));
+  }
+  return transformProse(text, cleanAndApplyClosedC7ProseSegment);
 }
 
 /** @param {string} text @returns {string} */
@@ -180,7 +221,7 @@ function foldMathAlphanumerics(text) {
 
 /** @param {string} text @returns {string} */
 function normalizeTextForSearch(text) {
-  return foldMathAlphanumerics(cleanTypography(normalizeDisplayTypography(text)));
+  return foldMathAlphanumerics(applyClosedC7Prose(cleanTypographyCore(text)));
 }
 
 const COMPOUND_PREFIXES = new Set(('multi non anti pre post sub super semi pseudo quasi cross self co re inter intra micro macro nano high low mid medium full half two three four one well long short fast slow real time free zero all bi tri poly aero hydro thermo electro magneto piezo visco turbo rotor wing blade tilt quad hex octo air ground flight hover cruise forward vertical horizontal steady unsteady single double dual open closed far near in out up down off on over under counter contra auto bio geo opt meta ultra hyper extra trans side end top tip root hub duct prop propeller pitch roll yaw wind wake slip flow lift drag noise sound cost data model physics neural deep large small fine coarse first second third state step axis span chord body fuselage tail nacelle battery hybrid electric fuel mass weight power energy force load stress strain heat grid mesh cell node wall shock vortex boundary stream mach reynolds angle speed rate scale order level phase mode band pass line point field space surface volume layer part').split(' '));
@@ -198,9 +239,15 @@ const INLINE_COMPOUND_DASH_SUBSTITUTES = new Set((
   'example aircraft note step part case model data state point line mode level order rate phase field space'
 ).split(' '));
 const PROTECTED_TEXT_TOKEN = /https?:\/\/[^\s<>()]+|10\.\d{4,}\/[^\s<>"')\]]+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+const PROTECTED_TEXT_TOKEN_TEST = /https?:\/\/[^\s<>()]+|10\.\d{4,}\/[^\s<>"')\]]+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
 const CURRENCY_PER_UNIT = /\$\s*\d[\d,]*(?:\.\d+)?\s*\/\s*[A-Za-z][A-Za-z0-9^]*/g;
+const CURRENCY_PER_UNIT_TEST = /\$\s*\d[\d,]*(?:\.\d+)?\s*\/\s*[A-Za-z][A-Za-z0-9^]*/;
+const INLINE_COMPOUND_HYPHEN_PATTERN = /\b([A-Za-z]{2,})-[ \t]+([a-z]{2,})\b/g;
 
 function mapOutsideLinks(text, transform) {
+  if (!text || !PROTECTED_TEXT_TOKEN_TEST.test(text)) {
+    return transform(text);
+  }
   let output = '';
   let cursor = 0;
   for (const match of text.matchAll(PROTECTED_TEXT_TOKEN)) {
@@ -213,6 +260,10 @@ function mapOutsideLinks(text, transform) {
 }
 
 function transformClosedC7Prose(text, transform) {
+  if (!text) return text;
+  if (text.indexOf('$') < 0 || !CURRENCY_PER_UNIT_TEST.test(text)) {
+    return transformProse(text, (prose) => mapOutsideLinks(prose, transform));
+  }
   let marker = '\uE000PaperQuayCurrencyDollar\uE001';
   while (text.includes(marker)) marker += '\uE000';
   const protectedCurrency = text.replace(CURRENCY_PER_UNIT, (amount) => amount.replace(/\$/g, marker));
@@ -228,30 +279,50 @@ function preserveWordCase(source, target) {
   return target;
 }
 
+function repairClosedLigatureFDropValue(value) {
+  if (!value || (value.indexOf('f') < 0 && value.indexOf('F') < 0)) {
+    return value;
+  }
+  return value.replace(CLOSED_FDROP_PATTERN, (word) =>
+    preserveWordCase(word, `${word[0]}${word.slice(1).replace(/f/i, 'ff')}`));
+}
+
+function tightenInlineCompoundHyphensValue(value) {
+  if (!value || value.indexOf('-') < 0) {
+    return value;
+  }
+  return value.replace(INLINE_COMPOUND_HYPHEN_PATTERN, (full, left, right, offset) => {
+    const leftWord = left.toLowerCase();
+    const rightWord = right.toLowerCase();
+    if (!isCompoundHyphenPrefix(left)) return full;
+    if (INLINE_COMPOUND_RIGHT_BLOCKLIST.has(rightWord)) return full;
+    if (INLINE_COMPOUND_DASH_SUBSTITUTES.has(leftWord) && !(leftWord === 'space' && rightWord === 'time')) return full;
+    if (/[–—][ \t]*$/.test(value.slice(0, offset))) return full;
+    if (/\b[A-Za-z]+-[ \t]+(?:and|or|nor)[ \t]+$/i.test(value.slice(0, offset))) return full;
+    return `${left}-${right}`;
+  });
+}
+
+function applyClosedC7Values(value) {
+  return tightenInlineCompoundHyphensValue(repairClosedLigatureFDropValue(value));
+}
+
+function applyClosedC7Prose(text) {
+  return transformClosedC7Prose(text, applyClosedC7Values);
+}
+
 /** Repair only closed, corpus-audited single-f typos; ambiguous short words stay unchanged.
  * @param {string} text @returns {string}
  */
 function repairClosedLigatureFDrop(text) {
-  return transformClosedC7Prose(text, (value) =>
-    value.replace(CLOSED_FDROP_PATTERN, (word) =>
-      preserveWordCase(word, `${word[0]}${word.slice(1).replace(/f/i, 'ff')}`)));
+  return transformClosedC7Prose(text, repairClosedLigatureFDropValue);
 }
 
 /** Tighten known inline compounds without merging suspended compounds or dash punctuation.
  * @param {string} text @returns {string}
  */
 function tightenInlineCompoundHyphens(text) {
-  return transformClosedC7Prose(text, (value) =>
-    value.replace(/\b([A-Za-z]{2,})-[ \t]+([a-z]{2,})\b/g, (full, left, right, offset) => {
-      const leftWord = left.toLowerCase();
-      const rightWord = right.toLowerCase();
-      if (!isCompoundHyphenPrefix(left)) return full;
-      if (INLINE_COMPOUND_RIGHT_BLOCKLIST.has(rightWord)) return full;
-      if (INLINE_COMPOUND_DASH_SUBSTITUTES.has(leftWord) && !(leftWord === 'space' && rightWord === 'time')) return full;
-      if (/[–—][ \t]*$/.test(value.slice(0, offset))) return full;
-      if (/\b[A-Za-z]+-[ \t]+(?:and|or|nor)[ \t]+$/i.test(value.slice(0, offset))) return full;
-      return `${left}-${right}`;
-    }));
+  return transformClosedC7Prose(text, tightenInlineCompoundHyphensValue);
 }
 
 const CLOSED_COMPOUND_STEM_PATTERNS = [
@@ -283,19 +354,46 @@ function joinHyphenatedBreak(left, right) {
   return `${left} ${right}`;
 }
 
-/** @param {string} text @returns {string} */
-function dehyphenateLineBreaks(text) {
-  return transformProse(text, (prose) => {
-    const expanded = prose.replace(/[ﬁﬂﬀﬃﬄﬅﬆ]/g, (ch) => LIGATURES[ch]);
-    const joined = expanded.replace(/\b([A-Za-z]{2,})(-\u00AD?|\u00AD)[ \t]*\r?\n[ \t]*([a-z]{2,})\b/g,
-      (_full, left, hyphen, right) => joinHyphenatedBreak(left + hyphen, right));
-    return cleanTypography(joined.replace(/\b([A-Za-z]{2,})-[ \t]*\r?\n[ \t]*([A-Z][A-Za-z]*)\b/g,
+function dehyphenateProseSegment(prose) {
+  let current = prose;
+  if (LIGATURE_TEST.test(current)) {
+    current = current.replace(LIGATURE_PATTERN, (ch) => LIGATURES[ch]);
+  }
+  if (current.indexOf('\n') >= 0) {
+    current = current.replace(
+      /\b([A-Za-z]{2,})(-\u00AD?|\u00AD)[ \t]*\r?\n[ \t]*([a-z]{2,})\b/g,
+      (_full, left, hyphen, right) => joinHyphenatedBreak(left + hyphen, right),
+    );
+    current = current.replace(
+      /\b([A-Za-z]{2,})-[ \t]*\r?\n[ \t]*([A-Z][A-Za-z]*)\b/g,
       (full, left, right) => {
         if (isCompoundHyphenPrefix(left)) return `${left}-${right}`;
         return /^[a-z]{1,2}[A-Z]+$/.test(left) && /^[A-Z]{2,}/.test(right)
           ? left + right : full;
-      }));
-  });
+      },
+    );
+  }
+  return cleanTypographyCore(current);
+}
+
+function dehyphenateAndCleanProseSegment(prose) {
+  return mapOutsideLinks(dehyphenateProseSegment(prose), applyClosedC7Values);
+}
+
+/** @param {string} text @returns {string} */
+function dehyphenateLineBreaks(text) {
+  if (!text) return text;
+  if (text.indexOf('$') >= 0 && CURRENCY_PER_UNIT_TEST.test(text)) {
+    return applyClosedC7Prose(transformProse(text, dehyphenateProseSegment));
+  }
+  return transformProse(text, dehyphenateAndCleanProseSegment);
+}
+
+/** Single-pass equivalent of `normalizeDisplayTypography(dehyphenateLineBreaks(text))`.
+ * @param {string} text @returns {string}
+ */
+function dehyphenateAndNormalizeTypography(text) {
+  return dehyphenateLineBreaks(text);
 }
 
 /** @param {string} text @returns {string} */
@@ -343,5 +441,6 @@ module.exports = {
   isCompoundHyphenPrefix,
   joinHyphenatedBreak,
   dehyphenateLineBreaks,
+  dehyphenateAndNormalizeTypography,
   sanitizeHeadingTextLite,
 };

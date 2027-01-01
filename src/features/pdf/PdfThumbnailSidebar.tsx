@@ -17,6 +17,13 @@ import { resolveThumbnailWindow, THUMBNAIL_ITEM_STRIDE_PX } from './pdfViewerUti
 
 type LocaleText = (zh: string, en: string) => string;
 
+export interface PdfThumbnailVisibleRange {
+  /** 1-based inclusive start page in the virtualized thumbnail viewport */
+  startPage: number;
+  /** 1-based inclusive end page in the virtualized thumbnail viewport */
+  endPage: number;
+}
+
 interface PdfThumbnailSidebarProps {
   collapsed: boolean;
   pageCount: number;
@@ -24,6 +31,7 @@ interface PdfThumbnailSidebarProps {
   pageThumbnails: Record<number, string>;
   onToggleCollapsed: () => void;
   onScrollToPage: (pageIndex: number) => void;
+  onVisibleRangeChange?: (range: PdfThumbnailVisibleRange | null) => void;
   onWheelCapture: WheelEventHandler<HTMLElement>;
   /** 折叠按钮下方的额外按钮（如「目录/缩略图」切换） */
   stripExtra?: ReactNode;
@@ -51,6 +59,7 @@ export const PdfThumbnailSidebar = memo(forwardRef<HTMLElement, PdfThumbnailSide
     pageThumbnails,
     onToggleCollapsed,
     onScrollToPage,
+    onVisibleRangeChange,
     onWheelCapture,
     stripExtra,
     contentOverride,
@@ -60,6 +69,7 @@ export const PdfThumbnailSidebar = memo(forwardRef<HTMLElement, PdfThumbnailSide
   ref,
 ) {
   const listRef = useRef<HTMLDivElement | null>(null);
+  const lastReportedRangeRef = useRef<PdfThumbnailVisibleRange | null>(null);
   const [thumbWindow, setThumbWindow] = useState<VirtualWindow>(EMPTY_THUMBNAIL_WINDOW);
   const toggleLabel = collapsed
     ? l('展开侧栏', 'Expand sidebar')
@@ -121,6 +131,36 @@ export const PdfThumbnailSidebar = memo(forwardRef<HTMLElement, PdfThumbnailSide
 
     return () => observer.disconnect();
   }, [collapsed, pageCount, updateThumbWindow]);
+
+  useEffect(() => {
+    if (!onVisibleRangeChange) {
+      return;
+    }
+
+    const nextRange: PdfThumbnailVisibleRange | null =
+      collapsed || Boolean(contentOverride) || pageCount <= 0 || thumbWindow.endIndex <= thumbWindow.startIndex
+        ? null
+        : {
+            startPage: thumbWindow.startIndex + 1,
+            endPage: Math.min(pageCount, thumbWindow.endIndex),
+          };
+    const previous = lastReportedRangeRef.current;
+    if (
+      previous?.startPage === nextRange?.startPage &&
+      previous?.endPage === nextRange?.endPage
+    ) {
+      return;
+    }
+    lastReportedRangeRef.current = nextRange;
+    onVisibleRangeChange(nextRange);
+  }, [
+    collapsed,
+    contentOverride,
+    onVisibleRangeChange,
+    pageCount,
+    thumbWindow.endIndex,
+    thumbWindow.startIndex,
+  ]);
 
   const visiblePageIndexes = Array.from(
     { length: Math.max(0, thumbWindow.endIndex - thumbWindow.startIndex) },

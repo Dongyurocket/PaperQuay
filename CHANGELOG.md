@@ -4,6 +4,26 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.15.1] - 2027-01-01
+
+本版本聚焦超长书籍/教材（如千页以上专著、~20,000 个 MinerU 结构块）解析后的阅读性能与内存治理，分三阶段全面消除主线程同步扫描风暴、交互热路径掉帧、图片/PDF 缓存泄漏与后台写放大争抢。
+
+### 打开水合、虚拟滚动与高频交互性能优化
+
+- **消除解析后打开/编辑瞬间的同步风暴**：`parseEdits.ts` 对空编辑表 O(1) 短路并保持原数组引用，有编辑时按 `blockById` O(K) 计算指纹；`parseEditFingerprint.cjs` 的 `fnv1a64Hex` 改写为双 32 位 `Math.imul` 零 `BigInt` 比特等价实现；`useBlockReparseOverrides.ts` 前置探测 `localStorage` 旧迁移键，跳过 40 MB `JSON.stringify` + SHA-256；概览输入与全文签名改为 `WeakMap` 惰性计算；`hasExistingMineruOutput` 改用单次批量 `localPathsExist`，不再整包读取数十 MB JSON 仅判存在性。
+- **O(log N) 虚拟滚动与窗口懒构建**：`src/utils/virtualWindow.ts` 新增 Fenwick Tree `VirtualSizeIndex`，配合 `blockViewerWindow.ts` 单趟 `charCodeAt` 标量 `WeakMap` 缓存，19,800 块虚拟滚动由单帧 ~15.75 ms 降至 ~0.008 ms；`BlockViewer` 改为仅对活跃虚拟窗口懒构建 `buildRenderableBlocks`、异步分片执行质量评估、`residualTargetBlocks` 改用 `Set`、空选区短路、O(1) 跳转，并修复文档路径切换时清空已挂载 `blockRefs` 导致的释放重测漏计问题。
+- **悬停局部订阅、4 处 `memo` 修复与点击/拖动防抖**：新建 `src/stores/useReaderHoverStore.ts` 将 `hoveredBlockId` 移出顶层 React state，仅悬停涉及的 1–2 个块与对应页局部更新；修复 `PdfViewer` 内 `PdfViewerToolbar`、`PdfReadingHeatmapBar`、`PdfAnnotationLayer`、`PdfThumbnailSidebar` 与 `PdfPageOverlay` 的 `memo` 击穿；切断 `activateBlock` 瞬态 `statusMessage` 对顶层与侧边栏的穿透；阅读历史保存接入 800 ms 尾随防抖合并；`useSavedLibraryViews` 在分栏拖动期间延后刷新。
+
+### 渲染缓存、内存止漏与千页 PDF 专项治理
+
+- **KaTeX / Markdown / Table LRU 缓存与零 AST 重建缩放**：为 `renderAcademicKatex`（1,500 条，含宏污染隔离）、`normalizeMarkdownMath`（1,000 条）与 `sanitizeAndRenderMineruTableHtml`（200 条 + 复用 `<template>` 替代每公式 `DOMParser`）增加有界 LRU 缓存；`MarkdownContent` 将缩放与行距抽离为 `--reader-block-scale` / `--reader-line-height-base` CSS 变量，缩放与切换字体零 AST 重解析；公式与块标签共享单个 `SharedResizeObserverHub`。
+- **图片 Blob URL 有界 LRU 与千页 PDF 切片/大纲治理**：`assets.ts` 消除 Base64 往返编解码，改用 Blob URL + 64 MB/80 条 `ByteBudgetLruCache` 并在驱逐/卸载时 `URL.revokeObjectURL`（拖拽插图按需转 data URL）；`pdfBlockCrop.ts` 优先借用主阅读器活跃 `PDFDocumentProxy`，回退缓存开启 `keepAtLeastOne` + `pinKey` 消除 >736 页 PDF 每次切片重开销毁的抖动；`PdfOutlinePanel` 接入虚拟滚动与二分查找、`usePdfBlockOverlay` 移出 `pageHosts` 依赖并 rAF 合并 hit-test、Ctrl+Wheel 缩放锚点 O(1) 化、修复 `estimateMineruParseBytes` 数组页结构并在 `Reader.tsx` 接通 256 MB 跨标签字节预算。
+
+### Worker 流式首段与翻译 / RAG / QA 后台降压
+
+- **Worker 一步产出与缓存自愈提速**：`mineruParse.worker.ts` 支持 Transferable `Uint8Array` 并直接回传 `seg.blocks` 与无 `JSON.stringify` 的 `\uFFFD` 标记；`documentReaderCache.ts` 与 `useReaderDocument.ts` 接入首段 25 页流式出屏，消除主线程二次展平与 `deliveredByPath` 双解析；`typographyNormalize.cjs` 合并单趟 `dehyphenateAndNormalizeTypography`；主进程 `repairMineruCacheImages` 预建目录 `Set` 替代千次 `fs.existsSync` 并写紧凑 JSON。
+- **翻译增量落盘、RAG 分批事务与 QA IPC 瘦身**：全文翻译改为增量 `deltaTranslations` + 内存基线复用 + `createThrottledTranslationCacheWriter` 节流合并紧凑写盘与差量对账；RAG Phase 1 按 500 chunk 分批提交事务、Phase 2 局部增量 patch 进度、主线程分块每 500 块让出事件循环；侧边栏 QA 在 SQLite RAG 就绪时跳过整书 `full.md` 加载与 20,000 块 IPC 克隆。
+
 ## [0.15.0] - 2027-01-01
 
 本版本参考 `HKUDS/CLI-Anything` 范式，将 PaperQuay `pq` CLI 全面升级为 **Agent-Native CLI v2**，在严守 D7 单核心双全量与 ADR-0001..0006 安全底线的前提下，一次性清零 P0 契约缺陷，补齐懒加载冷启动、跨进程异步作业、自描述与错误自愈、有状态会话/REPL、Windows PATH 防遮蔽修复与 CLI-First Skills 生态。

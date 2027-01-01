@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import type { PdfReadingHeatmap } from '../../types/reader';
 import { cn } from '../../utils/cn';
 import {
@@ -56,7 +56,7 @@ function getHeatDisplayIntensity(value: number, maxBinMs: number) {
   return Math.min(1, Math.max(relativeIntensity * 0.78, timeIntensity, 0.08));
 }
 
-export function PdfReadingHeatmapBar({
+export const PdfReadingHeatmapBar = memo(function PdfReadingHeatmapBar({
   heatmap,
   currentProgressRatio,
   maxBinMs,
@@ -186,4 +186,4 @@ export function PdfReadingHeatmapBar({
       </div>
     </div>
   );
-}
+});

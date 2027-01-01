@@ -7,16 +7,22 @@
  * @returns {string}
  */
 function fnv1a64Hex(input) {
-  let hash = 0xcbf29ce484222325n;
-  const prime = 0x100000001b3n;
-  const mask = 0xffffffffffffffffn;
+  // 64-bit FNV-1a offset basis 0xcbf29ce484222325 split into two 32-bit words.
+  // Prime 0x100000001b3 = 2^40 + 0x1b3:
+  //   (hi * 2^32 + lo) * (2^40 + 0x1b3) mod 2^64
+  //   = (hi * 0x1b3 + (lo << 8) + carry(lo * 0x1b3)) * 2^32 + ((lo * 0x1b3) & 0xffffffff)
+  let hi = 0xcbf29ce4 | 0;
+  let lo = 0x84222325 | 0;
 
   for (let index = 0; index < input.length; index += 1) {
-    hash ^= BigInt(input.charCodeAt(index));
-    hash = (hash * prime) & mask;
+    lo ^= input.charCodeAt(index);
+    const p0 = Math.imul(lo & 0xffff, 0x1b3);
+    const p1 = Math.imul(lo >>> 16, 0x1b3) + (p0 >>> 16);
+    hi = (Math.imul(hi, 0x1b3) + (lo << 8) + (p1 >>> 16)) | 0;
+    lo = (p0 & 0xffff) | (p1 << 16);
   }
 
-  return hash.toString(16).padStart(16, '0');
+  return (hi >>> 0).toString(16).padStart(8, '0') + (lo >>> 0).toString(16).padStart(8, '0');
 }
 
 /**

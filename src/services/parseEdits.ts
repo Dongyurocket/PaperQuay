@@ -36,6 +36,8 @@ export interface MineruBlockEdit {
 
 export type MineruBlockEdits = Record<string, MineruBlockEdit>;
 
+export const EMPTY_MINERU_BLOCK_EDITS: MineruBlockEdits = Object.freeze({});
+
 export interface MineruParseEditFile {
   version: number;
   updatedAt: string;
@@ -52,10 +54,13 @@ export interface AppliedMineruBlockEdits {
   textOverrides: Record<string, string>;
 }
 
-function readRawBlockText(block: MineruBlockBase): string {
-  const rawContent = getUnpatchedMineruBlockContent(block.content);
-  const rawBlock = { ...block, content: rawContent, textOverride: undefined } as PositionedMineruBlock;
-  return extractTextFromMineruBlock(rawBlock);
+function hasMineruBlockEdits(edits: MineruBlockEdits): boolean {
+  for (const key in edits) {
+    if (Object.prototype.hasOwnProperty.call(edits, key)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** 计算原始块的内容指纹；同一块在重新解析后会得到不同指纹。 */
@@ -65,7 +70,7 @@ export function computeMineruBlockFingerprint(block: MineruBlockBase): string {
     ? extractTableHtmlFromMineruBlock(rawBlock) ?? ''
     : '';
 
-  return computeBlockFingerprintFromParts(block.type, readRawBlockText(block), tableHtml);
+  return computeBlockFingerprintFromParts(block.type, extractTextFromMineruBlock(rawBlock), tableHtml);
 }
 
 export function isMineruParseEditBlockId(value: string): boolean {
@@ -139,28 +144,56 @@ export function sanitizeMineruBlockEdits(
 export function resolveMineruBlockEdits(
   blocks: readonly PositionedMineruBlock[],
   edits: MineruBlockEdits,
+  blockById?: ReadonlyMap<string, PositionedMineruBlock>,
 ): { edits: MineruBlockEdits; staleBlockIds: string[] } {
-  const hashes = new Map<string, string>();
+  if (!hasMineruBlockEdits(edits)) {
+    return { edits: EMPTY_MINERU_BLOCK_EDITS, staleBlockIds: [] };
+  }
 
-  for (const block of blocks) {
-    hashes.set(block.blockId, computeMineruBlockFingerprint(block));
+  const editEntries = Object.entries(edits);
+  let lookup: ReadonlyMap<string, PositionedMineruBlock>;
+
+  if (blockById) {
+    lookup = blockById;
+  } else {
+    const wantedIds = new Set<string>();
+    for (let index = 0; index < editEntries.length; index += 1) {
+      wantedIds.add(editEntries[index][0]);
+    }
+    const matched = new Map<string, PositionedMineruBlock>();
+    for (let index = 0; index < blocks.length; index += 1) {
+      const block = blocks[index];
+      if (wantedIds.has(block.blockId)) {
+        matched.set(block.blockId, block);
+        if (matched.size === wantedIds.size) {
+          break;
+        }
+      }
+    }
+    lookup = matched;
   }
 
   const valid: MineruBlockEdits = {};
+  let validCount = 0;
   const staleBlockIds: string[] = [];
 
-  for (const [blockId, edit] of Object.entries(edits)) {
-    const currentHash = hashes.get(blockId);
+  for (let index = 0; index < editEntries.length; index += 1) {
+    const [blockId, edit] = editEntries[index];
+    const block = lookup.get(blockId);
 
-    if (!currentHash || currentHash !== edit.hash) {
+    if (!block || computeMineruBlockFingerprint(block) !== edit.hash) {
       staleBlockIds.push(blockId);
       continue;
     }
 
     valid[blockId] = edit;
+    validCount += 1;
   }
 
-  return { edits: valid, staleBlockIds };
+  return {
+    edits: validCount === 0 ? EMPTY_MINERU_BLOCK_EDITS : valid,
+    staleBlockIds,
+  };
 }
 
 /**
@@ -172,6 +205,16 @@ export function applyMineruBlockEdits(
   blocks: readonly PositionedMineruBlock[],
   edits: MineruBlockEdits,
 ): AppliedMineruBlockEdits {
+  if (!hasMineruBlockEdits(edits)) {
+    return {
+      blocks: blocks as PositionedMineruBlock[],
+      appliedCount: 0,
+      staleBlockIds: [],
+      hiddenBlockIds: new Set<string>(),
+      textOverrides: {},
+    };
+  }
+
   const output: PositionedMineruBlock[] = [];
   const hiddenBlockIds = new Set<string>();
   const textOverrides: Record<string, string> = {};
@@ -222,6 +265,10 @@ export function applyMineruOutlineEdits(
   items: readonly MineruOutlineIndexItem[],
   edits: MineruBlockEdits,
 ): MineruOutlineIndexItem[] {
+  if (!hasMineruBlockEdits(edits)) {
+    return items as MineruOutlineIndexItem[];
+  }
+
   return items.flatMap((item) => {
     const edit = edits[item.blockId];
 

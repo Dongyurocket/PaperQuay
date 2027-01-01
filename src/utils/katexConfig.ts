@@ -698,56 +698,107 @@ export interface AcademicKatexRenderResult {
   error: string;
 }
 
+const KATEX_RENDER_CACHE_MAX_ENTRIES = 1500;
+const KATEX_RENDER_CACHE_MAX_LATEX_LENGTH = 32 * 1024;
+const KATEX_MACRO_MUTATION_PATTERN =
+  /(?<!\\)(?:\\\\)*\\(?:g?def|edef|xdef|newcommand|renewcommand|providecommand|global)\b/;
+const katexRenderCache = new Map<string, AcademicKatexRenderResult>();
+
+export function clearKatexRenderCache(): void {
+  katexRenderCache.clear();
+}
+
 /**
  * 按 D4 策略渲染独立/行内公式：
  * - 首次启用 `throwOnError: true` + 统一学术宏 + 预处理；
  * - 若抛错，记录错误摘要并回退 `throwOnError: false` 尽量渲染可读部分（标注 `degraded: true`）；
- * - 仅在彻底无法解析时返回空 `html`。
+ * - 仅在彻底无法解析时返回空 `html`；
+ * - 对无自定义宏且不含宏定义指令的公式启用有界 LRU 缓存（上限 1,500 条）。
  */
 export function renderAcademicKatex(
   latex: string,
   options: {
     displayMode?: boolean;
     output?: KatexOptions['output'];
+    macros?: KatexOptions['macros'];
   } = {},
 ): AcademicKatexRenderResult {
-  const displayMode = options.displayMode !== false;
-  const prepared = preprocessLatexForKatex(latex, { displayMode });
-  if (!prepared) {
+  if (!latex || !latex.trim()) {
     return { html: '', degraded: false, error: '' };
   }
 
-  try {
-    const html = katex.renderToString(
-      prepared,
-      createAcademicKatexOptions({
-        displayMode,
-        output: options.output,
-        throwOnError: true,
-      }),
-    );
-    return { html, degraded: false, error: '' };
-  } catch (strictError) {
-    const errorMessage =
-      strictError instanceof Error ? strictError.message : 'KaTeX render failed';
+  const displayMode = options.displayMode !== false;
+  const hasCustomMacros = options.macros !== undefined;
+  const canCache =
+    !hasCustomMacros &&
+    latex.length <= KATEX_RENDER_CACHE_MAX_LATEX_LENGTH &&
+    !KATEX_MACRO_MUTATION_PATTERN.test(latex);
+  const cacheKey = canCache
+    ? `${displayMode ? '1' : '0'}\0${options.output ?? ''}\0${latex}`
+    : '';
+
+  if (canCache) {
+    const cached = katexRenderCache.get(cacheKey);
+    if (cached !== undefined) {
+      katexRenderCache.delete(cacheKey);
+      katexRenderCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+
+  const prepared = preprocessLatexForKatex(latex, { displayMode });
+  let result: AcademicKatexRenderResult;
+  if (!prepared) {
+    result = { html: '', degraded: false, error: '' };
+  } else {
     try {
-      const fallbackHtml = katex.renderToString(
+      const html = katex.renderToString(
         prepared,
         createAcademicKatexOptions({
           displayMode,
           output: options.output,
-          throwOnError: false,
+          macros: options.macros,
+          throwOnError: true,
         }),
       );
-      return {
-        html: fallbackHtml,
-        degraded: true,
-        error: errorMessage,
-      };
-    } catch {
-      return { html: '', degraded: true, error: errorMessage };
+      result = { html, degraded: false, error: '' };
+    } catch (strictError) {
+      const errorMessage =
+        strictError instanceof Error ? strictError.message : 'KaTeX render failed';
+      try {
+        const fallbackHtml = katex.renderToString(
+          prepared,
+          createAcademicKatexOptions({
+            displayMode,
+            output: options.output,
+            macros: options.macros,
+            throwOnError: false,
+          }),
+        );
+        result = {
+          html: fallbackHtml,
+          degraded: true,
+          error: errorMessage,
+        };
+      } catch {
+        result = { html: '', degraded: true, error: errorMessage };
+      }
     }
   }
+
+  if (canCache) {
+    if (katexRenderCache.size >= KATEX_RENDER_CACHE_MAX_ENTRIES) {
+      const oldestKey = katexRenderCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        katexRenderCache.delete(oldestKey);
+      }
+    }
+    const frozenResult = Object.freeze(result);
+    katexRenderCache.set(cacheKey, frozenResult);
+    return frozenResult;
+  }
+
+  return result;
 }
 
 type RemarkMathHastNode = {

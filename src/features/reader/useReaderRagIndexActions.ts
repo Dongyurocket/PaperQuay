@@ -147,6 +147,122 @@ export async function resolveFreshBatchEntries(
   return entries;
 }
 
+export interface RagIndexStatusEventPatchDetail {
+  documentKey?: string;
+  paperId?: string;
+  status?: RagAggregateStatus;
+  title?: string;
+  error?: string;
+  sourceType?: string;
+  phase?: 'lexical-ready' | 'embedding' | 'ready' | 'failed';
+  lexicalReadyAt?: number | null;
+  indexedChunkCount?: number;
+  totalChunkCount?: number;
+  indexedChunks?: number;
+  totalChunks?: number;
+  embeddingModelKey?: string;
+  sourceSignature?: string;
+  extractorVersion?: string | null;
+}
+
+function normalizeStatusDocumentId(value: string | undefined): string {
+  return (value ?? '').trim().replace(/^native-library:/, '');
+}
+
+/**
+ * 尝试按 `RAG_INDEX_STATUS_UPDATED_EVENT` 携带的单篇增量 detail 就地 patch `statusEntries`：
+ * - 当目标文献（含来源）已在 `statusEntries` 中且为进行中进度事件（`pending` / `lexical-ready` / `embedding`）时，
+ *   直接局部更新计数与状态并返回 `shouldRefreshAll: false`，彻底消除 Phase 2 的 150+ 次全库 IPC 刷新风暴；
+ * - 缺失条目、终态完成（`ready`/`failed`/`excluded`/`none`/`stale`）或批量空事件返回 `shouldRefreshAll: true`，
+ *   由调用方防抖同步一次全库状态。
+ */
+export function patchRagStatusEntriesFromEvent(
+  entries: readonly RagDocumentIndexStatus[],
+  detail: RagIndexStatusEventPatchDetail | null | undefined,
+): {
+  nextEntries: RagDocumentIndexStatus[];
+  matched: boolean;
+  shouldRefreshAll: boolean;
+} {
+  if (!detail) {
+    return { nextEntries: [...entries], matched: false, shouldRefreshAll: true };
+  }
+
+  const rawDocumentKey = (detail.documentKey ?? '').trim();
+  const rawPaperId = (detail.paperId ?? '').trim();
+  const normalizedTarget = normalizeStatusDocumentId(rawPaperId || rawDocumentKey);
+
+  if (!normalizedTarget || !detail.status) {
+    return { nextEntries: [...entries], matched: false, shouldRefreshAll: true };
+  }
+
+  if (
+    detail.status === 'excluded'
+    || detail.status === 'none'
+    || detail.status === 'stale'
+  ) {
+    return { nextEntries: [...entries], matched: false, shouldRefreshAll: true };
+  }
+
+  const targetSourceType = (detail.sourceType ?? '').trim();
+  const matchIndex = entries.findIndex((entry) => {
+    const entryNorm = normalizeStatusDocumentId(entry.documentKey);
+    const keyMatches =
+      entry.documentKey === rawDocumentKey
+      || entry.documentKey === rawPaperId
+      || entryNorm === normalizedTarget;
+    if (!keyMatches) {
+      return false;
+    }
+    return !targetSourceType || entry.sourceType === targetSourceType;
+  });
+
+  if (matchIndex < 0) {
+    return { nextEntries: [...entries], matched: false, shouldRefreshAll: true };
+  }
+
+  const current = entries[matchIndex];
+  const nextIndexedChunks =
+    detail.indexedChunkCount ?? detail.indexedChunks ?? current.indexedChunkCount;
+  const nextTotalChunks =
+    detail.totalChunkCount ?? detail.totalChunks ?? current.totalChunkCount;
+  const nextStatus: RagDocumentIndexStatus['status'] =
+    detail.status === 'ready'
+      ? 'ready'
+      : detail.status === 'failed'
+        ? 'failed'
+        : 'pending';
+
+  const updated: RagDocumentIndexStatus = {
+    ...current,
+    status: nextStatus,
+    indexedChunkCount: nextIndexedChunks,
+    totalChunkCount: nextTotalChunks,
+    chunkCount: Math.max(current.chunkCount, nextIndexedChunks, nextTotalChunks),
+    ...(detail.lexicalReadyAt !== undefined ? { lexicalReadyAt: detail.lexicalReadyAt } : {}),
+    ...(detail.sourceSignature ? { sourceSignature: detail.sourceSignature } : {}),
+    ...(detail.embeddingModelKey ? { embeddingModelKey: detail.embeddingModelKey } : {}),
+    ...(detail.extractorVersion !== undefined ? { extractorVersion: detail.extractorVersion } : {}),
+    lastError: nextStatus === 'failed' ? (detail.error ?? current.lastError ?? null) : null,
+    indexedAt: Date.now(),
+  };
+
+  const nextEntries = entries.slice();
+  nextEntries[matchIndex] = updated;
+
+  const isTerminalTransition =
+    nextStatus === 'ready'
+    || nextStatus === 'failed'
+    || detail.phase === 'ready'
+    || detail.phase === 'failed';
+
+  return {
+    nextEntries,
+    matched: true,
+    shouldRefreshAll: isTerminalTransition,
+  };
+}
+
 export interface UseReaderRagIndexActionsResult {
   ragIndexAvailable: boolean;
   /** documentKey（native-library 即 paper id）→ 聚合角标状态 */
@@ -181,6 +297,8 @@ export function useReaderRagIndexActions({
   settings,
 }: UseReaderRagIndexActionsOptions): UseReaderRagIndexActionsResult {
   const [statusEntries, setStatusEntries] = useState<RagDocumentIndexStatus[]>([]);
+  const statusEntriesRef = useRef<RagDocumentIndexStatus[]>(statusEntries);
+  statusEntriesRef.current = statusEntries;
   const [ragIndexRunning, setRagIndexRunning] = useState(false);
   const [ragIndexPaused, setRagIndexPaused] = useState(false);
   const [ragCheckingParseUpdated, setRagCheckingParseUpdated] = useState(false);
@@ -214,7 +332,9 @@ export function useReaderRagIndexActions({
 
   const refreshRagIndexStatuses = useCallback(async () => {
     try {
-      setStatusEntries(await ragListIndexStatuses());
+      const nextEntries = await ragListIndexStatuses();
+      statusEntriesRef.current = nextEntries;
+      setStatusEntries(nextEntries);
     } catch {
       // 状态列表仅用于展示，失败时不打断使用；保留旧数据。
     }
@@ -226,15 +346,27 @@ export function useReaderRagIndexActions({
     }
   }, [configHydrated, refreshRagIndexStatuses]);
 
-  // 任意索引路径（自动/手动、本组件或阅读器懒索引）完成后都会派发该事件，统一刷新角标。
+  // 任意索引路径派发状态事件：若单篇条目已在 statusEntries 中且为增量进度（embedding/lexical-ready），
+  // 直接局部 patch 对应条目，消除 Phase 2 150+ 次全库 ragListIndexStatuses() IPC 风暴；
+  // 仅在终态完成、缺失条目或批量/空事件时防抖刷新全库。
   useEffect(() => {
     let timer: number | undefined;
 
-    const handleUpdated = () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        void refreshRagIndexStatuses();
-      }, 400);
+    const handleUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<RagIndexStatusEventPatchDetail | undefined>)?.detail;
+      const patched = patchRagStatusEntriesFromEvent(statusEntriesRef.current, detail);
+
+      if (patched.matched) {
+        statusEntriesRef.current = patched.nextEntries;
+        setStatusEntries(patched.nextEntries);
+      }
+
+      if (patched.shouldRefreshAll) {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          void refreshRagIndexStatuses();
+        }, 400);
+      }
     };
 
     window.addEventListener(RAG_INDEX_STATUS_UPDATED_EVENT, handleUpdated);

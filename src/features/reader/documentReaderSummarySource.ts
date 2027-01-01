@@ -2,6 +2,7 @@ import type {
   PdfSource,
   PositionedMineruBlock,
   ReaderSettings,
+  SummaryBlockInput,
   WorkspaceItem,
 } from '../../types/reader.ts';
 import {
@@ -10,6 +11,7 @@ import {
 } from '../../utils/mineruCache.ts';
 import { getPdfSourceSignature } from '../pdf/pdfDocumentSource.ts';
 import { extractTextFromMineruBlock } from '../../services/mineru.ts';
+import { buildSummaryBlockInputs } from '../../services/summarySource.ts';
 import { getUnpatchedMineruBlockContent } from '../../shared/pdfjsBlockRepairCore.cjs';
 
 type ReadLocalTextFileIfExists = (path: string) => Promise<string | null>;
@@ -18,6 +20,10 @@ type BuildMineruMarkdownDocument = (
   mineruPath?: string,
 ) => string;
 type Localize = (zh: string, en: string) => string;
+
+const EMPTY_SUMMARY_BLOCK_INPUTS: SummaryBlockInput[] = [];
+const summaryBlockInputsCache = new WeakMap<readonly PositionedMineruBlock[], SummaryBlockInput[]>();
+const mineruContentSignatureCache = new WeakMap<readonly PositionedMineruBlock[], string>();
 
 function summaryKeyTextSignature(value: string): string {
   let hash = 0;
@@ -31,19 +37,58 @@ function summaryKeyTextSignature(value: string): string {
 }
 
 /**
+ * 按需惰性构建并缓存概览输入列表（基于 WeakMap 按 blocks 引用记忆化）。
+ * 仅在真正进入 Overview、生成概览或非 RAG 回退 QA 时计算，阅读态打开 0 开销。
+ */
+export function getSummaryBlockInputs(
+  blocks: readonly PositionedMineruBlock[],
+): SummaryBlockInput[] {
+  if (blocks.length === 0) {
+    return EMPTY_SUMMARY_BLOCK_INPUTS;
+  }
+
+  const cached = summaryBlockInputsCache.get(blocks);
+  if (cached) {
+    return cached;
+  }
+
+  const computed = buildSummaryBlockInputs(blocks as PositionedMineruBlock[]);
+  summaryBlockInputsCache.set(blocks, computed);
+  return computed;
+}
+
+/**
  * 由 MinerU 结构块内容计算稳定签名，作为概览缓存 key 的内容因子。
  * 不依赖 mineruPath 等易漂移的路径信息：同一份解析内容在任何入口/任何缓存位置都得到同一签名。
  */
-export function computeMineruBlocksContentSignature(blocks: PositionedMineruBlock[]): string {
+export function computeMineruBlocksContentSignature(
+  blocks: readonly PositionedMineruBlock[],
+): string {
   if (blocks.length === 0) {
     return '';
+  }
+
+  const cached = mineruContentSignatureCache.get(blocks);
+  if (cached !== undefined) {
+    return cached;
   }
 
   const combined = blocks
     .map((block) => extractTextFromMineruBlock(block))
     .join('\n');
 
-  return `blocks:${blocks.length}:${summaryKeyTextSignature(combined)}`;
+  const signature = `blocks:${blocks.length}:${summaryKeyTextSignature(combined)}`;
+  mineruContentSignatureCache.set(blocks, signature);
+  return signature;
+}
+
+/**
+ * 按需惰性获取 MinerU 结构块内容签名（WeakMap 记忆化，阅读态打开 0 开销）。
+ */
+export function getMineruContentSignature(
+  blocks: readonly PositionedMineruBlock[],
+): string {
+  return computeMineruBlocksContentSignature(blocks);
 }
 
 /**

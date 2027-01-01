@@ -70,11 +70,35 @@ function toErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+/**
+ * 侧边栏 QA 跨 IPC 瘦身：后端 `aiCommands.cjs` 仅在 `options.documentText` 为空且非 RAG 路径才消费
+ * `options.blocks`。当 `documentText` 已有内容或启用自适应 RAG 检索时清空 `blocks`，
+ * 避免每次提问通过 Electron IPC 结构化克隆 20,000 条结构块。
+ */
+export function prepareQaStreamPayloadOptions(
+  options: OpenAICompatibleQaOptions,
+): OpenAICompatibleQaOptions {
+  if (!Array.isArray(options.blocks) || options.blocks.length === 0) {
+    return options;
+  }
+  const hasDocumentText = Boolean(options.documentText && options.documentText.trim().length > 0);
+  if (hasDocumentText || options.adaptiveRetrieval?.enabled) {
+    return {
+      ...options,
+      blocks: [],
+    };
+  }
+  return options;
+}
+
 export async function askDocumentOpenAICompatible(
   options: OpenAICompatibleQaOptions,
 ): Promise<string> {
   try {
-    return cleanQaAssistantOutput(await invoke<string>('ask_document_openai_compatible', { options }));
+    const payloadOptions = prepareQaStreamPayloadOptions(options);
+    return cleanQaAssistantOutput(
+      await invoke<string>('ask_document_openai_compatible', { options: payloadOptions }),
+    );
   } catch (error) {
     throw new Error(toErrorMessage(error, '调用论文问答接口失败'));
   }
@@ -166,6 +190,7 @@ export async function askDocumentOpenAICompatibleStream(
   try {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     signal?.addEventListener('abort', abort, { once: true });
+    const payloadOptions = prepareQaStreamPayloadOptions(options);
     const completedResult = await invoke<
       | string
       | void
@@ -180,7 +205,7 @@ export async function askDocumentOpenAICompatibleStream(
         }
     >('ask_document_openai_compatible_stream', {
       requestId,
-      options,
+      options: payloadOptions,
     });
 
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');

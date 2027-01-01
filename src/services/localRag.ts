@@ -28,7 +28,7 @@ import {
   type ReaderRagPreparedDocument,
 } from '../features/reader/readerRag';
 import { canUseOriginal } from '../features/reader/readerAttachments';
-import { ragIndexTaskKey } from './ragSource';
+import { ragIndexTaskKey, ragSourceRequest } from './ragSource';
 import { textSignature } from '../features/reader/readerShared';
 import {
   applyPerPaperDiversityQuota,
@@ -195,6 +195,47 @@ function computePreparedRagDocumentSourceSignature(input: {
 
 export function clearPreparedRagDocumentCache(): void {
   preparedRagDocumentCache.clear();
+}
+
+/**
+ * 释放单篇或全部已预处理 RAG 文档缓存（关 Tab 或文档卸载时调用，及时回收超长书 15–25 MB 内存）。
+ * 缺省参数时清空全部缓存；传入 paperId / documentKey / workspaceId（含或不含 `native-library:` / `rag-task:` 前缀）
+ * 时精确驱逐该文档对应的所有版本条目，返回移除条目数。
+ */
+export function evictPreparedRagDocumentCache(documentKeyOrId?: string): number {
+  const rawTarget = typeof documentKeyOrId === 'string' ? documentKeyOrId.trim() : '';
+  if (!rawTarget) {
+    const removed = preparedRagDocumentCache.size;
+    preparedRagDocumentCache.clear();
+    return removed;
+  }
+
+  const unwrappedTarget = ragSourceRequest({ documentKey: rawTarget }).documentKey.trim();
+  const normalizedTarget = normalizeRagKey(unwrappedTarget);
+  let removed = 0;
+
+  for (const [cacheKey, prepared] of [...preparedRagDocumentCache.entries()]) {
+    const keyDocPart = cacheKey.split('::')[0] ?? '';
+    const unwrappedKeyDoc = ragSourceRequest({ documentKey: keyDocPart }).documentKey.trim();
+    const normalizedKeyDoc = normalizeRagKey(unwrappedKeyDoc);
+    const preparedDocKey = prepared.documentKey.trim();
+    const normalizedPreparedDocKey = normalizeRagKey(preparedDocKey);
+
+    if (
+      keyDocPart === rawTarget
+      || unwrappedKeyDoc === rawTarget
+      || unwrappedKeyDoc === unwrappedTarget
+      || normalizedKeyDoc === normalizedTarget
+      || preparedDocKey === rawTarget
+      || preparedDocKey === unwrappedTarget
+      || normalizedPreparedDocKey === normalizedTarget
+    ) {
+      preparedRagDocumentCache.delete(cacheKey);
+      removed += 1;
+    }
+  }
+
+  return removed;
 }
 
 export function getPreparedRagDocumentCacheSize(): number {
@@ -617,6 +658,15 @@ function shouldSkipFailedStatus(cooldownUntil?: number | null) {
   return typeof cooldownUntil === 'number' && Number.isFinite(cooldownUntil) && cooldownUntil > Date.now();
 }
 
+export interface RagIndexStatusIncrementalDetail extends RagIndexStatusUpdatedDetail {
+  paperId?: string;
+  indexedChunks?: number;
+  totalChunks?: number;
+  embeddingModelKey?: string;
+  sourceSignature?: string;
+  extractorVersion?: string | null;
+}
+
 export interface RagIndexEnsureResult {
   outcome: 'ready' | 'skipped' | 'failed' | 'excluded';
   errorMessage?: string;
@@ -758,17 +808,29 @@ export async function ensurePreparedSourceIndexed(input: {
   };
   effectiveSignal.addEventListener('abort', cancelAllActiveRequests, { once: true });
 
+  const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
+  const extractorVersion = input.extractorVersion ?? null;
+  const baseDocumentKey = ragSourceRequest({ documentKey: input.documentKey }).documentKey;
+  const eventPaperId = normalizeRagKey(baseDocumentKey);
+
   const emitProgress = (detail: RagIndexStatusUpdatedDetail) => {
-    emitRagIndexStatusUpdated(detail);
-    input.onProgress?.(detail);
+    const enrichedDetail: RagIndexStatusIncrementalDetail = {
+      ...detail,
+      paperId: eventPaperId,
+      ...(detail.indexedChunkCount !== undefined ? { indexedChunks: detail.indexedChunkCount } : {}),
+      ...(detail.totalChunkCount !== undefined ? { totalChunks: detail.totalChunkCount } : {}),
+      embeddingModelKey,
+      sourceSignature: input.sourceSignature,
+      extractorVersion,
+    };
+    emitRagIndexStatusUpdated(enrichedDetail);
+    input.onProgress?.(enrichedDetail);
   };
 
   try {
     if (effectiveSignal.aborted) {
       throw createRagAbortError();
     }
-    const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
-    const extractorVersion = input.extractorVersion ?? null;
     const currentStatus = await raceWithAbortSignal(
       ragGetDocumentIndexStatus(input.documentKey, input.sourceType),
       effectiveSignal,
@@ -1283,6 +1345,92 @@ export async function resolveLocalRagContext(input: {
   return result.kind === 'retrieved' ? result.documentText : '';
 }
 
+export interface ReadyLocalRagSourceProbe {
+  ready: boolean;
+  sources: Array<{
+    sourceType: 'mineru-markdown' | 'pdf-text';
+    sourceSignature: string;
+    lexicalOnly: boolean;
+    status: NonNullable<Awaited<ReturnType<typeof ragGetDocumentIndexStatus>>>;
+  }>;
+}
+
+/**
+ * 轻量探测单篇文献在 SQLite RAG 中是否已处于 `ready` / `lexical-ready` 可检索状态，
+ * 用于侧边栏 QA 提问前快速判断，避免在索引已就绪时同步加载整本 `full.md` 或重跑 20,000 块分块。
+ */
+export async function probeLocalRagReadySources(input: {
+  item: WorkspaceItem;
+  settings: Pick<ReaderSettings, 'localRagEnabled' | 'ragSourceMode'>;
+  embedding: RagEmbeddingOptions;
+  signal?: AbortSignal;
+}): Promise<ReadyLocalRagSourceProbe> {
+  if (
+    !input.settings.localRagEnabled
+    || input.settings.ragSourceMode === 'off'
+    || input.item.ragEnabled === false
+    || !canUseOriginal(input.item)
+  ) {
+    return { ready: false, sources: [] };
+  }
+
+  const sourceRevision = input.item.source === 'native-library' ? input.item.sourceRevision : undefined;
+  const documentKey = buildReaderRagDocumentKey(input.item);
+  const taskKey = ragIndexTaskKey(documentKey, { sourceRevision });
+  const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
+  const sourceMode = input.settings.ragSourceMode as string;
+  const candidateTypes: Array<'mineru-markdown' | 'pdf-text'> =
+    sourceMode === 'mineru-markdown'
+      ? ['mineru-markdown']
+      : sourceMode === 'pdf-text'
+        ? ['pdf-text']
+        : ['mineru-markdown', 'pdf-text'];
+
+  const statuses = await Promise.all(
+    candidateTypes.map((sourceType) =>
+      raceWithAbortSignal(ragGetDocumentIndexStatus(taskKey, sourceType), input.signal).catch(() => null),
+    ),
+  );
+
+  const usable: ReadyLocalRagSourceProbe['sources'] = [];
+  for (let index = 0; index < candidateTypes.length; index += 1) {
+    const sourceType = candidateTypes[index];
+    const status = statuses[index];
+    if (!status || status.embeddingModelKey !== embeddingModelKey) {
+      continue;
+    }
+    if (status.status === 'ready') {
+      usable.push({ sourceType, sourceSignature: status.sourceSignature, lexicalOnly: false, status });
+    } else if (
+      status.status === 'pending'
+      && typeof status.lexicalReadyAt === 'number'
+      && status.lexicalReadyAt > 0
+    ) {
+      usable.push({ sourceType, sourceSignature: status.sourceSignature, lexicalOnly: true, status });
+    }
+  }
+
+  if (sourceMode === 'mineru-preferred') {
+    const mineru = usable.find((entry) => entry.sourceType === 'mineru-markdown');
+    if (mineru) {
+      return { ready: true, sources: [mineru] };
+    }
+    return { ready: usable.length > 0, sources: usable };
+  }
+
+  if (sourceMode === 'hybrid') {
+    const hasMineru = usable.some((entry) => entry.sourceType === 'mineru-markdown');
+    const hasPdf = usable.some((entry) => entry.sourceType === 'pdf-text');
+    const needsPdf = Boolean(input.item.localPdfPath?.trim());
+    if (hasMineru && (hasPdf || !needsPdf)) {
+      return { ready: true, sources: usable };
+    }
+    return { ready: false, sources: [] };
+  }
+
+  return { ready: usable.length > 0, sources: usable };
+}
+
 export async function resolveLocalRag(input: {
   item: WorkspaceItem;
   settings: Pick<
@@ -1298,6 +1446,11 @@ export async function resolveLocalRag(input: {
   signal?: AbortSignal;
   /** 为 false 时不阻塞当前检索调用，未就绪的来源在后台异步调度索引。缺省为 true。 */
   syncIndexing?: boolean;
+  /**
+   * 为 true 时优先探测 SQLite RAG 索引就绪状态：已就绪时直接走 SQLite 检索并附带邻接上下文，
+   * 完全跳过 `full.md` 加载、流式 PDF 文本提取与 20,000 块同步分块。
+   */
+  skipFullTextWhenReady?: boolean;
   /** 当前阅读页（0-based）优先提示，用于 Phase 2 优先向量化当前章节。 */
   priorityPageIndex?: number | null;
   /** 当前阅读章节 ID 优先提示。 */
@@ -1361,6 +1514,163 @@ export async function resolveLocalRag(input: {
   } catch (error) {
     if (isRagAbortError(error, input.signal)) throw error;
     return { kind: 'failed', errorMessage: error instanceof Error ? error.message : String(error) };
+  }
+
+  if (input.skipFullTextWhenReady) {
+    const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
+    const probe = await probeLocalRagReadySources({
+      item: input.item,
+      settings: input.settings,
+      embedding: input.embedding,
+      signal: input.signal,
+    });
+    if (probe.ready && probe.sources.length > 0) {
+      const statusSummary = summarizeRagIndexStatuses(probe.sources.map((entry) => entry.status));
+      const hasVectorReadySource = probe.sources.some((entry) => !entry.lexicalOnly);
+      const hasLexicalOnlySource = probe.sources.some((entry) => entry.lexicalOnly);
+      let queryEmbedding: number[] = [];
+      const queryText = buildRagRetrievalQuery(input.question, input.excerptText);
+
+      if (hasVectorReadySource) {
+        if (Array.isArray(input.precomputedQueryEmbedding) && input.precomputedQueryEmbedding.length > 0) {
+          queryEmbedding = input.precomputedQueryEmbedding;
+        } else {
+          try {
+            if (!(await checkSource())) return { kind: 'excluded' };
+            queryEmbedding = input.resolveQueryEmbedding
+              ? await input.resolveQueryEmbedding(queryText)
+              : await embedRagText(queryText, input.embedding, { signal: input.signal });
+          } catch (error) {
+            if (isRagAbortError(error, input.signal)) {
+              throw error;
+            }
+            return {
+              kind: 'failed',
+              errorMessage: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }
+
+        if (queryEmbedding.length === 0 && !hasLexicalOnlySource) {
+          return {
+            kind: 'empty',
+            indexedChunkCount: statusSummary.indexedChunkCount,
+            totalChunkCount: statusSummary.totalChunkCount,
+          };
+        }
+      }
+
+      const rangeParams = extractRangeFilterParams(input.rangeFilter);
+      const effectiveRerank =
+        input.rerank !== undefined
+          ? input.rerank
+          : buildQaRerankConfig(input.settings, input.rerankApiKey, input.activeQaPreset);
+      const enableXrefExpansion = input.enableXrefExpansion ?? true;
+      const enableAutoMerge = input.enableAutoMerge ?? true;
+      const contextBoundary: RagChunkContextBoundary = input.contextBoundary ?? 'section';
+
+      let retrievals: RagRetrievalDiagnostics[];
+      try {
+        retrievals = await Promise.all(
+          probe.sources.map((entry) =>
+            ragRetrieveDocumentChunksWithDiagnostics({
+              documentKey,
+              ...(sourceRevision !== undefined ? { sourceRevision } : {}),
+              sourceType: entry.sourceType,
+              embeddingModelKey,
+              sourceSignature: entry.sourceSignature,
+              queryEmbedding: entry.lexicalOnly ? [] : queryEmbedding,
+              queryText,
+              topK: input.settings.localRagTopK,
+              includeNeighborSnippets: true,
+              ...rangeParams,
+              ...(effectiveRerank ? { rerank: effectiveRerank } : {}),
+              enableXrefExpansion,
+              enableAutoMerge,
+            }),
+          ),
+        );
+      } catch (error) {
+        return {
+          kind: 'failed',
+          errorMessage: error instanceof Error ? error.message : String(error),
+        };
+      }
+
+      const diagnostics = {
+        ftsStatuses: [...new Set(retrievals.map((result) => result.ftsStatus))],
+        ftsHitCount: retrievals.reduce((total, result) => total + result.ftsHitCount, 0),
+        partialSources: false,
+      };
+      const merged = mergeHybridSourceRetrievals(
+        retrievals.map((retrieval, index) => ({
+          sourceType: probe.sources[index]?.sourceType ?? 'mineru-markdown',
+          ftsHitCount: retrieval.ftsHitCount,
+          results: retrieval.results.map(preserveRetrievalSectionMetadata),
+        })),
+        input.settings.localRagTopK,
+      );
+      const baseRetrievalMeta = aggregateRetrievalDiagnosticsMeta(retrievals, merged);
+
+      if (merged.length === 0) {
+        return {
+          kind: 'empty',
+          indexedChunkCount: statusSummary.indexedChunkCount,
+          totalChunkCount: statusSummary.totalChunkCount,
+          ...diagnostics,
+          ...baseRetrievalMeta,
+        };
+      }
+
+      const contextDocument = buildRagContextText({
+        results: merged,
+        topK: input.settings.localRagTopK,
+        mineruBlocks: input.mineruBlocks,
+        preparedSources: [],
+        documentKey,
+        paperId: input.item.itemKey,
+        paperTitle: input.item.title,
+        paperAuthors: input.item.creators || undefined,
+        paperYear: input.item.year || undefined,
+        includePaperHeader: input.includePaperHeader,
+        citationIndexOffset: input.citationIndexOffset,
+        question: input.question,
+        tokenBudget: input.tokenBudget,
+        contextBoundary,
+      });
+
+      if (!contextDocument.documentText.trim()) {
+        return {
+          kind: 'empty',
+          indexedChunkCount: statusSummary.indexedChunkCount,
+          totalChunkCount: statusSummary.totalChunkCount,
+          ...diagnostics,
+          ...baseRetrievalMeta,
+        };
+      }
+
+      const retrievalMeta = aggregateRetrievalDiagnosticsMeta(retrievals, contextDocument.retrievals, {
+        xrefAddedCount: contextDocument.xrefAddedCount,
+        autoMergedCount: contextDocument.autoMergedCount,
+      });
+
+      return {
+        kind: 'retrieved',
+        documentText: contextDocument.documentText,
+        retrievedChunkCount: contextDocument.sectionCount,
+        citations: contextDocument.citations,
+        retrievals: contextDocument.retrievals,
+        budgetSkippedCount: contextDocument.budgetSkippedCount,
+        indexedChunkCount: statusSummary.indexedChunkCount,
+        totalChunkCount: statusSummary.totalChunkCount,
+        ...diagnostics,
+        ...retrievalMeta,
+      };
+    }
+
+    if (!input.mineruDocumentText.trim() && !input.pdfDocumentText.trim()) {
+      return { kind: 'no-sources' };
+    }
   }
 
   let effectivePdfDocumentText = input.pdfDocumentText;
@@ -2050,6 +2360,8 @@ export async function resolveScopedLocalRag(input: {
         mineruBlocks: document.mineruBlocks,
         mineruDocumentText: document.mineruDocumentText,
         pdfDocumentText: document.pdfDocumentText,
+        skipFullTextWhenReady:
+          !document.mineruDocumentText.trim() && !document.pdfDocumentText.trim(),
         signal: input.signal,
         tokenBudget: perDocumentBudget,
         citationIndexOffset: citationOffset,

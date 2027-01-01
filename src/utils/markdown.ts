@@ -1710,13 +1710,34 @@ function parseListMarkerContentIndent(
   };
 }
 
+const MARKDOWN_NORMALIZE_CACHE_MAX_ENTRIES = 1000;
+const MARKDOWN_NORMALIZE_CACHE_MAX_INPUT_LENGTH = 64 * 1024;
+const markdownNormalizeCache = new Map<string, string>();
+
+export function clearMarkdownNormalizeCache(): void {
+  markdownNormalizeCache.clear();
+}
+
 export function normalizeMarkdownMath(markdown: string, options?: { skipOcrHeuristics?: boolean }) {
   if (!markdown.trim()) {
     return markdown;
   }
 
+  const skipOcrHeuristics = Boolean(options?.skipOcrHeuristics);
+  const canCache = markdown.length <= MARKDOWN_NORMALIZE_CACHE_MAX_INPUT_LENGTH;
+  const cacheKey = canCache ? `${skipOcrHeuristics ? '1' : '0'}\0${markdown}` : '';
+
+  if (canCache) {
+    const cached = markdownNormalizeCache.get(cacheKey);
+    if (cached !== undefined) {
+      markdownNormalizeCache.delete(cacheKey);
+      markdownNormalizeCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+
   let sanitizedMarkdown = separateCollidingDollarMath(markdown);
-  if (!options?.skipOcrHeuristics) sanitizedMarkdown = sanitizeDropCapArtifacts(sanitizeFakeSuperscripts(sanitizedMarkdown));
+  if (!skipOcrHeuristics) sanitizedMarkdown = sanitizeDropCapArtifacts(sanitizeFakeSuperscripts(sanitizedMarkdown));
   const preparedMarkdown = normalizeExplicitMathSyntax(
     normalizeMineruFragmentedMathText(sanitizedMarkdown),
   );
@@ -1944,7 +1965,19 @@ export function normalizeMarkdownMath(markdown: string, options?: { skipOcrHeuri
 
   flushMathFence();
 
-  return output.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
+  const normalized = output.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
+
+  if (canCache) {
+    if (markdownNormalizeCache.size >= MARKDOWN_NORMALIZE_CACHE_MAX_ENTRIES) {
+      const oldestKey = markdownNormalizeCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        markdownNormalizeCache.delete(oldestKey);
+      }
+    }
+    markdownNormalizeCache.set(cacheKey, normalized);
+  }
+
+  return normalized;
 }
 
 function parsePositiveSpanAttr(attrs: string, name: 'colspan' | 'rowspan'): number {

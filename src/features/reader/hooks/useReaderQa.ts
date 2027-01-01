@@ -38,6 +38,7 @@ export function useReaderQa(
     lRef,
     lastDocumentSignatureRef,
     libraryCategories,
+    libraryOperation,
     notePaperCandidates,
     notes,
     notesError,
@@ -84,7 +85,6 @@ export function useReaderQa(
     setStatusMessage,
     setWorkspaceStage,
     settings,
-    statusMessage,
     tabId,
   } = state;
   const {
@@ -229,6 +229,19 @@ export function useReaderQa(
     [handleExportQaSessionMarkdown],
   );
 
+  // 侧边栏仅展示稳定的任务/文档状态，不订阅点击段落等高频瞬态 statusMessage，避免整栏重渲染。
+  const sidebarStatusMessage = useMemo(() => {
+    if (libraryOperation?.message) {
+      return libraryOperation.message;
+    }
+    return flatBlocks.length > 0
+      ? readerLocaleText(
+          `已加载 ${flatBlocks.length} 个结构块`,
+          `Loaded ${flatBlocks.length} structured blocks`,
+        )
+      : readerLocaleText('就绪', 'Ready');
+  }, [flatBlocks.length, libraryOperation?.message, readerLocaleText]);
+
   const assistantSidebarProps = useMemo(
     () =>
       buildReaderAssistantSidebarProps({
@@ -241,7 +254,7 @@ export function useReaderQa(
         currentJsonName,
         blockCount: flatBlocks.length,
         translatedCount,
-        statusMessage,
+        statusMessage: sidebarStatusMessage,
         hasBlocks: flatBlocks.length > 0,
         aiConfigured,
         notes,
@@ -436,7 +449,7 @@ export function useReaderQa(
       settings.qaCustomResearchSkills,
       settings.qaQuickTemplates,
       settings.qaRetrievalMode,
-      statusMessage,
+      sidebarStatusMessage,
       translatedCount,
       updateQaScope,
     ],
