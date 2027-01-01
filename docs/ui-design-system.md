@@ -1,6 +1,6 @@
 # PaperQuay UI 设计系统
 
-> 适用版本：v0.15.1（2027-01-01）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
+> 适用版本：v0.16.0（2027-01-02）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
 
 ## 一、设计令牌
 
@@ -10,22 +10,24 @@
 
 | 令牌 | 用途 | 浅色 | 深色 |
 | --- | --- | --- | --- |
-| `--pq-bg-primary` / `--pq-bg` | 应用底色 | `#fafaf9` | `#0a0a0a` |
-| `--pq-surface-1` / `--pq-surface` | 卡片、面板、输入框底 | `#ffffff` | `#1a1a1a` |
-| `--pq-surface-2` | 次级面板、工具栏、悬停底 | `#f5f5f4` | `#202020` |
-| `--pq-surface-3` | 再深一级的分隔块 | `#e7e5e4` | `#262626` |
-| `--pq-sidebar` | 左侧导航栏底 | `#ffffff` | `#141414` |
-| `--pq-bg-elevated` | 浮层、玻璃拟态底 | `rgba(255,255,255,.86)` | `rgba(26,26,26,.88)` |
-| `--pq-hover` / `--pq-active` | 悬停 / 按下叠加层 | 黑 4% / 8% | 白 6% / 10% |
+| `--pq-bg-primary` / `--pq-bg` | 应用底色 | `#f8f9fb` | `#0c0f14` |
+| `--pq-bg-secondary` | 控件默认底、次级背景 | `#f2f4f7` | `#1b202a` |
+| `--pq-bg-tertiary` | 悬停态、深一级分隔 | `#e5e9f0` | `#242a37` |
+| `--pq-surface-1` / `--pq-surface` | 卡片、面板、输入框底 | `#ffffff` | `#131720` |
+| `--pq-surface-2` | 次级面板、工具栏、悬停底 | `#f2f4f7` | `#191e28` |
+| `--pq-surface-3` | 再深一级的分隔块 | `#e5e9f0` | `#212734` |
+| `--pq-sidebar` | 左侧导航栏底 | `#ffffff` | `#10141c` |
+| `--pq-bg-elevated` | 浮层、玻璃拟态底 | `rgba(255,255,255,.88)` | `rgba(19,23,32,.90)` |
+| `--pq-hover` / `--pq-active` | 悬停 / 按下叠加层 | 深石板 4% / 8% | 冰灰白 6% / 10% |
 
 ### 1.2 文字
 
 | 令牌 | 用途 | 浅色 | 深色 |
 | --- | --- | --- | --- |
-| `--pq-text` | 正文与标题 | `#1c1917` | `rgba(255,255,255,.92)` |
-| `--pq-reader-body` | 阅读器学术正文（WCAG AAA ≥ 7:1） | `#1f2328` | `rgba(255,255,255,.90)` |
-| `--pq-text-muted` | 次要说明、元信息 | `#57534e` | `rgba(255,255,255,.65)` |
-| `--pq-text-faint` | 占位符、弱提示、图标 | `#5f5e5a` | `rgba(255,255,255,.55)` |
+| `--pq-text` | 正文与标题 | `#0f172a` | `rgba(241,245,249,.93)` |
+| `--pq-reader-body` | 阅读器学术正文（WCAG AAA ≥ 7:1） | `#161b22` | `rgba(241,245,249,.91)` |
+| `--pq-text-muted` | 次要说明、元信息 | `#475569` | `rgba(203,213,225,.72)` |
+| `--pq-text-faint` | 占位符、弱提示、图标 | `#525f72` | `rgba(192,204,222,.66)` |
 | `--pq-font-reader-serif` | 阅读器学术衬线字体栈（`.pq-reader-serif`） | Georgia / Cambria / Noto Serif SC / Source Han Serif SC 等 | 同浅色 |
 
 > 未引用的令牌（`surface-elevated`、`text-quaternary`、`accent-light`、`accent-text`、`teal`、`success-button-*`、`motion`、`motion-slow`、`bg-solid`、`bg-subtle`）已删除；`tests/uiDesignTokens.test.ts` 会拒绝任何零引用令牌。
@@ -42,38 +44,38 @@
 
 ### 1.4 品牌色与语义色
 
-品牌基色以浅色主题的 `#0d6860`（174.7° 深青绿）为准；深色主题只提亮（`#2dd4bf`，172.5°），不改色相。浅色与深色的 accent 及全部语义色在四级表面及其对应浅底（`--pq-*-bg`）上均达到 WCAG AA ≥4.5:1。
+品牌基色采用**方案 A（牛津典藏蓝 / Oxford Archival Navy）**，以浅色主题的 `#1e3a6e`（219.0° 牛津蓝）为准；深色主题沿同色相族提亮至 `#8ec2ff`（212.4°），跨主题保持品牌连续性。浅色与深色的 accent 及全部语义色在四级表面及其对应浅底（`--pq-*-bg`）上均达到 WCAG AA ≥4.5:1，且全部 5 组语义色两两色相差均 ≥30°。
 
 | 令牌 | 用途 | 浅色 | 深色 |
 | --- | --- | --- | --- |
-| `--pq-accent` | 选中态、图标、强调文字 | `#0d6860` | `#2dd4bf` |
-| `--pq-accent-hover` | 悬停 | `#0a544e` | `#5eead4` |
-| `--pq-accent-strong` | 更深/更亮强调变体 | `#0a544e` | `#99f6e4` |
-| `--pq-accent-soft` / `--pq-accent-bg` | 浅强调底（胶囊、选中行） | 10% 透明 | 14% 透明 |
+| `--pq-accent` | 选中态、图标、强调文字 | `#1e3a6e` | `#8ec2ff` |
+| `--pq-accent-hover` | 悬停 | `#162c56` | `#b3d6ff` |
+| `--pq-accent-strong` | 更深/更亮强调变体 | `#122346` | `#d4e8ff` |
+| `--pq-accent-soft` / `--pq-accent-bg` | 浅强调底（胶囊、选中行） | 8% 透明 | 13% 透明 |
 | `--pq-accent-border` | 强调边框 | 22% 透明 | 28% 透明 |
-| `--pq-accent-button-bg` / `-bg-hover` | 主按钮底 / 悬停 | `#0d6860` / `#0a544e` | `#115e59` / `#0f766e` |
-| `--pq-accent-button-text` | 主按钮文字 | `#ffffff` | `#ecfeff` |
+| `--pq-accent-button-bg` / `-bg-hover` | 主按钮底 / 悬停 | `#1e3a6e` / `#162c56` | `#1e427c` / `#265299` |
+| `--pq-accent-button-text` | 主按钮文字 | `#ffffff` | `#f0f6ff` |
 | `--pq-danger-button-bg` / `-bg-hover` / `-text` | 危险实心按钮 | `#dc2626` / `#b91c1c` / `#ffffff` | `#7f1d1d` / `#991b1b` / `#fee2e2` |
 | `--pq-warning-button-bg` / `-bg-hover` / `-text` | 警告实心按钮 | `#b45309` / `#92400e` / `#ffffff` | `#78350f` / `#92400e` / `#fef3c7` |
 
-实心按钮只用按钮级令牌：浅色是「亮底 + 白字」，深色是「深底 + 浅字」。不要把 `--pq-{semantic}` 当按钮底（深色下它是亮色，叠浅字失去对比度），也不要用 `--pq-{semantic}-bg`（10% 透明，按钮会消失）。主按钮与危险/警告两组文字对底均 ≥4.5:1（浅色 accent 6.63:1、深色 accent 7.29:1，最低为浅色 danger 4.83:1）；success 没有实心按钮场景，对应令牌已删除。
+实心按钮只用按钮级令牌：浅色是「亮底 + 白字」，深色是「深底 + 浅字」。不要把 `--pq-{semantic}` 当按钮底（深色下它是亮色，叠浅字失去对比度），也不要用 `--pq-{semantic}-bg`（8%–13% 透明，按钮会消失）。主按钮与危险/警告两组文字对底均 ≥4.5:1（浅色 accent 11.15:1、深色 accent 9.04:1，最低为浅色 danger 4.83:1）；success 没有实心按钮场景，对应令牌已删除。
 
-语义色必须能靠色相与品牌色区分：
+语义色必须能靠色相与品牌色区分（全对语义色最小色相差：浅色 30.6° / 深色 30.2°）：
 
 | 语义 | 令牌 | 浅色 | 深色 | 色相（浅 / 深） |
 | --- | --- | --- | --- | --- |
-| 成功 | `--pq-success` | `#146c35` | `#4ade80` | 142.5° / 141.9° |
-| 警告 | `--pq-warning` | `#9a3412` | `#fbbf24` | 15.0° / 43.3° |
-| 危险 | `--pq-danger` | `#a91919` | `#f87171` | 0° / 0° |
-| 信息 | `--pq-info` | `#0b657d` | `#67e8f9` | 192.6° / 187.0° |
+| 成功 | `--pq-success` | `#15603a` | `#56d388` | 149.6° / 144.0° |
+| 警告 | `--pq-warning` | `#854d0e` | `#f5bd4f` | 31.8° / 39.8° |
+| 危险 | `--pq-danger` | `#9f1d22` | `#f87c7c` | 357.7° / 0.0° |
+| 信息 | `--pq-info` | `#0c6270` | `#5ce1e6` | 188.4° / 182.2° |
 
-> **勿回退**：浅色 `--pq-success` 曾为 `#059669`（161°），与 accent（175°）几乎同色，「MinerU 已解析」与「RAG 已索引」徽标无法区分；深色 accent 曾为 `#86a89f`，与浅色品牌色不是同一颜色；浅色语义色此前在浅底上不足 4.5:1。以上均已在 v0.6.3 修正并由 `tests/uiContrast.test.ts`（E6）守卫。
+> **勿回退**：5 组语义色（`accent` / `success` / `info` / `warning` / `danger`）两两色相差必须保持 ≥30°（避免相邻语义徽标混色），且在四级表面与浅底上全部 ≥4.5:1 WCAG AA；以上均由 `tests/uiContrast.test.ts`（E6）守卫。
 
 ### 1.5 圆角、阴影、动效
 
 | 令牌 | 值 |
 | --- | --- |
-| `--pq-radius-sm` / `md` / `lg` | 8px / 12px / 16px |
+| `--pq-radius-sm` / `md` / `lg` | 6px / 10px / 12px |
 | `--pq-control-sm` / `--pq-control-md` | 28px / 32px，`Button` / `IconButton` 的 `size` 唯一高度来源 |
 | `--pq-shadow-soft` / `float` / `dialog` | 三级阴影，深色下加重 |
 | `--pq-motion-fast` | 120ms `ease-out`，所有交互过渡的唯一时长 |
@@ -84,15 +86,15 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 | 令牌 | 用途 | 浅色 | 深色 |
 | --- | --- | --- | --- |
-| `--pq-table-text` | 表格正文 | `#1f2937` | `#d6dde6` |
+| `--pq-table-text` | 表格正文 | `#1e293b` | `#d6dde6` |
 | `--pq-table-head-text` | 表头文字 | `#0f172a` | `#f1f5f9` |
-| `--pq-table-head-bg` | 表头底 | `rgba(248,250,252,.96)` | `rgba(26,26,26,.96)` |
-| `--pq-table-border` | 单元格边框 | `#e2e8f0` | `#2c3440` |
+| `--pq-table-head-bg` | 表头底 | `rgba(248,249,251,.96)` | `rgba(19,23,32,.96)` |
+| `--pq-table-border` | 单元格边框 | `#e2e8f0` | `#2a3140` |
 | `--pq-table-rule-strong` | 学术三线表顶/底 2px 粗线 | `#334155` | `#94a3b8` |
 | `--pq-table-rule-mid` | 学术三线表表头 1.5px 中线 | `#94a3b8` | `#475569` |
-| `--pq-table-row-alt-bg` | 隔行底（保留令牌） | `#fbfdff` | `#161c24` |
-| `--pq-table-row-hover-bg` | 行悬停底 | `#f6f9fc` | `#1e293b` |
-| `--pq-scrollbar-thumb` / `-hover` | 滚动条滑块 | 蓝灰 34% / 42% | 白 12% / 20% |
+| `--pq-table-row-alt-bg` | 隔行底（保留令牌） | `#f8fafc` | `#141923` |
+| `--pq-table-row-hover-bg` | 行悬停底 | `#f2f5fa` | `#1c2433` |
+| `--pq-scrollbar-thumb` / `-hover` | 滚动条滑块 | 蓝灰 34% / 44% | 冰灰 15% / 25% |
 
 > `.mineru-table-scroll` 与 `.mineru-table` 同时服务于 MinerU 原始 HTML 表格、纯译文/双语结构化译文表以及 `MarkdownContentComponent` 中的 GFM Markdown 表格；`.mineru-table table` 字号为 `0.93em`，随阅读器缩放联动。
 
@@ -104,9 +106,9 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 ### 1.7 焦点环、kicker 与全表面对比度
 
-- `.pq-input` 的 3px 实心 accent 焦点环与全局 `:focus-visible` 的 2px outline 对相邻表面均 ≥3:1：浅色 `#0d6860` 对 `--pq-bg-secondary` 为 **6.08:1**（对 `--pq-bg-primary` 6.35:1、对白底 `--pq-surface-1` 6.63:1），深色 `#2dd4bf` 对 `--pq-bg-secondary` 为 **8.13:1**（对 `--pq-surface-1` 9.35:1）。
-- 笔记组件 kicker（`--pq-text-primary` on `--pq-accent-bg` 合成到 `--pq-bg-secondary`）≥4.5:1：浅色 **14.32:1**、深色 **9.90:1**。
-- 全表面 WCAG AA 守卫（`tests/uiContrast.test.ts` E6）：全部三级文字令牌（`--pq-text` / `--pq-text-muted` / `--pq-text-faint`）与全部语义色（`--pq-accent` / `--pq-success` / `--pq-warning` / `--pq-danger` / `--pq-info`）在浅/深双主题的四级表面（`--pq-bg-primary`、`--pq-surface-1`–`3`）及其对应浅底（`--pq-*-bg`）上均 ≥4.5:1（浅色最差组合为 `--pq-success` 在 `--pq-success-bg`/`--pq-surface-3` 上 **4.71:1**，深色最差组合为 `--pq-danger` 在 `--pq-error-bg`/`--pq-surface-3` 上 **4.57:1**）；`--pq-reader-body` 在阅读表面均达 WCAG AAA ≥7:1。
+- `.pq-input` 的 3px 实心 accent 焦点环与全局 `:focus-visible` 的 2px outline 对相邻表面均 ≥3:1：浅色 `#1e3a6e` 对 `--pq-bg-secondary` 为 **10.11:1**（对 `--pq-bg-primary` 10.61:1、对白底 `--pq-surface-1` 11.15:1），深色 `#8ec2ff` 对 `--pq-bg-secondary` 为 **8.79:1**（对 `--pq-surface-1` 9.66:1）。
+- 笔记组件 kicker（`--pq-text-primary` on `--pq-accent-bg` 合成到 `--pq-bg-secondary`）≥4.5:1：浅色 **14.14:1**、深色 **10.01:1**。
+- 全表面 WCAG AA 守卫（`tests/uiContrast.test.ts` E6）：全部三级文字令牌（`--pq-text` / `--pq-text-muted` / `--pq-text-faint`）与全部语义色（`--pq-accent` / `--pq-success` / `--pq-warning` / `--pq-danger` / `--pq-info`）在浅/深双主题的四级表面（`--pq-bg-primary`、`--pq-surface-1`–`3`）及其对应浅底（`--pq-*-bg`）上均 ≥4.5:1（浅色最低 **4.96:1**，深色最低 **4.82:1**）；`--pq-reader-body` 在阅读表面均达 WCAG AAA ≥7:1（浅色 **17.30:1**、深色 **13.65:1**）。
 - 数值由 `tests/uiContrast.test.ts` 解析真实令牌后计算；改令牌必须同步跑该用例。
 
 ## 二、组件约定
@@ -178,7 +180,7 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 ### 2.6 顶栏、工具行与按钮尺寸
 
 - 阅读器顶栏高 **40px**；阅读器中每个 PDF、译版 PDF 或结构化阅读窗格各有一条 **36px** 工具行，对照模式下两个窗格各保留一条。
-- 工具行内的图标按钮和紧凑控件统一 **32px**，圆角 `--pq-radius-sm`（8px），文字不小于 11px。按钮高度只用 `src/ui/button.tsx` 的 `Button` / `IconButton`（`size='sm'|'md'` 对应 28px / 32px），不要再写 `h-7` / `h-8`。`Button` 默认内置 `inline-flex shrink-0 items-center justify-center whitespace-nowrap` 与字号/内边距/间距（`sm` 为 `px-2.5 text-xs gap-1.5`，`md` 为 `px-3 text-xs gap-1.5`），避免裸调用继承 16px 字号或被同行输入框挤压折行。
+- 工具行内的图标按钮和紧凑控件统一 **32px**，圆角 `--pq-radius-sm`（6px），文字不小于 11px。按钮高度只用 `src/ui/button.tsx` 的 `Button` / `IconButton`（`size='sm'|'md'` 对应 28px / 32px），不要再写 `h-7` / `h-8`。`Button` 默认内置 `inline-flex shrink-0 items-center justify-center whitespace-nowrap` 与字号/内边距/间距（`sm` 为 `px-2.5 text-xs gap-1.5`，`md` 为 `px-3 text-xs gap-1.5`），避免裸调用继承 16px 字号或被同行输入框挤压折行。
 - 桌面窗口最小宽度为 **960px**（`electron/main.cjs` 的 `minWidth`），因此 `index.css` 的 `@media (max-width: 980px)` 在桌面可达；Web 预览不受该限制。
 - 工具栏**不换行**：按容器宽度分配可见项，放不下的低频操作进入 `⋯` 溢出菜单（`Menu`）。
 - 文档信息、统计和状态提示放进 `ⓘ` 的 `title` / `aria-label`，不额外占一行。
@@ -196,13 +198,13 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 | `SettingsRow` | 支持 `inline` 左右对照与 `stacked` 堆叠布局 |
 | `SettingsOptionGroup` | 单选模式切换（`role="radiogroup"` / `role="radio"` + 双主题高对比度指示点，复用于概览/问答/RAG 与 MCP 启动模式） |
 | `ToggleRow` | 开关行（`role="switch"` / `aria-checked`，支持 `embedded` 嵌入行模式） |
-| `SettingsInput` / `SettingsSelect` / `SettingsTextarea` | 统一复用 `.pq-input`、`8px` 圆角与高对比度焦点环 |
+| `SettingsInput` / `SettingsSelect` / `SettingsTextarea` | 统一复用 `.pq-input`、`6px` 圆角与高对比度焦点环 |
 | `BatchProgressCard` | 批量任务进度展示卡 |
 
 ## 三、字号与间距
 
 - 正文 13–14px；标题 15–16px；元信息、徽标**不小于 11px**，不用 `text-[10px]`。
-- 圆角：控件 8px，卡片与面板 12px，对话框 16px。
+- 圆角：控件 6px，卡片与面板 10px，对话框 12px。
 - 间距以 4px 为步进（Tailwind 1/2/3/4/6/8 即 4/8/12/16/24/32px）。
 
 ## 四、禁止项
@@ -218,8 +220,8 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 ## 五、已知约束
 
-- 浅色与深色两套主题下，全部语义色（`--pq-accent`、`--pq-success`、`--pq-warning`、`--pq-danger`、`--pq-info`）与三级文字色（`--pq-text`、`--pq-text-muted`、`--pq-text-faint`）在四级表面及对应浅底（`--pq-*-bg`）上均已升至 WCAG AA ≥4.5:1（浅色 `--pq-accent` `#0d6860` 对白底 6.63:1、对 `--pq-bg-secondary` 6.08:1；浅色 `--pq-success` `#146c35` 对白底 6.51:1、最差浅底组合 4.71:1），可直接用于正文级状态文字与徽标。
-- 主按钮浅色 `#ffffff` on `#0d6860` 为 6.63:1，深色 `#ecfeff` on `#115e59` 为 7.29:1；深色 `--pq-accent`、`--pq-success` 对 `--pq-surface-1` 分别为 9.35:1 与 9.99:1（对全部深底均 ≥8:1）。
+- 浅色与深色两套主题下，全部语义色（`--pq-accent`、`--pq-success`、`--pq-warning`、`--pq-danger`、`--pq-info`）与三级文字色（`--pq-text`、`--pq-text-muted`、`--pq-text-faint`）在四级表面及对应浅底（`--pq-*-bg`）上均已升至 WCAG AA ≥4.5:1（浅色 `--pq-accent` `#1e3a6e` 对白底 11.15:1、对 `--pq-bg-secondary` 10.11:1；浅色最低为 4.96:1，深色最低为 4.82:1），可直接用于正文级状态文字与徽标。
+- 主按钮浅色 `#ffffff` on `#1e3a6e` 为 11.15:1，深色 `#f0f6ff` on `#1e427c` 为 9.04:1；深色 `--pq-accent`、`--pq-success` 对 `--pq-surface-1` 分别为 9.66:1 与 9.21:1（对全部深底均 ≥8:1）。
 - 全仓已清零 `bg-white/*` / `dark:bg-white/*`、硬编码调色板与裸 `text-white`，仅在 `tests/uiDesignTokens.test.ts` 白名单中保留两处刻意白底：`ToggleRow` 白色滑块圆点（`src/app/settings/settingsPrimitives.tsx`）与 PDF 切片预览衬底（`BlockReparseModal.tsx`）。
 - 极少数依赖深浅反转的表面若保留 `dark:` 成对覆盖，必须同步验证深浅主题对比度并通过 `tests/uiDesignTokens.test.ts` 与 `tests/uiContrast.test.ts`。
 

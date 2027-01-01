@@ -308,7 +308,7 @@ const VALID_RERANK_MODES = new Set<RagRerankMode>([
   'disabled',
 ]);
 
-function buildRangeFilterPayload(
+export function buildRangeFilterPayload(
   filter?: RagRetrievalRangeFilter | null,
 ): Record<string, unknown> {
   if (!filter) return {};
@@ -318,6 +318,17 @@ function buildRangeFilterPayload(
   }
   if (typeof filter.pageEnd === 'number' && Number.isFinite(filter.pageEnd) && filter.pageEnd >= 0) {
     payload.pageEnd = Math.floor(filter.pageEnd);
+  }
+  if (typeof filter.nodeId === 'string' && filter.nodeId.trim()) {
+    payload.nodeId = filter.nodeId.trim();
+  }
+  if (Array.isArray(filter.nodeIds)) {
+    const cleaned = filter.nodeIds
+      .map((id) => (typeof id === 'string' ? id.trim() : ''))
+      .filter(Boolean);
+    if (cleaned.length > 0) {
+      payload.nodeIds = [...new Set(cleaned)];
+    }
   }
   if (Array.isArray(filter.sectionIds)) {
     const cleaned = filter.sectionIds

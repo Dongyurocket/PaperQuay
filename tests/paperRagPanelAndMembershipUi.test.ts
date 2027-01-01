@@ -429,12 +429,16 @@ test('paragraph coverage follows the selected source, including late reads and c
 
 test('direct exclude/include toggle removes exclude confirmation dialogs and routes clear-index through danger confirmation', () => {
   const viewSource = readFileSync(path.resolve(repoRoot, 'src/features/literature/LiteratureLibraryView.tsx'), 'utf8');
+  const contextMenuSource = readFileSync(path.resolve(repoRoot, 'src/features/literature/libraryPaperContextMenu.tsx'), 'utf8');
+  const confirmDialogSource = readFileSync(path.resolve(repoRoot, 'src/features/literature/dialogs/LibraryWorkspaceConfirmDialog.tsx'), 'utf8');
   const batchSource = readFileSync(path.resolve(repoRoot, 'src/features/literature/hooks/useBatchOperations.ts'), 'utf8');
   const detailsSource = readFileSync(path.resolve(repoRoot, 'src/features/literature/components/LiteraturePaperDetails.tsx'), 'utf8');
 
   // No exclude confirmation dialog state or branches remain.
   for (const [label, source] of [
     ['LiteratureLibraryView.tsx', viewSource],
+    ['libraryPaperContextMenu.tsx', contextMenuSource],
+    ['LibraryWorkspaceConfirmDialog.tsx', confirmDialogSource],
     ['useBatchOperations.ts', batchSource],
   ]) {
     assert.equal(source.includes('exclude-rag-paper'), false, `${label} must not keep exclude-rag-paper dialog`);
@@ -446,11 +450,13 @@ test('direct exclude/include toggle removes exclude confirmation dialogs and rou
   // Batch exclude and single exclude call applyRagMembership(..., false) directly.
   assert.match(batchSource, /const handleBatchExcludeRag = \(\) => \{[\s\S]*?void applyRagMembership\(paperIds, false\);/);
   assert.match(viewSource, /case 'exclude':\s*void batch\.applyRagMembership\(\[paper\.id\], false\);/);
-  assert.match(viewSource, /id: 'rag-membership',[\s\S]*?void batch\.applyRagMembership\(\[paper\.id\], paper\.ragEnabled === false\);/);
+  assert.match(viewSource, /applyRagMembership:\s*batch\.applyRagMembership/);
+  assert.match(contextMenuSource, /id: 'rag-membership',[\s\S]*?void applyRagMembership\(\[paper\.id\], paper\.ragEnabled === false\);/);
 
   // Manual clear-index uses confirmation dialog and calls clearLibraryPaperRagIndex.
   assert.match(batchSource, /kind: 'clear-paper-rag-index';\s*paper: LiteraturePaper/);
   assert.match(viewSource, /case 'clear-index':\s*setConfirmDialog\(\{ kind: 'clear-paper-rag-index', paper \}\);/);
   assert.match(viewSource, /clearLibraryPaperRagIndex\(paper\.id\)/);
-  assert.match(viewSource, /confirmDialog\.kind === 'clear-paper-rag-index'/);
+  assert.match(viewSource, /onClearPaperRagIndex=\{clearPaperRagIndexAfterConfirm\}/);
+  assert.match(confirmDialogSource, /confirmDialog\.kind === 'clear-paper-rag-index'/);
 });

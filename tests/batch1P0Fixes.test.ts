@@ -829,8 +829,8 @@ test('Group 4: background Tab QA persistence, multi-citation regex, garbled copy
   const root = process.cwd();
   const read = (rel: string) => readFileSync(path.join(root, rel), 'utf8').replace(/\r\n/g, '\n');
 
-  // 1. useReaderDocument.ts QA persistence & unload flush useEffects are no longer gated by !isActive
-  const docHook = read('src/features/reader/hooks/useReaderDocument.ts');
+  // 1. useReaderHistoryAndLayout.ts QA persistence & unload flush useEffects are no longer gated by !isActive
+  const docHook = read('src/features/reader/hooks/useReaderHistoryAndLayout.ts');
   const e254Marker = docHook.lastIndexOf('qaHistoryReadyWorkspaceRef.current !== currentDocument.workspaceId');
   const e254Start = docHook.lastIndexOf('useEffect(() => {', e254Marker);
   const e255Marker = docHook.indexOf('const handleBeforeUnload = () => forceSaveCurrentPaperHistoryRef.current();', e254Marker);

@@ -1,4 +1,4 @@
-import { FileText, Library, NotebookText, X } from 'lucide-react';
+import { FileText, GitBranch, Library, NotebookText, X } from 'lucide-react';
 import type { DragEvent, MouseEvent } from 'react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { noteDisplayTitle } from '../../features/notes/notesDisplay';
@@ -59,9 +59,11 @@ function TabItem({
   const Icon =
     tab.type === 'library'
       ? Library
-      : tab.type === 'notes' || tab.type === 'note'
-        ? NotebookText
-        : FileText;
+      : tab.type === 'graph'
+        ? GitBranch
+        : tab.type === 'notes' || tab.type === 'note'
+          ? NotebookText
+          : FileText;
   const closable = tab.type !== 'library';
   const isHomeTab = tab.type === 'library';
   const title = displayTabTitle(tab, l);

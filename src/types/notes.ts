@@ -31,6 +31,9 @@ export interface NotePolishResult {
 }
 
 export interface NotePdfLocation {
+  attachmentId?: string | null;
+  contentHash?: string | null;
+  sourceRevision?: number | null;
   pageNumber: number;
   boundingRect?: { x: number; y: number; width: number; height: number };
   bbox?: BBox;

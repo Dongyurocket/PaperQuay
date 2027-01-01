@@ -6,6 +6,24 @@ const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.c
 const { parseMarkdownToTiptap } = require('../../src/shared/markdownToTiptap.cjs');
 const { extractNoteAnchorIds } = require('./noteStore.cjs');
 
+function isNotFoundFsError(error) {
+  return error?.code === 'ENOENT';
+}
+
+function isSamePhysicalVaultPath(pathA, pathB, statFn) {
+  if (process.platform === 'win32' && path.resolve(pathA).toLowerCase() === path.resolve(pathB).toLowerCase()) return true;
+  const sameIdentity = ([a, b]) => Boolean(a && b && a.dev === b.dev && a.ino && a.ino === b.ino);
+  try {
+    const a = statFn(pathA);
+    const b = statFn(pathB);
+    if (a?.then || b?.then) return Promise.all([a, b]).then(sameIdentity);
+    return sameIdentity([a, b]);
+  } catch (error) {
+    if (isNotFoundFsError(error)) return false;
+    throw error;
+  }
+}
+
 const ALLOWED_VAULT_PAGE_KINDS = new Set([
   'paper-card',
   'concept',
@@ -446,6 +464,8 @@ async function assertPathWithinVaultAsync(targetPath, vaultRoot) {
 
 function executeIo(operation) {
   switch (operation.type) {
+    case 'samePhysicalPath':
+      return isSamePhysicalVaultPath(operation.pathA, operation.pathB, fs.lstatSync);
     case 'readFile': {
       const stat = fs.lstatSync(operation.abs);
       if (stat.isSymbolicLink() || !stat.isFile()) {
@@ -471,7 +491,7 @@ function executeIo(operation) {
       try {
         existingStat = fs.lstatSync(operation.abs);
       } catch (error) {
-        if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
+        if (error?.code !== 'ENOENT') throw error;
       }
       if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
         /** @type {Error & { code?: string }} */
@@ -486,10 +506,27 @@ function executeIo(operation) {
       try {
         stat = fs.lstatSync(operation.abs);
       } catch (error) {
-        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return undefined;
+        if (error?.code === 'ENOENT') return undefined;
         throw error;
       }
-      if (stat.isSymbolicLink() || !stat.isFile()) return undefined;
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        /** @type {Error & { code?: string }} */
+        const error = new Error(`Refusing to remove symbolic link or non-file in vault: ${operation.abs}`);
+        error.code = 'EPERM';
+        throw error;
+      }
+      if (operation.expectedContentHash) {
+        const current = fs.readFileSync(operation.abs, 'utf8');
+        if (
+          contentHash(current) !== operation.expectedContentHash
+          || (operation.expectedNoteId && cleanString(decodeFrontmatter(current).fields.id) !== operation.expectedNoteId)
+        ) {
+          /** @type {Error & { code?: string }} */
+          const conflict = new Error(`Refusing to remove modified vault file: ${operation.abs}`);
+          conflict.code = 'VAULT_CONFLICT';
+          throw conflict;
+        }
+      }
       return fs.unlinkSync(operation.abs);
     }
     case 'utimes':
@@ -501,6 +538,13 @@ function executeIo(operation) {
 
 async function executeIoAsync(operation) {
   switch (operation.type) {
+    case 'samePhysicalPath':
+      try {
+        return await isSamePhysicalVaultPath(operation.pathA, operation.pathB, fs.promises.lstat);
+      } catch (error) {
+        if (isNotFoundFsError(error)) return false;
+        throw error;
+      }
     case 'readFile': {
       const stat = await fs.promises.lstat(operation.abs);
       if (stat.isSymbolicLink() || !stat.isFile()) {
@@ -526,7 +570,7 @@ async function executeIoAsync(operation) {
       try {
         existingStat = await fs.promises.lstat(operation.abs);
       } catch (error) {
-        if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
+        if (error?.code !== 'ENOENT') throw error;
       }
       if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
         /** @type {Error & { code?: string }} */
@@ -541,10 +585,27 @@ async function executeIoAsync(operation) {
       try {
         stat = await fs.promises.lstat(operation.abs);
       } catch (error) {
-        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return undefined;
+        if (error?.code === 'ENOENT') return undefined;
         throw error;
       }
-      if (stat.isSymbolicLink() || !stat.isFile()) return undefined;
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        /** @type {Error & { code?: string }} */
+        const error = new Error(`Refusing to remove symbolic link or non-file in vault: ${operation.abs}`);
+        error.code = 'EPERM';
+        throw error;
+      }
+      if (operation.expectedContentHash) {
+        const current = await fs.promises.readFile(operation.abs, 'utf8');
+        if (
+          contentHash(current) !== operation.expectedContentHash
+          || (operation.expectedNoteId && cleanString(decodeFrontmatter(current).fields.id) !== operation.expectedNoteId)
+        ) {
+          /** @type {Error & { code?: string }} */
+          const conflict = new Error(`Refusing to remove modified vault file: ${operation.abs}`);
+          conflict.code = 'VAULT_CONFLICT';
+          throw conflict;
+        }
+      }
       return fs.promises.unlink(operation.abs);
     }
     case 'utimes':
@@ -1119,14 +1180,83 @@ function buildFolderPath(folderId, foldersById) {
   return names.join('/');
 }
 
+function collectPaperIdsFromContentJson(node, targetSet) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectPaperIdsFromContentJson(item, targetSet);
+    return;
+  }
+  if (node.type === 'paperReference') {
+    const pid = cleanString(node.attrs?.paperId);
+    if (pid && pid !== 'global-notes') targetSet.add(pid);
+  }
+  if (Array.isArray(node.content)) {
+    collectPaperIdsFromContentJson(node.content, targetSet);
+  }
+}
+
+function collectReferencedPaperIdsFromNote(note, targetSet) {
+  if (!note || typeof note !== 'object') return;
+  const primaryPaperId = cleanString(note.paperId);
+  if (primaryPaperId && primaryPaperId !== 'global-notes') targetSet.add(primaryPaperId);
+  if (Array.isArray(note.linkedPaperIds)) {
+    for (const pid of note.linkedPaperIds) {
+      const cleaned = cleanString(pid);
+      if (cleaned && cleaned !== 'global-notes') targetSet.add(cleaned);
+    }
+  }
+  if (Array.isArray(note.anchors)) {
+    for (const anchor of note.anchors) {
+      const cleaned = cleanString(anchor?.paperId);
+      if (cleaned && cleaned !== 'global-notes') targetSet.add(cleaned);
+    }
+  }
+  let json = note.contentJson;
+  if (typeof json === 'string') {
+    try {
+      json = JSON.parse(json);
+    } catch {
+      json = null;
+    }
+  }
+  if (json && typeof json === 'object') {
+    collectPaperIdsFromContentJson(json, targetSet);
+  }
+}
+
+function collectReferencedPaperIdsFromFields(fields, targetSet) {
+  if (!fields || typeof fields !== 'object') return;
+  const paperId = cleanString(fields.paperId);
+  if (paperId && paperId !== 'global-notes') targetSet.add(paperId);
+  if (Array.isArray(fields.sources)) {
+    for (const pid of fields.sources) {
+      const cleaned = cleanString(pid);
+      if (cleaned && cleaned !== 'global-notes') targetSet.add(cleaned);
+    }
+  }
+  if (Array.isArray(fields.anchors)) {
+    for (const anchor of fields.anchors) {
+      const cleaned = cleanString(anchor?.paperId);
+      if (cleaned && cleaned !== 'global-notes') targetSet.add(cleaned);
+    }
+  }
+}
+
 function createNoteVault(context) {
   const { noteStore, store } = context;
 
+  function loadStoreSettings() {
+    if (typeof store?.loadSettings === 'function') {
+      return store.loadSettings() || {};
+    }
+    return store?.load?.()?.settings || {};
+  }
+
   function getSettings() {
-    const library = store.load();
+    const settings = loadStoreSettings();
     return {
-      dir: cleanString(library.settings?.notesVaultDir),
-      updatedAtMs: Number(library.settings?.notesVaultUpdatedAtMs) || 0,
+      dir: cleanString(settings?.notesVaultDir),
+      updatedAtMs: Number(settings?.notesVaultUpdatedAtMs) || 0,
     };
   }
 
@@ -1145,17 +1275,23 @@ function createNoteVault(context) {
   async function updateSettings(settings) {
     const dir = cleanString(settings?.dir);
     assertVaultDirAllowed(dir);
-    const library = store.load();
-    library.settings = {
-      ...library.settings,
+    const currentSettings = loadStoreSettings();
+    const nextSettings = {
+      ...currentSettings,
       notesVaultDir: dir,
       notesVaultUpdatedAtMs: now(),
     };
     // 只写设置；整库保存会用旧快照覆盖并发的桌面/MCP 写入。
-    await store.saveSettings(library.settings);
+    if (typeof store.saveSettings === 'function') {
+      await store.saveSettings(nextSettings);
+    } else if (typeof store.load === 'function' && typeof store.save === 'function') {
+      const library = store.load();
+      library.settings = nextSettings;
+      await store.save(library);
+    }
     return {
-      dir: library.settings.notesVaultDir,
-      updatedAtMs: library.settings.notesVaultUpdatedAtMs,
+      dir: nextSettings.notesVaultDir,
+      updatedAtMs: nextSettings.notesVaultUpdatedAtMs,
     };
   }
 
@@ -1206,7 +1342,9 @@ function createNoteVault(context) {
       const conflictData = buildConflictFileContent(fields, body, noteId, conflictTimestamp, extraFields);
       yield { type: 'mkdir', dir: path.dirname(conflictAbs), vaultRoot: canonicalVaultRoot };
       yield { type: 'writeFile', abs: conflictAbs, data: conflictData, vaultRoot: canonicalVaultRoot };
+      return true;
     }
+    return false;
   }
 
   function* syncVaultFlow(vaultDir, options, stats, syncGuard = { stage1CommitActive: false }) {
@@ -1215,10 +1353,59 @@ function createNoteVault(context) {
 
     const manifest = yield* loadManifestFlow(vaultDir);
     const createdFolders = [];
-    const libraryPapers = store.load()?.papers;
-    const papersById = new Map(
-      (Array.isArray(libraryPapers) ? libraryPapers : []).map((paper) => [paper.id, paper]),
-    );
+    /** @type {Map<string, any>} */
+    const papersById = new Map();
+    /** @type {Set<string>} */
+    const checkedPaperIds = new Set();
+    let fallbackLibraryLoaded = false;
+
+    const hydratePapersByIds = (candidateIds) => {
+      const missingIds = [];
+      for (const rawId of candidateIds) {
+        const pid = cleanString(rawId);
+        if (!pid || pid === 'global-notes' || checkedPaperIds.has(pid)) continue;
+        checkedPaperIds.add(pid);
+        missingIds.push(pid);
+      }
+      if (missingIds.length === 0) return;
+      if (typeof store?.getPapersByIds === 'function') {
+        const fetched = store.getPapersByIds(missingIds);
+        for (const paper of Array.isArray(fetched) ? fetched : []) {
+          if (paper?.id) papersById.set(paper.id, paper);
+        }
+        return;
+      }
+      if (typeof store?.getPaper === 'function') {
+        for (const pid of missingIds) {
+          const paper = store.getPaper(pid);
+          if (paper?.id) papersById.set(paper.id, paper);
+        }
+        return;
+      }
+      if (!fallbackLibraryLoaded && typeof store?.load === 'function') {
+        fallbackLibraryLoaded = true;
+        const allPapers = store.load()?.papers;
+        for (const paper of Array.isArray(allPapers) ? allPapers : []) {
+          if (paper?.id) papersById.set(paper.id, paper);
+        }
+      }
+    };
+
+    const getReferencedPapersList = () => [...papersById.values()];
+    // 记录 Stage 1 已经处理过（已导回、已生成冲突副本或确认为无语义改动）的磁盘内容哈希，
+    // 以便 Stage 2 在覆盖或重命名删旧前精确识别“Stage 1 之后外部 Obsidian 发生的新改动”。
+    /** @type {Map<string, Set<string>>} */
+    const stage1HandledHashes = new Map();
+    const recordStage1HandledHash = (noteId, hash) => {
+      if (!noteId || !hash) return;
+      let set = stage1HandledHashes.get(noteId);
+      if (!set) {
+        set = new Set();
+        stage1HandledHashes.set(noteId, set);
+      }
+      set.add(hash);
+    };
+    let stage1ManifestDirty = false;
 
     // ---- 阶段 1：导入（vault → DB）----
     const files = yield* listMarkdownFilesFlow(vaultDir, canonicalVaultRoot);
@@ -1227,6 +1414,9 @@ function createNoteVault(context) {
     const foldersByIdStage1 = new Map(folders.map((folder) => [folder.id, folder]));
     // 同步必须看到全量笔记：listNotes 默认只返回 500 条，用它做后续清理判断会误删文件。
     let notes = noteStore.listAllNotes({ includeDeleted: false });
+    const stage1PaperIds = new Set();
+    for (const note of notes) collectReferencedPaperIdsFromNote(note, stage1PaperIds);
+    hydratePapersByIds(stage1PaperIds);
     // 全量水合是同步大块，先让出事件循环再继续后续 CPU。
     yield YIELD_OPERATION;
     // 标题索引只给 wikiLink 解析用，增量维护；不再在每个文件里重建 O(N) 的 Map。
@@ -1264,6 +1454,9 @@ function createNoteVault(context) {
           stats.skipped += 1;
           continue;
         }
+        const fieldPaperIds = new Set();
+        collectReferencedPaperIdsFromFields(fields, fieldPaperIds);
+        hydratePapersByIds(fieldPaperIds);
         const noteId = cleanString(fields.id);
         const titleFromFile = cleanString(
           path.basename(rel, path.extname(rel)).replace(/--[A-Za-z0-9_-]{4,}$/, ''),
@@ -1345,7 +1538,8 @@ function createNoteVault(context) {
             } catch {
               // 冲突副本优先，历史快照失败不阻断同步。
             }
-            yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId);
+            const wroteConflict = yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId);
+            if (wroteConflict) recordStage1HandledHash(noteId, fileHash);
             stats.conflicts += 1;
             stats.skipped += 1;
           } else if (shouldImport) {
@@ -1354,7 +1548,7 @@ function createNoteVault(context) {
               : (Array.isArray(fields.anchors) ? fields.anchors : []);
             const nextContentJson = parseMarkdownToTiptap(contentText, {
               anchors: effectiveAnchors,
-              papers: Array.isArray(libraryPapers) ? libraryPapers : [],
+              papers: getReferencedPapersList(),
               notes,
             });
             const existingAnchorIdSet = new Set(
@@ -1371,10 +1565,11 @@ function createNoteVault(context) {
                 try {
                   noteStore.saveRevision?.({ noteId, reason: 'vault_conflict' });
                 } catch {}
-                yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId, {
+                const wroteConflict = yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId, {
                   conflictReason: 'NOTE_ANCHOR_MISSING',
                   missingAnchorIds,
                 });
+                if (wroteConflict) recordStage1HandledHash(noteId, fileHash);
                 stats.conflicts += 1;
                 stats.skipped += 1;
                 continue;
@@ -1406,19 +1601,22 @@ function createNoteVault(context) {
                 try {
                   noteStore.saveRevision?.({ noteId, reason: 'vault_conflict' });
                 } catch {}
-                yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId, {
+                const wroteConflict = yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId, {
                   conflictReason: 'NOTE_CONFLICT',
                 });
+                if (wroteConflict) recordStage1HandledHash(noteId, fileHash);
                 stats.conflicts += 1;
                 stats.skipped += 1;
                 continue;
               }
               throw updateError;
             }
+            recordStage1HandledHash(noteId, fileHash);
             stats.imported += 1;
             stats.updated += 1;
             upsertLocalNote(saved);
           } else {
+            if (!contentChanged) recordStage1HandledHash(noteId, fileHash);
             stats.skipped += 1;
           }
         } else {
@@ -1437,7 +1635,7 @@ function createNoteVault(context) {
               contentText,
               contentJson: parseMarkdownToTiptap(contentText, {
                 anchors: Array.isArray(fields.anchors) ? fields.anchors : [],
-                papers: Array.isArray(libraryPapers) ? libraryPapers : [],
+                papers: getReferencedPapersList(),
                 notes,
               }),
               contentHtml: null,
@@ -1447,6 +1645,7 @@ function createNoteVault(context) {
             stats.imported += 1;
             stats.created += 1;
             manifest.files[created.id] = rel;
+            stage1ManifestDirty = true;
             upsertLocalNote(created);
 
             const folderPath = buildFolderPath(created.folderId, foldersByIdStage1);
@@ -1463,6 +1662,7 @@ function createNoteVault(context) {
                 exportedUpdatedAt: Number(created.updatedAt) || now(),
                 contentHash: contentHash(writtenContent),
               };
+              stage1ManifestDirty = true;
               stats.exported += 1;
             } catch (writeBackError) {
               stats.errors.push({
@@ -1485,14 +1685,33 @@ function createNoteVault(context) {
       }
     }
 
+    // Stage 1 已提交边界：仅在 Stage 1 实际改动了 manifest 时持久化，且由驱动层在 IO 前检查取消信号，
+    // 确保取消触发后绝不写盘。
+    if (stage1ManifestDirty) {
+      yield* saveManifestFlow(vaultDir, manifest);
+    }
+
     // ---- 阶段 2：导出（DB → vault）----
     yield YIELD_OPERATION;
     folders = noteStore.listFolders();
     const foldersById = new Map(folders.map((folder) => [folder.id, folder]));
     notes = noteStore.listAllNotes({ includeDeleted: false });
+    const stage2PaperIds = new Set();
+    for (const note of notes) collectReferencedPaperIdsFromNote(note, stage2PaperIds);
+    hydratePapersByIds(stage2PaperIds);
     // 阶段 2 的 wikiLink 解析索引只建一次；notes 在本阶段不再变化。
     const exportNotesById = new Map(notes.map((item) => [item.id, item]));
     yield YIELD_OPERATION;
+
+    let stage2ManifestDirty = false;
+    const isDivergedFromBaseline = (noteId, diskContent) => {
+      const baselineHash = cleanString(manifest.metadata[noteId]?.contentHash);
+      if (!baselineHash) return false;
+      const diskHash = contentHash(diskContent);
+      if (diskHash === baselineHash) return false;
+      if (stage1HandledHashes.get(noteId)?.has(diskHash)) return false;
+      return true;
+    };
 
     const verifiedFolderDirs = new Map([['', canonicalVaultRoot]]);
     for (const note of notes) {
@@ -1519,8 +1738,8 @@ function createNoteVault(context) {
       try {
         existingContent = yield { type: 'readFile', abs: targetAbs, encoding: 'utf8' };
       } catch (error) {
-        if (error?.code === 'EPERM') {
-          // 目标位置是符号链接或非普通文件：跳过写入，避免覆盖外部文件。
+        if (!isNotFoundFsError(error)) {
+          // 无法安全读取目标（含符号链接、权限或 IO 错误）时跳过写入。
           targetBlocked = true;
         }
         existingContent = null;
@@ -1532,6 +1751,8 @@ function createNoteVault(context) {
 
       const normalizedContent = normalizeLineEndings(content);
       const normalizedExisting = existingContent === null ? null : normalizeLineEndings(existingContent);
+      let skipManifestUpdate = false;
+      let initialTargetContent = existingContent;
       if (normalizedExisting !== normalizedContent) {
         // 同名冲突判定：文件已存在、且不属于本笔记（manifest 未登记、内容里也没有本笔记的
         // frontmatter id）时才追加短 id 后缀；兼容 CRLF 行尾避免每次同步反复改写。
@@ -1548,19 +1769,84 @@ function createNoteVault(context) {
           try {
             suffixedExisting = yield { type: 'readFile', abs: targetAbs, encoding: 'utf8' };
           } catch (error) {
-            if (error?.code === 'EPERM') {
+            if (!isNotFoundFsError(error)) {
               stats.skipped += 1;
               continue;
             }
             suffixedExisting = null;
           }
+          initialTargetContent = suffixedExisting;
           if (suffixedExisting !== null && normalizeLineEndings(suffixedExisting) === normalizedContent) {
             needsWrite = false;
+          } else if (suffixedExisting !== null && isDivergedFromBaseline(note.id, suffixedExisting)) {
+            const parsedSuffixed = decodeFrontmatter(suffixedExisting);
+            try {
+              noteStore.saveRevision?.({ noteId: note.id, reason: 'vault_conflict' });
+            } catch {}
+            const wroteConflict = yield* writeConflictCopyFlow(
+              vaultDir,
+              canonicalVaultRoot,
+              rel,
+              parsedSuffixed.fields,
+              parsedSuffixed.body,
+              note.id,
+              { conflictReason: 'STAGE2_CONCURRENT_EDIT' },
+            );
+            stats.conflicts += 1;
+            if (!wroteConflict) {
+              needsWrite = false;
+              skipManifestUpdate = true;
+              stats.skipped += 1;
+            }
+          }
+        } else if (normalizedExisting !== null && isOwnFile && isDivergedFromBaseline(note.id, existingContent)) {
+          // Stage 1 之后外部 Obsidian 编辑了该文件：先将外部版本保存为冲突副本，绝不静默覆盖。
+          const parsedExisting = decodeFrontmatter(existingContent);
+          try {
+            noteStore.saveRevision?.({ noteId: note.id, reason: 'vault_conflict' });
+          } catch {}
+          const wroteConflict = yield* writeConflictCopyFlow(
+            vaultDir,
+            canonicalVaultRoot,
+            rel,
+            parsedExisting.fields,
+            parsedExisting.body,
+            note.id,
+            { conflictReason: 'STAGE2_CONCURRENT_EDIT' },
+          );
+          stats.conflicts += 1;
+          if (!wroteConflict) {
+            needsWrite = false;
+            skipManifestUpdate = true;
+            stats.skipped += 1;
           }
         }
         if (needsWrite) {
           try {
             yield { type: 'mkdir', dir: path.dirname(targetAbs), vaultRoot: canonicalVaultRoot };
+            let latestContent = null;
+            try {
+              latestContent = yield { type: 'readFile', abs: targetAbs, encoding: 'utf8' };
+            } catch (error) {
+              if (!isNotFoundFsError(error)) {
+                stats.skipped += 1;
+                continue;
+              }
+            }
+            if (latestContent !== null && contentHash(latestContent) !== contentHash(initialTargetContent || '')
+              && contentHash(latestContent) !== cleanString(manifest.metadata[note.id]?.contentHash)) {
+              const parsedLatest = decodeFrontmatter(latestContent);
+              const wroteConflict = yield* writeConflictCopyFlow(
+                vaultDir, canonicalVaultRoot, rel, parsedLatest.fields, parsedLatest.body, note.id,
+                { conflictReason: 'STAGE2_CONCURRENT_EDIT' },
+              );
+              stats.conflicts += 1;
+              if (!wroteConflict) {
+                skipManifestUpdate = true;
+                stats.skipped += 1;
+                continue;
+              }
+            }
             yield { type: 'writeFile', abs: targetAbs, data: content, vaultRoot: canonicalVaultRoot };
           } catch (error) {
             if (error?.code === 'EPERM') {
@@ -1580,24 +1866,83 @@ function createNoteVault(context) {
         }
       }
 
-      // 旧路径（重命名/移动后）清理。
+      if (skipManifestUpdate) {
+        continue;
+      }
+
+      // 旧路径（重命名/移动后）清理：删除前核对磁盘哈希与基线，若 Stage 1 后有外部编辑先落冲突副本。
       const previousRel = manifest.files[note.id];
       if (previousRel && previousRel !== rel) {
         const previousAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, previousRel, canonicalVaultRoot);
+        let samePhysicalPath = false;
         if (previousAbs) {
           try {
-            yield { type: 'remove', abs: previousAbs };
+            samePhysicalPath = yield { type: 'samePhysicalPath', pathA: previousAbs, pathB: targetAbs };
           } catch {
-            // 忽略清理失败。
+            stats.skipped += 1;
+            continue;
+          }
+        }
+        if (previousAbs && !samePhysicalPath) {
+          let previousContent = null;
+          let canRemovePrevious = true;
+          try {
+            previousContent = yield { type: 'readFile', abs: previousAbs, encoding: 'utf8' };
+          } catch (error) {
+            previousContent = null;
+            if (!isNotFoundFsError(error)) canRemovePrevious = false;
+          }
+          if (previousContent !== null && isDivergedFromBaseline(note.id, previousContent)) {
+            const parsedPrevious = decodeFrontmatter(previousContent);
+            try {
+              noteStore.saveRevision?.({ noteId: note.id, reason: 'vault_conflict' });
+            } catch {}
+            const wroteConflict = yield* writeConflictCopyFlow(
+              vaultDir,
+              canonicalVaultRoot,
+              previousRel,
+              parsedPrevious.fields,
+              parsedPrevious.body,
+              note.id,
+              { conflictReason: 'STAGE2_RENAME_CONCURRENT_EDIT' },
+            );
+            stats.conflicts += 1;
+            if (!wroteConflict) {
+              canRemovePrevious = false;
+            }
+          }
+          if (canRemovePrevious) {
+            try {
+              yield { type: 'remove', abs: previousAbs };
+            } catch {
+              // 忽略清理失败。
+            }
           }
         }
       }
 
-      manifest.files[note.id] = rel;
-      manifest.metadata[note.id] = {
-        exportedUpdatedAt: Number(note.updatedAt) || now(),
-        contentHash: contentHash(content),
-      };
+      const nextHash = contentHash(content);
+      const nextExportedUpdatedAt = Number(note.updatedAt) || now();
+      const prevMeta = manifest.metadata[note.id];
+      if (
+        manifest.files[note.id] !== rel
+        || !prevMeta
+        || prevMeta.contentHash !== nextHash
+        || prevMeta.exportedUpdatedAt !== nextExportedUpdatedAt
+      ) {
+        manifest.files[note.id] = rel;
+        manifest.metadata[note.id] = {
+          exportedUpdatedAt: nextExportedUpdatedAt,
+          contentHash: nextHash,
+        };
+        stage2ManifestDirty = true;
+      }
+    }
+
+    // Stage 2 已提交边界：先持久化 Stage 2 的 manifest 更新，再进入 Stage 3 清理。
+    // 驱动层在每次 IO 前校验取消信号，取消后绝不写盘。
+    if (stage2ManifestDirty) {
+      yield* saveManifestFlow(vaultDir, manifest);
     }
 
     // ---- 阶段 3：清理 manifest 里已不存在笔记对应的文件 ----
@@ -1619,18 +1964,33 @@ function createNoteVault(context) {
       stats.removalConfirmationRequired = false;
       for (const [noteId, rel] of pendingRemovals) {
         const removeAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, rel, canonicalVaultRoot);
-        if (removeAbs) {
-          try {
-            yield { type: 'remove', abs: removeAbs };
-            stats.removed += 1;
-          } catch {
-            // 忽略清理失败。
+        if (!removeAbs) {
+          stats.skipped += 1;
+          continue;
+        }
+        try {
+          const disk = yield { type: 'readFile', abs: removeAbs, encoding: 'utf8' };
+          const baseline = cleanString(manifest.metadata[noteId]?.contentHash);
+          if (!baseline || contentHash(disk) !== baseline || cleanString(decodeFrontmatter(disk).fields.id) !== noteId) {
+            stats.conflicts += 1;
+            continue;
+          }
+          yield { type: 'remove', abs: removeAbs, expectedContentHash: baseline, expectedNoteId: noteId };
+          stats.removed += 1;
+        } catch (error) {
+          if (error?.code === 'VAULT_CONFLICT') {
+            stats.conflicts += 1;
+            continue;
+          }
+          if (!isNotFoundFsError(error)) {
+            stats.skipped += 1;
+            continue;
           }
         }
         delete manifest.files[noteId];
         delete manifest.metadata[noteId];
+        stats.pendingRemovals -= 1;
       }
-      stats.pendingRemovals = 0;
     }
 
     yield* saveManifestFlow(vaultDir, manifest);

@@ -83,6 +83,7 @@ function getFocusableElements(panel: HTMLElement): HTMLElement[] {
 export const DIALOG_OPEN_EVENT = 'paperquay:dialog-open';
 
 const dialogStack: symbol[] = [];
+let savedBodyOverflow: string | null = null;
 
 export function hasOpenDialog(): boolean {
   return dialogStack.length > 0;
@@ -91,11 +92,16 @@ export function hasOpenDialog(): boolean {
 registerOpenDialogChecker(hasOpenDialog);
 
 function pushDialog(id: symbol) {
+  const wasEmpty = dialogStack.length === 0;
   const existingIndex = dialogStack.lastIndexOf(id);
   if (existingIndex >= 0) {
     dialogStack.splice(existingIndex, 1);
   }
   dialogStack.push(id);
+  if (wasEmpty && typeof document !== 'undefined' && document.body) {
+    savedBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+  }
   if (typeof window !== 'undefined') {
     const EventCtor = window.CustomEvent ?? window.Event;
     if (typeof EventCtor === 'function') {
@@ -106,7 +112,12 @@ function pushDialog(id: symbol) {
 
 function removeDialog(id: symbol) {
   const index = dialogStack.lastIndexOf(id);
-  if (index >= 0) dialogStack.splice(index, 1);
+  if (index < 0) return;
+  dialogStack.splice(index, 1);
+  if (dialogStack.length === 0 && savedBodyOverflow !== null && typeof document !== 'undefined' && document.body) {
+    document.body.style.overflow = savedBodyOverflow;
+    savedBodyOverflow = null;
+  }
 }
 
 function isTopmostDialog(id: symbol) {
@@ -189,8 +200,6 @@ export function Dialog({
     const dialogId = dialogIdRef.current;
     previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     pushDialog(dialogId);
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
     document.addEventListener('keydown', handleKeyDown);
 
     // 打开后把焦点移进面板，键盘用户不必先 Tab 穿过多层界面。
@@ -206,7 +215,6 @@ export function Dialog({
       window.cancelAnimationFrame(frame);
       removeDialog(dialogId);
       document.removeEventListener('keydown', handleKeyDown);
-      document.body.style.overflow = previousOverflow;
       previousFocusRef.current?.focus?.();
     };
   }, [handleKeyDown, initialFocusRef, open]);

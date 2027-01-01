@@ -7,7 +7,8 @@ import { locationAttachmentId, selectReaderAttachment } from '../readerAttachmen
 export function useReaderAttachment(
   document: WorkspaceItem,
   pendingJump?: JumpToNoteAnchorEventDetail | null,
-  request?: { attachmentId?: string },
+  request?: { requestId?: number; attachmentId?: string },
+  onRequestHandled?: (requestId: number) => void,
 ) {
   const jumpId = locationAttachmentId(pendingJump?.pdfLocation) ?? locationAttachmentId(pendingJump);
   const { sourceRevision, pdfVariants } = document;
@@ -22,6 +23,11 @@ export function useReaderAttachment(
   useEffect(() => {
     if (jumpId) setSelection({ id: jumpId, revision: sourceRevision });
   }, [jumpId, sourceRevision]);
+  useEffect(() => {
+    if (request?.requestId !== undefined) {
+      onRequestHandled?.(request.requestId);
+    }
+  }, [request, onRequestHandled]);
 
   const selectedId = jumpId ?? (selection.revision === sourceRevision ? selection.id : undefined);
   const view = useMemo(() => selectReaderAttachment(document, selectedId), [document, selectedId]);

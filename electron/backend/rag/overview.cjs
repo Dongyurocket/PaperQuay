@@ -11,7 +11,7 @@
  * - Strict ADR-0003 guard (`excludedDocumentKeys`) blocks generation/export with coded error
  *   `RAG_DOCUMENT_EXCLUDED` before making any LLM call or writing any accounting record.
  * - Bottom-up two-layer execution (leaves -> parent chapters -> top-level document guide)
- *   with bounded concurrency (`1..4`, default `3`), immediate per-node persistence to `rag_nodes`,
+ *   with bounded concurrency (`1..6`, default `3`), immediate per-node persistence to `rag_nodes`,
  *   `agent_runs` token accounting, and clean pause/resume with zero duplicate billing.
  * - One-click export (`exportOverviewToNote`) writes valid Tiptap JSON with `paperquay://anchor/<id>`
  *   strictly to PaperQuay's SQLite `noteStore` (ADR-0002) and NEVER mutates or syncs Obsidian Vault.
@@ -34,11 +34,16 @@ const { cleanString, pickChatText } = require('../utils.cjs');
 const { parseMarkdownToTiptap } = require('../../../src/shared/markdownToTiptap.cjs');
 const { appendNoteAnchorBlocks, normalizeAnchorPageLabel } = require('../../../src/shared/noteAnchorBlocks.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
+const {
+  OVERVIEW_CONCURRENCY_DEFAULT,
+  OVERVIEW_CONCURRENCY_MAX,
+  OVERVIEW_CONCURRENCY_MIN,
+} = require('../../../src/shared/appSettingsContract.cjs');
 
 const OVERVIEW_PROGRESS_EVENT = 'paperquay://overview-progress';
-const DEFAULT_OVERVIEW_CONCURRENCY = 3;
-const MIN_OVERVIEW_CONCURRENCY = 1;
-const MAX_OVERVIEW_CONCURRENCY = 4;
+const DEFAULT_OVERVIEW_CONCURRENCY = OVERVIEW_CONCURRENCY_DEFAULT;
+const MIN_OVERVIEW_CONCURRENCY = OVERVIEW_CONCURRENCY_MIN;
+const MAX_OVERVIEW_CONCURRENCY = OVERVIEW_CONCURRENCY_MAX;
 const DEFAULT_OUTLINE_PAGE_LIMIT = 500;
 const MAX_OUTLINE_NODES = 5_000;
 const MAX_SECTION_INPUT_TOKENS = 6_000;
@@ -1867,6 +1872,8 @@ async function exportOverviewToNote(params) {
 module.exports = {
   DEFAULT_EXCLUDED_OVERVIEW_ROLES,
   DEFAULT_OVERVIEW_CONCURRENCY,
+  MAX_OVERVIEW_CONCURRENCY,
+  MIN_OVERVIEW_CONCURRENCY,
   OVERVIEW_DOC_TYPES,
   OVERVIEW_PROGRESS_EVENT,
   buildOverviewNotePayload,

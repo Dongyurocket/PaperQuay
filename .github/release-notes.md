@@ -4,36 +4,40 @@
 
 此版本适用于 Windows x64。
 
-本版本聚焦千页级超长书籍/教材（如 *Fundamentals of Aerodynamics*，约 1,000+ 页 / 20,000 个 MinerU 结构块）解析后的阅读卡顿治理，全链路消除同步主线程风暴、交互掉帧、内存泄漏与后台争抢：
+本版本带来全新学术严谨风视觉体系与品牌图标、设置中心「Agent 集成」重构、逐块 AI 视觉重析并发与预算升级、全栈数据安全与恢复状态机深度加固，以及 Phase 5 架构去债：
 
-- **打开水合与编辑短路提速**：
-  - `parseEdits` 对空编辑表 O(1) 短路保持原数组引用，有编辑时按 `blockById` O(K) 计算指纹；`fnv1a64Hex` 改写为双 32 位零 `BigInt` 比特等价实现；旧 `localStorage` 迁移键增加前缀探测跳过 40 MB `JSON.stringify` + SHA-256；概览输入与签名改为 `WeakMap` 惰性计算；文库 MinerU 存在性探测改用单次批量 `localPathsExist`，不再整包读取数十 MB JSON。
-  - `mineruParse.worker.ts` 支持 Transferable `Uint8Array` 并直接回传已展平 `seg.blocks` 与无 `JSON.stringify` 的 `\uFFFD` 标记，接入首段 25 页流式出屏并消除 `deliveredByPath` 双解析；合并排版单趟 `dehyphenateAndNormalizeTypography`；后端图片缓存自愈预建目录 `Set` 替代千次 `fs.existsSync` 并写紧凑 JSON。
-- **O(log N) 虚拟滚动、悬停局部订阅与 `memo` 修复**：
-  - 新增 Fenwick Tree `VirtualSizeIndex` 与单趟 `charCodeAt` 高度估算 `WeakMap` 缓存（19,800 块单帧滚动耗时由 ~15.75 ms 降至 ~0.008 ms）；`BlockViewer` 改为活跃窗口懒构建 `buildRenderableBlocks`、异步分片质量评估、`residualTargetBlocks` `Set`、空选区短路与 O(1) 跳转。
-  - 新增 `useReaderHoverStore` 将 `hoveredBlockId` 移出顶层 React state，仅悬停涉及的 1–2 块与对应页局部更新；修复 `PdfViewer` 内 4 处 `memo` 击穿；切断点击块 `statusMessage` 对顶层与侧边栏的穿透；阅读历史保存接入 800 ms 尾随防抖合并；分栏拖动期间延后 `useSavedLibraryViews` 刷新。
-- **渲染缓存、内存止漏与千页 PDF 专项治理**：
-  - 为 KaTeX（1,500 条 + 宏隔离）、Markdown 数学规范化（1,000 条）与 MinerU HTML 表格（200 条 + 复用 `<template>` 替代每公式 `DOMParser`）新增有界 LRU 缓存；`MarkdownContent` 改用 CSS 变量缩放实现零 AST 重解析；公式与标签共享单个 `ResizeObserver`。
-  - `assets.ts` 消除图片 Base64 往返编解码，改用 Blob URL + 64 MB/80 条有界 LRU 自动 `URL.revokeObjectURL`；`pdfBlockCrop` 复用主阅读器活跃 `PDFDocumentProxy` 并对回退缓存启用 `keepAtLeastOne` + `pinKey`，根治 >736 页 PDF 切片 0% 缓存命中抖动；`PdfOutlinePanel` 接入虚拟滚动与二分查找、`usePdfBlockOverlay` rAF 合并 hit-test、Ctrl+Wheel 锚点 O(1) 化，并修复 `estimateMineruParseBytes` 在 `Reader.tsx` 正式接通 256 MB 跨标签字节预算。
-- **翻译、RAG 与侧边栏 QA 后台降压**：
-  - 全文翻译改为增量 `deltaTranslations` + 内存基线复用 + 节流合并紧凑落盘与差量对账，显著降低磁盘写放大；RAG Phase 1 按 500 chunk 分批提交事务、Phase 2 局部增量 patch 进度、主线程分块每 500 块让出事件循环；侧边栏 QA 在 SQLite RAG 就绪时跳过整书 `full.md` 加载与 20,000 块 IPC 克隆。
+- **学术视觉重塑（牛津典藏蓝）与全新品牌图标**：
+  - 全局浅/深双主题升级为**牛津典藏蓝（Oxford Archival Navy）**（冷宣纸 `#f8f9fb` + 牛津蓝 `#1e3a6e` + 典藏赭告警色 `#854d0e`；深色冷石板底色 + `#8ec2ff` 主色），阅读正文满足 WCAG AAA，其余语义与辅助文本满足 WCAG AA；同步升级 `HtmlAnswerFrame`、知识图谱与 PDF 批注色板。
+  - 启用全新「典藏泊岸」品牌图标（矢量源 `public/icon.svg`、`512×512` `public/icon.png` 及 7 帧 16–256px `public/icon.ico`）。
+- **设置中心「Agent 集成」重构与策略安全**：
+  - 界面重组为顶部健康总览条（新增分层实时自检 `mcp_run_health_probe`：环境/Node、MCP 协议握手、数据库/向量可达性）+ 4 张设置卡片（写入安全与启动策略、外部 MCP 客户端批量同步与 diff 预览、pq CLI/PATH 治理、内置与自定义 Skills 目录）。
+  - 已安装未接入客户端默认不勾选且空选零写入；预览与正式写入共享代次锁与指纹校验；`env-free` 模式严格收缩托管键并完整支持 Codex TOML 点号/引号/子表 env，保留 `PAPERQUAY_MCP_WRITE=off`、`enabled` 等用户字段；支持手动添加/移除自定义 Skills 目录。
+- **窄窗工具栏防挤压 & 逐块 AI 视觉重析并发升级**：
+  - 修复非最大化/窄窗工具栏图标挤压与容器查询断点偏移 24px 问题，通过隔离 Electron 24 组（2 语言 × 2 状态 × 6 断点 `479–800 px`）硬断言几何验收。
+  - 逐块 AI 视觉重析放开批次档位（`20 / 50 / 100 / 200 / 全部`）与并发上限（`1..16`，默认 `3`），新增 1500 ms 独立定时落盘、结构化 429/`Retry-After` AIMD 退避与严格 24 MiB 裁剪预算调度；设置页开放 `ragEmbeddingConcurrency`、提升 `overviewConcurrency` 上限至 `6`；PDF 质量巡检升级为 3-worker 并发池与支持 >500 篇的三层断点续传。
+- **全栈数据安全、Vault 保护、引用闭环与 Phase 5 架构去债**：
+  - 备份恢复状态机全面加固（启动先于桌面运行标记、强退同步关库、`pending.json` 损坏/悬空符号链接/`ENOTDIR`/非目录父路径严格 fail-closed、`import`/`rollback` 双向身份强校验、发布后目录 `sync()` 失败原子撤回或保现场恢复）；统一三处 SQLite 事务化快照替换。
+  - Obsidian Vault Stage 2/3 严格按 `ENOENT` 判缺失，拒绝删除符号链接/非文件，删除前复验内容哈希与 `noteId` 保护外部并发编辑，防护 Windows 大小写重命名自删。
+  - 闭合笔记/批注附件来源身份与 `[N1]`/`[ANN1]` 引用跳转防错页；加固 RAG 写屏障超时隔离与关闭竞态、SSE 心跳组合帧、外壳滚动锁与 RetainPDF 集成边界。
+  - 完成 Phase 5 架构去债：4 个超大前端文件零破坏拆解（门面 8,220→3,620 行）、105 工具纯静态 SSOT 操作目录重构、切断 `server.cjs`/`cli.cjs` 的 `backupImport.cjs` 与 `ragWorker.cjs` 的 `adm-zip` 死链及按 domain 懒加载。
 
-> 验证说明：本次发布已完成 `version:check`、`npm audit --omit=dev`、`lint`、`build`（7 套 tsconfig + Vite）、`mcp:bundle`、`mcp-doctor --ci`、`release:preflight`、全仓默认并发 `npm test`（3337 项通过 / 0 失败，含 1,100 页 / 19,800 块合成压测基准与 7 组长书专项单测）、`readerPaneResizePerf`、`mineruReaderLayout`、`verify:desktop` 离线桌面 E2E 旅程，以及 GitHub Actions 构建与 Windows 升级校验；真实千页书籍交互体感与安装版真机验收由用户安装后核对。
+> 验证说明：本次发布已完成 `version:check`、`npm audit --omit=dev`、`git diff --check`、`eslint --max-warnings 0`、`build`（7 套 tsconfig + Vite）、`mcp:bundle`、`mcp-doctor --ci`（12/12）、`release:preflight`、全量默认并行 `npm test`（3,506 项通过 / 0 失败 / 14 跳过）、隔离 Electron 无障碍 48 视图 + 24 组硬断言 CDP 几何验收、`verify:desktop` 8/8 离线桌面旅程，以及连续 8 轮独立只读 Codex 红队复审（最终结论 `PASS：0 P0 / 0 P1 / 0 P2`）。**待用户安装后核验项**：Windows 安装版实机启动/打开论文/导入 PDF/打开笔记/设置页/退出核心回归、备份包导出导入实机 smoke，以及 16–256px 桌面/任务栏图标清晰度目视核验。
 
 ## English
 
 This release applies to Windows x64.
 
-This release eliminates post-parse lag and memory leaks when reading ultra-long books and textbooks (1,000+ pages / ~20,000 MinerU blocks, such as *Fundamentals of Aerodynamics*):
+This release introduces the Oxford Archival Navy academic visual system and refreshed brand icon, overhauls Settings into **Agent Integration**, upgrades block-level AI visual reparse concurrency and memory budgeting, hardens backup/Vault/SQLite data safety across 8 rounds of independent red-team review, and completes Phase 5 architectural debt cleanup:
 
-- **Fast Hydration & Edit Short-Circuiting**:
-  - Short-circuited empty `parseEdits` in O(1) while preserving array identity and reduced non-empty edit validation to O(K) via `blockById`; replaced `BigInt` FNV-1a with a bit-identical dual-32bit `Math.imul` implementation; added a legacy `localStorage` prefix probe to skip 40 MB `JSON.stringify` + SHA-256 on open; made summary inputs/signatures lazy via `WeakMap`; switched `hasExistingMineruOutput` to a single batched `localPathsExist` stat call.
-  - Upgraded `mineruParse.worker.ts` to accept Transferable `Uint8Array`, emit pre-flattened `seg.blocks` and non-`JSON.stringify` `\uFFFD` flags, stream the first 25-page segment immediately, and avoid double-parsing `deliveredByPath` payloads; merged single-pass `dehyphenateAndNormalizeTypography`; replaced per-image `fs.existsSync` loops in `repairMineruCacheImages` with a prebuilt directory `Set` and compact JSON writes.
-- **O(log N) Virtual Scrolling, Scoped Hover & Memo Fixes**:
-  - Added a Fenwick-tree `VirtualSizeIndex` and single-pass `charCodeAt` height metrics cache (reducing 19,800-block scroll resolution from ~15.75 ms to ~0.008 ms/frame); switched `BlockViewer` to lazy window-only `buildRenderableBlocks`, chunked async parse quality checks, `Set`-based `residualTargetBlocks`, empty-selection short-circuits, and O(1) jumps.
-  - Moved `hoveredBlockId` into `useReaderHoverStore` for per-block/per-page granular subscriptions; fixed 4 `React.memo` breaks inside `PdfViewer`; decoupled transient `statusMessage` from top-level and sidebar re-renders; added 800 ms trailing debounce to reading history persistence; deferred `useSavedLibraryViews` refreshes during pane drags.
-- **Render Caches, Memory Leak Fixes & 1,000-Page PDF Governance**:
-  - Added bounded LRU caches for KaTeX (1,500 entries with macro isolation), Markdown math normalization (1,000 entries), and MinerU HTML tables (200 entries + reusable `<template>` instead of per-formula `DOMParser`); decoupled `MarkdownContent` zoom/line-height via CSS custom properties for zero-AST-reparse scaling; consolidated equation/tag `ResizeObserver` instances into a shared hub.
-  - Replaced base64 round-trips in `assets.ts` with Blob URLs under a 64 MB / 80-item LRU with `URL.revokeObjectURL`; enabled `pdfBlockCrop` to borrow the active `PDFDocumentProxy` and pinned fallback docs with `keepAtLeastOne` to stop 0%-hit thrashing on >736-page PDFs; virtualized `PdfOutlinePanel` with binary search, coalesced `usePdfBlockOverlay` pointermove hit-tests in rAF, made Ctrl+Wheel zoom anchor O(1), fixed `estimateMineruParseBytes` for array-based `MineruPage`, and wired the 256 MB cross-tab memory budget in `Reader.tsx`.
-- **Translation, RAG & Sidebar QA De-Congestion**:
-  - Switched full-document translation to incremental `deltaTranslations`, in-memory baseline reuse, throttled compact JSON flushes, and delta source-hash reconciliation; batched RAG Phase 1 into 500-chunk transactions, patched Phase 2 progress incrementally without full-library refreshes, yielded every 500 blocks during chunking, and skipped full-book `full.md` loading and 20k-block IPC cloning in sidebar QA when SQLite RAG is ready.
+- **Academic Visual Overhaul & Brand Icon**:
+  - Updated light/dark themes to **Oxford Archival Navy** (WCAG AAA reading body, WCAG AA UI/secondary text, `>= 30.2°` hue separation across semantic accents), including `HtmlAnswerFrame`, knowledge graph, and PDF annotation palettes.
+  - Added vector icon source `public/icon.svg` and `scripts/build-icons.cjs` generating `public/icon.png` (512×512) and 7-frame `public/icon.ico` (16–256px).
+- **Settings "Agent Integration" & Policy Safety**:
+  - Reorganized MCP/CLI/Skills into a top health strip (with layered `mcp_run_health_probe` checking runtime/Node, MCP handshake, and SQLite/sqlite-vec reachability) plus 4 structured cards, diff preview with generation/fingerprint locking, explicit empty-selection zero-write, custom Skills directories (`mcpCustomSkillDirs`), narrow managed env keys for `env-free`, and full Codex TOML dotted/quoted/sub-table env preservation.
+- **Narrow-Window Toolbar Fix & Block Visual Reparse Concurrency**:
+  - Fixed narrow-window toolbar icon squashing and 24px container-query padding offset (verified via 24 hard-asserted Electron CDP geometry checks across 2 locales × 2 states × 6 breakpoints).
+  - Expanded block AI visual reparse batch sizes (`20 / 50 / 100 / 200 / all`) and concurrency (`1..16`, default `3`) with 1500 ms incremental flushes, structured 429/`Retry-After` AIMD backoff, strict 24 MiB page-crop budgeting, `ragEmbeddingConcurrency`, `overviewConcurrency` up to `6`, and 3-worker resumable PDF quality inspection for >500 papers.
+- **Data Safety, Vault/Citation Hardening & Phase 5 Architecture Refactor**:
+  - Hardened backup restore state machine (`applyStartupRestore` before desktop marker, synchronous force-quit DB close, strict fail-closed on unreadable/corrupt/dangling-symlink/`ENOTDIR`/non-directory `pending.json`, verified `import`/`rollback` directory identity, atomic publish-sync retraction, unified `sqliteSnapshotReplace.cjs`).
+  - Hardened Obsidian Vault Stage 2/3 (strict `ENOENT`, symlink/non-file removal refusal, pre-unlink hash & `noteId` revalidation, Windows case-rename protection), note/annotation citation source identity, RAG write-barrier timeout & close isolation, and SSE keepalive frames.
+  - Completed Phase 5: zero-breaking split of 4 oversized frontend files (8,220 → 3,620 facade lines), static 105-tool SSOT operations catalog (`electron/core/operations/*`), lazy-loaded MCP domains, and bundle dead-link removal (`backupImport.cjs` removed from MCP/CLI bundles; `adm-zip` removed from `ragWorker.cjs`).

@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D2 Comparison Matrix MCP + Operation Catalog domain (2 tools: 1 RO + 1 W):
  * - `list_comparison_matrices` (RO): list all matrices or inspect a single matrix with columns & cells
@@ -12,7 +14,7 @@
  */
 
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError } = require('../../core/operationCatalog.cjs');
 const {
   createComparisonMatrixStore,
   ensureComparisonMatrixSchema,
@@ -27,13 +29,6 @@ const {
 
 const VALID_MATRIX_ACTIONS = Object.freeze(['create', 'update_cell', 'delete', 'export']);
 const VALID_EXPORT_FORMATS = Object.freeze(['markdown', 'csv', 'latex-booktabs']);
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-  default: false,
-};
 
 /**
  * @param {any} db
@@ -426,174 +421,14 @@ function manageComparisonMatrix(service, options = {}, ctx = {}) {
   }, guard);
 }
 
-const LIST_COMPARISON_MATRICES_SCHEMA = {
-  type: 'object',
-  properties: {
-    matrixId: {
-      type: 'string',
-      description: 'Optional matrix ID. When provided, returns full column definitions and all cell entries for that matrix.',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 200,
-      default: 50,
-      description: 'Maximum matrices returned when listing (1-200, default 50).',
-    },
-    offset: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Pagination offset when listing (default 0).',
-    },
-  },
-};
+const LIST_COMPARISON_MATRICES_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_comparison_matrices').inputSchema;
 
-const MANAGE_COMPARISON_MATRIX_SCHEMA = {
-  type: 'object',
-  required: ['action'],
-  properties: {
-    action: {
-      type: 'string',
-      enum: ['create', 'update_cell', 'delete', 'export'],
-      description: 'Action to perform: create, update_cell, delete, or export (Markdown/CSV/LaTeX text).',
-    },
-    matrixId: {
-      type: 'string',
-      description: 'Target matrix ID (required for update_cell, delete, export).',
-    },
-    title: {
-      type: 'string',
-      description: 'For create: title of the comparison matrix.',
-    },
-    paperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'For create: distinct library paper IDs to include as rows.',
-    },
-    columns: {
-      type: 'array',
-      items: { type: 'object' },
-      description: 'For create: distinct column specs [{ id, label, prompt? }].',
-    },
-    paperId: {
-      type: 'string',
-      description: 'For update_cell: row paper ID.',
-    },
-    columnId: {
-      type: 'string',
-      description: 'For update_cell: target column ID.',
-    },
-    value: {
-      type: 'string',
-      description: 'For update_cell: cell text value.',
-    },
-    quote: {
-      type: ['string', 'null'],
-      description: 'For update_cell: optional supporting quote excerpt.',
-    },
-    pageIndex: {
-      type: ['integer', 'null'],
-      minimum: 0,
-      description: 'For update_cell: optional 0-based page index for provenance.',
-    },
-    blockId: {
-      type: ['string', 'null'],
-      description: 'For update_cell: optional MinerU block ID for provenance.',
-    },
-    editedByUser: {
-      type: 'boolean',
-      default: true,
-      description: 'For update_cell: mark cell as user/agent-curated (default true).',
-    },
-    format: {
-      type: 'string',
-      enum: ['markdown', 'csv', 'latex-booktabs'],
-      default: 'markdown',
-      description: 'For export: text output format (markdown, csv, or latex-booktabs).',
-    },
-    expectedUpdatedAt: {
-      type: 'number',
-      description: 'Optimistic lock timestamp read from list_comparison_matrices (required for update_cell/delete in strict parallel mode while app is running).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const MANAGE_COMPARISON_MATRIX_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'manage_comparison_matrix').inputSchema;
 
-const COMPARISON_MATRIX_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'matrix.list',
-    domain: 'comparisonMatrix',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: LIST_COMPARISON_MATRICES_SCHEMA,
-    mcpMeta: {
-      name: 'list_comparison_matrices',
-      description:
-        'Read-only listing of PaperQuay literature comparison matrices. Pass matrixId to return the full column definitions and every populated or idle cell.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['matrix', 'list'],
-      summary: 'List literature comparison matrices or inspect one matrix with cells',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => listComparisonMatrices(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'matrix.manage',
-    domain: 'comparisonMatrix',
-    readOnly: false,
-    writeClass: 'B',
-    inputSchema: MANAGE_COMPARISON_MATRIX_SCHEMA,
-    mcpMeta: {
-      name: 'manage_comparison_matrix',
-      description:
-        'Create, update a cell, delete, or export (Markdown/CSV/LaTeX) a literature comparison matrix via comparisonMatrixStore. Records an external library write on mutations.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['matrix', 'manage'],
-      summary: 'Create, update cells, delete, or export a comparison matrix',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => manageComparisonMatrix(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-]);
-
-const COMPARISON_MATRIX_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'list_comparison_matrices',
-    domain: 'comparisonMatrix',
-    method: 'listComparisonMatrices',
-    writeClass: 'read',
-    annotations: COMPARISON_MATRIX_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: COMPARISON_MATRIX_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: LIST_COMPARISON_MATRICES_SCHEMA,
-  },
-  {
-    name: 'manage_comparison_matrix',
-    domain: 'comparisonMatrix',
-    method: 'manageComparisonMatrix',
-    writeClass: 'B',
-    conditional: true,
-    annotations: COMPARISON_MATRIX_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: COMPARISON_MATRIX_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: MANAGE_COMPARISON_MATRIX_SCHEMA,
-  },
-]);
+const { operationDefinitions: COMPARISON_MATRIX_OPERATION_DEFINITIONS, toolDefinitions: COMPARISON_MATRIX_TOOL_DEFINITIONS } = bindDomainOperations('comparisonMatrix', {
+  "list_comparison_matrices": (ctx, input) => listComparisonMatrices(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "manage_comparison_matrix": (ctx, input) => manageComparisonMatrix(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+});
 
 module.exports = {
   COMPARISON_MATRIX_OPERATION_DEFINITIONS,

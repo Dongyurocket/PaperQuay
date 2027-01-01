@@ -176,13 +176,14 @@ export default function LiteratureToolbar(props: Props) {
     { id: 'audit', label: l('存储体检', 'Storage audit'), disabled: props.working, onSelect: props.onAudit },
     { id: 'refresh', label: l('刷新', 'Refresh'), disabled: props.working, onSelect: props.onRefresh },
   ];
-  return <header className="pq-toolbar min-w-0 px-3 py-2 [container-type:inline-size]">
+  return <header className="pq-toolbar min-w-0 [container-type:inline-size]">
+    <div className="px-3 py-2">
     <div className="flex min-w-0 flex-nowrap items-center gap-2 whitespace-nowrap">
       <Button role="checkbox" aria-checked={props.selectAllState === 'all' ? true : props.selectAllState === 'partial' ? 'mixed' : false}
         aria-label={l(`全选 ${props.total}`, `Select all ${props.total}`)}
         title={l('全选当前结果', 'Select all results')}
         disabled={props.working || props.total === 0 || !props.onToggleSelectAll} onClick={props.onToggleSelectAll}
-        className="w-8 shrink-0 [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2">
+        className="w-8 shrink-0 px-0 [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2">
         {props.selectAllState === 'all'
           ? <SquareCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           : props.selectAllState === 'partial'
@@ -200,12 +201,12 @@ export default function LiteratureToolbar(props: Props) {
       <span role="status" aria-live="polite" aria-atomic="true" className="shrink-0 text-xs text-[var(--pq-text-muted)]">
         {props.refreshing ? l('正在刷新…', 'Refreshing…') : ''}
       </span>
-      <Button ref={filterRef} aria-label={active.length ? l(`筛选（已生效 ${active.length} 项）`, `Filter (${active.length} active)`) : l('筛选', 'Filter')} aria-haspopup="dialog" aria-controls={filterOpen ? filterId : undefined} aria-expanded={filterOpen} onClick={() => { setMenu(null); setFilterOpen(!filterOpen); }} className="relative w-8 shrink-0 [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2" title={l('筛选', 'Filter')}><Filter className="h-4 w-4" /><span className="hidden [@container(min-width:640px)]:inline">{l('筛选', 'Filter')}</span>{active.length > 0 && <span className="pointer-events-none absolute -right-1 -top-1 min-w-4 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-1)] px-1 text-center text-[11px] leading-4 text-[var(--pq-accent-strong)] ring-1 ring-[var(--pq-border)] [@container(min-width:480px)]:static [@container(min-width:480px)]:bg-[var(--pq-accent-soft)] [@container(min-width:480px)]:text-xs [@container(min-width:480px)]:ring-0">{active.length}</span>}</Button>
-      <Button aria-label={l(`排序：${sortLabel}`, `Sort: ${sortLabel}`)} aria-haspopup="menu" aria-expanded={menu?.kind === 'sort'} onClick={(event) => showMenu(event, sortEntries, 'sort')} className="w-8 shrink-0 [@container(min-width:800px)]:w-auto [@container(min-width:800px)]:px-2" title={l('排序', 'Sort')}><ArrowDownUp className="h-4 w-4" /><span className="hidden max-w-[120px] truncate [@container(min-width:800px)]:inline">{sortLabel}</span></Button>
+      <Button ref={filterRef} aria-label={active.length ? l(`筛选（已生效 ${active.length} 项）`, `Filter (${active.length} active)`) : l('筛选', 'Filter')} aria-haspopup="dialog" aria-controls={filterOpen ? filterId : undefined} aria-expanded={filterOpen} onClick={() => { setMenu(null); setFilterOpen(!filterOpen); }} className="relative w-8 shrink-0 px-0 [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2" title={l('筛选', 'Filter')}><Filter className="h-4 w-4 shrink-0" aria-hidden="true" /><span className="hidden [@container(min-width:640px)]:inline">{l('筛选', 'Filter')}</span>{active.length > 0 && <span className="pointer-events-none absolute -right-1 -top-1 min-w-4 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-1)] px-1 text-center text-[11px] leading-4 text-[var(--pq-accent-strong)] ring-1 ring-[var(--pq-border)] [@container(min-width:480px)]:static [@container(min-width:480px)]:bg-[var(--pq-accent-soft)] [@container(min-width:480px)]:text-xs [@container(min-width:480px)]:ring-0">{active.length}</span>}</Button>
+      <Button aria-label={l(`排序：${sortLabel}`, `Sort: ${sortLabel}`)} aria-haspopup="menu" aria-expanded={menu?.kind === 'sort'} onClick={(event) => showMenu(event, sortEntries, 'sort')} className="w-8 shrink-0 px-0 [@container(min-width:800px)]:w-auto [@container(min-width:800px)]:px-2" title={l('排序', 'Sort')}><ArrowDownUp className="h-4 w-4 shrink-0" aria-hidden="true" /><span className="hidden max-w-[120px] truncate [@container(min-width:800px)]:inline">{sortLabel}</span></Button>
       <button ref={viewRef} type="button" aria-haspopup="menu" aria-expanded={menu?.kind === 'view'} onClick={(event) => showMenu(event, viewEntries, 'view')} className="pq-icon-button !hidden !h-8 !w-8 shrink-0 [@container(min-width:480px)]:!inline-flex" title={l('视图', 'View')} aria-label={l('视图', 'View')}><LayoutGrid className="h-4 w-4" /></button>
-      <div className="inline-flex shrink-0 items-center gap-0.5">
-        <Button disabled={props.working} onClick={props.onImport} variant="primary" className="w-8 shrink-0 [@container(min-width:640px)]:w-auto [@container(min-width:640px)]:px-2" title={l('导入 PDF', 'Import PDF')}><FilePlus2 className="h-4 w-4" /><span className="hidden [@container(min-width:640px)]:inline">{l('导入 PDF', 'Import PDF')}</span></Button>
-        <Button data-import-menu-trigger disabled={props.working} aria-haspopup="menu" aria-expanded={menu?.kind === 'import'} aria-label={l('更多导入方式', 'More import options')} title={l('更多导入方式', 'More import options')} onClick={(event) => showMenu(event, importEntries, 'import')} variant="primary" className="w-6 shrink-0"><ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /></Button>
+      <div className="inline-flex shrink-0 items-center">
+        <Button disabled={props.working} onClick={props.onImport} variant="primary" aria-label={l('导入 PDF', 'Import PDF')} className="w-8 shrink-0 rounded-r-none border-r-0 px-0 [@container(min-width:640px)]:w-auto [@container(min-width:640px)]:px-2.5" title={l('导入 PDF', 'Import PDF')}><FilePlus2 className="h-4 w-4 shrink-0" aria-hidden="true" /><span className="hidden [@container(min-width:640px)]:inline">{l('导入 PDF', 'Import PDF')}</span></Button>
+        <Button data-import-menu-trigger disabled={props.working} aria-haspopup="menu" aria-expanded={menu?.kind === 'import'} aria-label={l('更多导入方式', 'More import options')} title={l('更多导入方式', 'More import options')} onClick={(event) => showMenu(event, importEntries, 'import')} variant="primary" className="w-7 shrink-0 rounded-l-none border-l border-l-[color-mix(in_srgb,var(--pq-accent-button-text)_24%,transparent)] px-0 hover:border-l-[color-mix(in_srgb,var(--pq-accent-button-text)_28%,transparent)]"><ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /></Button>
       </div>
       <button type="button" aria-haspopup="menu" aria-expanded={menu?.kind === 'more'} onClick={(event) => showMenu(event, viewRef.current?.getClientRects().length ? moreEntries : [...viewEntries, { type: 'separator', id: 'more-view-separator' }, ...moreEntries], 'more')} className="pq-icon-button !h-8 !w-8 shrink-0" title={l('更多', 'More')} aria-label={l('更多', 'More')}><MoreHorizontal className="h-4 w-4" /></button>
     </div>
@@ -215,6 +216,7 @@ export default function LiteratureToolbar(props: Props) {
       {props.onSaveAsView ? <button type="button" className="text-[var(--pq-text-muted)] hover:text-[var(--pq-text)] hover:underline" onClick={props.onSaveAsView}>{l('保存为视图', 'Save as view')}</button> : null}
       <span className="ml-auto text-[var(--pq-text-muted)]">{l(`显示 ${props.total} / ${props.libraryTotal}`, `Showing ${props.total} / ${props.libraryTotal}`)}</span>
     </div>}
+    </div>
     {filterOpen && filterRef.current && <LiteratureFilterPopover id={filterId} anchor={filterRef.current} filters={props.filters} tags={props.tags} ragStatusDisabled={props.ragStatusDisabled} ragStatusUnavailable={props.ragStatusUnavailable} onChange={props.onFilters} onSaveAsView={props.onSaveAsView} onClose={() => setFilterOpen(false)} />}
     {menu && <Menu x={menu.x} y={menu.y} entries={menu.entries} keyboardAnchor={menu.anchor} onClose={() => setMenu(null)} />}
   </header>;

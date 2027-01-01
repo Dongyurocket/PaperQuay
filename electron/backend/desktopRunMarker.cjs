@@ -115,12 +115,31 @@ function liveEntries(entries) {
   return output;
 }
 
-function writeDesktopRunMarker(dataDir, pid = process.pid) {
+function isDesktopRunMarkerEntryName(name) {
+  return name === MARKER_FILE || (name.startsWith(`${MARKER_FILE}.`) && name.endsWith('.tmp'));
+}
+
+function isDesktopRunMarkerOnlyDir(dataDir) {
+  try {
+    const stat = fs.lstatSync(dataDir);
+    if (!stat.isDirectory()) return false;
+    const entries = fs.readdirSync(dataDir);
+    return entries.length === 0 || entries.every((name) => isDesktopRunMarkerEntryName(name));
+  } catch {
+    return false;
+  }
+}
+
+function writeDesktopRunMarker(dataDir, pid = process.pid, options = {}) {
   if (!isValidPid(pid)) {
     throw new Error('Desktop run marker requires a valid PID.');
   }
 
-  fs.mkdirSync(dataDir, { recursive: true });
+  if (options?.createDir !== false) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  } else if (!fs.existsSync(dataDir)) {
+    return null;
+  }
   const current = readDesktopRunMarker(dataDir);
   const entries = current.status === 'known' ? liveEntries(current.entries) : [];
   const existingIndex = entries.findIndex((entry) => entry.pid === pid);
@@ -186,8 +205,11 @@ function isDesktopRunMarkerActive(dataDir) {
 }
 
 module.exports = {
+  MARKER_FILE,
   desktopRunMarkerState,
   isDesktopRunMarkerActive,
+  isDesktopRunMarkerEntryName,
+  isDesktopRunMarkerOnlyDir,
   markerPath,
   removeDesktopRunMarker,
   writeDesktopRunMarker,

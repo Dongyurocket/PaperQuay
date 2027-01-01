@@ -868,9 +868,14 @@ test('S5: safeJobFileToken and resolveRetainPdfDownloadPath confine traversal jo
   }
   assert.equal(validRecord?.status, 'attached');
   const observedDirEntries = (await Promise.all(seenFilesDuringAttach)).flat();
+  const expectedBaseStem = path.basename(expectedHashedFile, '.pdf');
   assert.ok(
-    observedDirEntries.includes(path.basename(expectedHashedFile)),
-    `expected hashed filename ${path.basename(expectedHashedFile)} in ${JSON.stringify(observedDirEntries)}`,
+    observedDirEntries.some(
+      (entry) =>
+        entry === path.basename(expectedHashedFile)
+        || (entry.startsWith(`${expectedBaseStem}-`) && /^-[0-9a-f]{16}\.pdf$/.test(entry.slice(expectedBaseStem.length))),
+    ),
+    `expected run-scoped hashed filename for ${expectedBaseStem} in ${JSON.stringify(observedDirEntries)}`,
   );
   assert.equal(observedDirEntries.includes(`retainpdf-${validJobId}.pdf`), false);
 

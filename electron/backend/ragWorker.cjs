@@ -19,6 +19,7 @@ const store = createRagStore(workerData.appPaths, storeOptions);
 
 const READ_PRIORITY_METHODS = new Set([
   'expandPostRerankContext',
+  'finalizeRerankRetrieval',
   'getAgentRun',
   'getAgentRunEvents',
   'getChunkContext',
@@ -31,6 +32,7 @@ const READ_PRIORITY_METHODS = new Set([
   'listIndexedChunkIds',
   'listIndexStatuses',
   'listInterruptedAgentRuns',
+  'prepareRerankRetrieval',
   'readDocumentPages',
   'readDocumentSection',
   'retrieveDocumentChunks',

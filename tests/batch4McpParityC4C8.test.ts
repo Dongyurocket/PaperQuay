@@ -588,21 +588,18 @@ test('C6 & C7: unmanaged translated PDF remove reports deletedFile=false, concur
     assert.equal(zoteroSvc.getPaperDetails({ paperId: 'p-c6' }).updatedAt, updatedAtAfterFirst);
     zoteroSvc.close();
 
-    // C7: Linux lowercase `paperquay` binary detection when `PaperQuay` exits 1
+    // C7: Linux lowercase `paperquay` binary detection via `ps -ax -o pid=,args=`
     const linuxCalls: string[] = [];
     const linuxRunning = detectDesktopAppRunning({
       platform: 'linux',
       selfPid: '100',
-      execFileSync: (_cmd: string, args: string[]) => {
-        linuxCalls.push(args.join(' '));
-        if (args[1] === 'PaperQuay') {
-          throw Object.assign(new Error('not found'), { status: 1 });
-        }
-        return '200\n';
+      execFileSync: (cmd: string, args: string[]) => {
+        linuxCalls.push(`${cmd} ${args.join(' ')}`);
+        return '  100 /opt/PaperQuay/paperquay /opt/PaperQuay/resources/paperquay-mcp/server.cjs\n  200 /opt/PaperQuay/paperquay\n';
       },
     });
     assert.equal(linuxRunning, true);
-    assert.deepEqual(linuxCalls, ['-x PaperQuay', '-x paperquay']);
+    assert.deepEqual(linuxCalls, ['ps -ax -o pid=,args=']);
 
     // C7: Cache invalidation helpers clear graphSnapshotCache and attachment availability cache
     const graphCache = createGraphSnapshotCache();

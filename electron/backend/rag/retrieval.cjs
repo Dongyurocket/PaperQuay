@@ -1,5 +1,5 @@
 const fs = require('node:fs');
-const { cleanString, toError } = require('../utils.cjs');
+const { cleanString, toError } = require('../textUtils.cjs');
 const { createAppSettingsStore, resolveRerankSettings } = require('../appSettings.cjs');
 const { comparablePath } = require('../../shared/pathUtils.cjs');
 const { paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
@@ -2249,22 +2249,15 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
 }
 
 /**
- * Full Release 3 async retrieval pipeline:
- * Hybrid Vector + Dual-Column Layered FTS + Structural Exact -> RRF Top-35..40 pool ->
- * Layered Reranker (HTTP API -> LLM listwise fallback -> RRF fallback) ->
- * Slice to topN/topK -> Post-rerank 1-hop Xref & Bounded Same-Subsection Auto-Merge.
+ * Step 1 (synchronous local SQLite read, zero network I/O):
+ * Build the hybrid candidate pool for reranking and return a plain structured-cloneable
+ * payload so the SQLite read worker can be released immediately before outbound HTTP rerank.
  *
  * @param {any} db
  * @param {Record<string, any>} request
  * @param {boolean} ftsAvailable
- * @param {{
- *   resolveRerankConfig?: (overrides: Record<string, any>) => Record<string, any> | null;
- *   fetchImpl?: typeof fetch;
- *   chatRequestImpl?: (options: Record<string, any>, messages: Array<Record<string, any>>, extra?: Record<string, any>) => Promise<any>;
- *   signal?: AbortSignal;
- * }} [options]
  */
-async function retrieveDocumentChunksWithRerank(db, request, ftsAvailable, options = {}) {
+function prepareRerankRetrievalCandidates(db, request, ftsAvailable) {
   const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
   const modelKey = cleanString(request?.embeddingModelKey || request?.modelKey) || null;
   const sourceSignature = cleanString(request?.sourceSignature) || null;
@@ -2285,7 +2278,10 @@ async function retrieveDocumentChunksWithRerank(db, request, ftsAvailable, optio
   };
 
   if (scope.isEmpty || rangeFilter.isEmptyRange) {
-    return emptyScopedRetrievalResult(request, scope, sourceType, emptyRerankDiagnostics);
+    return {
+      empty: true,
+      emptyResponse: emptyScopedRetrievalResult(request, scope, sourceType, emptyRerankDiagnostics),
+    };
   }
 
   const { documentKey, documentKeys } = scope;
@@ -2315,6 +2311,55 @@ async function retrieveDocumentChunksWithRerank(db, request, ftsAvailable, optio
   const rerankPool = isKeywordMode && !documentKey
     ? applyPerPaperDiversityQuota(dedupedPool, rrfPoolSize)
     : dedupedPool;
+
+  return {
+    empty: false,
+    rerankPool,
+    queryText,
+    topK,
+    hasExplicitTopK,
+    isKeywordMode,
+    sourceType,
+    modelKey,
+    sourceSignature,
+    scope,
+    documentKey,
+    documentKeys,
+    excludedDocumentKeys: [...excludedDocumentKeys],
+    dimension,
+    ftsStatus: fts.status,
+    ftsHitCount: fts.rows.length,
+    strongLexicalSignal: lexicalSignal.strong,
+    strongLexicalReason: lexicalSignal.reason,
+    rangeFiltered: rangeFilter.active,
+  };
+}
+
+/**
+ * Step 2 (pure async network/rerank layer, zero SQLite access):
+ * Executes layered reranking (HTTP `/rerank` API -> optional LLM listwise fallback ->
+ * RRF fallback) under a unified deadline budget outside the serial SQLite worker queue.
+ *
+ * @param {Record<string, any>} prepared
+ * @param {Record<string, any>} request
+ * @param {{
+ *   resolveRerankConfig?: (overrides: Record<string, any>) => Record<string, any> | null;
+ *   fetchImpl?: typeof fetch;
+ *   chatRequestImpl?: (options: Record<string, any>, messages: Array<Record<string, any>>, extra?: Record<string, any>) => Promise<any>;
+ *   signal?: AbortSignal;
+ * }} [options]
+ */
+async function executeRerankCandidatesAsync(prepared, request, options = {}) {
+  const rerankPool = Array.isArray(prepared?.rerankPool) ? prepared.rerankPool : [];
+  const excludedDocumentKeys = expandExcludedDocumentKeys(prepared?.excludedDocumentKeys);
+  const hasExplicitTopK = Boolean(prepared?.hasExplicitTopK);
+  const topK = Math.min(
+    MAX_RAG_RETRIEVAL_TOP_K,
+    Math.max(1, normalizeNonNegativeInteger(prepared?.topK ?? request?.topK, 6)),
+  );
+  const queryText = typeof prepared?.queryText === 'string'
+    ? prepared.queryText
+    : normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 });
 
   // Resolve effective rerank configuration (merging stored encrypted rerankApiKey if resolver provided).
   const rawRerank = request?.rerank && typeof request.rerank === 'object' ? request.rerank : null;
@@ -2433,9 +2478,40 @@ async function retrieveDocumentChunksWithRerank(db, request, ftsAvailable, optio
       }));
   }
 
+  return {
+    rankedChunks,
+    rerankMode,
+    rerankProvider,
+    rerankModel,
+    rerankFallbackReason,
+    rerankLatencyMs,
+    rerankCandidateCount,
+  };
+}
+
+/**
+ * Step 3 (synchronous local SQLite read after reranking):
+ * Applies final dynamic/source-barrier exclusions, executes strictly post-rerank
+ * 1-hop xref expansion + bounded same-subsection auto-merge, attaches optional
+ * neighbor snippets, and builds the final response / diagnostics envelope.
+ *
+ * @param {any} db
+ * @param {Record<string, any>} prepared
+ * @param {Record<string, any>} rerankOutcome
+ * @param {Record<string, any>} request
+ */
+function finalizeRerankRetrievalResults(db, prepared, rerankOutcome, request) {
+  const excludedDocumentKeys = expandExcludedDocumentKeys(prepared?.excludedDocumentKeys);
+  const sourceType = prepared?.sourceType ?? null;
+  const documentKey = prepared?.documentKey ?? null;
+  const rawRanked = Array.isArray(rerankOutcome?.rankedChunks) ? rerankOutcome.rankedChunks : [];
+  const allowedRankedChunks = rawRanked.filter(
+    (row) => row?.sourceType === 'note' || !isDocumentKeyExcluded(row?.documentKey, excludedDocumentKeys),
+  );
+
   // Strictly AFTER reranking & slicing: run 1-hop xref expansion + bounded same-section auto-merge.
   const expanded = expandPostRerankContext(db, {
-    chunks: rankedChunks,
+    chunks: allowedRankedChunks,
     documentKey,
     sourceType,
     excludedDocumentKeys,
@@ -2453,31 +2529,57 @@ async function retrieveDocumentChunksWithRerank(db, request, ftsAvailable, optio
   );
 
   if (request?.includeDiagnostics === true) {
-    const indexCoverage = computeIndexCoverage(db, request, scope, {
+    const effectiveScope = resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType);
+    const indexCoverage = computeIndexCoverage(db, request, effectiveScope, {
       sourceType,
-      dimension: isKeywordMode ? null : dimension,
-      modelKey,
-      sourceSignature,
+      dimension: prepared?.isKeywordMode ? null : prepared?.dimension,
+      modelKey: prepared?.modelKey ?? null,
+      sourceSignature: prepared?.sourceSignature ?? null,
     });
     return {
       results,
-      ftsStatus: fts.status,
-      ftsHitCount: fts.rows.length,
-      strongLexicalSignal: lexicalSignal.strong,
-      strongLexicalReason: lexicalSignal.reason,
-      rerankMode,
-      rerankProvider,
-      rerankModel,
-      rerankFallbackReason,
-      rerankLatencyMs,
-      rerankCandidateCount,
+      ftsStatus: prepared?.ftsStatus ?? 'not-queried',
+      ftsHitCount: Number(prepared?.ftsHitCount) || 0,
+      strongLexicalSignal: Boolean(prepared?.strongLexicalSignal),
+      strongLexicalReason: prepared?.strongLexicalReason ?? null,
+      rerankMode: rerankOutcome?.rerankMode ?? 'disabled',
+      rerankProvider: rerankOutcome?.rerankProvider ?? null,
+      rerankModel: rerankOutcome?.rerankModel ?? null,
+      rerankFallbackReason: rerankOutcome?.rerankFallbackReason ?? null,
+      rerankLatencyMs: rerankOutcome?.rerankLatencyMs ?? null,
+      rerankCandidateCount: Number(rerankOutcome?.rerankCandidateCount) || 0,
       xrefAddedCount: expanded.xrefAddedCount,
       autoMergedCount: expanded.autoMergedCount,
-      rangeFiltered: rangeFilter.active,
+      rangeFiltered: Boolean(prepared?.rangeFiltered),
       ...(indexCoverage ? { indexCoverage } : {}),
     };
   }
   return results;
+}
+
+/**
+ * Full Release 3 async retrieval pipeline:
+ * Hybrid Vector + Dual-Column Layered FTS + Structural Exact -> RRF Top-35..40 pool ->
+ * Layered Reranker (HTTP API -> LLM listwise fallback -> RRF fallback) ->
+ * Slice to topN/topK -> Post-rerank 1-hop Xref & Bounded Same-Subsection Auto-Merge.
+ *
+ * @param {any} db
+ * @param {Record<string, any>} request
+ * @param {boolean} ftsAvailable
+ * @param {{
+ *   resolveRerankConfig?: (overrides: Record<string, any>) => Record<string, any> | null;
+ *   fetchImpl?: typeof fetch;
+ *   chatRequestImpl?: (options: Record<string, any>, messages: Array<Record<string, any>>, extra?: Record<string, any>) => Promise<any>;
+ *   signal?: AbortSignal;
+ * }} [options]
+ */
+async function retrieveDocumentChunksWithRerank(db, request, ftsAvailable, options = {}) {
+  const prepared = prepareRerankRetrievalCandidates(db, request, ftsAvailable);
+  if (prepared.empty) {
+    return prepared.emptyResponse;
+  }
+  const rerankOutcome = await executeRerankCandidatesAsync(prepared, request, options);
+  return finalizeRerankRetrievalResults(db, prepared, rerankOutcome, request);
 }
 
 function getChunkContext(db, request) {
@@ -3341,11 +3443,14 @@ module.exports = {
   buildDocumentGeometry,
   computeRrfCandidatePoolLimit,
   createRerankConfigResolver,
+  executeRerankCandidatesAsync,
   expandPostRerankContext,
+  finalizeRerankRetrievalResults,
   getChunkContext,
   getDocumentGeometryCacheStats,
   getDocumentOutlineTree,
   getDocumentStructureMeta,
+  prepareRerankRetrievalCandidates,
   readDocumentPages,
   readDocumentSection,
   listDocumentSimilarities,

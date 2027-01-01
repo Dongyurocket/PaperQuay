@@ -2,7 +2,7 @@ import { Button } from '../../ui/button';
 import { confirmAction } from '../../ui/confirmHost';
 // B7.3: right-side inspector with overview / connections / stats tabs.
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Crosshair,
@@ -10,6 +10,7 @@ import {
   Info,
   Link2,
   MessageSquare,
+  Search,
   Trash2,
   X,
 } from 'lucide-react';
@@ -36,11 +37,14 @@ export interface GraphEdgeEditState {
   working: boolean;
 }
 
+export const GRAPH_INSPECTOR_CONNECTIONS_PAGE_SIZE = 32;
+
 export interface GraphInspectorProps {
   node: KnowledgeGraphNode | null;
   edge: KnowledgeGraphEdge | null;
   nodeById: ReadonlyMap<string, KnowledgeGraphNode>;
   connections: Array<{ edge: KnowledgeGraphEdge; other: KnowledgeGraphNode | null; sharedTags?: string[] }>;
+  totalConnectionsCount?: number;
   customEdges: KnowledgeGraphEdge[];
   edgeEdit: GraphEdgeEditState | null;
   graphQuality?: GraphQuality | null;
@@ -82,17 +86,52 @@ function directionLabel(
 
 export function GraphInspector(props: GraphInspectorProps) {
   const [tab, setTab] = useState<GraphInspectorTab>('overview');
+  const [visibleConnectionLimit, setVisibleConnectionLimit] = useState(GRAPH_INSPECTOR_CONNECTIONS_PAGE_SIZE);
+  const [connectionFilter, setConnectionFilter] = useState('');
   const { node, edge, nodeById, displayNodeLabel, edgeTypeLabel } = props;
+  const totalConnectionsCount = props.totalConnectionsCount ?? props.connections.length;
+
+  useEffect(() => {
+    setVisibleConnectionLimit(GRAPH_INSPECTOR_CONNECTIONS_PAGE_SIZE);
+    setConnectionFilter('');
+  }, [node?.id]);
+
+  const normalizedFilter = connectionFilter.trim().toLowerCase();
+  const filteredConnections = useMemo(() => {
+    if (!normalizedFilter) return props.connections;
+    return props.connections.filter(({ edge: connection, other, sharedTags }) => {
+      const targetText = other
+        ? displayNodeLabel(other)
+        : (node && connection.source === node.id ? connection.target : connection.source);
+      const haystack = [
+        targetText,
+        connection.label,
+        connection.description,
+        edgeTypeLabel(connection.type),
+        ...(sharedTags ?? []),
+      ]
+        .filter(Boolean)
+        .join('\n')
+        .toLowerCase();
+      return haystack.includes(normalizedFilter);
+    });
+  }, [displayNodeLabel, edgeTypeLabel, node, normalizedFilter, props.connections]);
+
+  const visibleConnections = useMemo(
+    () => filteredConnections.slice(0, visibleConnectionLimit),
+    [filteredConnections, visibleConnectionLimit],
+  );
+  const remainingConnectionsCount = Math.max(0, filteredConnections.length - visibleConnections.length);
 
   const groupedConnections = useMemo(() => {
     const groups = new Map<string, GraphInspectorProps['connections']>();
-    for (const connection of props.connections) {
+    for (const connection of visibleConnections) {
       const list = groups.get(connection.edge.type) ?? [];
       list.push(connection);
       groups.set(connection.edge.type, list);
     }
     return [...groups.entries()].sort((left, right) => right[1].length - left[1].length);
-  }, [props.connections]);
+  }, [visibleConnections]);
 
   const deleteRelation = async (relation: KnowledgeGraphEdge) => {
     const source = nodeById.get(relation.source);
@@ -135,7 +174,7 @@ export function GraphInspector(props: GraphInspectorProps) {
           >
             {([
               ['overview', props.l('概览', 'Overview')],
-              ['connections', props.l(`连接 ${props.connections.length}`, `Links ${props.connections.length}`)],
+              ['connections', props.l(`连接 ${totalConnectionsCount}`, `Links ${totalConnectionsCount}`)],
               ['stats', props.l('统计', 'Stats')],
             ] as const).map(([id, label]) => (
               <button
@@ -335,65 +374,127 @@ export function GraphInspector(props: GraphInspectorProps) {
 
             {tab === 'connections' ? (
               <div className="space-y-3">
+                {props.connections.length > GRAPH_INSPECTOR_CONNECTIONS_PAGE_SIZE ? (
+                  <label className="pq-input flex h-8 items-center gap-1.5 rounded-[var(--pq-radius-sm)] px-2">
+                    <Search className="h-3.5 w-3.5 shrink-0 text-[var(--pq-text-faint)]" strokeWidth={1.8} />
+                    <input
+                      value={connectionFilter}
+                      onChange={(event) => {
+                        setConnectionFilter(event.target.value);
+                        setVisibleConnectionLimit(GRAPH_INSPECTOR_CONNECTIONS_PAGE_SIZE);
+                      }}
+                      placeholder={props.l('筛选连接...', 'Filter connections...')}
+                      aria-label={props.l('筛选连接', 'Filter connections')}
+                      className="min-w-0 flex-1 bg-transparent text-xs text-[var(--pq-text)] outline-none placeholder:text-[var(--pq-text-faint)]"
+                    />
+                    {connectionFilter ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConnectionFilter('');
+                          setVisibleConnectionLimit(GRAPH_INSPECTOR_CONNECTIONS_PAGE_SIZE);
+                        }}
+                        aria-label={props.l('清除连接筛选', 'Clear connection filter')}
+                        title={props.l('清除筛选', 'Clear filter')}
+                        className="shrink-0 text-[var(--pq-text-faint)] hover:text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
+                      >
+                        <X className="h-3 w-3" strokeWidth={1.8} />
+                      </button>
+                    ) : null}
+                  </label>
+                ) : null}
                 {groupedConnections.length === 0 ? (
-                  <div className="text-[11px] text-[var(--pq-text-faint)]">{props.l('没有可见连接。', 'No visible connections.')}</div>
-                ) : groupedConnections.map(([type, list]) => (
-                  <section key={type}>
-                    <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--pq-text)]">
-                      <span className="h-1.5 w-4 rounded-full" style={{ backgroundColor: graphEdgeSwatch(type as KnowledgeGraphEdge['type']) }} />
-                      {edgeTypeLabel(type as KnowledgeGraphEdge['type'])}
-                      <span className="font-normal text-[var(--pq-text-faint)]">{list.length}</span>
-                    </div>
-                    <div className="space-y-1">
-                      {list.map(({ edge: connection, other, sharedTags }) => (
-                        <div
-                          key={connection.id}
-                          className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] px-2 py-1.5 text-left text-[11px]"
-                        >
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (other) {
-                                  props.onSelectNode(other);
-                                } else {
-                                  props.onSelectEdge(connection);
-                                }
-                              }}
-                              className="min-w-0 flex-1 truncate text-left font-medium text-[var(--pq-text)] hover:text-[var(--pq-accent)]"
-                            >
-                              {other ? displayNodeLabel(other) : (connection.source === node.id ? connection.target : connection.source)}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => props.onSelectEdge(connection)}
-                              title={props.l('查看关系详情', 'Inspect relation')}
-                              aria-label={props.l('查看关系详情', 'Inspect relation')}
-                              className="shrink-0 rounded px-1 py-0.5 text-[11px] text-[var(--pq-text-faint)] hover:bg-[var(--pq-surface)] hover:text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
-                            >
-                              {directionLabel(connection, node, props.l)}
-                            </button>
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--pq-text-faint)]">
-                            {connection.type === 'related_by_embedding' && Number.isFinite(Number(connection.similarity))
-                              ? <span>{props.l('相似度', 'Similarity')} {Number(connection.similarity).toFixed(3)}</span>
-                              : null}
-                            {connection.isBridge ? (
-                              <span className="text-[var(--pq-warning)]">{props.l('桥接', 'Bridge')}</span>
-                            ) : null}
-                            {connection.description && connection.type !== 'related_by_embedding'
-                              ? <span className="min-w-0 truncate">{connection.description}</span>
-                              : null}
-                            {sharedTags?.length ? <span className="min-w-0 truncate">#{sharedTags.slice(0, 3).join(' #')}</span> : null}
-                            {Number.isFinite(Number(connection.weight))
-                              ? <span className="ml-auto shrink-0">w {Number(connection.weight).toFixed(2)}</span>
-                              : null}
-                          </div>
+                  <div className="text-[11px] text-[var(--pq-text-faint)]">
+                    {normalizedFilter
+                      ? props.l('没有匹配的连接。', 'No matching connections.')
+                      : props.l('没有可见连接。', 'No visible connections.')}
+                  </div>
+                ) : (
+                  <>
+                    {groupedConnections.map(([type, list]) => (
+                      <section key={type}>
+                        <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--pq-text)]">
+                          <span className="h-1.5 w-4 rounded-full" style={{ backgroundColor: graphEdgeSwatch(type as KnowledgeGraphEdge['type']) }} />
+                          {edgeTypeLabel(type as KnowledgeGraphEdge['type'])}
+                          <span className="font-normal text-[var(--pq-text-faint)]">{list.length}</span>
                         </div>
-                      ))}
-                    </div>
-                  </section>
-                ))}
+                        <div className="space-y-1">
+                          {list.map(({ edge: connection, other, sharedTags }) => (
+                            <div
+                              key={connection.id}
+                              className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] px-2 py-1.5 text-left text-[11px]"
+                            >
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (other) {
+                                      props.onSelectNode(other);
+                                    } else {
+                                      props.onSelectEdge(connection);
+                                    }
+                                  }}
+                                  className="min-w-0 flex-1 truncate text-left font-medium text-[var(--pq-text)] hover:text-[var(--pq-accent)]"
+                                >
+                                  {other ? displayNodeLabel(other) : (connection.source === node.id ? connection.target : connection.source)}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => props.onSelectEdge(connection)}
+                                  title={props.l('查看关系详情', 'Inspect relation')}
+                                  aria-label={props.l('查看关系详情', 'Inspect relation')}
+                                  className="shrink-0 rounded px-1 py-0.5 text-[11px] text-[var(--pq-text-faint)] hover:bg-[var(--pq-surface)] hover:text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
+                                >
+                                  {directionLabel(connection, node, props.l)}
+                                </button>
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--pq-text-faint)]">
+                                {connection.type === 'related_by_embedding' && Number.isFinite(Number(connection.similarity))
+                                  ? <span>{props.l('相似度', 'Similarity')} {Number(connection.similarity).toFixed(3)}</span>
+                                  : null}
+                                {connection.isBridge ? (
+                                  <span className="text-[var(--pq-warning)]">{props.l('桥接', 'Bridge')}</span>
+                                ) : null}
+                                {connection.description && connection.type !== 'related_by_embedding'
+                                  ? <span className="min-w-0 truncate">{connection.description}</span>
+                                  : null}
+                                {sharedTags?.length ? <span className="min-w-0 truncate">#{sharedTags.slice(0, 3).join(' #')}</span> : null}
+                                {Number.isFinite(Number(connection.weight))
+                                  ? <span className="ml-auto shrink-0">w {Number(connection.weight).toFixed(2)}</span>
+                                  : null}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    ))}
+                    {remainingConnectionsCount > 0 ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--pq-border)] pt-2">
+                        <span className="text-[11px] text-[var(--pq-text-faint)]">
+                          {props.l(
+                            `已显示 ${visibleConnections.length} / ${filteredConnections.length}`,
+                            `Showing ${visibleConnections.length} of ${filteredConnections.length}`,
+                          )}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            size="sm"
+                            onClick={() => setVisibleConnectionLimit((limit) => limit + GRAPH_INSPECTOR_CONNECTIONS_PAGE_SIZE)}
+                          >
+                            {props.l('显示更多', 'Show more')}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setVisibleConnectionLimit(filteredConnections.length)}
+                          >
+                            {props.l('显示全部', 'Show all')}
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
               </div>
             ) : null}
 
@@ -401,7 +502,7 @@ export function GraphInspector(props: GraphInspectorProps) {
               <div className="space-y-2">
                 <div className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-2">
                   <StatRow label={props.l('度数', 'Degree')} value={node.degree ?? 0} />
-                  <StatRow label={props.l('可见连接', 'Visible links')} value={props.connections.length} />
+                  <StatRow label={props.l('可见连接', 'Visible links')} value={totalConnectionsCount} />
                   <StatRow label={props.l('类型', 'Type')} value={localizeGraphNodeType(node.type, props.l)} />
                   {node.type === 'institution' ? (
                     <>

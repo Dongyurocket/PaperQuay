@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D2 Notes Governance MCP + Operation Catalog domain (6 tools: 4 RO + 2 W):
  * - `get_notes_index_status` (RO): FTS5 + vector coverage & lag status
@@ -15,7 +17,7 @@
 
 const fs = require('node:fs');
 const { paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, } = require('../../core/operationCatalog.cjs');
 const { sanitizeErrorForExternal } = require('../../shared/mcpSecretGuard.cjs');
 const { DatabaseSync, withTransaction } = require('../../backend/nodeSqlite.cjs');
 const { recordExternalWrite } = require('../../backend/externalWriteMarker.cjs');
@@ -34,13 +36,6 @@ const {
 const VALID_REBUILD_MODES = Object.freeze(['auto', 'fts', 'hybrid']);
 const MAX_SIGNATURE_AUDIT_NOTES = 5000;
 const MAX_CONTENT_JSON_CHARS = 2_000_000;
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-  default: false,
-};
 
 /**
  * Safely parse JSON text.
@@ -1107,331 +1102,26 @@ function getNoteBacklinks(service, options = {}) {
   }
 }
 
-const GET_NOTES_INDEX_STATUS_SCHEMA = {
-  type: 'object',
-  properties: {},
-};
+const GET_NOTES_INDEX_STATUS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_note_folders').inputSchema;
 
-const REBUILD_NOTES_INDEX_SCHEMA = {
-  type: 'object',
-  properties: {
-    mode: {
-      type: 'string',
-      enum: ['auto', 'fts', 'hybrid'],
-      default: 'auto',
-      description:
-        "Rebuild mode: 'auto' (default: rebuild FTS5 and vectors when Embedding is configured, or FTS5-only with diagnostic), 'fts' (FTS5 full-text only, zero network calls), or 'hybrid' (require Embedding and rebuild both FTS5 and vectors).",
-    },
-    force: {
-      type: 'boolean',
-      default: true,
-      description: 'Force vector re-embedding even when note content signature matches (default true).',
-    },
-    noteIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Optional subset of note IDs for vector re-indexing (FTS5 is always synchronized for all live notes).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const REBUILD_NOTES_INDEX_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'rebuild_notes_index').inputSchema;
 
-const LIST_NOTE_TRASH_SCHEMA = {
-  type: 'object',
-  properties: {
-    paperId: {
-      type: 'string',
-      description: 'Optional paper ID filter for trashed notes.',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 500,
-      default: 50,
-      description: 'Maximum trashed notes returned per page (1-500, default 50).',
-    },
-    offset: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Pagination offset (default 0).',
-    },
-  },
-};
+const LIST_NOTE_TRASH_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_note_trash').inputSchema;
 
-const RESTORE_NOTE_SCHEMA = {
-  type: 'object',
-  required: ['noteId'],
-  properties: {
-    noteId: {
-      type: 'string',
-      description: 'The ID of the trashed note to restore (from list_note_trash).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const RESTORE_NOTE_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'restore_note').inputSchema;
 
-const LIST_NOTE_REVISIONS_SCHEMA = {
-  type: 'object',
-  required: ['noteId'],
-  properties: {
-    noteId: {
-      type: 'string',
-      description: 'Note ID whose revision snapshots should be queried.',
-    },
-    revisionId: {
-      type: 'string',
-      description: 'Optional revision ID to fetch the full snapshot contentText and contentJson.',
-    },
-    includeContent: {
-      type: 'boolean',
-      default: false,
-      description: 'When listing revisions without revisionId, set true to include full contentText and contentJson on each item.',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 100,
-      default: 20,
-      description: 'Maximum revision snapshots to return (1-100, default 20).',
-    },
-  },
-};
+const LIST_NOTE_REVISIONS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_note_revisions').inputSchema;
 
-const GET_NOTE_BACKLINKS_SCHEMA = {
-  type: 'object',
-  required: ['noteId'],
-  properties: {
-    noteId: {
-      type: 'string',
-      description: 'Target note ID whose incoming backlinks should be queried.',
-    },
-    includeUnlinkedMentions: {
-      type: 'boolean',
-      default: false,
-      description: 'Set true to also detect live notes mentioning this note title without an explicit [[wiki-link]].',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 200,
-      default: 50,
-      description: 'Maximum backlinks (and unlinked mentions) to return (1-200, default 50).',
-    },
-  },
-};
+const GET_NOTE_BACKLINKS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'get_note_backlinks').inputSchema;
 
-const NOTES_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'note.index_status',
-    domain: 'notesGovernance',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: GET_NOTES_INDEX_STATUS_SCHEMA,
-    mcpMeta: {
-      name: 'get_notes_index_status',
-      description:
-        'Read-only inspection of PaperQuay notes FTS5 full-text and vector index coverage, stale/unindexed lag counts, orphan vector entries, and sanitized embedding readiness.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['note', 'index-status'],
-      summary: 'Inspect notes FTS5 and vector index coverage and lag',
-      supportsJsonl: false,
-    },
-    handler: (ctx) => getNotesIndexStatus(ctx.service),
-  }),
-  defineOperation({
-    operationId: 'note.rebuild_index',
-    domain: 'notesGovernance',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: REBUILD_NOTES_INDEX_SCHEMA,
-    mcpMeta: {
-      name: 'rebuild_notes_index',
-      description:
-        'Rebuild the notes FTS5 full-text index and optionally note vector embeddings (mode: auto | fts | hybrid). Records an external notes write upon completion.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: true,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['note', 'rebuild-index'],
-      summary: 'Rebuild notes FTS5 index and optional vector embeddings',
-      supportsJsonl: true,
-    },
-    handler: (ctx, input) => rebuildNotesIndex(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'note.trash',
-    domain: 'notesGovernance',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: LIST_NOTE_TRASH_SCHEMA,
-    mcpMeta: {
-      name: 'list_note_trash',
-      description:
-        'Read-only listing of soft-deleted notes currently in the PaperQuay trash that can be recovered via restore_note.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['note', 'trash'],
-      summary: 'List recoverable soft-deleted notes in the trash',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => listNoteTrash(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'note.restore',
-    domain: 'notesGovernance',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: RESTORE_NOTE_SCHEMA,
-    mcpMeta: {
-      name: 'restore_note',
-      description:
-        'Restore a soft-deleted note from the trash, preserving all excerpt anchors, Tiptap contentJson, tags, and folder assignment (when the folder still exists), and syncing the notes FTS index.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['note', 'restore'],
-      summary: 'Restore a soft-deleted note from the trash',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => restoreNote(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'note.revisions',
-    domain: 'notesGovernance',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: LIST_NOTE_REVISIONS_SCHEMA,
-    mcpMeta: {
-      name: 'list_note_revisions',
-      description:
-        'Read-only query of a note revision history list, or read a specific revision snapshot body (contentText and contentJson) by revisionId.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['note', 'revisions'],
-      summary: 'List revision snapshots or inspect a specific revision of a note',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => listNoteRevisions(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'note.backlinks',
-    domain: 'notesGovernance',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: GET_NOTE_BACKLINKS_SCHEMA,
-    mcpMeta: {
-      name: 'get_note_backlinks',
-      description:
-        'Read-only query of incoming [[wiki-link]] backlinks pointing to a note, with optional unlinked title mention detection (includeUnlinkedMentions).',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['note', 'backlinks'],
-      summary: 'List incoming wiki-link backlinks and optional unlinked mentions for a note',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => getNoteBacklinks(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-]);
-
-const NOTES_GOVERNANCE_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'get_notes_index_status',
-    domain: 'notesGovernance',
-    method: 'getNotesIndexStatus',
-    writeClass: 'read',
-    annotations: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: GET_NOTES_INDEX_STATUS_SCHEMA,
-  },
-  {
-    name: 'rebuild_notes_index',
-    domain: 'notesGovernance',
-    method: 'rebuildNotesIndex',
-    writeClass: 'A',
-    conditional: true,
-    annotations: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: REBUILD_NOTES_INDEX_SCHEMA,
-  },
-  {
-    name: 'list_note_trash',
-    domain: 'notesGovernance',
-    method: 'listNoteTrash',
-    writeClass: 'read',
-    annotations: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[2].mcpMeta.annotations,
-    description: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[2].mcpMeta.description,
-    inputSchema: LIST_NOTE_TRASH_SCHEMA,
-  },
-  {
-    name: 'restore_note',
-    domain: 'notesGovernance',
-    method: 'restoreNote',
-    writeClass: 'A',
-    conditional: true,
-    annotations: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[3].mcpMeta.annotations,
-    description: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[3].mcpMeta.description,
-    inputSchema: RESTORE_NOTE_SCHEMA,
-  },
-  {
-    name: 'list_note_revisions',
-    domain: 'notesGovernance',
-    method: 'listNoteRevisions',
-    writeClass: 'read',
-    annotations: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[4].mcpMeta.annotations,
-    description: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[4].mcpMeta.description,
-    inputSchema: LIST_NOTE_REVISIONS_SCHEMA,
-  },
-  {
-    name: 'get_note_backlinks',
-    domain: 'notesGovernance',
-    method: 'getNoteBacklinks',
-    writeClass: 'read',
-    annotations: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[5].mcpMeta.annotations,
-    description: NOTES_GOVERNANCE_OPERATION_DEFINITIONS[5].mcpMeta.description,
-    inputSchema: GET_NOTE_BACKLINKS_SCHEMA,
-  },
-]);
+const { operationDefinitions: NOTES_GOVERNANCE_OPERATION_DEFINITIONS, toolDefinitions: NOTES_GOVERNANCE_TOOL_DEFINITIONS } = bindDomainOperations('notesGovernance', {
+  "get_notes_index_status": (ctx) => getNotesIndexStatus(ctx.service),
+  "rebuild_notes_index": (ctx, input) => rebuildNotesIndex(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "list_note_trash": (ctx, input) => listNoteTrash(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "restore_note": (ctx, input) => restoreNote(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "list_note_revisions": (ctx, input) => listNoteRevisions(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "get_note_backlinks": (ctx, input) => getNoteBacklinks(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+});
 
 module.exports = {
   GET_NOTE_BACKLINKS_SCHEMA,

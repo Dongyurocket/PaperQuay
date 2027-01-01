@@ -153,6 +153,26 @@ type PdfJsLoose = any;
 
 type MutableRef<T> = { current: T };
 
+export function filterVisibleOverlayBlocks(
+  blocks: readonly PositionedMineruBlock[],
+  hiddenBlockIds?: ReadonlySet<string>,
+): PositionedMineruBlock[] {
+  if (!hiddenBlockIds || hiddenBlockIds.size === 0) {
+    return blocks.filter((block) => shouldCreateHotspot(block));
+  }
+  return blocks.filter(
+    (block) => !hiddenBlockIds.has(block.blockId) && shouldCreateHotspot(block),
+  );
+}
+
+export function resolveOverlayBlockMarkdown(
+  block: PositionedMineruBlock,
+  getBlockOverrideMarkdown?: (blockId: string) => string | undefined,
+): string {
+  const override = getBlockOverrideMarkdown?.(block.blockId)?.trim();
+  return override || extractTranslatableMarkdownFromMineruBlock(block).trim();
+}
+
 interface UsePdfBlockOverlayOptions {
   active: boolean;
   activeBlockId: string | null;
@@ -162,6 +182,8 @@ interface UsePdfBlockOverlayOptions {
   blockById?: ReadonlyMap<string, PositionedMineruBlock>;
   blockClickOpensQuickActions: boolean;
   blocks: PositionedMineruBlock[];
+  hiddenBlockIds?: ReadonlySet<string>;
+  getBlockOverrideMarkdown?: (blockId: string) => string | undefined;
   clearPendingBlockSelect: () => void;
   containerRef: MutableRef<HTMLDivElement | null>;
   currentPage: number;
@@ -200,6 +222,8 @@ export function usePdfBlockOverlay({
   blockById: externalBlockById,
   blockClickOpensQuickActions,
   blocks,
+  hiddenBlockIds,
+  getBlockOverrideMarkdown,
   clearPendingBlockSelect,
   containerRef,
   currentPage,
@@ -277,6 +301,9 @@ export function usePdfBlockOverlay({
   );
 
   const hasTranslatableBlockText = useCallback((block: PositionedMineruBlock) => {
+    if (getBlockOverrideMarkdown?.(block.blockId)?.trim()) {
+      return true;
+    }
     const cached = blockHasTextCache.get(block);
     if (cached !== undefined) {
       return cached;
@@ -284,7 +311,7 @@ export function usePdfBlockOverlay({
     const computed = Boolean(extractTextFromMineruBlock(block).trim());
     blockHasTextCache.set(block, computed);
     return computed;
-  }, []);
+  }, [getBlockOverrideMarkdown]);
 
   const blocksByPage = useMemo(() => {
     const map = new Map<number, PositionedMineruBlock[]>();
@@ -292,6 +319,10 @@ export function usePdfBlockOverlay({
     for (const block of blocks) {
       if (!blockHasTextCache.has(block)) {
         blockHasTextCache.set(block, Boolean(extractTextFromMineruBlock(block).trim()));
+      }
+
+      if (hiddenBlockIds?.has(block.blockId)) {
+        continue;
       }
 
       if (!shouldCreateHotspot(block)) {
@@ -304,7 +335,7 @@ export function usePdfBlockOverlay({
     }
 
     return map;
-  }, [blocks]);
+  }, [blocks, hiddenBlockIds]);
 
   const renderedPageByIndex = useMemo(() => {
     const nextMap = new Map<number, PageSize>();
@@ -1074,7 +1105,7 @@ export function usePdfBlockOverlay({
       },
     ): TextSelectionPayload | null => {
       const contentBlock = resolveBlockContentSource(block);
-      const text = extractTranslatableMarkdownFromMineruBlock(contentBlock).trim();
+      const text = resolveOverlayBlockMarkdown(contentBlock, getBlockOverrideMarkdown);
 
       if (!text && !['image', 'table'].includes(block.type)) {
         return null;
@@ -1090,7 +1121,7 @@ export function usePdfBlockOverlay({
         pdfLocation: buildBlockPdfLocation(block),
       };
     },
-    [buildBlockPdfLocation, resolveBlockContentSource],
+    [buildBlockPdfLocation, getBlockOverrideMarkdown, resolveBlockContentSource],
   );
 
   const blockContextMenuEntries = useMemo<ContextMenuEntry[]>(() => {
@@ -1131,7 +1162,9 @@ export function usePdfBlockOverlay({
             if (['image', 'table'].includes(blockContextMenu.block.type) && source) {
               const src = await getPdfBlockCropDataUrl(source, blockContextMenu.block);
               if (!src) return;
-              const caption = extractTextFromMineruBlock(blockContextMenu.block).trim() ||
+              const caption =
+                getBlockOverrideMarkdown?.(blockContextMenu.block.blockId)?.trim() ||
+                extractTextFromMineruBlock(blockContextMenu.block).trim() ||
                 l(`第 ${blockContextMenu.block.pageIndex + 1} 页图片`, `Figure on page ${blockContextMenu.block.pageIndex + 1}`);
               selection.text = caption;
               selection.image = {
@@ -1148,7 +1181,7 @@ export function usePdfBlockOverlay({
     }
 
     return entries;
-  }, [blockContextMenu, buildBlockSelectionPayload, l, onAddBlockToNote, onAskBlockInQa, source]);
+  }, [blockContextMenu, buildBlockSelectionPayload, getBlockOverrideMarkdown, l, onAddBlockToNote, onAskBlockInQa, source]);
 
   useEffect(() => {
     const viewer = viewerRef.current;

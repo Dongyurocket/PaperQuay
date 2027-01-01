@@ -8,6 +8,9 @@ const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source = readFileSync(
   path.join(repoRoot, 'src/features/reader/Reader.tsx'),
   'utf8',
+) + readFileSync(
+  path.join(repoRoot, 'src/features/reader/hooks/useReaderLibrarySync.ts'),
+  'utf8',
 );
 
 test('Reader resolves workspace items on demand instead of loading the full library', () => {

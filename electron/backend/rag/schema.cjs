@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync, sqlStringLiteral } = require('../nodeSqlite.cjs');
-const { toError } = require('../utils.cjs');
+const { toError } = require('../textUtils.cjs');
 const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
 const {
   CJK_FTS_NORM_VERSION,

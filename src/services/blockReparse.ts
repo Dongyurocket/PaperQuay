@@ -28,6 +28,116 @@ export interface ReparseBlockResult {
   modelName: string;
 }
 
+export interface StructuredReparseErrorMeta {
+  httpStatus?: number;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  code?: string;
+}
+
+export class BlockReparseError extends Error {
+  httpStatus?: number;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  code?: string;
+
+  constructor(message: string, meta: StructuredReparseErrorMeta = {}) {
+    super(message);
+    this.name = 'BlockReparseError';
+    if (meta.httpStatus !== undefined) {
+      this.httpStatus = meta.httpStatus;
+    }
+    if (meta.retryable !== undefined) {
+      this.retryable = meta.retryable;
+    }
+    if (meta.retryAfterMs !== undefined) {
+      this.retryAfterMs = meta.retryAfterMs;
+    }
+    if (meta.code !== undefined) {
+      this.code = meta.code;
+    }
+  }
+}
+
+const PQ_HTTP_META_PATTERN = /\s*\[PQ_HTTP_META:(\{[^}\n]*\})\]\s*$/;
+
+export function parseStructuredReparseError(
+  error: unknown,
+  fallback = 'AI 重新识别区块失败',
+): BlockReparseError {
+  const rawMessage = toErrorMessage(error, fallback);
+  let cleanMessage = rawMessage;
+  let httpStatus: number | undefined;
+  let retryable: boolean | undefined;
+  let retryAfterMs: number | undefined;
+  let code: string | undefined;
+
+  if (error && typeof error === 'object') {
+    const record = error as {
+      httpStatus?: unknown;
+      status?: unknown;
+      retryable?: unknown;
+      retryAfterMs?: unknown;
+      code?: unknown;
+    };
+    const directStatus = typeof record.httpStatus === 'number'
+      ? record.httpStatus
+      : typeof record.status === 'number'
+        ? record.status
+        : undefined;
+    if (directStatus !== undefined && Number.isInteger(directStatus) && directStatus > 0) {
+      httpStatus = directStatus;
+    }
+    if (typeof record.retryable === 'boolean') {
+      retryable = record.retryable;
+    }
+    if (typeof record.retryAfterMs === 'number' && Number.isFinite(record.retryAfterMs) && record.retryAfterMs > 0) {
+      retryAfterMs = Math.trunc(record.retryAfterMs);
+    }
+    if (typeof record.code === 'string' && record.code) {
+      code = record.code;
+    }
+  }
+
+  const metaMatch = rawMessage.match(PQ_HTTP_META_PATTERN);
+  if (metaMatch) {
+    cleanMessage = rawMessage.replace(PQ_HTTP_META_PATTERN, '').trim() || fallback;
+    try {
+      const parsed = JSON.parse(metaMatch[1]) as Record<string, unknown>;
+      if (httpStatus === undefined && typeof parsed.httpStatus === 'number' && Number.isInteger(parsed.httpStatus) && parsed.httpStatus > 0) {
+        httpStatus = parsed.httpStatus;
+      }
+      if (retryable === undefined && typeof parsed.retryable === 'boolean') {
+        retryable = parsed.retryable;
+      }
+      if (retryAfterMs === undefined && typeof parsed.retryAfterMs === 'number' && Number.isFinite(parsed.retryAfterMs) && parsed.retryAfterMs > 0) {
+        retryAfterMs = Math.trunc(parsed.retryAfterMs);
+      }
+    } catch {
+      // Ignore malformed metadata marker and keep cleaned message.
+    }
+  }
+
+  const result = new BlockReparseError(cleanMessage, {
+    httpStatus,
+    retryable,
+    retryAfterMs,
+    code,
+  });
+
+  const isTimeout =
+    (error instanceof Error && error.name === 'TimeoutError') ||
+    /AGENT_MODEL_TIMEOUT/.test(cleanMessage);
+  if (isTimeout) {
+    result.name = 'TimeoutError';
+    if (result.retryable === undefined) {
+      result.retryable = true;
+    }
+  }
+
+  return result;
+}
+
 function createReparseCancelledError(): Error {
   const error = new Error('BLOCK_REPARSE_CANCELLED: Block reparse request was cancelled.') as Error & {
     code?: string;
@@ -118,7 +228,7 @@ export async function reparseBlockWithAi(
     if (request.signal?.aborted || /BLOCK_REPARSE_CANCELLED|AGENT_MODEL_ABORTED/.test(rawMessage)) {
       throw createReparseCancelledError();
     }
-    throw new Error(rawMessage);
+    throw parseStructuredReparseError(error, 'AI 重新识别区块失败');
   } finally {
     if (request.signal && onAbort) {
       request.signal.removeEventListener('abort', onAbort);

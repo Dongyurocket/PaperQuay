@@ -1,4 +1,4 @@
-import { Button } from '../../ui/button';
+import { Button, IconButton } from '../../ui/button';
 import { useState, useEffect, useMemo } from 'react';
 import { BlockVisualRepairSession } from './BlockVisualRepairSession';
 import { Sparkles, RefreshCw, Check, RotateCcw, X, Bot, AlertCircle, Pencil, Trash2, Square } from 'lucide-react';
@@ -188,7 +188,7 @@ export function BlockReparseModal({
           </h3>
           <p className="text-xs text-[var(--pq-text-faint)]">{l(`第 ${block.pageIndex + 1} 页 · 块 ${block.blockIndex + 1}`, `Page ${block.pageIndex + 1} · Block ${block.blockIndex + 1}`)}</p>
         </div>
-        <Button size="sm" onClick={requestClose} disabled={saving} aria-label={l('关闭', 'Close')} className="rounded-lg p-1 text-[var(--pq-text-faint)] disabled:opacity-40"><X className="h-4 w-4" /></Button>
+        <IconButton size="sm" onClick={requestClose} disabled={saving} aria-label={l('关闭', 'Close')} className="text-[var(--pq-text-faint)] disabled:opacity-40"><X className="h-4 w-4 shrink-0" /></IconButton>
       </div>
 
       <div className="flex items-center gap-1 border-b border-[var(--pq-border)] px-5 py-2 text-xs">

@@ -138,8 +138,12 @@ function createEmptyActionResult(requested) {
   };
 }
 
+const GOVERNANCE_SNAPSHOT_BATCH_SIZE = 10_000;
+
 /**
  * 从 libraryStore 读取轻量活跃文献与暂停文献快照（不水合摘要/作者/标签）。
+ * A-P2-6: 移除硬编码 50,000 上限，优先经无上限 `listRagStatusSnapshot()` 枚举全部活跃
+ * 文献 ID 并分批查询状态快照，确保超大文库中第 50,001+ 篇文献绝不会被误判为孤儿。
  * @param {any} store
  */
 function loadActivePapersForGovernance(store) {
@@ -152,31 +156,60 @@ function loadActivePapersForGovernance(store) {
       ragEnabledByPaperId: new Map(),
     };
   }
-  if (typeof store.listPaperProcessingStatusSnapshot === 'function') {
-    const activePapers = store.listPaperProcessingStatusSnapshot({ onlyUnknown: false, limit: 50000 });
-    const activePaperIds = [];
-    const pausedPaperIds = [];
-    const titleByPaperId = new Map();
-    const ragEnabledByPaperId = new Map();
-    for (const paper of activePapers) {
-      const id = canonicalPaperId(paper.id);
-      if (!id) continue;
-      activePaperIds.push(id);
-      if (paper.ragEnabled === false) pausedPaperIds.push(id);
-      titleByPaperId.set(id, paper.title || id);
-      ragEnabledByPaperId.set(id, paper.ragEnabled !== false);
+
+  let activePapers = [];
+  if (typeof store.listRagStatusSnapshot === 'function') {
+    const ragStatusRows = store.listRagStatusSnapshot();
+    const allRows = Array.isArray(ragStatusRows) ? ragStatusRows : [];
+    const allIds = [];
+    const ragEnabledByRawId = new Map();
+    for (const row of allRows) {
+      const id = canonicalPaperId(row?.id);
+      if (!id || ragEnabledByRawId.has(id)) continue;
+      ragEnabledByRawId.set(id, row?.ragEnabled !== false);
+      allIds.push(id);
     }
-    return { activePapers, activePaperIds, pausedPaperIds, titleByPaperId, ragEnabledByPaperId };
+
+    if (typeof store.listPaperProcessingStatusSnapshot === 'function') {
+      const hydratedById = new Map();
+      for (let offset = 0; offset < allIds.length; offset += GOVERNANCE_SNAPSHOT_BATCH_SIZE) {
+        const batchIds = allIds.slice(offset, offset + GOVERNANCE_SNAPSHOT_BATCH_SIZE);
+        const batchRows = store.listPaperProcessingStatusSnapshot({
+          onlyUnknown: false,
+          paperIds: batchIds,
+          limit: batchIds.length,
+        });
+        for (const paper of Array.isArray(batchRows) ? batchRows : []) {
+          const id = canonicalPaperId(paper?.id);
+          if (id) hydratedById.set(id, paper);
+        }
+      }
+      activePapers = allIds.map((id) => hydratedById.get(id) || {
+        id,
+        title: id,
+        ragEnabled: ragEnabledByRawId.get(id) !== false,
+      });
+    } else {
+      activePapers = allIds.map((id) => ({
+        id,
+        title: id,
+        ragEnabled: ragEnabledByRawId.get(id) !== false,
+      }));
+    }
+  } else if (typeof store.listPaperProcessingStatusSnapshot === 'function') {
+    const rows = store.listPaperProcessingStatusSnapshot({ onlyUnknown: false });
+    activePapers = Array.isArray(rows) ? rows : [];
+  } else {
+    const library = typeof store.load === 'function' ? store.load() : { papers: [] };
+    activePapers = Array.isArray(library?.papers) ? library.papers : [];
   }
 
-  const library = typeof store.load === 'function' ? store.load() : { papers: [] };
-  const activePapers = Array.isArray(library?.papers) ? library.papers : [];
   const activePaperIds = [];
   const pausedPaperIds = [];
   const titleByPaperId = new Map();
   const ragEnabledByPaperId = new Map();
   for (const paper of activePapers) {
-    const id = canonicalPaperId(paper.id);
+    const id = canonicalPaperId(paper?.id);
     if (!id) continue;
     activePaperIds.push(id);
     if (paper.ragEnabled === false) pausedPaperIds.push(id);
@@ -695,8 +728,10 @@ function createStorageGovernanceCommands(context) {
 }
 
 module.exports = {
+  GOVERNANCE_SNAPSHOT_BATCH_SIZE,
   combineTopPapers,
   createStorageGovernanceCommands,
+  loadActivePapersForGovernance,
   normalizeRagAuditSection,
   readRagChunkXrefCountSafe,
   readRagLongDocStructureCountsSafe,

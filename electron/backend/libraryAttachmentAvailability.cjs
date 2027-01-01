@@ -1,5 +1,6 @@
 'use strict';
 
+const { spawn } = require('node:child_process');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 
@@ -34,10 +35,28 @@ const PDF_HEAD_BYTES = 8192;
 const PDF_TAIL_BYTES = 32768;
 const PDF_HEADER_PATTERN = /%PDF-[12]\.\d/;
 const PDF_ENCRYPT_PATTERN = /\/Encrypt(?:\s|\/|<<|\d)/;
+const DEFAULT_WINDOWS_ATTRIBUTES_TIMEOUT_MS = 4000;
+const WINDOWS_GET_ATTRIBUTES_PS_SCRIPT = [
+  '$sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::ASCII);',
+  '$raw = $sr.ReadToEnd();',
+  '$paths = ConvertFrom-Json -InputObject $raw;',
+  'if ($paths -isnot [System.Array]) { $paths = @($paths) };',
+  '$vals = New-Object System.Collections.ArrayList;',
+  'foreach ($p in $paths) { try { [void]$vals.Add([int][System.IO.File]::GetAttributes([string]$p)) } catch { [void]$vals.Add($null) } };',
+  '@{ values = $vals } | ConvertTo-Json -Compress',
+].join(' ');
+
+function toAsciiSafeJson(value) {
+  return JSON.stringify(value).replace(
+    /[\u007f-\uffff]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
 
 /**
- * Inspect Windows file attributes (bitmask or `attrib` flag string) to determine
- * whether a file is an unhydrated cloud placeholder (OneDrive / iCloud / Drive).
+ * Inspect Windows file attributes (numeric Win32 bitmask or safe flag/enum string)
+ * to determine whether a file is an unhydrated cloud placeholder (OneDrive / iCloud / Drive).
+ * Never scans embedded file paths for single-letter flags like `O` or `U`.
  * @param {number | string | null | undefined} attributes
  * @returns {boolean}
  */
@@ -52,15 +71,299 @@ function isWindowsCloudPlaceholderAttributes(attributes) {
     return false;
   }
   if (typeof attributes === 'string') {
-    const trimmed = attributes.trim().toUpperCase();
+    const trimmed = attributes.trim();
     if (!trimmed) return false;
-    // Windows `attrib` letters: O = Offline, U = Unpinned, L = Reparse point
-    if (trimmed.includes('O') || trimmed.includes('U')) return true;
-    if (trimmed.includes('OFFLINE') || trimmed.includes('RECALL_ON_DATA_ACCESS') || trimmed.includes('RECALL_ON_OPEN')) {
+    // Strip any embedded path portion (e.g. `A   C:\Users\OneDrive\paper.pdf` or `\\server\...` or `/path/...`)
+    // so pathname characters like "OneDrive" / "Users" can NEVER trigger `O`/`U` false positives.
+    const pathStartMatch = trimmed.match(/(?:^|\s)(?:[A-Za-z]:[\\/]|\\\\|\/)/);
+    const flagSection = (pathStartMatch ? trimmed.slice(0, pathStartMatch.index) : trimmed).trim().toUpperCase();
+    if (!flagSection) return false;
+    if (
+      /\bOFFLINE\b/.test(flagSection)
+      || /\bRECALL_ON_DATA_ACCESS\b/.test(flagSection)
+      || /\bRECALLONDATAACCESS\b/.test(flagSection)
+      || /\bRECALL_ON_OPEN\b/.test(flagSection)
+      || /\bRECALLONOPEN\b/.test(flagSection)
+    ) {
       return true;
+    }
+    if (
+      (/\bREPARSE_POINT\b/.test(flagSection) || /\bREPARSEPOINT\b/.test(flagSection))
+      && /\bUNPINNED\b/.test(flagSection)
+    ) {
+      return true;
+    }
+    // Pure single-letter Windows `attrib` flag tokens (e.g. `A O`, `A U`, `O`, `U`).
+    const tokens = flagSection.split(/[\s,]+/).filter(Boolean);
+    if (tokens.length > 0 && tokens.every((token) => /^[A-Z]$/.test(token))) {
+      return tokens.includes('O') || tokens.includes('U');
     }
   }
   return false;
+}
+
+/**
+ * Batch-read numeric Win32 file attribute bitmasks for unique paths via a single
+ * async PowerShell `[System.IO.File]::GetAttributes(...)` invocation (metadata-only;
+ * never opens file handles or hydrates cloud placeholders).
+ * @param {string[]} filePaths
+ * @param {{ timeoutMs?: number; spawnImpl?: typeof spawn }} [options]
+ * @returns {Promise<Map<string, number | null>>}
+ */
+async function readWindowsAttributesBatch(filePaths = [], options = {}) {
+  const uniquePaths = [];
+  const seen = new Set();
+  for (const candidate of filePaths) {
+    const clean = typeof candidate === 'string' ? candidate.trim() : '';
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    uniquePaths.push(clean);
+  }
+  const result = new Map();
+  if (uniquePaths.length === 0) return result;
+
+  const timeoutValue = Number(options.timeoutMs);
+  const timeoutMs = Number.isFinite(timeoutValue) && timeoutValue > 0
+    ? timeoutValue
+    : DEFAULT_WINDOWS_ATTRIBUTES_TIMEOUT_MS;
+  const spawnFn = typeof options.spawnImpl === 'function' ? options.spawnImpl : spawn;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    let child;
+    try {
+      child = spawnFn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_GET_ATTRIBUTES_PS_SCRIPT],
+        { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+    } catch (error) {
+      reject(error);
+      return;
+    }
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      const timeoutError = new Error(`Windows file attribute batch probe timed out after ${timeoutMs}ms`);
+      /** @type {any} */ (timeoutError).code = 'ETIMEDOUT';
+      finish(timeoutError);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    child.stdout?.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on('error', (error) => {
+      finish(error);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      if (code !== 0) {
+        finish(new Error(`Windows file attribute batch probe failed (exit ${code}): ${stderr.trim() || 'unknown error'}`));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        const values = Array.isArray(parsed?.values) ? parsed.values : null;
+        if (!values || values.length !== uniquePaths.length) {
+          finish(new Error('Windows file attribute batch probe returned mismatched payload length'));
+          return;
+        }
+        for (let index = 0; index < uniquePaths.length; index += 1) {
+          const rawVal = values[index];
+          result.set(uniquePaths[index], typeof rawVal === 'number' && Number.isFinite(rawVal) ? rawVal : null);
+        }
+        finish(null, result);
+      } catch (parseError) {
+        finish(parseError);
+      }
+    });
+
+    try {
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(toAsciiSafeJson(uniquePaths), 'ascii');
+    } catch (writeError) {
+      finish(writeError);
+    }
+  });
+}
+
+/**
+ * Coalesces concurrent Windows file-attribute reads into batched calls and caches
+ * numeric bitmasks briefly so bulk attachment probes spawn at most one process per wave.
+ * @param {(paths: string[]) => Promise<Map<string, number | null> | Record<string, number | null>>} batchFn
+ * @param {{ ttlMs?: number; now?: () => number }} [options]
+ */
+function createBatchedWindowsAttributeReader(batchFn, options = {}) {
+  const ttlValue = Number(options.ttlMs);
+  const ttlMs = Number.isFinite(ttlValue) ? Math.max(0, ttlValue) : 5000;
+  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const attrCache = new Map();
+  const primedOnce = new Map();
+  const inflightAttr = new Map();
+  /** @type {Set<string>} */
+  let queuedPaths = new Set();
+  /** @type {Map<string, Array<{ resolve: (v: number) => void; reject: (e: any) => void }>>} */
+  let queuedWaiters = new Map();
+  let flushScheduled = false;
+
+  const isFresh = (entry, timestamp) => ttlMs > 0 && timestamp - entry.at < ttlMs;
+
+  const normalizeBatchResult = (raw) => {
+    if (raw instanceof Map) return raw;
+    const map = new Map();
+    if (raw && typeof raw === 'object') {
+      for (const [k, v] of Object.entries(raw)) {
+        map.set(k, typeof v === 'number' && Number.isFinite(v) ? v : null);
+      }
+    }
+    return map;
+  };
+
+  async function executeBatch(paths, { fromPrime = false } = {}) {
+    const raw = await batchFn(paths);
+    const map = normalizeBatchResult(raw);
+    const timestamp = now();
+    for (const filePath of paths) {
+      const val = map.has(filePath) ? map.get(filePath) : null;
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        if (ttlMs > 0) {
+          attrCache.set(filePath, { value: val, at: timestamp });
+        } else if (fromPrime) {
+          primedOnce.set(filePath, val);
+        }
+      }
+    }
+    return map;
+  }
+
+  function scheduleFlush() {
+    if (flushScheduled) return;
+    flushScheduled = true;
+    setImmediate(() => {
+      flushScheduled = false;
+      const batchPaths = [...queuedPaths];
+      const batchWaiters = queuedWaiters;
+      queuedPaths = new Set();
+      queuedWaiters = new Map();
+      if (batchPaths.length === 0) return;
+
+      const batchPromise = executeBatch(batchPaths);
+      for (const filePath of batchPaths) {
+        const entryPromise = batchPromise.then((map) => {
+          const val = map.has(filePath) ? map.get(filePath) : null;
+          if (typeof val === 'number' && Number.isFinite(val)) return val;
+          const err = new Error('Windows file attributes unavailable for existing file');
+          /** @type {any} */ (err).code = 'WINDOWS_ATTRIBUTES_UNAVAILABLE';
+          throw err;
+        });
+        inflightAttr.set(filePath, entryPromise);
+        entryPromise.then(
+          (val) => {
+            inflightAttr.delete(filePath);
+            for (const waiter of batchWaiters.get(filePath) ?? []) waiter.resolve(val);
+          },
+          (err) => {
+            inflightAttr.delete(filePath);
+            for (const waiter of batchWaiters.get(filePath) ?? []) waiter.reject(err);
+          },
+        );
+      }
+    });
+  }
+
+  async function prime(filePaths = []) {
+    const timestamp = now();
+    const toFetch = [];
+    const seen = new Set();
+    for (const candidate of filePaths) {
+      const clean = typeof candidate === 'string' ? candidate.trim() : '';
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      const cached = attrCache.get(clean);
+      if (cached && isFresh(cached, timestamp)) continue;
+      if (inflightAttr.has(clean)) continue;
+      toFetch.push(clean);
+    }
+    if (toFetch.length === 0) return;
+
+    const batchPromise = executeBatch(toFetch, { fromPrime: true });
+    for (const filePath of toFetch) {
+      const entryPromise = batchPromise.then((map) => {
+        const val = map.has(filePath) ? map.get(filePath) : null;
+        if (typeof val === 'number' && Number.isFinite(val)) return val;
+        const err = new Error('Windows file attributes unavailable for existing file');
+        /** @type {any} */ (err).code = 'WINDOWS_ATTRIBUTES_UNAVAILABLE';
+        throw err;
+      });
+      inflightAttr.set(filePath, entryPromise);
+      entryPromise.finally(() => {
+        if (inflightAttr.get(filePath) === entryPromise) {
+          inflightAttr.delete(filePath);
+        }
+      }).catch(() => {});
+    }
+    try {
+      await batchPromise;
+    } catch {
+      // Degrade gracefully on batch timeout/error; individual reads will observe failure safely.
+    }
+  }
+
+  function read(filePath) {
+    const clean = typeof filePath === 'string' ? filePath.trim() : '';
+    if (!clean) return Promise.resolve(null);
+    const cached = attrCache.get(clean);
+    if (cached && isFresh(cached, now())) {
+      return Promise.resolve(cached.value);
+    }
+    if (primedOnce.has(clean)) {
+      const val = primedOnce.get(clean);
+      primedOnce.delete(clean);
+      return Promise.resolve(val);
+    }
+    const pending = inflightAttr.get(clean);
+    if (pending) return pending;
+
+    return new Promise((resolve, reject) => {
+      queuedPaths.add(clean);
+      const list = queuedWaiters.get(clean);
+      if (list) list.push({ resolve, reject });
+      else queuedWaiters.set(clean, [{ resolve, reject }]);
+      scheduleFlush();
+    });
+  }
+
+  function invalidate(paths) {
+    if (!paths) {
+      attrCache.clear();
+      primedOnce.clear();
+      return;
+    }
+    for (const filePath of paths) {
+      if (filePath) {
+        attrCache.delete(filePath);
+        primedOnce.delete(filePath);
+      }
+    }
+  }
+
+  return { read, prime, invalidate };
 }
 
 /**
@@ -182,6 +485,7 @@ function classifyPdfSample(head, tail, size) {
  *   detectCloudOnly?: (filePath: string, statResult: any) => boolean | Promise<boolean>;
  *   readWindowsAttributes?: (filePath: string) => number | string | null | undefined | Promise<number | string | null | undefined>;
  *   checkPdfContent?: boolean;
+ *   depth?: 'shallow' | 'deep';
  *   preserveChecking?: boolean;
  * }} [options]
  * @returns {Promise<'available' | 'missing' | 'denied' | 'cloud-only' | 'encrypted' | 'corrupt' | 'checking' | null>}
@@ -228,7 +532,14 @@ async function probeAttachmentAvailability(filePath, options = {}) {
     return 'cloud-only';
   }
   if (typeof options.readWindowsAttributes === 'function') {
-    const attrs = await options.readWindowsAttributes(cleanPath);
+    let attrs;
+    try {
+      attrs = await options.readWindowsAttributes(cleanPath);
+    } catch {
+      // Attribute check failed or timed out: degrade safely to pending confirmation
+      // without opening/reading file bytes (prevents hydrating cloud placeholders).
+      return 'checking';
+    }
     if (isWindowsCloudPlaceholderAttributes(attrs)) {
       return 'cloud-only';
     }
@@ -242,7 +553,10 @@ async function probeAttachmentAvailability(filePath, options = {}) {
     return 'cloud-only';
   }
 
-  if (!shouldInspectPdfContent(cleanPath, attachment, options.checkPdfContent)) {
+  const effectiveCheckPdfContent = options.depth === 'shallow' && options.checkPdfContent !== true
+    ? false
+    : options.checkPdfContent;
+  if (!shouldInspectPdfContent(cleanPath, attachment, effectiveCheckPdfContent)) {
     return 'available';
   }
 
@@ -285,6 +599,20 @@ function availabilityStateToExists(state) {
   return true;
 }
 
+function normalizeProbeDepth(probeOptions = {}) {
+  if (probeOptions.depth === 'shallow' || probeOptions.checkPdfContent === false) {
+    return 'shallow';
+  }
+  return 'deep';
+}
+
+function depthSatisfies(availableDepth, requestedDepth) {
+  if (requestedDepth === 'shallow') {
+    return availableDepth === 'shallow' || availableDepth === 'deep';
+  }
+  return availableDepth === 'deep';
+}
+
 /**
  * 附件文件存在性与可用性缓存。
  *
@@ -292,6 +620,9 @@ function availabilityStateToExists(state) {
  * 筛选变化、分页、全选三态和批量目标校验都会重复触发同一批查询；不缓存时
  * 每次查询都会对整个文库做一轮 stat（stat storm）。这里用短 TTL 缓存文件
  * 存在性与 6 态可用性，并在文库写入后显式失效。
+ *
+ * 缓存按探测深度（`shallow` vs `deep`）两级隔离：`deep` 结果可满足 `deep` 和 `shallow`
+ * 查询，而 `shallow` 结果绝不满足 `deep` 查询。
  *
  * 语义：missing 状态最多滞后 TTL；外部（资源管理器）移动文件也不会立即
  * 反映，下一次查询或显式失效后恢复。
@@ -303,7 +634,27 @@ function createAttachmentAvailabilityCache(options = {}) {
   const negativeTtlMs = Number.isFinite(negativeValue) ? Math.max(0, negativeValue) : Math.min(ttlMs, 1500);
   const now = typeof options.now === 'function' ? options.now : Date.now;
   const entries = new Map();
+  /** @type {Map<string, { shallow: Promise<any> | null; deep: Promise<any> | null }>} */
   const inflight = new Map();
+
+  const shouldUseDefaultWindowsBatcher =
+    typeof options.readWindowsAttributesBatch === 'function'
+    || (
+      process.platform === 'win32'
+      && typeof options.stat !== 'function'
+      && typeof options.readWindowsAttributes !== 'function'
+      && typeof options.detectCloudOnly !== 'function'
+      && options.enableDefaultWindowsAttributes !== false
+    );
+
+  const windowsAttributeBatcher = shouldUseDefaultWindowsBatcher
+    ? createBatchedWindowsAttributeReader(
+      typeof options.readWindowsAttributesBatch === 'function'
+        ? options.readWindowsAttributesBatch
+        : (paths) => readWindowsAttributesBatch(paths, { timeoutMs: options.windowsAttributesTimeoutMs }),
+      { ttlMs, now },
+    )
+    : null;
 
   const isFresh = (entry, timestamp) => {
     const ttl = entry.state === 'available' ? ttlMs : negativeTtlMs;
@@ -311,9 +662,36 @@ function createAttachmentAvailabilityCache(options = {}) {
   };
 
   /**
-   * Read the canonical availability state for `filePath` with TTL & in-flight deduplication.
+   * Pre-batch Windows file attribute reads for a set of candidate paths so bulk
+   * scans execute a single async attribute query per wave.
+   * @param {string[]} filePaths
+   */
+  async function primeWindowsAttributes(filePaths = []) {
+    if (!windowsAttributeBatcher) return;
+    const timestamp = now();
+    const uncached = [];
+    for (const candidate of filePaths) {
+      const cleanPath = typeof candidate === 'string' ? candidate.trim() : '';
+      if (!cleanPath) continue;
+      const cached = entries.get(cleanPath);
+      if (cached && isFresh(cached, timestamp)) continue;
+      uncached.push(cleanPath);
+    }
+    if (uncached.length > 0) {
+      await windowsAttributeBatcher.prime(uncached);
+    }
+  }
+
+  /**
+   * Read the canonical availability state for `filePath` with TTL, depth-aware
+   * caching, and in-flight deduplication.
    * @param {string} filePath
-   * @param {{ attachment?: Record<string, any> | null; checkPdfContent?: boolean }} [probeOptions]
+   * @param {{
+   *   attachment?: Record<string, any> | null;
+   *   checkPdfContent?: boolean;
+   *   depth?: 'shallow' | 'deep';
+   *   readWindowsAttributes?: (filePath: string) => number | string | null | undefined | Promise<number | string | null | undefined>;
+   * }} [probeOptions]
    */
   async function readState(filePath, probeOptions = {}) {
     const cleanPath = typeof filePath === 'string' ? filePath.trim() : '';
@@ -324,61 +702,105 @@ function createAttachmentAvailabilityCache(options = {}) {
       return 'cloud-only';
     }
 
+    const requestedDepth = normalizeProbeDepth(probeOptions);
     const timestamp = now();
     const cached = entries.get(cleanPath);
-    if (cached && isFresh(cached, timestamp)) {
+    if (cached && isFresh(cached, timestamp) && depthSatisfies(cached.depth, requestedDepth)) {
       return cached.state;
     }
 
-    const pending = inflight.get(cleanPath);
-    if (pending) {
-      return pending;
+    const pendingSlot = inflight.get(cleanPath);
+    if (pendingSlot) {
+      if (pendingSlot.deep) {
+        return pendingSlot.deep;
+      }
+      if (requestedDepth === 'shallow' && pendingSlot.shallow) {
+        return pendingSlot.shallow;
+      }
     }
+
+    const effectiveReadWindowsAttributes = typeof probeOptions.readWindowsAttributes === 'function'
+      ? probeOptions.readWindowsAttributes
+      : typeof options.readWindowsAttributes === 'function'
+        ? options.readWindowsAttributes
+        : windowsAttributeBatcher
+          ? (targetPath) => windowsAttributeBatcher.read(targetPath)
+          : undefined;
 
     const request = (async () => {
       const state = await probeAttachmentAvailability(cleanPath, {
         ...options,
         ...probeOptions,
+        depth: requestedDepth,
+        checkPdfContent: requestedDepth === 'shallow' ? false : probeOptions.checkPdfContent,
+        ...(effectiveReadWindowsAttributes ? { readWindowsAttributes: effectiveReadWindowsAttributes } : {}),
       });
-      // Transient errors (`null`) and permission denial (`denied`) are not cached
-      // as permanent missing states so subsequent access checks reflect permission restores.
+      // Transient errors (`null`), permission denial (`denied`), and pending confirmation (`checking`)
+      // are not cached so subsequent access checks reflect permission/attribute recovery.
       if (state !== null && state !== 'denied' && state !== 'checking') {
-        entries.set(cleanPath, {
-          ok: availabilityStateToExists(state) === true,
-          state,
-          at: now(),
-        });
+        const completedAt = now();
+        const existing = entries.get(cleanPath);
+        const keepExistingDeep =
+          requestedDepth === 'shallow'
+          && existing
+          && existing.depth === 'deep'
+          && isFresh(existing, completedAt);
+        if (!keepExistingDeep) {
+          entries.set(cleanPath, {
+            ok: availabilityStateToExists(state) === true,
+            state,
+            depth: requestedDepth,
+            at: completedAt,
+          });
+        }
       }
       return state;
     })().finally(() => {
-      inflight.delete(cleanPath);
+      const slot = inflight.get(cleanPath);
+      if (slot && slot[requestedDepth] === request) {
+        slot[requestedDepth] = null;
+        if (!slot.shallow && !slot.deep) {
+          inflight.delete(cleanPath);
+        }
+      }
     });
 
-    inflight.set(cleanPath, request);
+    const slot = inflight.get(cleanPath) ?? { shallow: null, deep: null };
+    slot[requestedDepth] = request;
+    inflight.set(cleanPath, slot);
     return request;
   }
 
   /**
    * Legacy boolean existence check used by attachment filter queries.
+   * Uses `shallow` depth so existence checks do not open PDF bytes or poison `deep` cache.
    * Returns `true` if file exists, `false` if ENOENT/ENOTDIR, `null` on transient/permission error.
    * @param {string} filePath
    */
   async function read(filePath) {
-    const state = await readState(filePath);
+    const state = await readState(filePath, { depth: 'shallow', checkPdfContent: false });
     return availabilityStateToExists(state);
   }
 
   /**
    * Synchronously inspect current cache/in-flight state without starting I/O.
-   * Returns `'checking'` while a probe for `filePath` is currently in flight.
+   * Returns `'checking'` while a matching probe for `filePath` is currently in flight.
    * @param {string} filePath
+   * @param {{ depth?: 'shallow' | 'deep'; checkPdfContent?: boolean }} [probeOptions]
    */
-  function peekState(filePath) {
+  function peekState(filePath, probeOptions = {}) {
     const cleanPath = typeof filePath === 'string' ? filePath.trim() : '';
     if (!cleanPath) return 'missing';
-    if (inflight.has(cleanPath)) return 'checking';
+    const hasExplicitDepth = probeOptions.depth !== undefined || probeOptions.checkPdfContent !== undefined;
+    const requestedDepth = hasExplicitDepth ? normalizeProbeDepth(probeOptions) : 'shallow';
+    const slot = inflight.get(cleanPath);
+    if (slot) {
+      if (slot.deep || (requestedDepth === 'shallow' && slot.shallow)) {
+        return 'checking';
+      }
+    }
     const cached = entries.get(cleanPath);
-    if (cached && isFresh(cached, now())) {
+    if (cached && isFresh(cached, now()) && depthSatisfies(cached.depth, requestedDepth)) {
       return cached.state;
     }
     return null;
@@ -391,18 +813,27 @@ function createAttachmentAvailabilityCache(options = {}) {
     read,
     readState,
     peekState,
-    isChecking(filePath) {
+    primeWindowsAttributes,
+    isChecking(filePath, probeOptions = {}) {
       const cleanPath = typeof filePath === 'string' ? filePath.trim() : '';
-      return Boolean(cleanPath && inflight.has(cleanPath));
+      if (!cleanPath) return false;
+      const slot = inflight.get(cleanPath);
+      if (!slot) return false;
+      const hasExplicitDepth = probeOptions.depth !== undefined || probeOptions.checkPdfContent !== undefined;
+      if (!hasExplicitDepth) return Boolean(slot.shallow || slot.deep);
+      const requestedDepth = normalizeProbeDepth(probeOptions);
+      return requestedDepth === 'deep' ? Boolean(slot.deep) : Boolean(slot.deep || slot.shallow);
     },
     invalidate(paths) {
       if (!paths) {
         entries.clear();
+        windowsAttributeBatcher?.invalidate();
         return;
       }
       for (const filePath of paths) {
         if (filePath) entries.delete(filePath);
       }
+      windowsAttributeBatcher?.invalidate(paths);
     },
   };
 }
@@ -422,17 +853,33 @@ function attachmentPath(attachment, storageDir) {
  * (legacy boolean) and canonical `availability` state populated.
  * @param {Array<Record<string, any>>} attachments
  * @param {string | null | undefined} storageDir
- * @param {{ cache?: ReturnType<typeof createAttachmentAvailabilityCache> }} [options]
+ * @param {{
+ *   cache?: ReturnType<typeof createAttachmentAvailabilityCache>;
+ *   depth?: 'shallow' | 'deep';
+ *   checkPdfContent?: boolean;
+ * }} [options]
  */
 async function probeAttachments(attachments = [], storageDir = '', options = {}) {
   const cache = options.cache ?? defaultAttachmentAvailabilityCache;
+  if (typeof cache.primeWindowsAttributes === 'function') {
+    const candidatePaths = attachments
+      .map((attachment) => ({ attachment, filePath: attachmentPath(attachment, storageDir) }))
+      .filter(({ attachment, filePath }) => filePath && !hasExplicitCloudOnlyMarker(filePath, attachment))
+      .map(({ filePath }) => filePath);
+    if (candidatePaths.length > 0) {
+      await cache.primeWindowsAttributes(candidatePaths);
+    }
+  }
+  const probeOpts = {};
+  if (options.depth !== undefined) probeOpts.depth = options.depth;
+  if (options.checkPdfContent !== undefined) probeOpts.checkPdfContent = options.checkPdfContent;
   return Promise.all(attachments.map(async (attachment) => {
     const filePath = attachmentPath(attachment, storageDir);
     if (!filePath) {
       return { ...attachment, missing: true, availability: 'missing' };
     }
     const state = typeof cache.readState === 'function'
-      ? await cache.readState(filePath, { attachment })
+      ? await cache.readState(filePath, { ...probeOpts, attachment })
       : ((await cache.read(filePath)) ? 'available' : 'missing');
     const exists = availabilityStateToExists(state);
     const missing = exists === null ? Boolean(attachment.missing) : !exists;
@@ -473,6 +920,18 @@ async function resolveAttachmentFilters(request = {}, library, options = {}) {
   }
 
   const paths = [...attachmentsByPath.keys()];
+  if (typeof cache.primeWindowsAttributes === 'function' && paths.length > 0) {
+    const candidatePaths = paths.filter((filePath) => {
+      const group = attachmentsByPath.get(filePath) ?? [];
+      return !group.some((item) => hasExplicitCloudOnlyMarker(filePath, item));
+    });
+    if (candidatePaths.length > 0) {
+      await cache.primeWindowsAttributes(candidatePaths);
+    }
+  }
+  const filterProbeOpts = {};
+  if (options.depth !== undefined) filterProbeOpts.depth = options.depth;
+  if (options.checkPdfContent !== undefined) filterProbeOpts.checkPdfContent = options.checkPdfContent;
   let next = 0;
   async function worker() {
     while (next < paths.length) {
@@ -480,7 +939,7 @@ async function resolveAttachmentFilters(request = {}, library, options = {}) {
       const group = attachmentsByPath.get(filePath) ?? [];
       if (typeof cache.readState === 'function') {
         const probeAttachment = group.find((item) => hasExplicitCloudOnlyMarker(filePath, item)) ?? group[0];
-        const observedState = await cache.readState(filePath, { attachment: probeAttachment });
+        const observedState = await cache.readState(filePath, { ...filterProbeOpts, attachment: probeAttachment });
         const observedExists = availabilityStateToExists(observedState);
         for (const attachment of group) {
           const itemState = hasExplicitCloudOnlyMarker(filePath, attachment) ? 'cloud-only' : observedState;
@@ -556,11 +1015,13 @@ module.exports = {
   availabilityStateToExists,
   classifyPdfSample,
   createAttachmentAvailabilityCache,
+  createBatchedWindowsAttributeReader,
   defaultAttachmentAvailabilityCache,
   invalidateAttachmentAvailability,
   isWindowsCloudPlaceholderAttributes,
   probeAttachmentAvailability,
   probeAttachments,
+  readWindowsAttributesBatch,
   resolveAttachmentFilters,
   resolveAttachmentFilterRequest,
 };

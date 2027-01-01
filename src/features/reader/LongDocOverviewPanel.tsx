@@ -48,6 +48,7 @@ export interface LongDocOverviewPanelApi {
 
 export interface LongDocOverviewPanelProps {
   documentKey: string;
+  sourceRevision?: number;
   paperId?: string;
   paperTitle?: string;
   sourceType?: string;
@@ -110,6 +111,7 @@ function formatTokenCount(count: number | undefined): string {
 
 export function LongDocOverviewPanel({
   documentKey,
+  sourceRevision,
   paperId,
   paperTitle,
   sourceType,
@@ -172,6 +174,8 @@ export function LongDocOverviewPanel({
   const getOverviewFnRef = useRef(getOverviewFn);
   getOverviewFnRef.current = getOverviewFn;
   const loadedPersistedKeyRef = useRef<string | null>(null);
+  const docIdentity = `${documentKey}::${sourceRevision ?? 0}`;
+  const docIdentityRef = useRef(docIdentity);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -179,6 +183,30 @@ export function LongDocOverviewPanel({
       mountedRef.current = false;
     };
   }, []);
+
+  // Defense-in-depth reset when documentKey or sourceRevision changes without unmounting.
+  useEffect(() => {
+    if (docIdentityRef.current === docIdentity) {
+      return;
+    }
+    docIdentityRef.current = docIdentity;
+    activeRequestIdRef.current = null;
+    loadedPersistedKeyRef.current = null;
+    setDocType(initialOverview?.docType ?? defaultDocType);
+    setLongDocMode(overrideToModeOption(initialLongDocOverride));
+    setOverrideSaving(false);
+    setOverviewData(initialOverview ?? null);
+    setLoadingPersisted(false);
+    setEstimate(null);
+    setEstimating(false);
+    setGenerating(false);
+    setPausing(false);
+    setProgress(null);
+    setExportingNote(false);
+    setExportedNoteResult(null);
+    setErrorMessage('');
+    setExpandedChapterIds(new Set());
+  }, [defaultDocType, docIdentity, initialLongDocOverride, initialOverview]);
 
   const hasCustomGetOverview = Boolean(api?.getOverview);
 
@@ -191,16 +219,17 @@ export function LongDocOverviewPanel({
     if (!hasCustomGetOverview && !isDesktopBridgeAvailable()) {
       return;
     }
-    const fetchKey = `${documentKey}::${sourceType ?? ''}`;
+    const fetchKey = `${docIdentity}::${sourceType ?? ''}`;
     if (loadedPersistedKeyRef.current === fetchKey) {
       return;
     }
     loadedPersistedKeyRef.current = fetchKey;
+    const expectedIdentity = docIdentity;
     let cancelled = false;
     void getOverviewFnRef
       .current({ documentKey, sourceType })
       .then((persisted) => {
-        if (cancelled || !mountedRef.current || !persisted) return;
+        if (cancelled || !mountedRef.current || docIdentityRef.current !== expectedIdentity || !persisted) return;
         setOverviewData(persisted);
         if (persisted.docType) {
           setDocType(persisted.docType);
@@ -212,34 +241,36 @@ export function LongDocOverviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [documentKey, hasCustomGetOverview, initialOverview, loadPersistedOnMount, sourceType]);
+  }, [docIdentity, documentKey, hasCustomGetOverview, initialOverview, loadPersistedOnMount, sourceType]);
 
   const handleLoadPersistedOverview = useCallback(async () => {
     if (!documentKey || loadingPersisted) return;
+    const expectedIdentity = docIdentity;
     setLoadingPersisted(true);
     setErrorMessage('');
     try {
       const persisted = await getOverviewFnRef.current({ documentKey, sourceType });
-      if (!mountedRef.current || !persisted) return;
+      if (!mountedRef.current || docIdentityRef.current !== expectedIdentity || !persisted) return;
       setOverviewData(persisted);
       if (persisted.docType) {
         setDocType(persisted.docType);
       }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
       setErrorMessage(
         err instanceof Error
           ? err.message
           : l('读取已保存导览失败', 'Failed to load saved guide'),
       );
     } finally {
-      if (mountedRef.current) setLoadingPersisted(false);
+      if (mountedRef.current && docIdentityRef.current === expectedIdentity) setLoadingPersisted(false);
     }
-  }, [documentKey, l, loadingPersisted, sourceType]);
+  }, [docIdentity, documentKey, l, loadingPersisted, sourceType]);
 
   const handleRequestEstimate = useCallback(
     async (nextDocType: RagLongDocType = docType) => {
       if (!documentKey) return;
+      const expectedIdentity = docIdentity;
       setEstimating(true);
       setErrorMessage('');
       try {
@@ -249,23 +280,23 @@ export function LongDocOverviewPanel({
           docType: nextDocType,
           modelKey,
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
         setEstimate(result);
         if (result.docType) {
           setDocType(result.docType);
         }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
         setErrorMessage(
           err instanceof Error
             ? err.message
             : l('估算长文档导览开销失败', 'Failed to estimate overview cost'),
         );
       } finally {
-        if (mountedRef.current) setEstimating(false);
+        if (mountedRef.current && docIdentityRef.current === expectedIdentity) setEstimating(false);
       }
     },
-    [docType, documentKey, estimateFn, l, modelKey, sourceType],
+    [docIdentity, docType, documentKey, estimateFn, l, modelKey, sourceType],
   );
 
   const handleDocTypeChange = useCallback(
@@ -281,6 +312,7 @@ export function LongDocOverviewPanel({
   const runGeneration = useCallback(
     async (options: { forceRegenerate?: boolean } = {}) => {
       if (!documentKey || generating) return;
+      const expectedIdentity = docIdentity;
       const requestId = createOverviewRequestId();
       activeRequestIdRef.current = requestId;
       setGenerating(true);
@@ -291,7 +323,7 @@ export function LongDocOverviewPanel({
       let unlisten: (() => void) | null = null;
       try {
         unlisten = await listenProgressFn((evt) => {
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
           if (evt.requestId && evt.requestId !== requestId) return;
           if (evt.documentKey && evt.documentKey !== documentKey) return;
           setProgress(evt);
@@ -308,11 +340,11 @@ export function LongDocOverviewPanel({
           responseLanguage: resolvedLocale === 'en-US' ? 'English' : 'Simplified Chinese',
           forceRegenerate: options.forceRegenerate === true,
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
         setOverviewData(result);
         setEstimate(null);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
         setErrorMessage(
           err instanceof Error
             ? err.message
@@ -323,13 +355,14 @@ export function LongDocOverviewPanel({
         if (activeRequestIdRef.current === requestId) {
           activeRequestIdRef.current = null;
         }
-        if (mountedRef.current) {
+        if (mountedRef.current && docIdentityRef.current === expectedIdentity) {
           setGenerating(false);
           setPausing(false);
         }
       }
     },
     [
+      docIdentity,
       docType,
       documentKey,
       generateFn,
@@ -580,6 +613,18 @@ export function LongDocOverviewPanel({
             </Button>
           ) : null}
 
+          {hasPersistedOverview ? (
+            <Button
+              data-testid="long-doc-overview-force-regenerate-btn"
+              disabled={!aiConfigured || estimating || !documentKey}
+              onClick={() => void runGeneration({ forceRegenerate: true })}
+              className="inline-flex items-center rounded-lg font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>{l('强制重新生成', 'Force regenerate')}</span>
+            </Button>
+          ) : null}
+
           {isPaused ? (
             <Button
               data-testid="long-doc-overview-resume-btn"
@@ -683,6 +728,17 @@ export function LongDocOverviewPanel({
                   : l('确认并开始生成', 'Confirm & Generate')}
               </span>
             </Button>
+            {estimate.alreadyReady || hasPersistedOverview ? (
+              <Button
+                data-testid="long-doc-overview-force-regenerate-btn"
+                disabled={!aiConfigured || estimate.excluded || estimating}
+                onClick={() => void runGeneration({ forceRegenerate: true })}
+                className="inline-flex items-center rounded-lg font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{l('强制重新生成', 'Force regenerate')}</span>
+              </Button>
+            ) : null}
             <Button
               data-testid="long-doc-overview-cancel-btn"
               onClick={() => setEstimate(null)}
@@ -756,7 +812,19 @@ export function LongDocOverviewPanel({
                 <span className="text-xs font-semibold text-[var(--pq-text)]">
                   {l('全文导览摘要', 'Executive Summary')}
                 </span>
-                {isPaused ? (
+                {hasPersistedOverview ? (
+            <Button
+              data-testid="long-doc-overview-force-regenerate-btn"
+              disabled={!aiConfigured || estimating || !documentKey}
+              onClick={() => void runGeneration({ forceRegenerate: true })}
+              className="inline-flex items-center rounded-lg font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>{l('强制重新生成', 'Force regenerate')}</span>
+            </Button>
+          ) : null}
+
+          {isPaused ? (
                   <span className="rounded-full bg-[var(--pq-warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-warning)]">
                     {l('已暂停', 'Paused')}
                   </span>

@@ -736,7 +736,7 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
       await runScan(theme, 'settings-summary-qa', '', (instance) => openSettingsSection(instance, '概览与问答', '侧边会话快捷模板'));
       await runScan(theme, 'settings-storage', '', (instance) => openSettingsSection(instance, '存储与目录权限', '存储总览与健康状态'));
       await runScan(theme, 'settings-backup', '', (instance) => openSettingsSection(instance, '备份与迁移', '加密备份包'));
-      await runScan(theme, 'settings-mcp', '', (instance) => openSettingsSection(instance, 'MCP 服务', '复制配置'));
+      await runScan(theme, 'settings-mcp', '', (instance) => openSettingsSection(instance, 'Agent 集成', '写入安全与启动策略'));
       await runScan(theme, 'settings-updates', '', (instance) => openSettingsSection(instance, '软件更新', '检查更新'));
       await closeSettings(app);
       await runScan(
@@ -851,6 +851,201 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
     }
     await setUiLanguage(app, 'zh-CN');
     await clearDeviceMetrics(app);
+
+    // P2-01: Verify T2 LiteratureToolbar 6 container-query breakpoints (479/480/639/640/799/800 px)
+    // in real Electron CDP layout across both zh-CN and en-US (plus active filter badge state).
+    await app.setTheme('light');
+    await app.evaluate(`(() => {
+      localStorage.setItem('paperquay-literature-category-sidebar-width-v1', '220');
+      localStorage.setItem('paperquay-literature-details-width-v1', '360');
+    })()`);
+    try {
+      let totalBreakpointChecks = 0;
+      for (const language of ['zh-CN', 'en-US']) {
+        await setUiLanguage(app, language);
+        await selectPaperRow(app, importedPaperId);
+        // Set baseline wide viewport first to measure constant non-toolbar overhead in 3-pane layout.
+        await setDeviceMetrics(app, { width: 1380, height: 850, deviceScaleFactor: 1 });
+        await app.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const baselineOverhead = await app.evaluate(`(() => {
+          const header = document.querySelector('header.pq-toolbar');
+          if (!header) throw new Error('header.pq-toolbar not found');
+          return Math.round(window.innerWidth - header.getBoundingClientRect().width);
+        })()`);
+
+        const verifySixBreakpoints = async (scenario) => {
+          for (const targetWidth of [479, 480, 639, 640, 799, 800]) {
+            let viewportWidth = Math.max(1060, Math.round(targetWidth + baselineOverhead));
+            await setDeviceMetrics(app, { width: viewportWidth, height: 850, deviceScaleFactor: 1 });
+            await app.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+            // One closed-loop correction pass so header.pq-toolbar converges within <= 1px of targetWidth.
+            const delta = await app.evaluate(`(() => {
+              const header = document.querySelector('header.pq-toolbar');
+              if (!header) throw new Error('header.pq-toolbar not found');
+              return ${targetWidth} - header.getBoundingClientRect().width;
+            })()`);
+            if (Math.abs(delta) > 0.5) {
+              viewportWidth = Math.max(1060, Math.round(viewportWidth + delta));
+              await setDeviceMetrics(app, { width: viewportWidth, height: 850, deviceScaleFactor: 1 });
+              await app.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+            }
+
+            const metrics = await app.evaluate(`(() => {
+              const header = document.querySelector('header.pq-toolbar');
+              if (!header) throw new Error('header.pq-toolbar not found');
+              const row = header.querySelector('.flex.flex-nowrap') || header.firstElementChild;
+              if (!row) throw new Error('toolbar flex row not found');
+              const headerRect = header.getBoundingClientRect();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const style = getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') return false;
+                const rect = el.getBoundingClientRect();
+                return rect.width > 0.5 && rect.height > 0.5;
+              };
+              const buttons = [...row.querySelectorAll('button')].filter(isVisible).map((btn) => {
+                const rect = btn.getBoundingClientRect();
+                const svg = btn.querySelector('svg');
+                const svgRect = svg ? svg.getBoundingClientRect() : null;
+                const visibleTextSpans = [...btn.querySelectorAll('span')].filter(
+                  (span) => isVisible(span) && (span.textContent || '').trim().length > 0,
+                );
+                const label = btn.getAttribute('title') || btn.getAttribute('aria-label') || (btn.textContent || '').trim();
+                const iconOnly = visibleTextSpans.length === 0;
+                return {
+                  label,
+                  rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height },
+                  outOfHeader: rect.left < headerRect.left - 1 || rect.right > headerRect.right + 1 || rect.top < headerRect.top - 1 || rect.bottom > headerRect.bottom + 1,
+                  iconOnly,
+                  svg: svgRect ? {
+                    width: svgRect.width,
+                    height: svgRect.height,
+                    outOfButton: svgRect.left < rect.left - 1 || svgRect.right > rect.right + 1 || svgRect.top < rect.top - 1 || svgRect.bottom > rect.bottom + 1,
+                    centerDx: Math.abs((svgRect.left + svgRect.width / 2) - (rect.left + rect.width / 2)),
+                    centerDy: Math.abs((svgRect.top + svgRect.height / 2) - (rect.top + rect.height / 2)),
+                  } : null,
+                };
+              });
+              const findByTitle = (titles) => [...header.querySelectorAll('button')].find((b) => titles.includes(b.getAttribute('title') || ''));
+              const selectAllBtn = findByTitle(['全选当前结果', 'Select all results']);
+              const filterBtn = findByTitle(['筛选', 'Filter']);
+              const sortBtn = findByTitle(['排序', 'Sort']);
+              const viewBtn = findByTitle(['视图', 'View']);
+              const importBtn = findByTitle(['导入 PDF', 'Import PDF']);
+              const hasVisibleLabelSpan = (btn, keywords) => {
+                if (!btn) return false;
+                return [...btn.querySelectorAll('span')].some(
+                  (span) => isVisible(span) && keywords.some((kw) => (span.textContent || '').includes(kw)),
+                );
+              };
+              return {
+                headerWidth: headerRect.width,
+                headerScrollWidth: header.scrollWidth,
+                headerClientWidth: header.clientWidth,
+                rowScrollWidth: row.scrollWidth,
+                rowClientWidth: row.clientWidth,
+                buttons,
+                visibility: {
+                  viewVisible: isVisible(viewBtn),
+                  selectAllTextVisible: hasVisibleLabelSpan(selectAllBtn, ['全选', 'Select all']),
+                  filterTextVisible: hasVisibleLabelSpan(filterBtn, ['筛选', 'Filter']),
+                  importTextVisible: hasVisibleLabelSpan(importBtn, ['导入 PDF', 'Import PDF']),
+                  sortTextVisible: Boolean(sortBtn && [...sortBtn.querySelectorAll('span')].some((s) => isVisible(s) && (s.textContent || '').trim().length > 0)),
+                },
+              };
+            })()`);
+
+            const ctx = JSON.stringify({ language, scenario, targetWidth, headerWidth: metrics.headerWidth, rowScrollWidth: metrics.rowScrollWidth, rowClientWidth: metrics.rowClientWidth });
+            assert.ok(Math.abs(metrics.headerWidth - targetWidth) <= 1, `toolbar width did not converge: ${ctx}`);
+            assert.ok(metrics.headerScrollWidth <= metrics.headerClientWidth + 1, `header horizontal overflow: ${ctx}`);
+            assert.ok(metrics.rowScrollWidth <= metrics.rowClientWidth + 1, `toolbar row horizontal overflow: ${ctx}`);
+            assert.ok(metrics.buttons.length >= 4, `expected visible toolbar buttons: ${ctx}`);
+            for (const btn of metrics.buttons) {
+              assert.equal(btn.outOfHeader, false, `button clipped outside header: ${btn.label} ${ctx}`);
+              if (btn.svg) {
+                assert.ok(btn.svg.width >= 13.5 && btn.svg.height >= 13.5, `SVG icon crushed: ${btn.label} ${JSON.stringify(btn.svg)} ${ctx}`);
+                assert.equal(btn.svg.outOfButton, false, `SVG clipped outside button: ${btn.label} ${JSON.stringify(btn.svg)} ${ctx}`);
+                if (btn.iconOnly) {
+                  assert.ok(btn.svg.centerDx <= 1.5 && btn.svg.centerDy <= 1.5, `icon-only SVG off-center: ${btn.label} ${JSON.stringify(btn.svg)} ${ctx}`);
+                }
+              }
+            }
+            // Verify exact container-query breakpoint transitions
+            assert.equal(metrics.visibility.viewVisible, targetWidth >= 480, `view button visibility at ${targetWidth}px: ${ctx}`);
+            assert.equal(metrics.visibility.selectAllTextVisible, targetWidth >= 480, `select-all text visibility at ${targetWidth}px: ${ctx}`);
+            assert.equal(metrics.visibility.filterTextVisible, targetWidth >= 640, `filter text visibility at ${targetWidth}px: ${ctx}`);
+            assert.equal(metrics.visibility.importTextVisible, targetWidth >= 640, `import text visibility at ${targetWidth}px: ${ctx}`);
+            assert.equal(metrics.visibility.sortTextVisible, targetWidth >= 800, `sort text visibility at ${targetWidth}px: ${ctx}`);
+            totalBreakpointChecks += 1;
+          }
+        };
+
+        await verifySixBreakpoints('default');
+
+        // Also test with an active filter badge rendered on the Filter button (both zh-CN and en-US).
+        const activatedFilter = await app.evaluate(`(() => {
+          const filterBtn = [...document.querySelectorAll('header.pq-toolbar button')].find((b) => ['筛选', 'Filter'].includes(b.getAttribute('title') || ''));
+          if (!filterBtn) return false;
+          filterBtn.click();
+          return true;
+        })()`);
+        assert.equal(activatedFilter, true, `filter button not found or not clickable for locale ${language}`);
+        await app.waitFor(`Boolean(document.querySelector('[data-library-filter-popover]'))`);
+        const toggled = await app.evaluate(`(() => {
+          const dialog = document.querySelector('[data-library-filter-popover]');
+          if (!dialog) return false;
+          const body = dialog.querySelector('[data-filter-popover-body]') || dialog;
+          const btn = [...body.querySelectorAll('button')].find((b) =>
+            !b.disabled && ['近 3 年', 'Last 3 years', '近 5 年', 'Last 5 years'].includes((b.textContent || '').trim()),
+          );
+          if (!btn) return false;
+          btn.click();
+          return true;
+        })()`);
+        assert.equal(toggled, true, `filter toggle button not found in filter popover for locale ${language}`);
+        await closeAnyDialogOrMenu(app);
+        await app.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const badgeCount = await app.evaluate(`(() => {
+          const filterBtn = [...document.querySelectorAll('header.pq-toolbar button')].find((b) => ['筛选', 'Filter'].includes(b.getAttribute('title') || ''));
+          if (!filterBtn) return 0;
+          const badge = [...filterBtn.querySelectorAll('span')].find((span) => {
+            const style = getComputedStyle(span);
+            const rect = span.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden'
+              && rect.width > 0.5 && rect.height > 0.5
+              && /^\\d+$/.test((span.textContent || '').trim());
+          });
+          return badge ? Number((badge.textContent || '').trim()) : 0;
+        })()`);
+        assert.ok(badgeCount > 0, `active filter count badge must render with count > 0 for locale ${language} (got ${badgeCount})`);
+        await verifySixBreakpoints('active-filter');
+
+        // Clear filter cleanly
+        const reopenedFilter = await app.evaluate(`(() => {
+          const filterBtn = [...document.querySelectorAll('header.pq-toolbar button')].find((b) => ['筛选', 'Filter'].includes(b.getAttribute('title') || ''));
+          if (!filterBtn) return false;
+          filterBtn.click();
+          return true;
+        })()`);
+        assert.equal(reopenedFilter, true, `filter button not found when resetting filter for locale ${language}`);
+        await app.waitFor(`Boolean(document.querySelector('[data-library-filter-popover]'))`);
+        const resetFilter = await app.evaluate(`(() => {
+          const dialog = document.querySelector('[data-library-filter-popover]');
+          if (!dialog) return false;
+          const clearBtn = dialog.querySelector('[data-filter-reset]')
+            || [...dialog.querySelectorAll('button')].find((b) => ['重置', '清除', 'Clear', 'Reset'].some((kw) => (b.textContent || '').includes(kw)));
+          if (!clearBtn || clearBtn.disabled) return false;
+          clearBtn.click();
+          return true;
+        })()`);
+        assert.equal(resetFilter, true, `failed to reset active filter in popover for locale ${language}`);
+        await closeAnyDialogOrMenu(app);
+      }
+      assert.equal(totalBreakpointChecks, 24, 'must verify all 24 combinations: 2 locales × 2 states × 6 widths');
+    } finally {
+      await setUiLanguage(app, 'zh-CN');
+      await clearDeviceMetrics(app);
+    }
 
     // Matrix 2: Narrow 960x720 viewport via CDP Emulation.setDeviceMetricsOverride
     report.views['narrow-960x720'] = {};

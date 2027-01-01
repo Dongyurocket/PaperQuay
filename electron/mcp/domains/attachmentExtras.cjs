@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D4 Attachment Extras MCP + Operation Catalog domain (strictly read-only):
  * - `list_attachment_history` (RO)
@@ -9,7 +11,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError } = require('../../core/operationCatalog.cjs');
 const { safeRealpathSync } = require('../../shared/pathUtils.cjs');
 const {
   findAttachmentsByStoredPathInDb,
@@ -289,142 +291,14 @@ async function findPdfCandidates(service, options = {}) {
   }
 }
 
-const LIST_ATTACHMENT_HISTORY_SCHEMA = {
-  type: 'object',
-  required: ['paperId'],
-  properties: {
-    paperId: {
-      type: 'string',
-      description: 'Paper ID whose historical / detached PDF attachment records should be listed.',
-    },
-    detachedOnly: {
-      type: 'boolean',
-      default: false,
-      description: 'Return only detached (no longer active) historical attachment entries (default false).',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 200,
-      default: 50,
-      description: 'Maximum entries to return (1-200, default 50).',
-    },
-    offset: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Pagination offset (default 0).',
-    },
-  },
-};
+const LIST_ATTACHMENT_HISTORY_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_attachment_history').inputSchema;
 
-const FIND_PDF_CANDIDATES_SCHEMA = {
-  type: 'object',
-  required: ['paperId'],
-  properties: {
-    paperId: {
-      type: 'string',
-      description: 'Paper ID to match local candidate PDFs against.',
-    },
-    directory: {
-      type: 'string',
-      description: 'Optional absolute path to an authorized local directory to scan (defaults to configured storageDir).',
-    },
-    source: {
-      type: 'string',
-      enum: ['local', 'zotero'],
-      default: 'local',
-      description: "Scan source mode: 'local' (recursive) or 'zotero' (shallow subdirectories). Default 'local'.",
-    },
-    cursor: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Pagination cursor for scanning large directories (default 0).',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 50,
-      default: 10,
-      description: 'Maximum PDF files to inspect per page (1-50, default 10).',
-    },
-  },
-};
+const FIND_PDF_CANDIDATES_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'find_pdf_candidates').inputSchema;
 
-const ATTACHMENT_EXTRAS_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'attachment.history',
-    domain: 'attachmentExtras',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: LIST_ATTACHMENT_HISTORY_SCHEMA,
-    mcpMeta: {
-      name: 'list_attachment_history',
-      description:
-        'List historical and detached PDF attachment change records for a paper (aligned with pdf_attachment_history), including hash verification status and locator review counts (read-only).',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['attachment', 'history'],
-      summary: 'List historical and detached PDF attachment records for a paper',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => listAttachmentHistory(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'attachment.candidates',
-    domain: 'attachmentExtras',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: FIND_PDF_CANDIDATES_SCHEMA,
-    mcpMeta: {
-      name: 'find_pdf_candidates',
-      description:
-        'Read-only scan of a configured or authorized local directory for PDF files matching a paper by title, DOI, authors, and page count. Strictly rejects path escapes and never modifies disk.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['attachment', 'candidates'],
-      summary: 'Search authorized local directories for candidate PDFs matching a paper',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => findPdfCandidates(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-]);
-
-const ATTACHMENT_EXTRAS_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'list_attachment_history',
-    domain: 'attachmentExtras',
-    method: 'listAttachmentHistory',
-    writeClass: 'read',
-    annotations: ATTACHMENT_EXTRAS_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: ATTACHMENT_EXTRAS_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: LIST_ATTACHMENT_HISTORY_SCHEMA,
-  },
-  {
-    name: 'find_pdf_candidates',
-    domain: 'attachmentExtras',
-    method: 'findPdfCandidates',
-    writeClass: 'read',
-    annotations: ATTACHMENT_EXTRAS_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: ATTACHMENT_EXTRAS_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: FIND_PDF_CANDIDATES_SCHEMA,
-  },
-]);
+const { operationDefinitions: ATTACHMENT_EXTRAS_OPERATION_DEFINITIONS, toolDefinitions: ATTACHMENT_EXTRAS_TOOL_DEFINITIONS } = bindDomainOperations('attachmentExtras', {
+  "list_attachment_history": (ctx, input) => listAttachmentHistory(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "find_pdf_candidates": (ctx, input) => findPdfCandidates(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+});
 
 module.exports = {
   ATTACHMENT_EXTRAS_OPERATION_DEFINITIONS,

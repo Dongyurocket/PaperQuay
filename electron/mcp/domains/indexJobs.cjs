@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * In-process asynchronous background job manager + 2 MCP/CLI tools:
  * - `get_index_job_status` (RO)
@@ -20,7 +22,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError } = require('../../core/operationCatalog.cjs');
 const { sanitizeErrorForExternal, stripSensitiveMineruFields } = require('../../shared/mcpSecretGuard.cjs');
 const { isWithinRoot, safeRealpathSync } = require('../../shared/pathUtils.cjs');
 const { openSqliteWithTimeout, withTransaction } = require('../../backend/nodeSqlite.cjs');
@@ -34,13 +36,6 @@ const DEFAULT_CANCEL_GRACE_MS = 3_000;
 const DEFAULT_CANCEL_POLL_MS = 150;
 const ACTIVE_JOB_PHASES = new Set(['queued', 'running', 'cancelling']);
 const TERMINAL_JOB_PHASES = new Set(['completed', 'cancelled', 'failed']);
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-  default: false,
-};
 
 /** @typedef {'queued' | 'running' | 'cancelling' | 'completed' | 'cancelled' | 'failed'} JobPhase */
 /** @typedef {'succeeded' | 'skipped' | 'failed' | 'cancelled'} PerPaperStatus */
@@ -1621,118 +1616,14 @@ async function drainBackgroundWork(service, options = {}) {
   };
 }
 
-const GET_INDEX_JOB_STATUS_SCHEMA = {
-  type: 'object',
-  properties: {
-    jobId: {
-      type: 'string',
-      description: 'Specific background job ID returned by an async tool call. Omit to list recent jobs.',
-    },
-    kind: {
-      type: 'string',
-      description: 'Optional job kind filter when listing jobs (e.g. rag-index, mineru-parse, overview-generate).',
-    },
-    phase: {
-      type: 'string',
-      enum: ['queued', 'running', 'cancelling', 'completed', 'cancelled', 'failed'],
-      description: 'Optional job phase filter when listing jobs.',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 100,
-      default: 20,
-      description: 'Maximum recent jobs to list when jobId is omitted (1-100, default 20).',
-    },
-  },
-};
+const GET_INDEX_JOB_STATUS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'get_index_job_status').inputSchema;
 
-const CANCEL_INDEX_JOB_SCHEMA = {
-  type: 'object',
-  required: ['jobId'],
-  properties: {
-    jobId: {
-      type: 'string',
-      description: 'Background job ID to cancel.',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const CANCEL_INDEX_JOB_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'cancel_index_job').inputSchema;
 
-const INDEX_JOBS_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'job.status',
-    domain: 'indexJobs',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: GET_INDEX_JOB_STATUS_SCHEMA,
-    mcpMeta: {
-      name: 'get_index_job_status',
-      description:
-        'Inspect real-time progress and per-paper results (total/queued/running/succeeded/skipped/failed/cancelled, perPaperResults[]) of an asynchronous background indexing, MinerU parse, or overview generation job, or list recent jobs.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full', 'core'],
-    },
-    cliMeta: {
-      path: ['job', 'status'],
-      summary: 'Inspect background job status and per-paper progress',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => getIndexJobStatus(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'job.cancel',
-    domain: 'indexJobs',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: CANCEL_INDEX_JOB_SCHEMA,
-    mcpMeta: {
-      name: 'cancel_index_job',
-      description:
-        'Cancel an active asynchronous background job via AbortController, immediately aborting in-flight HTTP requests, preserving completed per-paper results, and releasing cross-process leases.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full', 'core'],
-    },
-    cliMeta: {
-      path: ['job', 'cancel'],
-      summary: 'Cancel an active background job cleanly',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => cancelIndexJob(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-]);
-
-const INDEX_JOBS_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'get_index_job_status',
-    domain: 'indexJobs',
-    method: 'getIndexJobStatus',
-    writeClass: 'read',
-    annotations: INDEX_JOBS_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: INDEX_JOBS_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: GET_INDEX_JOB_STATUS_SCHEMA,
-  },
-  {
-    name: 'cancel_index_job',
-    domain: 'indexJobs',
-    method: 'cancelIndexJob',
-    writeClass: 'A',
-    conditional: true,
-    annotations: INDEX_JOBS_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: INDEX_JOBS_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: CANCEL_INDEX_JOB_SCHEMA,
-  },
-]);
+const { operationDefinitions: INDEX_JOBS_OPERATION_DEFINITIONS, toolDefinitions: INDEX_JOBS_TOOL_DEFINITIONS } = bindDomainOperations('indexJobs', {
+  "get_index_job_status": (ctx, input) => getIndexJobStatus(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "cancel_index_job": (ctx, input) => cancelIndexJob(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+});
 
 module.exports = {
   CANCEL_INDEX_JOB_SCHEMA,

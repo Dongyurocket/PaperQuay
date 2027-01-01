@@ -11,6 +11,7 @@ const {
   pauseDocumentOverview,
 } = require('./rag/overview.cjs');
 const { stripUnclosedThinkTags } = require('../../src/shared/blockReparseSanitizer.cjs');
+const { normalizeOverviewConcurrency } = require('../../src/shared/appSettingsContract.cjs');
 const {
   translateBlocksMicrosoftFree,
   translateTextMicrosoftFree,
@@ -25,6 +26,7 @@ const {
   listOpenAiModels,
   openAiChat,
   pickChatText,
+  pickToolCalls,
   readOpenAiStreamResponse,
 } = require('./utils.cjs');
 const {
@@ -72,7 +74,16 @@ const NOTE_DISTILL_MAX_REDUCE_ROUNDS = 3;
 const activeQaControllers = new Map();
 const activeDistillControllers = new Map();
 const activeTranslationControllers = new Map();
-const activeReparseControllers = new Map();
+/**
+ * Per-sender registry of active block-reparse AbortControllers so concurrent
+ * visual reparse calls share a single `destroyed` listener per senderId.
+ * @type {Map<number, {
+ *   sender: any;
+ *   controllers: Map<string, AbortController>;
+ *   onDestroyed: () => void;
+ * }>}
+ */
+const activeReparseSenders = new Map();
 const activeEmbeddingControllers = new Map();
 const translationRateLimitState = new Map();
 
@@ -169,10 +180,138 @@ function isBlockReparseCancelError(error) {
     || (error?.name === 'AbortError' && /BLOCK_REPARSE_CANCELLED|AGENT_MODEL_ABORTED/.test(String(error?.message ?? '')));
 }
 
-/** @param {string} requestId @param {any} event */
-function reparseControllerKey(requestId, event) {
-  const senderId = event?.sender?.id ?? 0;
-  return `${senderId}:${requestId}`;
+/** @param {any} event */
+function getReparseSenderId(event) {
+  return event?.sender?.id ?? 0;
+}
+
+/**
+ * @param {any} sender
+ * @param {() => void} listener
+ */
+function detachSenderDestroyedListener(sender, listener) {
+  if (typeof sender?.removeListener === 'function') {
+    sender.removeListener('destroyed', listener);
+  } else if (typeof sender?.off === 'function') {
+    sender.off('destroyed', listener);
+  }
+}
+
+/**
+ * Register a block-reparse AbortController under a shared per-sender `destroyed` listener.
+ * @param {string} requestId
+ * @param {AbortController} controller
+ * @param {any} event
+ */
+function registerReparseController(requestId, controller, event) {
+  const senderId = getReparseSenderId(event);
+  const sender = event?.sender;
+  if (typeof sender?.isDestroyed === 'function' && sender.isDestroyed()) {
+    controller.abort();
+    return senderId;
+  }
+
+  let entry = activeReparseSenders.get(senderId);
+  if (!entry) {
+    /** @type {Map<string, AbortController>} */
+    const controllers = new Map();
+    const onDestroyed = () => {
+      const current = activeReparseSenders.get(senderId);
+      if (!current) return;
+      activeReparseSenders.delete(senderId);
+      for (const ctrl of current.controllers.values()) {
+        ctrl.abort();
+      }
+      current.controllers.clear();
+    };
+    entry = { sender, controllers, onDestroyed };
+    activeReparseSenders.set(senderId, entry);
+    if (typeof sender?.once === 'function') {
+      sender.once('destroyed', onDestroyed);
+    }
+  } else if (sender && entry.sender !== sender) {
+    detachSenderDestroyedListener(entry.sender, entry.onDestroyed);
+    entry.sender = sender;
+    if (typeof sender.once === 'function') {
+      sender.once('destroyed', entry.onDestroyed);
+    }
+  }
+
+  entry.controllers.set(requestId, controller);
+  return senderId;
+}
+
+/**
+ * Unregister a block-reparse AbortController and detach the shared listener once idle.
+ * @param {number} senderId
+ * @param {string} requestId
+ * @param {AbortController} controller
+ */
+function unregisterReparseController(senderId, requestId, controller) {
+  const entry = activeReparseSenders.get(senderId);
+  if (!entry) return;
+  if (entry.controllers.get(requestId) === controller) {
+    entry.controllers.delete(requestId);
+  }
+  if (entry.controllers.size === 0) {
+    activeReparseSenders.delete(senderId);
+    detachSenderDestroyedListener(entry.sender, entry.onDestroyed);
+  }
+}
+
+/**
+ * Preserve structured HTTP transport metadata across both direct calls and Electron IPC.
+ * @param {any} error
+ */
+function decorateReparseTransportError(error) {
+  if (!error || typeof error !== 'object') {
+    return error;
+  }
+  const rawStatus = error.httpStatus ?? error.status;
+  const httpStatus = Number.isInteger(rawStatus) && rawStatus > 0 ? rawStatus : undefined;
+  const retryable = typeof error.retryable === 'boolean'
+    ? error.retryable
+    : (httpStatus === 429 || httpStatus === 500 || httpStatus === 502 || httpStatus === 503 || httpStatus === 504 || error.name === 'TimeoutError'
+      ? true
+      : undefined);
+  const retryAfterMs = Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0
+    ? Math.trunc(error.retryAfterMs)
+    : undefined;
+
+  if (httpStatus === undefined && retryable === undefined && retryAfterMs === undefined) {
+    return error;
+  }
+
+  /** @type {Record<string, any>} */
+  const meta = {};
+  if (httpStatus !== undefined) meta.httpStatus = httpStatus;
+  if (retryable !== undefined) meta.retryable = retryable;
+  if (retryAfterMs !== undefined) meta.retryAfterMs = retryAfterMs;
+
+  const baseMessage = typeof error.message === 'string' ? error.message : String(error);
+  const message = baseMessage.includes('[PQ_HTTP_META:')
+    ? baseMessage
+    : `${baseMessage} [PQ_HTTP_META:${JSON.stringify(meta)}]`;
+
+  /** @type {Error & { httpStatus?: number; status?: number; retryable?: boolean; retryAfterMs?: number; code?: string }} */
+  const decorated = new Error(message);
+  if (typeof error.name === 'string' && error.name) {
+    decorated.name = error.name;
+  }
+  if (typeof error.code === 'string' && error.code) {
+    decorated.code = error.code;
+  }
+  if (httpStatus !== undefined) {
+    decorated.httpStatus = httpStatus;
+    decorated.status = httpStatus;
+  }
+  if (retryable !== undefined) {
+    decorated.retryable = retryable;
+  }
+  if (retryAfterMs !== undefined) {
+    decorated.retryAfterMs = retryAfterMs;
+  }
+  return decorated;
 }
 
 /** @param {unknown} value */
@@ -1318,15 +1457,9 @@ function buildQwenMtRequest(options, text) {
       }
       const resolvedRequestId = cleanString(requestId) || cleanString(options?.requestId);
       const controller = resolvedRequestId ? new AbortController() : null;
-      const controllerKey = resolvedRequestId ? reparseControllerKey(resolvedRequestId, event) : '';
-      const sender = event?.sender;
-      const onSenderDestroyed = () => controller?.abort();
-      if (controller && controllerKey) {
-        activeReparseControllers.set(controllerKey, controller);
-        if (typeof sender?.once === 'function') {
-          sender.once('destroyed', onSenderDestroyed);
-        }
-      }
+      const senderId = controller && resolvedRequestId
+        ? registerReparseController(resolvedRequestId, controller, event)
+        : 0;
 
       const userContent = buildBlockReparseUserContent({
         text,
@@ -1350,6 +1483,9 @@ function buildQwenMtRequest(options, text) {
       };
 
       try {
+        if (controller?.signal.aborted) {
+          throw createBlockReparseCancelledError();
+        }
         // A failed vision request is surfaced directly; never spend a second request on silent fallback.
         const data = await openAiChat(chatOptions, [
           { role: 'system', content: buildBlockReparseSystemPrompt({ blockType: options?.blockType, imageDataUrl }) },
@@ -1365,17 +1501,10 @@ function buildQwenMtRequest(options, text) {
         if (controller?.signal.aborted || isBlockReparseCancelError(error)) {
           throw createBlockReparseCancelledError();
         }
-        throw error;
+        throw decorateReparseTransportError(error);
       } finally {
-        if (controller && controllerKey) {
-          if (typeof sender?.removeListener === 'function') {
-            sender.removeListener('destroyed', onSenderDestroyed);
-          } else if (typeof sender?.off === 'function') {
-            sender.off('destroyed', onSenderDestroyed);
-          }
-          if (activeReparseControllers.get(controllerKey) === controller) {
-            activeReparseControllers.delete(controllerKey);
-          }
+        if (controller && resolvedRequestId) {
+          unregisterReparseController(senderId, resolvedRequestId, controller);
         }
       }
     },
@@ -1383,8 +1512,8 @@ function buildQwenMtRequest(options, text) {
     async reparse_block_cancel({ requestId }, event) {
       const normalizedId = cleanString(requestId);
       if (!normalizedId) return false;
-      const key = reparseControllerKey(normalizedId, event);
-      const controller = activeReparseControllers.get(key);
+      const senderId = getReparseSenderId(event);
+      const controller = activeReparseSenders.get(senderId)?.controllers.get(normalizedId);
       if (!controller) return false;
       controller.abort();
       return true;
@@ -1942,7 +2071,7 @@ function buildQwenMtRequest(options, text) {
         }
 
         let answer = '';
-        await readOpenAiStreamResponse(
+        const streamData = await readOpenAiStreamResponse(
           response,
           {
             apiMode: options?.apiMode,
@@ -1961,6 +2090,15 @@ function buildQwenMtRequest(options, text) {
             },
           },
         );
+
+        const streamToolCalls = typeof pickToolCalls === 'function' ? pickToolCalls(streamData) : [];
+        if (!answer && streamToolCalls.length === 0) {
+          const fallbackText = typeof pickChatText === 'function' ? pickChatText(streamData) : '';
+          if (fallbackText) {
+            answer = fallbackText;
+            safeSend({ requestId, kind: 'delta', text: fallbackText });
+          }
+        }
 
         if (!answer.trim()) {
           throw new Error('模型未返回可用的问答内容。');
@@ -2247,6 +2385,11 @@ function buildQwenMtRequest(options, text) {
         });
       };
 
+      const rawConcurrency = req.concurrency !== undefined && req.concurrency !== null
+        ? req.concurrency
+        : appSettings?.getPublic?.()?.settings?.overviewConcurrency;
+      const resolvedConcurrency = normalizeOverviewConcurrency(rawConcurrency);
+
       try {
         return await generateDocumentOverview({
           ragStore,
@@ -2257,7 +2400,7 @@ function buildQwenMtRequest(options, text) {
           llmConfig,
           modelKey: req.modelKey ?? llmConfig?.model,
           responseLanguage: req.responseLanguage,
-          concurrency: req.concurrency,
+          concurrency: resolvedConcurrency,
           forceRegenerate: req.forceRegenerate === true,
           requestId,
           signal: controller.signal,

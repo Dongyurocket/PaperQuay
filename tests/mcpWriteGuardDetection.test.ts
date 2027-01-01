@@ -76,24 +76,25 @@ test('win32: tasklist failure is reported as unknown instead of blocking writes'
   assert.equal(result, null);
 });
 
-test('linux: pgrep output containing only the MCP self pid means not running', () => {
-  const exec = (command) => {
-    assert.equal(command, 'pgrep');
-    return `${SELF_PID}\n`;
+test('linux: ps output containing only the MCP self pid means not running', () => {
+  const exec = (command, args) => {
+    assert.equal(command, 'ps');
+    assert.deepEqual(args, ['-ax', '-o', 'pid=,args=']);
+    return `  ${SELF_PID} /opt/PaperQuay/paperquay /opt/PaperQuay/resources/paperquay-mcp/server.cjs\n`;
   };
   const result = detectDesktopAppRunning({ execFileSync: exec, selfPid: SELF_PID, platform: 'linux' });
   assert.equal(result, false);
 });
 
-test('linux: pgrep output with another PaperQuay process still blocks writes', () => {
-  const exec = () => `${SELF_PID}\n${DESKTOP_PID}\n`;
+test('linux: ps output with another PaperQuay desktop process still blocks writes', () => {
+  const exec = () => `  ${SELF_PID} /opt/PaperQuay/paperquay /opt/PaperQuay/resources/paperquay-mcp/server.cjs\n  ${DESKTOP_PID} /opt/PaperQuay/paperquay\n`;
   const result = detectDesktopAppRunning({ execFileSync: exec, selfPid: SELF_PID, platform: 'linux' });
   assert.equal(result, true);
 });
 
-test('linux: pgrep exit code 1 (no match) means not running', () => {
+test('linux: ps exit code 1 (no match) means not running', () => {
   const exec = () => {
-    const error = Object.assign(new Error('Command failed: pgrep -x PaperQuay'), { status: 1 });
+    const error = Object.assign(new Error('Command failed: ps -ax -o pid=,args='), { status: 1 });
     throw error;
   };
   const result = detectDesktopAppRunning({ execFileSync: exec, selfPid: SELF_PID, platform: 'linux' });

@@ -1,6 +1,8 @@
 'use strict';
 
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
+const { createOperationError } = require('../../core/operationCatalog.cjs');
 const { boundedInt, cleanString } = require('./shared.cjs');
 
 /**
@@ -62,73 +64,11 @@ async function zoteroListRelatedNotes(service, {
   };
 }
 
-const ZOTERO_LIST_RELATED_NOTES_SCHEMA = {
-  type: 'object',
-  required: ['itemKey'],
-  properties: {
-    itemKey: {
-      type: 'string',
-      description: 'Zotero item key whose related notes and Markdown/text attachment notes should be retrieved.',
-    },
-    dataDir: {
-      type: 'string',
-      description: 'Optional custom local Zotero data directory. Omit to auto-detect.',
-    },
-    includeContent: {
-      type: 'boolean',
-      default: true,
-      description: 'Include note body content in the response (default true).',
-    },
-    maxContentChars: {
-      type: 'integer',
-      minimum: 100,
-      maximum: 100000,
-      default: 20000,
-      description: 'Maximum characters per note body before truncation (default 20000).',
-    },
-  },
-};
+const ZOTERO_LIST_RELATED_NOTES_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'zotero_list_related_notes').inputSchema;
 
-const ZOTERO_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'zotero.notes',
-    domain: 'zotero',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: ZOTERO_LIST_RELATED_NOTES_SCHEMA,
-    mcpMeta: {
-      name: 'zotero_list_related_notes',
-      description:
-        'List Zotero child notes and linked Markdown/text attachment notes associated with a local Zotero item key (read-only).',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['zotero', 'notes'],
-      summary: 'List local Zotero notes associated with an item key',
-      positionals: [{ name: 'itemKey', description: 'Zotero item key', required: true }],
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => zoteroListRelatedNotes(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-]);
-
-const ZOTERO_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'zotero_list_related_notes',
-    domain: 'zotero',
-    method: 'zoteroListRelatedNotes',
-    writeClass: 'read',
-    annotations: ZOTERO_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: ZOTERO_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: ZOTERO_LIST_RELATED_NOTES_SCHEMA,
-  },
-]);
+const { operationDefinitions: ZOTERO_OPERATION_DEFINITIONS, toolDefinitions: ZOTERO_TOOL_DEFINITIONS } = bindDomainOperations('zotero', {
+  "zotero_list_related_notes": (ctx, input) => zoteroListRelatedNotes(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+});
 
 module.exports = {
   ZOTERO_LIST_RELATED_NOTES_SCHEMA,

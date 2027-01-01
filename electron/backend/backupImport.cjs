@@ -18,11 +18,24 @@ const { remapQaSessionPathsInDb } = require('./qaSessionStore.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
 const { safeRealpathSync } = require('../shared/pathUtils.cjs');
 const { AES_SECRET_PREFIX, SAFE_STORAGE_SECRET_PREFIX, encryptSecretValue } = require('./secretStorage.cjs');
+const { isDesktopRunMarkerEntryName } = require('./desktopRunMarker.cjs');
 const PACKAGE_VERSION = require('../../package.json').version;
 const SUPPORTED_SCHEMA = { library: 3, notes: 1, rag: 1 };
+const { pendingBackupPath, hasPendingBackupRestore } = require('./backupRestoreMarker.cjs');
+
 const RESTORE_ROOT_NAME = 'PaperQuay-restore';
 const PENDING_NAME = 'pending.json';
 const VAULT_MANIFEST = '.paperquay-vault.json';
+const RESTORE_STAGE_MARKER_FILE = '.paperquay-restore-stage.json';
+const VALID_PENDING_STEPS = new Set([
+  'prepared',
+  'swapping',
+  'rebinding',
+  'done',
+  'rolling-back',
+  'rollback-failed',
+  'rolled-back',
+]);
 
 function codedError(code, message, cause) {
   /** @type {Error & { code?: string }} */
@@ -112,6 +125,69 @@ function validPending(pending) {
   return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
 }
 
+function readPendingRestoreRecord(pendingPath, fsImpl = fs) {
+  let raw;
+  try {
+    raw = fsImpl.readFileSync(pendingPath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      if (typeof fsImpl.lstatSync === 'function') {
+        let entryExists = false;
+        try {
+          fsImpl.lstatSync(pendingPath);
+          entryExists = true;
+        } catch (entryError) {
+          if (entryError?.code !== 'ENOENT') {
+            throw codedError('RESTORE_PENDING_UNREADABLE', 'Cannot inspect PaperQuay-restore/pending.json', entryError);
+          }
+        }
+        if (entryExists) {
+          throw codedError('RESTORE_PENDING_UNREADABLE', 'PaperQuay-restore/pending.json exists as an unreadable entry', error);
+        }
+        let parentStat = null;
+        try {
+          parentStat = fsImpl.lstatSync(path.dirname(pendingPath));
+        } catch (parentError) {
+          if (parentError?.code === 'ENOENT') return { state: 'absent', record: null };
+          throw codedError('RESTORE_PENDING_UNREADABLE', 'Cannot inspect PaperQuay-restore directory', parentError);
+        }
+        if (parentStat.isDirectory()) return { state: 'absent', record: null };
+        throw codedError('RESTORE_PENDING_UNREADABLE', 'PaperQuay-restore is not a directory', error);
+      }
+      return { state: 'absent', record: null };
+    }
+    throw codedError('RESTORE_PENDING_UNREADABLE', 'Cannot read PaperQuay-restore/pending.json', error);
+  }
+  let record;
+  try {
+    record = JSON.parse(raw);
+  } catch (error) {
+    throw codedError('RESTORE_PENDING_CORRUPT', 'Cannot parse PaperQuay-restore/pending.json', error);
+  }
+  if (!validPending(record)) {
+    throw codedError('PENDING_CHECKSUM_INVALID', 'Invalid checksum in PaperQuay-restore/pending.json');
+  }
+  if (!VALID_PENDING_STEPS.has(record.step)) {
+    throw codedError('INVALID_RESTORE_STEP', 'Unrecognized pending restore step: ' + String(record.step));
+  }
+  if (record.version !== 1 || !['import', 'rollback'].includes(record.mode)
+    || typeof record.restoreId !== 'string' || !record.restoreId.trim() || !isRecord(record.targets)
+    || (record.stagingAssetsDir != null && (typeof record.stagingAssetsDir !== 'string' || !path.isAbsolute(record.stagingAssetsDir)))
+    || (record.originalDataDirWasEmpty !== undefined && typeof record.originalDataDirWasEmpty !== 'boolean')
+    || ![record.stagingDir, record.stagingDataDir, record.oldDataDir].every(
+      (dir) => typeof dir === 'string' && path.isAbsolute(dir))
+    || (record.assetStages !== undefined && (!Array.isArray(record.assetStages)
+      || !record.assetStages.every((dir) => typeof dir === 'string' && path.isAbsolute(dir))))
+    || (record.completedSwaps !== undefined && (!isRecord(record.completedSwaps)
+      || typeof record.completedSwaps.dataDir !== 'boolean'))
+    || (record.restoreStageMarker !== undefined && typeof record.restoreStageMarker !== 'boolean')
+    || (record.rollbackSourceRestoreId !== undefined && record.rollbackSourceRestoreId !== null
+      && (typeof record.rollbackSourceRestoreId !== 'string' || !record.rollbackSourceRestoreId.trim()))) {
+    throw codedError('RESTORE_PENDING_CORRUPT', 'Invalid restore record in PaperQuay-restore/pending.json');
+  }
+  return { state: 'present', record };
+}
+
 async function syncHandle(handle) {
   try { await handle.sync(); }
   catch (error) {
@@ -158,7 +234,7 @@ async function writeJsonAtomic(filePath, value) {
 async function reencryptRestoredConfigSecrets(dataDir) {
   const configPath = path.join(dataDir, '.settings', 'paperquay.config.json');
   if (!(await exists(configPath))) return { encrypted: false };
-  const config = readJsonSync(configPath, null);
+  const config = JSON.parse(await fsp.readFile(configPath, 'utf8'));
   if (!isRecord(config) || !Object.prototype.hasOwnProperty.call(config, 'secrets')) {
     return { encrypted: false };
   }
@@ -182,18 +258,18 @@ async function scrubPlaintextSecretsInDir(targetDir) {
   if (!targetDir || !(await exists(targetDir))) return;
   const configPath = path.join(targetDir, '.settings', 'paperquay.config.json');
   if (await exists(configPath)) {
-    const config = readJsonSync(configPath, null);
+    const config = JSON.parse(await fsp.readFile(configPath, 'utf8'));
     if (isRecord(config) && Object.prototype.hasOwnProperty.call(config, 'secrets')) {
       delete config.secrets;
-      await writeJsonAtomic(configPath, config).catch(() => {});
+      await writeJsonAtomic(configPath, config);
     }
   }
   const rendererPath = path.join(targetDir, '.settings', 'renderer-local-storage.json');
   if (await exists(rendererPath)) {
-    const rendererState = readJsonSync(rendererPath, null);
+    const rendererState = JSON.parse(await fsp.readFile(rendererPath, 'utf8'));
     if (isRecord(rendererState) && Object.prototype.hasOwnProperty.call(rendererState, 'paper-reader-secrets-v1')) {
       delete rendererState['paper-reader-secrets-v1'];
-      await writeJsonAtomic(rendererPath, rendererState).catch(() => {});
+      await writeJsonAtomic(rendererPath, rendererState);
     }
   }
 }
@@ -234,6 +310,126 @@ function ensureCompletedSwaps(pending) {
   return pending.completedSwaps;
 }
 
+function ensureRollbackProgress(pending) {
+  if (!isRecord(pending.rollbackProgress)) {
+    pending.rollbackProgress = {
+      translatedPdfDir: false,
+      libraryStorageDir: false,
+      dataDir: false,
+    };
+  } else {
+    pending.rollbackProgress = {
+      translatedPdfDir: pending.rollbackProgress.translatedPdfDir === true,
+      libraryStorageDir: pending.rollbackProgress.libraryStorageDir === true,
+      dataDir: pending.rollbackProgress.dataDir === true,
+    };
+  }
+  return pending.rollbackProgress;
+}
+
+async function isEmptyOrMarkerOnlyDataDir(dirPath) {
+  try {
+    const stat = await fsp.lstat(dirPath);
+    if (!stat.isDirectory()) return false;
+    const entries = await fsp.readdir(dirPath);
+    return entries.length === 0 || entries.every((name) => isDesktopRunMarkerEntryName(name));
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function removeEmptyOrMarkerOnlyDataDir(dirPath) {
+  if (!(await isEmptyOrMarkerOnlyDataDir(dirPath))) return false;
+  const entries = await fsp.readdir(dirPath);
+  for (const name of entries) {
+    if (!isDesktopRunMarkerEntryName(name)) return false;
+    await fsp.rm(path.join(dirPath, name), { force: true });
+  }
+  await fsp.rmdir(dirPath);
+  return true;
+}
+
+async function hasExpectedRestoredDataIdentity(dirPath, pending) {
+  try {
+    if (!(await fsp.lstat(dirPath)).isDirectory()) return false;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  if (await isEmptyOrMarkerOnlyDataDir(dirPath)) return false;
+  if (!isRecord(pending) || typeof pending.restoreId !== 'string' || !pending.restoreId.trim()) return false;
+  const isDonePhase = pending.step === 'done' || pending.originalFailure?.failedAtStep === 'done';
+  if (pending.mode === 'rollback') {
+    if (isDonePhase) {
+      const summary = readJsonSync(path.join(dirPath, '.settings', 'restore-summary.json'), null);
+      return isRecord(summary) && summary.restoreId === pending.restoreId;
+    }
+    const stageMarker = readJsonSync(path.join(dirPath, '.settings', RESTORE_STAGE_MARKER_FILE), null);
+    if (pending.restoreStageMarker === true) {
+      return isRecord(stageMarker)
+        && stageMarker.restoreId === pending.restoreId
+        && stageMarker.mode === 'rollback';
+    }
+    if (isRecord(stageMarker) && stageMarker.restoreId === pending.restoreId && stageMarker.mode === 'rollback') {
+      return true;
+    }
+    // Legacy rollback records without restoreStageMarker must still prove identity via the
+    // matching PaperQuay pre-import data marker; never accept an arbitrary non-empty directory.
+    const expectedSourceDir = typeof pending.restoreDir === 'string' && pending.restoreDir
+      ? pending.restoreDir
+      : (typeof pending.stagingDataDir === 'string' && pending.stagingDataDir ? pending.stagingDataDir : '');
+    if (!expectedSourceDir) return false;
+    const preImportMarker = readJsonSync(path.join(dirPath, PRE_IMPORT_MARKER_FILE), null);
+    if (
+      !isRecord(preImportMarker)
+      || preImportMarker.product !== 'PaperQuay'
+      || preImportMarker.kind !== 'pre-import-backup'
+      || preImportMarker.role !== 'data'
+      || typeof preImportMarker.restoreId !== 'string'
+      || !preImportMarker.restoreId.trim()
+      || typeof preImportMarker.targetPath !== 'string'
+      || !preImportMarker.targetPath.trim()
+    ) {
+      return false;
+    }
+    if (comparableResolvedPath(preImportMarker.targetPath) !== comparableResolvedPath(expectedSourceDir)) {
+      return false;
+    }
+    if (typeof pending.rollbackSourceRestoreId === 'string' && pending.rollbackSourceRestoreId.trim()) {
+      return preImportMarker.restoreId === pending.rollbackSourceRestoreId;
+    }
+    return true;
+  }
+  if (pending.mode === 'import' && pending.restoreStageMarker === true) {
+    if (!isDonePhase) {
+      const stageMarker = readJsonSync(path.join(dirPath, '.settings', RESTORE_STAGE_MARKER_FILE), null);
+      return isRecord(stageMarker) && stageMarker.restoreId === pending.restoreId;
+    }
+    // The marker can already have been removed while finishing the done step.
+    const summary = readJsonSync(path.join(dirPath, '.settings', 'restore-summary.json'), null);
+    return isRecord(summary) && summary.restoreId === pending.restoreId;
+  }
+  const candidateArtifacts = [
+    path.join(dirPath, 'paperquay-library.sqlite'),
+    path.join(dirPath, 'paperquay-notes.sqlite'),
+    path.join(dirPath, 'paperquay-rag.sqlite'),
+    path.join(dirPath, '.settings', 'paperquay.config.json'),
+    path.join(dirPath, PRE_IMPORT_MARKER_FILE),
+  ];
+  for (const artifact of candidateArtifacts) {
+    if (await exists(artifact)) return true;
+  }
+  return false;
+}
+
+async function ensureUniqueSiblingPath(basePath) {
+  if (!(await exists(basePath))) return basePath;
+  let counter = 1;
+  while (await exists(`${basePath}-${counter}`)) counter += 1;
+  return `${basePath}-${counter}`;
+}
+
 function buildDataPreImportMetadata(pending) {
   return {
     oldLibraryDir: pending.oldLibraryDir || null,
@@ -247,6 +443,26 @@ function buildDataPreImportMetadata(pending) {
 
 function readJsonSync(filePath, fallback = null) {
   try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { return fallback; }
+}
+
+async function retractPublishedPendingIfMatches(pendingPath, restoreId) {
+  let pendingState;
+  try {
+    pendingState = readPendingRestoreRecord(pendingPath);
+  } catch {
+    // Cannot prove pending.json is absent or owned by another restore; preserve staging fail-closed.
+    return true;
+  }
+  if (pendingState.state === 'absent') return false;
+  if (pendingState.record?.restoreId !== restoreId) return false;
+  try {
+    await fsp.rm(pendingPath, { force: true });
+  } catch {}
+  try {
+    return await exists(pendingPath);
+  } catch {
+    return true;
+  }
 }
 
 async function exists(target) {
@@ -777,18 +993,6 @@ function dbTransaction(db, callback) {
   try { callback(); db.exec('COMMIT'); } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
 }
 
-function pendingBackupPath(appPaths) {
-  if (!appPaths || typeof appPaths.dataDir !== 'string' || !path.isAbsolute(appPaths.dataDir)) return null;
-  const dataDir = path.resolve(appPaths.dataDir);
-  const userDataDir = path.resolve(appPaths.userDataDir || path.dirname(dataDir));
-  return path.join(userDataDir, RESTORE_ROOT_NAME, PENDING_NAME);
-}
-
-function hasPendingBackupRestore(appPaths) {
-  const pendingPath = pendingBackupPath(appPaths);
-  return Boolean(pendingPath && fs.existsSync(pendingPath));
-}
-
 // A restored snapshot has a different filesystem history, even at the same database path.
 // Retain the journal for audit without exposing old cleanup work to startup or request retries,
 // and scrub all machine-local absolute paths from both live and archived operation rows.
@@ -1190,6 +1394,11 @@ async function stageBackupImport(context, input, dependencies) {
     };
     stripRetiredParserSettings(config, remapped.state);
     if (fs.existsSync(settingsPath)) await writeJsonAtomic(settingsPath, config);
+    await writeJsonAtomic(path.join(stagingDataDir, '.settings', RESTORE_STAGE_MARKER_FILE), {
+      restoreId,
+      mode: 'import',
+      createdAt: new Date().toISOString(),
+    });
     const dataStat = await fsp.stat(stagingDataDir);
     const oldDataBytes = spaceEstimate.oldDataBytes;
     const oldLibraryBytes = oldLibraryDir ? await directorySizeAsync(libraryStorageDir) : 0;
@@ -1235,6 +1444,7 @@ async function stageBackupImport(context, input, dependencies) {
       verifiedPdfs,
       warnings,
       restorePayload,
+      restoreStageMarker: true,
       mode: 'import',
       package: { createdAt: manifest.createdAt, version: manifest.app.version, packagePath },
       sizeEstimate: { stagingDataBytes: dataStat.size, oldDataBytes, oldLibraryBytes, oldTranslatedPdfBytes },
@@ -1242,11 +1452,14 @@ async function stageBackupImport(context, input, dependencies) {
     await writeJsonAtomic(base.pendingPath, pending);
     return { ok: true, restoreId, restartRequired: true };
   } catch (error) {
-    await scrubPlaintextSecretsInDir(stagingDataDir).catch(() => {});
-    await Promise.all([
-      fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {}),
-      ...createdStages.map((stage) => fsp.rm(stage, { recursive: true, force: true }).catch(() => {})),
-    ]);
+    const pendingRemainsPublished = await retractPublishedPendingIfMatches(base.pendingPath, restoreId);
+    if (!pendingRemainsPublished) {
+      await scrubPlaintextSecretsInDir(stagingDataDir).catch(() => {});
+      await Promise.all([
+        fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {}),
+        ...createdStages.map((stage) => fsp.rm(stage, { recursive: true, force: true }).catch(() => {})),
+      ]);
+    }
     throw error;
   }
 }
@@ -1639,7 +1852,12 @@ async function removeAssetStages(pending) {
 
 async function cleanupOrphanBackupImports(appPaths, { maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
   const base = rootPaths(getAppPaths(appPaths));
-  const pending = readJsonSync(base.pendingPath, null);
+  let pending;
+  try {
+    pending = readPendingRestoreRecord(base.pendingPath).record;
+  } catch {
+    return [];
+  }
   const retained = new Set([pending?.stagingDir, pending?.stagingAssetsDir, ...(pending?.assetStages || [])].filter(Boolean).map((value) => path.resolve(value)));
   const removed = [];
   for (const root of [base.restoreRoot, path.dirname(base.dataDir)]) {
@@ -1684,18 +1902,55 @@ async function applyPendingBackupRestore(
   const base = rootPaths(getAppPaths(appPaths));
   const moveDir = typeof customMoveDirectory === 'function' ? customMoveDirectory : moveDirectory;
   const rollbackMoveDir = typeof rollbackMoveDirectory === 'function' ? rollbackMoveDirectory : moveDirectory;
-  let pending = readJsonSync(base.pendingPath, null);
-  if (!pending) return { rendererRestorePayload: null, restored: false, dataDir: base.dataDir };
-  if (!validPending(pending)) {
-    await fsp.rename(base.pendingPath, `${base.pendingPath.slice(0, -5)}.error.json`).catch(() => {});
-    return { rendererRestorePayload: null, restored: false, dataDir: base.dataDir, error: 'PENDING_CHECKSUM_INVALID' };
+  let pending;
+  try {
+    pending = readPendingRestoreRecord(base.pendingPath).record;
+  } catch (error) {
+    if (error.code !== 'PENDING_CHECKSUM_INVALID') throw error;
+    return { rendererRestorePayload: null, restored: false, dataDir: base.dataDir, error: error.code };
   }
-  const rendererPath = pending.mode === 'rollback'
-    ? pending.rendererSnapshotPath
-    : path.join(pending.stagingDataDir, '.settings', 'renderer-restore.json');
+  if (!pending) return { rendererRestorePayload: null, restored: false, dataDir: base.dataDir };
+  // Persisted progress cannot prove that the installed directory still belongs to this restore.
+  // Keep this outside automatic rollback so an unknown live directory remains untouched.
+  if ((pending.step === 'swapping' && pending.completedSwaps?.dataDir)
+    || pending.step === 'rebinding' || pending.step === 'done') {
+    if (!(await hasExpectedRestoredDataIdentity(base.dataDir, pending))) {
+      throw codedError('RESTORE_IDENTITY_MISMATCH', 'Cannot verify the installed data directory. Restore files were preserved.');
+    }
+  }
+  if (pending.step === 'rolled-back') {
+    await cleanupPendingRestoreArtifacts(base, pending);
+    return {
+      rendererRestorePayload: readJsonSync(path.join(base.dataDir, '.settings', 'renderer-restore.json'), null),
+      restored: false,
+      rolledBack: true,
+      dataDir: base.dataDir,
+      restoreId: pending.restoreId,
+    };
+  }
+  if (pending.step === 'rolling-back' || pending.step === 'rollback-failed') {
+    const resumeError = codedError(
+      pending.originalFailure?.code || 'RESTORE_APPLY_FAILED',
+      pending.originalFailure?.message || 'Previous restore failed and requires rollback completion',
+    );
+    const rollbackOutcome = await rollbackFailedRestore(base, pending, resumeError, {
+      dialog,
+      onError,
+      moveDir: rollbackMoveDir,
+    });
+    if (!rollbackOutcome.ok) {
+      throw rollbackOutcome.error || codedError('ROLLBACK_FAILED', 'Backup restore rollback did not complete cleanly');
+    }
+    return {
+      rendererRestorePayload: readJsonSync(path.join(base.dataDir, '.settings', 'renderer-restore.json'), null),
+      restored: false,
+      rolledBack: true,
+      dataDir: base.dataDir,
+      restoreId: pending.restoreId,
+    };
+  }
   try {
     ensureCompletedSwaps(pending);
-    if (marker) await marker(base.dataDir);
     if (pending.step === 'prepared') {
       if (!(await exists(pending.stagingDataDir))) throw codedError('STAGING_MISSING', 'Restore staging data is missing');
       if (await exists(pending.oldDataDir)) pending.oldDataDir = await ensureUniquePreImportPath(pending.oldDataDir);
@@ -1703,16 +1958,52 @@ async function applyPendingBackupRestore(
     }
     if (pending.step === 'swapping') {
       if (!pending.completedSwaps.dataDir) {
-        if (await exists(base.dataDir) && !(await exists(pending.oldDataDir))) {
-          await moveDir(base.dataDir, pending.oldDataDir);
-          if (pending.mode !== 'rollback') {
-            await writePreImportMarker(pending.oldDataDir, 'data', pending.restoreId, buildDataPreImportMetadata(pending));
+        const oldExists = await exists(pending.oldDataDir);
+        const stagingExists = await exists(pending.stagingDataDir);
+        const liveExists = await exists(base.dataDir);
+        if (!oldExists && !stagingExists && pending.restoreStageMarker) {
+          if (!(await hasExpectedRestoredDataIdentity(base.dataDir, pending))) {
+            throw codedError('RESTORE_IDENTITY_MISMATCH', 'Cannot identify installed staging after an interrupted swap');
+          }
+          pending.originalDataDirWasEmpty = true;
+        } else if (liveExists) {
+          if (!oldExists) {
+            if (await isEmptyOrMarkerOnlyDataDir(base.dataDir) && stagingExists) {
+              pending.originalDataDirWasEmpty = true;
+              await persistStep(base, pending, 'swapping');
+              await removeEmptyOrMarkerOnlyDataDir(base.dataDir);
+            } else {
+              await moveDir(base.dataDir, pending.oldDataDir);
+              if (pending.mode !== 'rollback') {
+                await writePreImportMarker(pending.oldDataDir, 'data', pending.restoreId, buildDataPreImportMetadata(pending));
+              }
+            }
+          } else if (stagingExists) {
+            if (await isEmptyOrMarkerOnlyDataDir(base.dataDir)) {
+              await removeEmptyOrMarkerOnlyDataDir(base.dataDir);
+            } else {
+              throw codedError(
+                'RESTORE_APPLY_FAILED',
+                'Cannot resume data directory swap: target dataDir is populated while both oldDataDir and stagingDataDir exist',
+              );
+            }
+          } else if (!(await hasExpectedRestoredDataIdentity(base.dataDir, pending))) {
+            throw codedError(
+              'RESTORE_APPLY_FAILED',
+              'Target data directory failed restored directory identity verification',
+            );
           }
         }
-        if (!(await exists(base.dataDir)) && await exists(pending.stagingDataDir)) {
+        if (!(await exists(base.dataDir)) && stagingExists) {
+          if (!oldExists && !liveExists && !pending.originalDataDirWasEmpty) {
+            pending.originalDataDirWasEmpty = true;
+            await persistStep(base, pending, 'swapping');
+          }
           await moveDir(pending.stagingDataDir, base.dataDir);
         }
-        if (!(await exists(base.dataDir))) throw codedError('RESTORE_APPLY_FAILED', 'Neither the new nor old data directory is available');
+        if (!(await exists(base.dataDir)) || !(await hasExpectedRestoredDataIdentity(base.dataDir, pending))) {
+          throw codedError('RESTORE_APPLY_FAILED', 'Neither a verified restored data directory nor the previous data directory is available');
+        }
         pending.completedSwaps.dataDir = true;
         await persistStep(base, pending, 'swapping');
       }
@@ -1798,6 +2089,7 @@ async function applyPendingBackupRestore(
         });
         await writeJsonAtomic(historyPath, records.slice(0, 5));
       }
+      await fsp.rm(path.join(base.dataDir, '.settings', RESTORE_STAGE_MARKER_FILE), { force: true }).catch(() => {});
       if (pending.mode === 'rollback') {
         await fsp.rm(path.join(base.dataDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
         if (pending.rollbackLibraryDir) {
@@ -1820,8 +2112,12 @@ async function applyPendingBackupRestore(
       if (marker) await marker(base.dataDir);
       return { rendererRestorePayload, restored: true, dataDir: base.dataDir, restoreId: pending.restoreId };
     }
-    return { rendererRestorePayload: readJsonSync(rendererPath, null), restored: true, dataDir: base.dataDir, restoreId: pending.restoreId };
+    throw codedError(
+      'INVALID_RESTORE_STEP',
+      `Unhandled pending restore step: ${String(pending.step)}`,
+    );
   } catch (error) {
+    if (error.code === 'RESTORE_IDENTITY_MISMATCH') throw error;
     await rollbackFailedRestore(base, pending, error, { dialog, onError, moveDir: rollbackMoveDir });
     throw error;
   }
@@ -1895,6 +2191,26 @@ async function repairRestoredBackupPaths(appPaths) {
   return { repaired: true, ...result };
 }
 
+async function cleanupPendingRestoreArtifacts(base, pending) {
+  if (pending.mode === 'rollback') {
+    const rollbackTargetDir = pending.restoreDir || pending.stagingDataDir;
+    if (rollbackTargetDir) {
+      const markerPath = path.join(rollbackTargetDir, '.settings', RESTORE_STAGE_MARKER_FILE);
+      const stageMarker = readJsonSync(markerPath, null);
+      if (isRecord(stageMarker) && stageMarker.restoreId === pending.restoreId) {
+        await fsp.rm(markerPath, { force: true }).catch(() => {});
+      }
+    }
+  } else {
+    await scrubPlaintextSecretsInDir(pending.stagingDataDir).catch(() => {});
+  }
+  await removeAssetStages(pending);
+  if (pending.stagingDir) {
+    await fsp.rm(pending.stagingDir, { recursive: true, force: true }).catch(() => {});
+  }
+  await fsp.rm(base.pendingPath, { force: true }).catch(() => {});
+}
+
 /**
  * @param {any} base
  * @param {any} pending
@@ -1903,29 +2219,104 @@ async function repairRestoredBackupPaths(appPaths) {
  */
 async function rollbackFailedRestore(base, pending, error, { dialog, onError, moveDir = moveDirectory } = {}) {
   const swaps = ensureCompletedSwaps(pending);
+  const rollbackProgress = ensureRollbackProgress(pending);
   const failedDir = `${base.dataDir}.failed-${pending.restoreId}`;
-  const dataPartiallyDisplaced = !(await exists(base.dataDir))
-    && Boolean(pending.oldDataDir && await exists(pending.oldDataDir));
-  const dataWasSwapped = swaps.dataDir || dataPartiallyDisplaced;
+  const dataWasSwapped = swaps.dataDir === true
+    || pending.rollbackDataWasSwapped === true
+    || Boolean(pending.oldDataDir && await exists(pending.oldDataDir))
+    || (pending.restoreStageMarker === true
+      && await hasExpectedRestoredDataIdentity(base.dataDir, pending));
+  pending.rollbackDataWasSwapped = dataWasSwapped;
+  if (!isRecord(pending.originalFailure)) {
+    pending.originalFailure = {
+      code: error?.code || 'RESTORE_APPLY_FAILED',
+      message: error?.message || String(error),
+      failedAtStep: pending.step,
+    };
+  }
   let firstRollbackError = null;
-  const runRollbackStep = async (fn) => {
+  const runRollbackStep = async (assetKey, fn) => {
+    if (rollbackProgress[assetKey] === true) return;
     try {
       await fn();
+      rollbackProgress[assetKey] = true;
+      await persistStep(base, pending, 'rolling-back');
     } catch (stepError) {
       if (!firstRollbackError) firstRollbackError = stepError;
     }
   };
 
+  const rollbackDataDirectory = async () => {
+    const liveExists = await exists(base.dataDir);
+    const liveEmptyOrMarkerOnly = liveExists && await isEmptyOrMarkerOnlyDataDir(base.dataDir);
+    const oldExists = Boolean(pending.oldDataDir && await exists(pending.oldDataDir));
+    const liveIsThisRestore = await hasExpectedRestoredDataIdentity(base.dataDir, pending);
+    const originalSelectedDir = pending.restoreDir || pending.stagingDataDir;
+    if (!oldExists && pending.originalDataDirWasEmpty === true) {
+      if (liveIsThisRestore) {
+        if (pending.mode === 'import') {
+          await scrubPlaintextSecretsInDir(base.dataDir);
+          await moveDir(base.dataDir, await ensureUniqueSiblingPath(failedDir));
+        } else {
+          if (!originalSelectedDir || await exists(originalSelectedDir)) {
+            throw codedError('ROLLBACK_FAILED', 'Rollback target cannot safely return to originalSelectedDir');
+          }
+          await moveDir(base.dataDir, originalSelectedDir);
+        }
+      } else if (liveExists && !liveEmptyOrMarkerOnly) {
+        throw codedError('ROLLBACK_FAILED', 'Cannot replace unknown live data with an empty directory');
+      }
+      await fsp.mkdir(base.dataDir, { recursive: true });
+      return;
+    }
+    if (!oldExists) {
+      const originalAlreadyRestored = liveExists && !liveEmptyOrMarkerOnly
+        && (pending.mode === 'import' ? !liveIsThisRestore
+          : Boolean(originalSelectedDir && await exists(originalSelectedDir) && !liveIsThisRestore));
+      if (!originalAlreadyRestored) {
+        throw codedError('ROLLBACK_FAILED', 'Original data directory is missing and live data cannot be confirmed restored');
+      }
+    } else {
+      if (liveExists && !liveEmptyOrMarkerOnly) {
+        if (pending.mode === 'import') {
+          if (!liveIsThisRestore) {
+            throw codedError('ROLLBACK_FAILED', 'Live data identity does not match this restoreId while oldDataDir still exists');
+          }
+          await scrubPlaintextSecretsInDir(base.dataDir);
+          await moveDir(base.dataDir, await ensureUniqueSiblingPath(failedDir));
+        } else {
+          if (!liveIsThisRestore) {
+            throw codedError('ROLLBACK_FAILED', 'Live data identity does not match this rollback restoreId while oldDataDir still exists');
+          }
+          if (!originalSelectedDir || await exists(originalSelectedDir)) {
+            throw codedError('ROLLBACK_FAILED', 'Rollback target cannot safely return to originalSelectedDir');
+          }
+          await moveDir(base.dataDir, originalSelectedDir);
+        }
+      } else if (liveExists) {
+        await removeEmptyOrMarkerOnlyDataDir(base.dataDir);
+      }
+      await moveDir(pending.oldDataDir, base.dataDir);
+    }
+    await fsp.rm(path.join(base.dataDir, PRE_IMPORT_MARKER_FILE), { force: true });
+  };
+
+  let displacedTranslatedDir = '';
+  let displacedLibraryDir = '';
+  let rollbackSucceeded = false;
+
   try {
+    await persistStep(base, pending, 'rolling-back');
+
     if (pending.mode === 'rollback') {
       // Strictly reverse order of completedSwaps: translatedPdfDir -> libraryStorageDir -> dataDir
       const translatedDestination = pending.rollbackTranslatedDestination || pending.targets?.translatedPdfDir || '';
       const displacedTranslatedTarget = pending.rollbackDisplacedTranslatedTarget
         || (pending.rollbackTranslatedPdfDir ? translatedDestination : (pending.rollbackCurrentTranslatedPdfDir || translatedDestination));
-      const displacedTranslatedDir = pending.rollbackDisplacedTranslatedDir
+      displacedTranslatedDir = pending.rollbackDisplacedTranslatedDir
         || (displacedTranslatedTarget ? `${displacedTranslatedTarget}.rolledback-${pending.restoreId}` : '');
       if (swaps.translatedPdfDir || (displacedTranslatedDir && await exists(displacedTranslatedDir))) {
-        await runRollbackStep(async () => {
+        await runRollbackStep('translatedPdfDir', async () => {
           if (
             pending.rollbackTranslatedPdfDir
             && translatedDestination
@@ -1943,15 +2334,17 @@ async function rollbackFailedRestore(base, pending, error, { dialog, onError, mo
             await moveDir(displacedTranslatedDir, displacedTranslatedTarget);
           }
         });
+      } else {
+        rollbackProgress.translatedPdfDir = true;
       }
 
       const libraryDestination = pending.rollbackLibraryDestination || pending.targets?.libraryStorageDir || '';
       const displacedLibraryTarget = pending.rollbackDisplacedLibraryTarget
         || (pending.rollbackLibraryDir ? libraryDestination : (pending.rollbackCurrentLibraryDir || libraryDestination));
-      const displacedLibraryDir = pending.rollbackDisplacedLibraryDir
+      displacedLibraryDir = pending.rollbackDisplacedLibraryDir
         || (displacedLibraryTarget ? `${displacedLibraryTarget}.rolledback-${pending.restoreId}` : '');
       if (swaps.libraryStorageDir || (displacedLibraryDir && await exists(displacedLibraryDir))) {
-        await runRollbackStep(async () => {
+        await runRollbackStep('libraryStorageDir', async () => {
           if (
             pending.rollbackLibraryDir
             && libraryDestination
@@ -1969,91 +2362,147 @@ async function rollbackFailedRestore(base, pending, error, { dialog, onError, mo
             await moveDir(displacedLibraryDir, displacedLibraryTarget);
           }
         });
+      } else {
+        rollbackProgress.libraryStorageDir = true;
       }
 
       if (dataWasSwapped) {
-        const originalSelectedDir = pending.restoreDir || pending.stagingDataDir;
-        await runRollbackStep(async () => {
-          if (await exists(base.dataDir) && originalSelectedDir && !(await exists(originalSelectedDir))) {
-            await moveDir(base.dataDir, originalSelectedDir);
-          }
-          if (!(await exists(base.dataDir)) && pending.oldDataDir && await exists(pending.oldDataDir)) {
-            await moveDir(pending.oldDataDir, base.dataDir);
-            await fsp.rm(path.join(base.dataDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
-          }
-        });
+        await runRollbackStep('dataDir', rollbackDataDirectory);
+      } else {
+        rollbackProgress.dataDir = true;
       }
     } else {
       // Import mode: strictly reverse order of completedSwaps: translatedPdfDir -> libraryStorageDir -> dataDir
       if (swaps.translatedPdfDir) {
-        await runRollbackStep(async () => {
+        await runRollbackStep('translatedPdfDir', async () => {
           if (pending.oldTranslatedPdfDir && await exists(pending.oldTranslatedPdfDir)) {
             if (await exists(pending.targets.translatedPdfDir)) {
-              await moveDir(pending.targets.translatedPdfDir, `${pending.targets.translatedPdfDir}.failed-${pending.restoreId}`);
+              const targetFailed = await ensureUniqueSiblingPath(`${pending.targets.translatedPdfDir}.failed-${pending.restoreId}`);
+              await moveDir(pending.targets.translatedPdfDir, targetFailed);
             }
             await moveDir(pending.oldTranslatedPdfDir, pending.targets.translatedPdfDir);
             await fsp.rm(path.join(pending.targets.translatedPdfDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
           }
         });
+      } else {
+        rollbackProgress.translatedPdfDir = true;
       }
 
       if (swaps.libraryStorageDir) {
-        await runRollbackStep(async () => {
+        await runRollbackStep('libraryStorageDir', async () => {
           if (pending.oldLibraryDir && await exists(pending.oldLibraryDir)) {
             if (await exists(pending.targets.libraryStorageDir)) {
-              await moveDir(pending.targets.libraryStorageDir, `${pending.targets.libraryStorageDir}.failed-${pending.restoreId}`);
+              const targetFailed = await ensureUniqueSiblingPath(`${pending.targets.libraryStorageDir}.failed-${pending.restoreId}`);
+              await moveDir(pending.targets.libraryStorageDir, targetFailed);
             }
             await moveDir(pending.oldLibraryDir, pending.targets.libraryStorageDir);
             await fsp.rm(path.join(pending.targets.libraryStorageDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
           }
         });
+      } else {
+        rollbackProgress.libraryStorageDir = true;
       }
 
       if (dataWasSwapped) {
-        await runRollbackStep(async () => {
-          if (await exists(base.dataDir)) {
-            await scrubPlaintextSecretsInDir(base.dataDir).catch(() => {});
-            if (!(await exists(failedDir))) {
-              await moveDir(base.dataDir, failedDir);
-            }
-            await scrubPlaintextSecretsInDir(failedDir).catch(() => {});
-          }
-          if (!(await exists(base.dataDir)) && pending.oldDataDir && await exists(pending.oldDataDir)) {
-            await moveDir(pending.oldDataDir, base.dataDir);
-            await fsp.rm(path.join(base.dataDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
-          }
-        });
+        await runRollbackStep('dataDir', rollbackDataDirectory);
+      } else {
+        rollbackProgress.dataDir = true;
       }
     }
 
-    const restoreError = {
-      code: error.code || 'RESTORE_APPLY_FAILED',
-      message: error.message,
-      restoreId: pending.restoreId,
-      dataWasSwapped,
-    };
-    await writeJsonAtomic(path.join(base.dataDir, '.settings', 'restore-error.json'), restoreError).catch(() => {});
-    await fsp.rm(path.join(base.dataDir, '.settings', 'renderer-restore.json'), { force: true }).catch(() => {});
-    if (pending.mode !== 'rollback' && dataWasSwapped && pending.rendererSnapshotPath && await exists(pending.rendererSnapshotPath)) {
-      const snapshot = readJsonSync(pending.rendererSnapshotPath, {});
-      const rollbackPayload = {
-        restoreId: crypto.randomUUID(), mode: 'rollback', state: isRecord(snapshot) ? snapshot : {},
-        pathMap: {}, rootMap: {}, warnings: [{ code: 'RESTORE_ROLLED_BACK' }],
-      };
-      await writeJsonAtomic(path.join(base.dataDir, '.settings', 'renderer-restore.json'), rollbackPayload);
+    // Verify original data is actually restored before declaring rollback complete.
+    let verifiedRestored = firstRollbackError === null
+      && rollbackProgress.translatedPdfDir === true
+      && rollbackProgress.libraryStorageDir === true
+      && rollbackProgress.dataDir === true;
+    if (verifiedRestored && dataWasSwapped) {
+      const liveDataPresent = await exists(base.dataDir);
+      const oldDataStillDisplaced = Boolean(pending.oldDataDir && await exists(pending.oldDataDir));
+      if (!liveDataPresent || oldDataStillDisplaced) {
+        verifiedRestored = false;
+        rollbackProgress.dataDir = false;
+        firstRollbackError = codedError(
+          'ROLLBACK_FAILED',
+          'Original data directory was not restored after rollback attempt',
+        );
+      }
     }
-    if (firstRollbackError && onError) await onError(firstRollbackError);
+    if (verifiedRestored && pending.mode !== 'rollback') {
+      if (swaps.libraryStorageDir && pending.oldLibraryDir && await exists(pending.oldLibraryDir)) {
+        verifiedRestored = false;
+        rollbackProgress.libraryStorageDir = false;
+        firstRollbackError = codedError('ROLLBACK_FAILED', 'Original library directory was not restored after rollback attempt');
+      }
+      if (verifiedRestored && swaps.translatedPdfDir && pending.oldTranslatedPdfDir && await exists(pending.oldTranslatedPdfDir)) {
+        verifiedRestored = false;
+        rollbackProgress.translatedPdfDir = false;
+        firstRollbackError = codedError('ROLLBACK_FAILED', 'Original translated PDF directory was not restored after rollback attempt');
+      }
+    } else if (verifiedRestored && pending.mode === 'rollback') {
+      if (displacedLibraryDir && await exists(displacedLibraryDir)) {
+        verifiedRestored = false;
+        rollbackProgress.libraryStorageDir = false;
+        firstRollbackError = codedError('ROLLBACK_FAILED', 'Displaced library directory was not restored after rollback attempt');
+      }
+      if (verifiedRestored && displacedTranslatedDir && await exists(displacedTranslatedDir)) {
+        verifiedRestored = false;
+        rollbackProgress.translatedPdfDir = false;
+        firstRollbackError = codedError('ROLLBACK_FAILED', 'Displaced translated PDF directory was not restored after rollback attempt');
+      }
+    }
+
+    rollbackSucceeded = verifiedRestored;
+
+    if (rollbackSucceeded) {
+      const restoreError = {
+        code: error?.code || 'RESTORE_APPLY_FAILED',
+        message: error?.message || String(error),
+        restoreId: pending.restoreId,
+        dataWasSwapped,
+      };
+      await writeJsonAtomic(path.join(base.dataDir, '.settings', 'restore-error.json'), restoreError).catch(() => {});
+      await fsp.rm(path.join(base.dataDir, '.settings', 'renderer-restore.json'), { force: true }).catch(() => {});
+      if (pending.mode !== 'rollback' && dataWasSwapped && pending.rendererSnapshotPath && await exists(pending.rendererSnapshotPath)) {
+        const snapshot = readJsonSync(pending.rendererSnapshotPath, {});
+        const rollbackPayload = {
+          restoreId: crypto.randomUUID(), mode: 'rollback', state: isRecord(snapshot) ? snapshot : {},
+          pathMap: {}, rootMap: {}, warnings: [{ code: 'RESTORE_ROLLED_BACK' }],
+        };
+        await writeJsonAtomic(path.join(base.dataDir, '.settings', 'renderer-restore.json'), rollbackPayload);
+      }
+      await persistStep(base, pending, 'rolled-back');
+    } else {
+      const effectiveError = firstRollbackError || codedError('ROLLBACK_FAILED', 'Backup restore rollback failed');
+      pending.lastRollbackError = {
+        code: effectiveError.code || 'ROLLBACK_FAILED',
+        message: effectiveError.message || String(effectiveError),
+        at: new Date().toISOString(),
+      };
+      await persistStep(base, pending, 'rollback-failed');
+      if (onError) await onError(effectiveError);
+    }
   } catch (rollbackError) {
+    rollbackSucceeded = false;
+    if (!firstRollbackError) firstRollbackError = rollbackError;
+    pending.lastRollbackError = {
+      code: rollbackError?.code || 'ROLLBACK_FAILED',
+      message: rollbackError?.message || String(rollbackError),
+      at: new Date().toISOString(),
+    };
+    await persistStep(base, pending, 'rollback-failed').catch(() => {});
     if (onError) await onError(rollbackError);
   } finally {
-    if (pending.mode !== 'rollback') {
-      await scrubPlaintextSecretsInDir(pending.stagingDataDir).catch(() => {});
+    if (rollbackSucceeded) {
+      await cleanupPendingRestoreArtifacts(base, pending);
     }
-    await removeAssetStages(pending);
-    await fsp.rm(pending.stagingDir, { recursive: true, force: true }).catch(() => {});
-    await fsp.rm(base.pendingPath, { force: true }).catch(() => {});
   }
-  if (dialog?.showErrorBox) dialog.showErrorBox('PaperQuay restore failed', `The previous data was restored when possible. Details: ${error.message}`);
+  if (dialog?.showErrorBox) {
+    const summaryMessage = rollbackSucceeded
+      ? `The previous data was restored when possible. Details: ${error?.message || String(error)}`
+      : `Rollback did not finish cleanly; pending.json was preserved so PaperQuay can retry recovery on next launch. Details: ${(firstRollbackError || error)?.message || String(error)}`;
+    dialog.showErrorBox('PaperQuay restore failed', summaryMessage);
+  }
+  return { ok: rollbackSucceeded, error: rollbackSucceeded ? null : (firstRollbackError || codedError('ROLLBACK_FAILED', 'Backup restore rollback failed')) };
 }
 
 /**
@@ -2104,46 +2553,72 @@ async function prepareRollback(context, { oldDataDir, currentRendererState = {} 
   const restoreId = `rollback-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const currentDataDir = `${base.dataDir}.rolledback-${restoreId}`;
   const rendererSnapshotPath = path.join(selected, '.settings', 'renderer-local-storage.pre-import.json');
+  const stageMarkerPath = path.join(selected, '.settings', RESTORE_STAGE_MARKER_FILE);
+  if (await exists(stageMarkerPath)) {
+    throw codedError('RESTORE_LOCK_CONFLICT', 'Selected rollback directory already contains an active restore stage marker');
+  }
+  const rollbackSourceRestoreId = isRecord(marker) && typeof marker.restoreId === 'string' && marker.restoreId.trim()
+    ? marker.restoreId.trim()
+    : null;
   const stagingDir = path.join(base.restoreRoot, restoreId);
-  await fsp.mkdir(stagingDir, { recursive: true, mode: 0o700 });
-  if (!(await exists(rendererSnapshotPath))) await writeJsonAtomic(rendererSnapshotPath, currentRendererState);
-  const pending = sealPending({
-    version: 1,
-    restoreId,
-    createdAt: new Date().toISOString(),
-    mode: 'rollback',
-    step: 'prepared',
-    completedSwaps: {
-      dataDir: false,
-      libraryStorageDir: false,
-      translatedPdfDir: false,
-    },
-    stagingDir,
-    stagingDataDir: selected,
-    stagingAssetsDir: path.join(path.dirname(selected), `.pq-rollback-${restoreId}`),
-    rendererSnapshotPath,
-    oldDataDir: currentDataDir,
-    restoreDir: selected,
-    targets: {
-      dataDir: base.dataDir,
-      libraryStorageDir: restoreLibraryDir,
-      translatedPdfDir: restoreTranslatedDir,
-      mineruCacheDir: base.mineruCacheDir,
-      remotePdfDownloadDir: base.remotePdfDownloadDir,
-      notesVaultDir: restoreVaultDir,
-    },
-    rollbackCurrentLibraryDir,
-    rollbackLibraryDir,
-    rollbackLibraryDestination,
-    rollbackCurrentTranslatedPdfDir,
-    rollbackTranslatedPdfDir,
-    rollbackTranslatedDestination,
-    previous,
-    warnings: [],
-    restorePayload: { restoreId, mode: 'rollback', state: readJsonSync(rendererSnapshotPath, {}), pathMap: {}, rootMap: {}, warnings: [] },
-  });
-  await writeJsonAtomic(base.pendingPath, pending);
-  return { ok: true, restoreId, restartRequired: true };
+  try {
+    await fsp.mkdir(stagingDir, { recursive: true, mode: 0o700 });
+    if (!(await exists(rendererSnapshotPath))) await writeJsonAtomic(rendererSnapshotPath, currentRendererState);
+    await writeJsonAtomic(stageMarkerPath, {
+      restoreId,
+      mode: 'rollback',
+      createdAt: new Date().toISOString(),
+    });
+    const pending = sealPending({
+      version: 1,
+      restoreId,
+      createdAt: new Date().toISOString(),
+      mode: 'rollback',
+      step: 'prepared',
+      restoreStageMarker: true,
+      rollbackSourceRestoreId,
+      completedSwaps: {
+        dataDir: false,
+        libraryStorageDir: false,
+        translatedPdfDir: false,
+      },
+      stagingDir,
+      stagingDataDir: selected,
+      stagingAssetsDir: path.join(path.dirname(selected), `.pq-rollback-${restoreId}`),
+      rendererSnapshotPath,
+      oldDataDir: currentDataDir,
+      restoreDir: selected,
+      targets: {
+        dataDir: base.dataDir,
+        libraryStorageDir: restoreLibraryDir,
+        translatedPdfDir: restoreTranslatedDir,
+        mineruCacheDir: base.mineruCacheDir,
+        remotePdfDownloadDir: base.remotePdfDownloadDir,
+        notesVaultDir: restoreVaultDir,
+      },
+      rollbackCurrentLibraryDir,
+      rollbackLibraryDir,
+      rollbackLibraryDestination,
+      rollbackCurrentTranslatedPdfDir,
+      rollbackTranslatedPdfDir,
+      rollbackTranslatedDestination,
+      previous,
+      warnings: [],
+      restorePayload: { restoreId, mode: 'rollback', state: readJsonSync(rendererSnapshotPath, {}), pathMap: {}, rootMap: {}, warnings: [] },
+    });
+    await writeJsonAtomic(base.pendingPath, pending);
+    return { ok: true, restoreId, restartRequired: true };
+  } catch (error) {
+    const pendingRemainsPublished = await retractPublishedPendingIfMatches(base.pendingPath, restoreId);
+    if (!pendingRemainsPublished) {
+      const existingStageMarker = readJsonSync(stageMarkerPath, null);
+      if (isRecord(existingStageMarker) && existingStageMarker.restoreId === restoreId) {
+        await fsp.rm(stageMarkerPath, { force: true }).catch(() => {});
+      }
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+    throw error;
+  }
 }
 
 function getRendererRestorePayload(appPaths, { maxAgeMs = 7 * 24 * 60 * 60 * 1000, now = Date.now() } = {}) {
@@ -2164,7 +2639,6 @@ function getRendererRestorePayload(appPaths, { maxAgeMs = 7 * 24 * 60 * 60 * 100
 
 function getBackupStatus(context) {
   const base = rootPaths(getAppPaths(context));
-  const pending = readJsonSync(base.pendingPath, null);
   const history = readJsonSync(path.join(base.dataDir, '.settings', 'backup-history.json'), []);
   const currentSummary = readJsonSync(path.join(base.dataDir, '.settings', 'restore-summary.json'), {});
   const oldDataDirs = [];
@@ -2206,7 +2680,7 @@ function getBackupStatus(context) {
     oldDataDirDetails.push({ path: target, kind, ...(Number.isFinite(Number(bytes)) ? { bytes: Number(bytes), sizeBytes: Number(bytes) } : {}), createdAt });
   }
   return {
-    pendingRestore: Boolean(pending),
+    pendingRestore: hasPendingBackupRestore(base),
     lastExport: Array.isArray(history) ? history.find((item) => item.direction === 'export') || null : null,
     lastRestore: Array.isArray(history) ? history.find((item) => item.direction === 'import' || item.direction === 'rollback') || null : null,
     history: Array.isArray(history) ? history.slice(0, 5) : [],

@@ -91,6 +91,11 @@ function buildQaMessages(options = {}) {
     ? buildHtmlVisualQaPrompt(options)
     : buildMarkdownQaPrompt(options);
 
+  const lockedSectionContent = cleanString(
+    options.lockedSectionContent
+    || options.adaptiveRetrieval?.lockedSectionContent,
+  );
+
   const isMultiPaperScope = options.qaScopeMode === 'selected' || options.qaScopeMode === 'library';
   const contextParts = [];
   const title = cleanString(options.title);
@@ -105,7 +110,14 @@ function buildQaMessages(options = {}) {
   if (directiveContext) {
     contextParts.push(`Pinned Direct Context:\n${directiveContext}`);
   }
-  contextParts.push(`Context:\n${documentContext(options)}`);
+  let docText = documentContext(options);
+  if (lockedSectionContent && typeof docText === 'string' && docText.trim().startsWith(lockedSectionContent)) {
+    // Defense-in-depth: never duplicate the locked chapter body inside per-turn context.
+    docText = docText.trim().slice(lockedSectionContent.length).trimStart();
+  }
+  if (docText || !lockedSectionContent) {
+    contextParts.push(`Context:\n${docText}`);
+  }
   const contextBlock = contextParts.join('\n\n');
 
   const historyMessages = [];
@@ -140,15 +152,31 @@ function buildQaMessages(options = {}) {
 
   if (lastUserIndex >= 0) {
     const target = historyMessages[lastUserIndex];
-    target.content = target.content
-      ? `${contextBlock}\n\nUser Question:\n${target.content}`
-      : contextBlock;
-  } else {
+    if (contextBlock) {
+      target.content = target.content
+        ? `${contextBlock}\n\nUser Question:\n${target.content}`
+        : contextBlock;
+    }
+  } else if (contextBlock) {
     historyMessages.push({ role: 'user', content: contextBlock });
   }
 
+  // Place locked single-chapter content ONCE in a fixed pre-history user/assistant context pair
+  // so it stays at a deterministic prefix position across turns without role-alternation errors
+  // and without duplicating into system instructions or per-turn user messages.
+  const preHistoryMessages = lockedSectionContent
+    ? [
+        { role: 'user', content: lockedSectionContent },
+        {
+          role: 'assistant',
+          content: 'Understood. I have loaded the locked chapter context and will prioritize it across turns.',
+        },
+      ]
+    : [];
+
   return [
     { role: 'system', content: systemPrompt },
+    ...preHistoryMessages,
     ...historyMessages,
   ];
 }

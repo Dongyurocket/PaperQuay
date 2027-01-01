@@ -16,6 +16,7 @@ const DEFAULT_CHAT_TIMEOUT_MS = 120_000;
 const DEFAULT_OPENAI_MAX_RETRIES = 2;
 const DEFAULT_OPENAI_RETRY_DELAY_MS = 400;
 const MAX_RETRY_AFTER_MS = 5_000;
+const MAX_STRUCTURED_RETRY_AFTER_MS = 30_000;
 const DEFAULT_EMBEDDING_MAX_RETRIES = 5;
 const DEFAULT_EMBEDDING_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_EMBEDDING_RETRY_MAX_DELAY_MS = 16_000;
@@ -164,7 +165,13 @@ function modelRequestError(error, endpoint, signal) {
   const timeout = error?.name === 'TimeoutError' || code === 'ETIMEDOUT';
   const kind = timeout ? 'AGENT_MODEL_TIMEOUT' : 'AGENT_MODEL_NETWORK_ERROR';
   const codeSuffix = code ? ` (${code})` : '';
-  return new Error(`${kind}${codeSuffix}: Unable to reach ${safeEndpointOrigin(endpoint)}.`);
+  /** @type {Error & { retryable?: boolean }} */
+  const wrapped = new Error(`${kind}${codeSuffix}: Unable to reach ${safeEndpointOrigin(endpoint)}.`);
+  if (timeout) {
+    wrapped.name = 'TimeoutError';
+    wrapped.retryable = true;
+  }
+  return wrapped;
 }
 
 /** @param {unknown} baseUrl */
@@ -182,13 +189,45 @@ function modelsEndpoint(baseUrl) {
 }
 
 /**
+ * Build a structured HTTP transport error carrying `httpStatus`, `retryable`,
+ * and parsed `retryAfterMs` metadata for downstream schedulers (e.g. AIMD).
+ *
+ * @param {Response} response
+ * @param {string} label
+ * @param {string} errorText
+ * @param {number} [maxRetryAfterMs]
+ * @returns {Error & { httpStatus?: number; status?: number; retryable?: boolean; retryAfterMs?: number }}
+ */
+function createOpenAiHttpError(
+  response,
+  label,
+  errorText,
+  maxRetryAfterMs = MAX_STRUCTURED_RETRY_AFTER_MS,
+) {
+  const status = Number(response?.status) || 0;
+  const retryable = isRetryableHttpStatus(status);
+  const retryAfterMs = (status === 429 || status === 503)
+    ? parseRetryAfterMs(response, maxRetryAfterMs)
+    : 0;
+  /** @type {Error & { httpStatus?: number; status?: number; retryable?: boolean; retryAfterMs?: number }} */
+  const error = new Error(`${label} HTTP ${status}: ${errorText}`);
+  error.httpStatus = status;
+  error.status = status;
+  error.retryable = retryable;
+  if (retryAfterMs > 0) {
+    error.retryAfterMs = retryAfterMs;
+  }
+  return error;
+}
+
+/**
  * @param {Response} response
  * @param {string} label
  */
 async function readRequestJson(response, label) {
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(`${label} HTTP ${response.status}: ${text}`);
+    throw createOpenAiHttpError(response, label, text);
   }
 
   try {
@@ -406,7 +445,15 @@ async function openAiChat(options, messages, extra = {}) {
 
     try {
       if (!response.ok) {
-        const errorText = await response.text().catch(() => '');
+        let errorText = '';
+        try {
+          errorText = await response.text();
+        } catch (readError) {
+          if (timedOut || extra.signal?.aborted) {
+            throw readError;
+          }
+          errorText = '';
+        }
         if (hasJsonObjectFormat && !downgradedJsonFormat && shouldDowngradeJsonObjectFormat(response.status, errorText)) {
           downgradedJsonFormat = true;
           const { responseFormat: _dropped, ...restExtra } = currentExtra;
@@ -415,14 +462,25 @@ async function openAiChat(options, messages, extra = {}) {
         }
         if (isRetryableHttpStatus(response.status) && attempt < maxRetries) {
           const retryAfterMs = parseRetryAfterMs(response);
+          if (timeoutTimer) clearTimeout(timeoutTimer);
           attempt += 1;
           await waitWithSignal(retryAfterMs || retryDelayMs * 2 ** (attempt - 1), extra.signal);
           continue;
         }
-        throw new Error(`${label} HTTP ${response.status}: ${errorText}`);
+        throw createOpenAiHttpError(response, label, errorText);
       }
 
       return await readRequestJson(response, label);
+    } catch (error) {
+      if (extra.signal?.aborted) {
+        throw modelRequestError(error, endpoint, extra.signal);
+      }
+      if (timedOut) {
+        const timeoutErr = new Error('Timeout');
+        timeoutErr.name = 'TimeoutError';
+        throw modelRequestError(timeoutErr, endpoint, extra.signal);
+      }
+      throw error;
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
     }
@@ -562,17 +620,10 @@ async function embedTexts(texts, embedding, extra = {}) {
       if (externalSignal?.aborted) {
         throw createEmbeddingCancelledError();
       }
-      const retryAfterMs = response.status === 429
-        ? parseRetryAfterMs(response, maxRetryAfterMs)
-        : 0;
-      /** @type {Error & { status?: number; retryAfterMs?: number; code?: string }} */
-      const httpError = new Error(`Embedding HTTP ${response.status}: ${errorText}`);
-      httpError.status = response.status;
+      /** @type {Error & { httpStatus?: number; status?: number; retryable?: boolean; retryAfterMs?: number; code?: string }} */
+      const httpError = createOpenAiHttpError(response, 'Embedding', errorText, maxRetryAfterMs);
       if (response.status === 429) {
         httpError.code = 'EMBEDDING_RATE_LIMITED';
-        if (retryAfterMs > 0) {
-          httpError.retryAfterMs = retryAfterMs;
-        }
       }
       throw httpError;
     }
@@ -600,15 +651,18 @@ module.exports = {
   DEFAULT_EMBEDDING_RETRY_MAX_DELAY_MS,
   MAX_EMBEDDING_RETRY_AFTER_MS,
   MAX_RETRY_AFTER_MS,
+  MAX_STRUCTURED_RETRY_AFTER_MS,
   buildChatRequestBody,
   buildResponsesRequestBody,
   chatEndpoint,
   completionEndpoint,
   computeEmbeddingRetryDelayMs,
   createEmbeddingCancelledError,
+  createOpenAiHttpError,
   embedTexts,
   embeddingsEndpoint,
   isOpenAiReasoningModel,
+  isRetryableHttpStatus,
   listOpenAiModels,
   messagesToChatCompletionsMessages,
   messagesToResponseInput,

@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D4 Runtime Diagnostics domain (1 Tool + 1 Resource):
  * - `inspect_runtime_diagnostics` (RO)
@@ -14,7 +16,6 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const { defineOperation } = require('../../core/operationCatalog.cjs');
 const { readPublicSettingsProjection } = require('../../shared/mcpSecretGuard.cjs');
 const { resolvePdfJsRuntime } = require('../../pdfJsAssets.cjs');
 const { DatabaseSync } = require('../../backend/nodeSqlite.cjs');
@@ -308,50 +309,11 @@ function buildServerCapabilitiesResource(service, options = {}) {
   };
 }
 
-const INSPECT_RUNTIME_DIAGNOSTICS_SCHEMA = {
-  type: 'object',
-  properties: {},
-};
+const INSPECT_RUNTIME_DIAGNOSTICS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_note_folders').inputSchema;
 
-const DIAGNOSTICS_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'doctor.runtime',
-    domain: 'diagnostics',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: INSPECT_RUNTIME_DIAGNOSTICS_SCHEMA,
-    mcpMeta: {
-      name: 'inspect_runtime_diagnostics',
-      description:
-        'Inspect local PaperQuay runtime readiness across Node, SQLite, sqlite-vec, PDF.js/CMap/fonts, Embedding, MinerU, Rerank, and secret storage using sanitized 3-boolean flags (configured, supported, migrationRequired). Never returns secrets, masks, or sensitive paths.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full', 'core'],
-    },
-    cliMeta: {
-      path: ['doctor', 'runtime'],
-      summary: 'Inspect runtime diagnostics for Node, SQLite, sqlite-vec, PDF.js, and AI services',
-      supportsJsonl: false,
-    },
-    handler: (ctx) => inspectRuntimeDiagnostics(ctx.service),
-  }),
-]);
-
-const DIAGNOSTICS_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'inspect_runtime_diagnostics',
-    domain: 'diagnostics',
-    method: 'inspectRuntimeDiagnostics',
-    writeClass: 'read',
-    annotations: DIAGNOSTICS_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: DIAGNOSTICS_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: INSPECT_RUNTIME_DIAGNOSTICS_SCHEMA,
-  },
-]);
+const { operationDefinitions: DIAGNOSTICS_OPERATION_DEFINITIONS, toolDefinitions: DIAGNOSTICS_TOOL_DEFINITIONS } = bindDomainOperations('diagnostics', {
+  "inspect_runtime_diagnostics": (ctx) => inspectRuntimeDiagnostics(ctx.service),
+});
 
 module.exports = {
   DIAGNOSTICS_OPERATION_DEFINITIONS,

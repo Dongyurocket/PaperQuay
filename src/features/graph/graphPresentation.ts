@@ -29,7 +29,7 @@ export const GRAPH_NODE_COLORS: Record<KnowledgeGraphNodeType, string> = {
   tag: '#d97706',
   category: '#7c3aed',
   reference: '#64748b',
-  institution: '#0d9488',
+  institution: '#1e3a6e',
 };
 
 export const GRAPH_EDGE_COLORS: Record<KnowledgeGraphEdgeType, string> = {
@@ -44,19 +44,19 @@ export const GRAPH_EDGE_COLORS: Record<KnowledgeGraphEdgeType, string> = {
   co_author: '#06b6d4',
   co_author_institution: '#0891b2',
   cites_institution: '#f97316',
-  custom_relation: '#14b8a6',
+  custom_relation: '#3b6ea5',
 };
 
 export const DARK_GRAPH_NODE_COLORS: typeof GRAPH_NODE_COLORS = {
   paper: '#80adff', note: '#65da93', tag: '#ffd079', category: '#b9a2ff',
-  reference: '#b2c1d4', institution: '#69dfcc',
+  reference: '#b2c1d4', institution: '#8ec2ff',
 };
 
 export const DARK_GRAPH_EDGE_COLORS: typeof GRAPH_EDGE_COLORS = {
   related_by_embedding: '#76cfff', note_paper: '#73e4a0', note_link: '#bfeb72',
   paper_tag: '#ffcd70', note_tag: '#f6df78', paper_category: '#c1a7ff',
   paper_cites_paper: '#ff9798', paper_reference: '#afbed0', co_author: '#7be7ef',
-  co_author_institution: '#6ce0fa', cites_institution: '#ffac80', custom_relation: '#78e2ce',
+  co_author_institution: '#6ce0fa', cites_institution: '#ffac80', custom_relation: '#93c5fd',
 };
 
 export function graphEdgeSwatch(type: KnowledgeGraphEdgeType) {

@@ -15,6 +15,16 @@
  */
 
 const APP_SETTINGS_VERSION = 2;
+const AI_REPAIR_CONCURRENCY_MIN = 1;
+const AI_REPAIR_CONCURRENCY_DEFAULT = 3;
+const AI_REPAIR_CONCURRENCY_MAX = 16;
+const AI_REPAIR_BATCH_SIZE_DEFAULT = 20;
+const AI_REPAIR_BATCH_SIZE_MIN = 1;
+const AI_REPAIR_BATCH_SIZE_MAX = 10_000;
+const AI_REPAIR_BATCH_SIZE_PRESETS = Object.freeze([20, 50, 100, 200, 0]);
+const OVERVIEW_CONCURRENCY_MIN = 1;
+const OVERVIEW_CONCURRENCY_DEFAULT = 3;
+const OVERVIEW_CONCURRENCY_MAX = 6;
 const DEFAULT_RAG_EMBEDDING_CONCURRENCY = 3;
 const MIN_RAG_EMBEDDING_CONCURRENCY = 1;
 const MAX_RAG_EMBEDDING_CONCURRENCY = 6;
@@ -23,6 +33,7 @@ const DEFAULT_RERANK_PROVIDER = 'siliconflow';
 const DEFAULT_RERANK_TOP_N = 8;
 const MIN_RERANK_TOP_N = 1;
 const MAX_RERANK_TOP_N = 30;
+const MCP_CUSTOM_SKILL_DIRS_MAX = 16;
 
 const SETTING_KEYS = Object.freeze([
   'uiLanguage',
@@ -103,11 +114,14 @@ const SETTING_KEYS = Object.freeze([
   'qaActivePresetId',
   'aiRepairPresetId',
   'aiRepairConcurrency',
+  'aiRepairBatchSize',
   'aiRepairLowReasoning',
+  'overviewConcurrency',
   'noteCitationStyle',
   'notesVaultAutoSyncEnabled',
   'notesVaultAutoSyncIntervalMinutes',
   'mcpAllowParallelWrite',
+  'mcpCustomSkillDirs',
 ]);
 
 const SECRET_KEYS = Object.freeze([
@@ -155,6 +169,66 @@ function normalizePatch(patch, allowedKeys, label) {
   return normalized;
 }
 
+function normalizeAiRepairConcurrency(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return AI_REPAIR_CONCURRENCY_DEFAULT;
+  }
+  const numeric = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && value.trim() !== ''
+      ? Number(value.trim())
+      : Number.NaN;
+  if (!Number.isFinite(numeric)) {
+    return AI_REPAIR_CONCURRENCY_DEFAULT;
+  }
+  return Math.max(
+    AI_REPAIR_CONCURRENCY_MIN,
+    Math.min(AI_REPAIR_CONCURRENCY_MAX, Math.round(numeric)),
+  );
+}
+
+function normalizeAiRepairBatchSize(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return AI_REPAIR_BATCH_SIZE_DEFAULT;
+  }
+  const numeric = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && value.trim() !== ''
+      ? Number(value.trim())
+      : Number.NaN;
+  if (!Number.isFinite(numeric)) {
+    return AI_REPAIR_BATCH_SIZE_DEFAULT;
+  }
+  if (numeric === 0) {
+    return 0;
+  }
+  if (numeric < 0) {
+    return AI_REPAIR_BATCH_SIZE_DEFAULT;
+  }
+  return Math.max(
+    AI_REPAIR_BATCH_SIZE_MIN,
+    Math.min(AI_REPAIR_BATCH_SIZE_MAX, Math.trunc(numeric)),
+  );
+}
+
+function normalizeOverviewConcurrency(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return OVERVIEW_CONCURRENCY_DEFAULT;
+  }
+  const numeric = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && value.trim() !== ''
+      ? Number(value.trim())
+      : Number.NaN;
+  if (!Number.isFinite(numeric)) {
+    return OVERVIEW_CONCURRENCY_DEFAULT;
+  }
+  return Math.max(
+    OVERVIEW_CONCURRENCY_MIN,
+    Math.min(OVERVIEW_CONCURRENCY_MAX, Math.round(numeric)),
+  );
+}
+
 function normalizeRagEmbeddingConcurrency(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
     return DEFAULT_RAG_EMBEDDING_CONCURRENCY;
@@ -198,7 +272,34 @@ function normalizeRerankString(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function normalizeMcpCustomSkillDirs(value) {
+  if (!Array.isArray(value)) return [];
+  return [
+    ...new Set(
+      value
+        .filter((dir) => typeof dir === 'string')
+        .map((dir) => dir.trim())
+        .filter(Boolean),
+    ),
+  ].slice(0, MCP_CUSTOM_SKILL_DIRS_MAX);
+}
+
 function normalizeKnownSettingsInPlace(target) {
+  if (Object.prototype.hasOwnProperty.call(target, 'aiRepairConcurrency')) {
+    target.aiRepairConcurrency = normalizeAiRepairConcurrency(
+      target.aiRepairConcurrency,
+    );
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'aiRepairBatchSize')) {
+    target.aiRepairBatchSize = normalizeAiRepairBatchSize(
+      target.aiRepairBatchSize,
+    );
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'overviewConcurrency')) {
+    target.overviewConcurrency = normalizeOverviewConcurrency(
+      target.overviewConcurrency,
+    );
+  }
   if (Object.prototype.hasOwnProperty.call(target, 'ragEmbeddingConcurrency')) {
     target.ragEmbeddingConcurrency = normalizeRagEmbeddingConcurrency(
       target.ragEmbeddingConcurrency,
@@ -224,6 +325,9 @@ function normalizeKnownSettingsInPlace(target) {
   }
   if (Object.prototype.hasOwnProperty.call(target, 'mcpAllowParallelWrite')) {
     target.mcpAllowParallelWrite = target.mcpAllowParallelWrite === true;
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'mcpCustomSkillDirs')) {
+    target.mcpCustomSkillDirs = normalizeMcpCustomSkillDirs(target.mcpCustomSkillDirs);
   }
   return target;
 }
@@ -342,11 +446,18 @@ function assertSettingsRevision(document, expectedRevision, { required = false }
 function buildPublicAppSettings(document) {
   const baseSettings = isPlainObject(document.settings) ? { ...document.settings } : {};
   stripSecretKeysInPlace(baseSettings);
+  if (Object.prototype.hasOwnProperty.call(baseSettings, 'aiRepairConcurrency')) {
+    baseSettings.aiRepairConcurrency = normalizeAiRepairConcurrency(
+      baseSettings.aiRepairConcurrency,
+    );
+  }
   return {
     version: document.version,
     revision: document.revision,
     settings: {
       ...baseSettings,
+      aiRepairBatchSize: normalizeAiRepairBatchSize(baseSettings.aiRepairBatchSize),
+      overviewConcurrency: normalizeOverviewConcurrency(baseSettings.overviewConcurrency),
       ragEmbeddingConcurrency: normalizeRagEmbeddingConcurrency(
         baseSettings.ragEmbeddingConcurrency,
       ),
@@ -357,6 +468,7 @@ function buildPublicAppSettings(document) {
       rerankLlmFallbackEnabled: baseSettings.rerankLlmFallbackEnabled === true,
       rerankTopN: normalizeRerankTopN(baseSettings.rerankTopN),
       mcpAllowParallelWrite: baseSettings.mcpAllowParallelWrite === true,
+      mcpCustomSkillDirs: normalizeMcpCustomSkillDirs(baseSettings.mcpCustomSkillDirs),
     },
     zoteroLocalDataDir: document.zoteroLocalDataDir,
     leftSidebarCollapsed: document.leftSidebarCollapsed,
@@ -410,6 +522,13 @@ function mergeLegacyAppSettings(document, legacy = {}, { legacyZoteroDir = '' } 
 }
 
 module.exports = {
+  AI_REPAIR_BATCH_SIZE_DEFAULT,
+  AI_REPAIR_BATCH_SIZE_MAX,
+  AI_REPAIR_BATCH_SIZE_MIN,
+  AI_REPAIR_BATCH_SIZE_PRESETS,
+  AI_REPAIR_CONCURRENCY_DEFAULT,
+  AI_REPAIR_CONCURRENCY_MAX,
+  AI_REPAIR_CONCURRENCY_MIN,
   APP_SETTINGS_VERSION,
   DEFAULT_RAG_EMBEDDING_CONCURRENCY,
   DEFAULT_RERANK_PROVIDER,
@@ -419,6 +538,9 @@ module.exports = {
   MIN_RAG_EMBEDDING_CONCURRENCY,
   MIN_RERANK_TOP_N,
   NOTE_CITATION_STYLES,
+  OVERVIEW_CONCURRENCY_DEFAULT,
+  OVERVIEW_CONCURRENCY_MAX,
+  OVERVIEW_CONCURRENCY_MIN,
   PDF_READING_APPEARANCES,
   RERANK_PROVIDERS,
   SECRET_KEYS,
@@ -429,7 +551,10 @@ module.exports = {
   isPlainObject,
   mergeLegacyAppSettings,
   migrateAppSettingsDocument,
+  normalizeAiRepairBatchSize,
+  normalizeAiRepairConcurrency,
   normalizeNoteCitationStyle,
+  normalizeOverviewConcurrency,
   normalizeRagEmbeddingConcurrency,
   normalizeRerankProvider,
   normalizeRerankTopN,

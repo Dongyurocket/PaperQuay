@@ -170,9 +170,18 @@ export function serializeBlockSelectionRange(
 
   const expanded = expandMathSelectionRange(range, rootContainer);
   let fragment = expanded.cloneContents();
-  // cloneContents omits the common ancestor. Restore a partial table's wrappers.
+  // cloneContents omits the common ancestor. Restore a partial table's wrappers
+  // only when the selection spans multiple cells or rows; copying a single word,
+  // number, or formula inside one <td>/<th> stays plain/math text.
+  const startCell = elementAt(expanded.startContainer)?.closest('td, th');
+  const endCell = elementAt(expanded.endContainer)?.closest('td, th');
+  const isSingleCellSelection = Boolean(startCell && startCell === endCell);
   let ancestor = elementAt(expanded.commonAncestorContainer);
-  if (ancestor?.closest('table')) {
+  if (
+    ancestor?.closest('table') &&
+    !isSingleCellSelection &&
+    (fragment.querySelectorAll('td, th').length > 1 || fragment.querySelectorAll('tr').length > 1)
+  ) {
     while (ancestor) {
       const shell = ancestor.cloneNode(false) as Element;
       shell.append(fragment);

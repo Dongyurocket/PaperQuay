@@ -28,6 +28,8 @@ import type {
   QaQuickPromptTemplate,
   QaSessionScopeType,
   QaSessionSearchHit,
+  RagOverviewChapterCard,
+  RagOverviewExportNoteResult,
   ReaderQaScopeMode,
   SelectedExcerpt,
   SelectedQaChapterScope,
@@ -107,6 +109,10 @@ export interface AssistantSidebarCoreProps extends ReaderResearchModeControls {
   onRemoveChapterScope?: (nodeId: string) => void;
   onClearChapterScope?: () => void;
   lockedSectionInfo?: QaComposerLockedSectionInfo | null;
+  overviewSourceRevision?: number;
+  onOverviewJumpToPage?: (pageNumber: number, nodeId?: string) => void;
+  onOverviewAskAboutChapter?: (chapter: RagOverviewChapterCard) => void;
+  onOverviewNoteExported?: (result: RagOverviewExportNoteResult) => void;
   qaAnswerRenderMode: DocumentChatRenderMode;
   qaReasoningEffort: ModelReasoningEffort;
   qaLoading: boolean;
@@ -230,6 +236,10 @@ function AssistantSidebar({
   onRemoveChapterScope,
   onClearChapterScope,
   lockedSectionInfo,
+  overviewSourceRevision,
+  onOverviewJumpToPage,
+  onOverviewAskAboutChapter,
+  onOverviewNoteExported,
   qaAnswerRenderMode,
   qaReasoningEffort,
   qaLoading,
@@ -486,12 +496,17 @@ function AssistantSidebar({
                 {overviewDocumentKey ? (
                   <div className="px-4 pb-4">
                     <LongDocOverviewPanel
+                      key={`${overviewDocumentKey}:${overviewSourceRevision ?? 0}`}
                       documentKey={overviewDocumentKey}
+                      sourceRevision={overviewSourceRevision}
                       paperId={overviewDocumentKey}
                       paperTitle={documentTitle}
                       aiConfigured={aiConfigured}
                       llmConfig={overviewLlmConfig}
                       modelKey={activeOverviewPreset?.model}
+                      onJumpToPage={onOverviewJumpToPage}
+                      onAskAboutChapter={onOverviewAskAboutChapter}
+                      onNoteExported={onOverviewNoteExported}
                     />
                   </div>
                 ) : null}

@@ -14,12 +14,90 @@ const { changeRoles, imports, requireChange, resolvePrimaryPdfState: resolveRawP
 const { invalidateAttachmentAvailability } = require('./libraryAttachmentAvailability.cjs');
 const { withPdfAssetRenameLock } = require('./pdfAssetRenameExecutor.cjs');
 const { withTransaction } = require('./nodeSqlite.cjs');
-const { hasPendingBackupRestore } = require('./backupImport.cjs');
+const { hasPendingBackupRestore } = require('./backupRestoreMarker.cjs');
 const { sanitizeOperationResultJson } = require('./backupSources.cjs');
 
 const NON_HARDLINK_CODES = new Set(['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP', 'EACCES']);
+const RETRYABLE_FS_LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const DEFAULT_FS_RETRY_DELAYS_MS = [40, 100, 250, 500];
+const DEFAULT_DEFERRED_CLEANUP_DELAY_MS = 5000;
 const LEASE_TTL_MS = 60_000;
 const COPY_CHUNK_BYTES = 256 * 1024;
+/** @type {Map<string, ReturnType<typeof setTimeout>>} */
+const deferredCleanupTimers = new Map();
+
+/**
+ * Retry a filesystem unlink/rename operation on transient Windows/AV lock errors
+ * (`EBUSY`/`EPERM`/`EACCES`) with bounded backoff, optionally re-verifying file identity
+ * and attachment references before each retry.
+ * @template T
+ * @param {() => Promise<T>} fn
+ * @param {{ delaysMs?: number[]; onBeforeRetry?: () => Promise<void> | void }} [options]
+ * @returns {Promise<T>}
+ */
+async function withFsLockRetry(fn, options = {}) {
+  const delays = Array.isArray(options.delaysMs) ? options.delaysMs : DEFAULT_FS_RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (!RETRYABLE_FS_LOCK_CODES.has(error?.code) || attempt >= delays.length) {
+        throw error;
+      }
+      const delayMs = delays[attempt];
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      if (typeof options.onBeforeRetry === 'function') {
+        await options.onBeforeRetry();
+      }
+    }
+  }
+}
+
+/**
+ * Schedule a single deferred retry for a `CLEANUP_PENDING` committed operation.
+ * Never unlinks a path directly: instead acquires a fresh lease and re-enters `finish()`,
+ * which re-verifies file identity (`fileKey`), managed-root containment, write policy,
+ * and zero DB attachment references before touching disk.
+ * @param {any} context
+ * @param {string} requestId
+ */
+function scheduleDeferredCleanupRetry(context, requestId) {
+  if (!requestId || context?._disableDeferredCleanupRetry === true) return;
+  if (deferredCleanupTimers.has(requestId)) return;
+  const rawDelay = Number(context?._deferredCleanupDelayMs);
+  const delayMs = Number.isFinite(rawDelay) && rawDelay >= 0
+    ? Math.floor(rawDelay)
+    : DEFAULT_DEFERRED_CLEANUP_DELAY_MS;
+  const timer = setTimeout(async () => {
+    deferredCleanupTimers.delete(requestId);
+    try {
+      if (hasPendingBackupRestore(context?.appPaths)) return;
+      const db = context?.store?.getDatabase?.();
+      if (!db || db.isOpen === false) return;
+      const row = rowFor(db, requestId);
+      if (!row || row.status !== 'committed') return;
+      const state = JSON.parse(row.recovery_json || '{}');
+      if (!belongsToCurrentLibrary(state, context.appPaths)) return;
+      if (isLeaseActive(row, state, Date.now())) return;
+      const deferredLease = `${process.pid}:deferred-cleanup-${row.operation_id}`;
+      if (hasLeaseColumns(db)) {
+        db.prepare("UPDATE pdf_change_operations SET lease_owner=?, lease_expires_at=? WHERE request_id=? AND status='committed'")
+          .run(deferredLease, Date.now() + LEASE_TTL_MS, row.request_id);
+      }
+      await finish(
+        { ...context, _disableDeferredCleanupRetry: true },
+        rowFor(db, row.request_id),
+        deferredLease,
+      );
+    } catch {
+      /* Keep the committed journal row for next startup recovery. */
+    }
+  }, delayMs);
+  timer.unref?.();
+  deferredCleanupTimers.set(requestId, timer);
+}
 
 /** @param {unknown} value */
 function fingerprint(value) {
@@ -1514,28 +1592,68 @@ async function finish(context, row, leaseOwner = null) {
         operationId: row.operation_id,
       });
 
-      const isolated = await fsp.lstat(quarantine, { bigint: true });
-      requireChange(
-        isolated.isFile()
-          && fileKey(isolated) === info.fileKey
-          && await isRealManagedFilePath(quarantine, context.store.loadSettings(), context.appPaths)
-          && (!context.pathPolicy || context.pathPolicy.isWriteAllowed(quarantine)),
-        'FILE_CHANGED',
-      );
-      if (fs.existsSync(item.storedPath)) {
+      const retryDelaysMs = Array.isArray(context?._fsRetryDelaysMs)
+        ? context._fsRetryDelaysMs
+        : DEFAULT_FS_RETRY_DELAYS_MS;
+
+      const verifyQuarantineTarget = async () => {
+        const isolated = await fsp.lstat(quarantine, { bigint: true });
+        requireChange(
+          isolated.isFile()
+            && fileKey(isolated) === info.fileKey
+            && await isRealManagedFilePath(quarantine, context.store.loadSettings(), context.appPaths)
+            && (!context.pathPolicy || context.pathPolicy.isWriteAllowed(quarantine)),
+          'FILE_CHANGED',
+        );
+        requireChange(!context.store.findAttachmentsByStoredPath(quarantine).length, 'SHARED_FILE_CANNOT_BE_DELETED');
+      };
+
+      const verifyStoredPathBeforeUnlink = async () => {
         const current = await inspectFile(item.storedPath, context.pathPolicy, false);
         requireChange(current.fileKey === info.fileKey && current.links === 2, 'FILE_CHANGED');
         await verifyRemoval(context, { ...item, id: '' }, { ...current, links: 1 });
         requireChange(!context.store.findAttachmentsByStoredPath(item.storedPath).length, 'SHARED_FILE_CANNOT_BE_DELETED');
-        await ops.unlink(item.storedPath);
+      };
+
+      await verifyQuarantineTarget();
+      if (fs.existsSync(item.storedPath)) {
+        await verifyStoredPathBeforeUnlink();
+        await withFsLockRetry(
+          async () => {
+            if (!fs.existsSync(item.storedPath)) return;
+            await ops.unlink(item.storedPath);
+          },
+          {
+            delaysMs: retryDelaysMs,
+            onBeforeRetry: async () => {
+              if (!fs.existsSync(item.storedPath)) return;
+              await verifyStoredPathBeforeUnlink();
+            },
+          },
+        );
       }
-      requireChange(!context.store.findAttachmentsByStoredPath(quarantine).length, 'SHARED_FILE_CANNOT_BE_DELETED');
-      await ops.unlink(quarantine);
+      await verifyQuarantineTarget();
+      await withFsLockRetry(
+        async () => {
+          if (!fs.existsSync(quarantine)) return;
+          await ops.unlink(quarantine);
+        },
+        {
+          delaysMs: retryDelaysMs,
+          onBeforeRetry: async () => {
+            if (!fs.existsSync(quarantine)) return;
+            await verifyQuarantineTarget();
+          },
+        },
+      );
       markAttachmentDeleted(receipt, item.id);
       state.removal = null;
     } catch (error) {
       releaseLease(db, row.request_id);
       const code = errorCode(error);
+      if (RETRYABLE_FS_LOCK_CODES.has(error?.code)) {
+        scheduleDeferredCleanupRetry(context, row.request_id);
+      }
       const nextWarnings = Array.from(new Set([...receipt.warnings, 'CLEANUP_PENDING', code]));
       return hydrateReceipt(context, { ...receipt, warnings: nextWarnings });
     }

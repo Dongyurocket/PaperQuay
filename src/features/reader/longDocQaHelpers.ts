@@ -575,8 +575,12 @@ export function upsertSynthesisChapterProgress(
 }
 
 /**
- * Apply a locked single-chapter Prompt Caching prefix and cross-chapter RAG deduplication
+ * Apply a locked single-chapter Prompt Caching context and cross-chapter RAG deduplication
  * to a retrieved QA context payload.
+ *
+ * Returns `lockedSectionTitle` (short heading label) and `lockedSectionContent` (deterministic
+ * chapter body) separately from `documentText` so the backend injects the chapter body ONCE into
+ * a stable pre-history slot rather than duplicating it in system instructions or per-turn context.
  */
 export function applyLockedSectionToQaPayload(params: {
   documentText: string;
@@ -587,6 +591,8 @@ export function applyLockedSectionToQaPayload(params: {
   chapterScopeLabels?: string[];
 }): {
   documentText: string;
+  lockedSectionTitle?: string;
+  lockedSectionContent?: string;
   citations: DocumentChatCitation[];
   retrievals: RagRetrievalResult[];
   qaContext: DocumentChatQaContext;
@@ -615,7 +621,9 @@ export function applyLockedSectionToQaPayload(params: {
   });
 
   return {
-    documentText: prependLockedSectionPrefix(documentText, lockedSection),
+    documentText,
+    lockedSectionTitle: lockedSection.title,
+    lockedSectionContent: lockedSection.prefixText,
     citations: dedupedCitations,
     retrievals: dedupedRetrievals.kept,
     qaContext: {

@@ -923,6 +923,12 @@ export interface DocumentChatCitation {
   contentHash?: string | null;
   id: string;
   label: string;
+  /** 可选完整引用句柄（如 `S1` / `N1` / `ANN1`）。 */
+  citationId?: string;
+  /** 笔记/批注引用对应的笔记 ID，供点击打开笔记或定位批注。 */
+  noteId?: string;
+  /** 笔记或批注标题。 */
+  title?: string;
   sourceType: RagDocumentSourceType | 'note' | 'annotation';
   pageIndex: number | null;
   blockId?: string | null;
@@ -934,8 +940,8 @@ export interface DocumentChatCitation {
   /** 证据所属文献；旧会话可能没有该字段。 */
   paperId?: string;
   paperTitle?: string;
-  /** 证据形态：文字块、图片块或表格块。旧引用不回填，按文字处理。 */
-  evidenceKind?: DocumentChatEvidenceKind;
+  /** 证据形态：文字块、图片块、表格块或笔记/批注。旧引用不回填，按文字处理。 */
+  evidenceKind?: DocumentChatEvidenceKind | 'note' | 'annotation';
   /** 检索相关度（越大越差，与 RAG distance 同向），用于预算装箱。 */
   score?: number;
   rerankScore?: number | null;
@@ -969,6 +975,10 @@ export interface QaEvidenceAuditSummary {
     totalMapSources: number;
     preservedCount: number;
     fidelityRate: number;
+    directFidelityRate?: number;
+    backfilledCoverageRate?: number;
+    droppedCount?: number;
+    fabricatedCount?: number;
     fabricatedSourceIds: string[];
     droppedSources: Array<[string, string]>;
     backfilled: boolean;
@@ -1169,6 +1179,7 @@ export interface TextSelectionPayload {
   placement: TextSelectionPlacement;
   pdfLocation?: {
     pageNumber: number;
+    endPageIndex?: number;
     boundingRect?: { x: number; y: number; width: number; height: number };
     bbox?: BBox;
     bboxCoordinateSystem?: BBoxCoordinateSystem;
@@ -1237,6 +1248,8 @@ export interface OpenAICompatibleQaOptions {
   pageCount?: number;
   totalChunkCount?: number;
   docType?: RagLongDocType;
+  lockedSectionTitle?: string;
+  lockedSectionContent?: string;
   lockedSectionPrefix?: string;
   adaptiveRetrieval?: {
     enabled: boolean;
@@ -1259,6 +1272,8 @@ export interface OpenAICompatibleQaOptions {
     outlinePreferred?: boolean;
     selectedNodeIds?: string[];
     selectedSectionPathPrefix?: string;
+    lockedSectionTitle?: string;
+    lockedSectionContent?: string;
     lockedSectionPrefix?: string;
     rewrittenQuery?: string;
     includeLongDocTools?: boolean;
@@ -1494,6 +1509,8 @@ export interface ReaderSettings {
   notesVaultAutoSyncIntervalMinutes: number;
   /** 允许外部 Agent（MCP/CLI）在桌面端运行时并行写入（ADR-0006 Amendment）；默认关闭。 */
   mcpAllowParallelWrite?: boolean;
+  /** 用户手动添加的自定义 Skills 同步目录列表（最多 16 项）。 */
+  mcpCustomSkillDirs?: string[];
 }
 
 export interface ReaderSecrets {

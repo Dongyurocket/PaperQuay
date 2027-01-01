@@ -125,15 +125,26 @@ export function getScopedSelectionPayload(container: HTMLElement | null): TextSe
     startPageElement instanceof HTMLElement ? Number(startPageElement.dataset.pageNumber) : NaN;
   const endPage =
     endPageElement instanceof HTMLElement ? Number(endPageElement.dataset.pageNumber) : NaN;
+  const validStartPage = Number.isFinite(startPage) && startPage > 0 ? startPage : null;
+  const validEndPage = Number.isFinite(endPage) && endPage > 0 ? endPage : null;
+  const isCrossPage =
+    validStartPage !== null && validEndPage !== null && validEndPage !== validStartPage;
+  const resolvedStartPage =
+    validStartPage !== null && validEndPage !== null
+      ? Math.min(validStartPage, validEndPage)
+      : validStartPage ?? validEndPage;
+  const resolvedEndPage =
+    validStartPage !== null && validEndPage !== null
+      ? Math.max(validStartPage, validEndPage)
+      : resolvedStartPage;
   let incompleteCrossPageTextLayer = false;
 
   if (
-    Number.isFinite(startPage)
-    && Number.isFinite(endPage)
-    && startPage > 0
-    && endPage > startPage
+    resolvedStartPage !== null
+    && resolvedEndPage !== null
+    && resolvedEndPage > resolvedStartPage
   ) {
-    for (let pageNumber = startPage; pageNumber <= endPage; pageNumber += 1) {
+    for (let pageNumber = resolvedStartPage; pageNumber <= resolvedEndPage; pageNumber += 1) {
       const pageElement = container.querySelector<HTMLElement>(
         `.page[data-page-number="${pageNumber}"]`,
       );
@@ -171,12 +182,24 @@ export function getScopedSelectionPayload(container: HTMLElement | null): TextSe
           height: rect.height,
         }
       : undefined;
-  const pageElement = targetElement?.closest('.page');
-  const pageTarget = pageElement instanceof HTMLDivElement ? getPageTargetFromElement(pageElement) : null;
-  const renderedPage = pageElement instanceof HTMLDivElement ? getRenderedPageSize(pageElement) : null;
-  const pageRect = pageElement instanceof HTMLDivElement ? pageElement.getBoundingClientRect() : null;
+  const fallbackStartPageElement =
+    startPageElement instanceof HTMLDivElement && container.contains(startPageElement)
+      ? startPageElement
+      : null;
+  const fallbackEndPageElement =
+    endPageElement instanceof HTMLDivElement && container.contains(endPageElement)
+      ? endPageElement
+      : null;
+  const closestPageElement = targetElement.closest('.page');
+  const pageElement =
+    (closestPageElement instanceof HTMLDivElement ? closestPageElement : null) ??
+    fallbackStartPageElement ??
+    fallbackEndPageElement;
+  const pageTarget = pageElement ? getPageTargetFromElement(pageElement) : null;
+  const renderedPage = !isCrossPage && pageElement ? getRenderedPageSize(pageElement) : null;
+  const pageRect = !isCrossPage && pageElement ? pageElement.getBoundingClientRect() : null;
   const normalizedSelectionRect =
-    pageTarget && renderedPage && pageRect && rect.width > 0 && rect.height > 0
+    !isCrossPage && pageTarget && renderedPage && pageRect && rect.width > 0 && rect.height > 0
       ? {
           x: Math.max(0, Math.min(1000, ((rect.left - pageRect.left) / renderedPage.width) * 1000)),
           y: Math.max(0, Math.min(1000, ((rect.top - pageRect.top) / renderedPage.height) * 1000)),
@@ -184,8 +207,18 @@ export function getScopedSelectionPayload(container: HTMLElement | null): TextSe
           height: Math.max(1, Math.min(1000, (rect.height / renderedPage.height) * 1000)),
         }
       : null;
-  const pdfLocation =
-    pageTarget && normalizedSelectionRect
+  const pageRange =
+    isCrossPage && resolvedStartPage !== null && resolvedEndPage !== null
+      ? { startPage: resolvedStartPage, endPage: resolvedEndPage }
+      : undefined;
+  const pdfLocation = isCrossPage
+    ? (pageTarget || resolvedStartPage !== null)
+      ? {
+          pageNumber: pageTarget ? pageTarget.pageIndex + 1 : resolvedStartPage!,
+          ...(resolvedEndPage !== null ? { endPageIndex: resolvedEndPage - 1 } : {}),
+        }
+      : undefined
+    : pageTarget && normalizedSelectionRect
       ? {
           pageNumber: pageTarget.pageIndex + 1,
           boundingRect: normalizedSelectionRect,
@@ -207,6 +240,7 @@ export function getScopedSelectionPayload(container: HTMLElement | null): TextSe
     anchorClientRect,
     placement: 'bottom',
     pdfLocation,
+    ...(pageRange ? { pageRange } : {}),
     ...(incompleteCrossPageTextLayer ? { incompleteCrossPageTextLayer: true } : {}),
   };
 }

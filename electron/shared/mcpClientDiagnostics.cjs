@@ -27,6 +27,56 @@ const SKILL_META_FILE = 'paperquay-skill.json';
 const SKILL_PREFIX = 'paperquay-';
 
 /**
+ * Explicit whitelist of environment variable keys managed by PaperQuay.
+ * In `env-free` mode, only keys in this whitelist are stripped; user-defined
+ * custom environment variables are ALWAYS preserved.
+ */
+const PAPERQUAY_MANAGED_ENV_KEYS = Object.freeze([
+  'ELECTRON_RUN_AS_NODE',
+  'PAPERQUAY_MCP_ALLOW_PARALLEL',
+]);
+const PAPERQUAY_USER_POLICY_ENV_KEYS = Object.freeze([
+  'PAPERQUAY_MCP_WRITE',
+  'PAPERQUAY_MCP_PROFILE',
+  'PAPERQUAY_DATA_DIR',
+]);
+
+/**
+ * Return any user-defined PaperQuay policy env keys present in `env`.
+ * @param {Record<string, string> | null | undefined} env
+ * @returns {string[]}
+ */
+function findUserPolicyEnvKeys(env) {
+  if (!env || typeof env !== 'object') return [];
+  return PAPERQUAY_USER_POLICY_ENV_KEYS.filter(
+    (key) => typeof env[key] === 'string' && env[key].trim().length > 0,
+  );
+}
+
+/**
+ * Guard against silently dropping user-declared policy env keys
+ * (`PAPERQUAY_MCP_WRITE`, `PAPERQUAY_MCP_PROFILE`, `PAPERQUAY_DATA_DIR`).
+ * @param {Record<string, string> | null | undefined} existingEnv
+ * @param {Record<string, string> | null | undefined} nextEnv
+ * @param {string} targetLabel
+ * @param {{ dropEnvBlock?: boolean }} [options]
+ */
+function assertUserPolicyEnvPreserved(existingEnv, nextEnv, targetLabel, options = {}) {
+  const existingPolicyKeys = findUserPolicyEnvKeys(existingEnv);
+  if (existingPolicyKeys.length === 0) return;
+  const droppedKeys = options?.dropEnvBlock === true
+    ? existingPolicyKeys
+    : existingPolicyKeys.filter(
+      (key) => !nextEnv || !Object.prototype.hasOwnProperty.call(nextEnv, key) || nextEnv[key] !== existingEnv?.[key],
+    );
+  if (droppedKeys.length > 0) {
+    throw new Error(
+      `ENV_POLICY_CONFLICT: refusing to silently drop user policy env key(s) (${droppedKeys.join(', ')}) from ${targetLabel}`,
+    );
+  }
+}
+
+/**
  * @typedef {'proma-json' | 'mcpServers-json' | 'codex-toml'} McpConfigFormat
  */
 
@@ -52,6 +102,9 @@ const SKILL_PREFIX = 'paperquay-';
  *   configPath: string;
  *   format: McpConfigFormat;
  *   exists: boolean;
+ *   configured: boolean;
+ *   status: 'healthy' | 'needs-sync' | 'error' | 'not-configured';
+ *   envFree: boolean;
  *   command: string;
  *   args: string[];
  *   env: Record<string, string>;
@@ -65,12 +118,26 @@ const SKILL_PREFIX = 'paperquay-';
  *   hasParallelWrite: boolean;
  *   descriptionStale: boolean;
  *   stalePath: boolean;
- *   health: 'healthy' | 'warning' | 'error';
+ *   health: 'healthy' | 'warning' | 'error' | 'not-configured';
  *   needsSync: boolean;
  *   issues: string[];
  *   warnings: string[];
  *   notes: string[];
  * }} DetectedMcpClient
+ */
+
+/**
+ * @typedef {{
+ *   id: string;
+ *   label: string;
+ *   configPath: string;
+ *   format: McpConfigFormat;
+ *   action: 'create' | 'insert' | 'update' | 'up-to-date' | 'error';
+ *   beforeSnippet: string;
+ *   afterSnippet: string;
+ *   fingerprint: string;
+ *   error: string | null;
+ * }} McpClientSyncPreviewItem
  */
 
 /**
@@ -170,7 +237,7 @@ function readJsonSafe(filePath) {
  * @returns {string}
  */
 function quoteToml(value) {
-  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  return JSON.stringify(String(value)).replaceAll('\u007f', '\\u007f');
 }
 
 /**
@@ -341,80 +408,204 @@ function parseTomlStringArray(argsText) {
   return items;
 }
 
+/** @returns {never} */
+function unsupportedToml() {
+  throw new Error('TOML_PARSE_UNSUPPORTED: cannot safely update Codex config. Check table headers, duplicate keys and string-valued env entries.');
+}
+
+/** @typedef {{ raw: string; start: number; end: number }} CodexToken */
+
 /**
- * Parse inline TOML table pairs like `{ ELECTRON_RUN_AS_NODE = "1", PAPERQUAY_MCP_ALLOW_PARALLEL = "1" }`.
- * Only extracts known non-secret PaperQuay control env vars.
- * @param {string} text
- * @param {Record<string, string>} targetEnv
+ * Keep source offsets so edits never need to serialize unrelated TOML.
+ * Comments and whitespace stay in the source between tokens.
+ * @param {string} source
  */
-function extractKnownTomlEnvPairs(text, targetEnv) {
-  const knownKeys = ['ELECTRON_RUN_AS_NODE', 'PAPERQUAY_MCP_ALLOW_PARALLEL', 'PAPERQUAY_MCP_PROFILE'];
-  for (const key of knownKeys) {
-    const pattern = new RegExp(`(?:^|[,{\\s])${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s,}]+))`);
-    const match = text.match(pattern);
-    if (match) {
-      targetEnv[key] = match[1] ?? match[2] ?? match[3] ?? '';
+function* codexStatements(source) {
+  const pattern = /[ \t\uFEFF]+|#[^\r\n]*|\r?\n|"""|'''|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|[A-Za-z0-9_-]+|[^\s]/gy;
+  /** @type {CodexToken[]} */
+  let tokens = [];
+  const stack = [];
+  while (pattern.lastIndex < source.length) {
+    const match = pattern.exec(source);
+    if (!match) return unsupportedToml();
+    let raw = match[0];
+    if (raw.endsWith('\n')) {
+      if (!stack.length && tokens.length) {
+        yield { tokens, end: pattern.lastIndex };
+        tokens = [];
+      }
+      continue;
     }
+    if (/^[\s#]/.test(raw)) continue;
+    if (raw === '"' || raw === "'") unsupportedToml();
+    if (raw === '"""' || raw === "'''") {
+      // Opaque multiline text (e.g. developer instructions) can contain
+      // header lookalikes. It is never accepted as a managed string.
+      const closing = raw === '"""' ? /\\[\s\S]|"{3,5}/g : /'{3,5}/g;
+      closing.lastIndex = pattern.lastIndex;
+      let end;
+      do { end = closing.exec(source); } while (end?.[0].startsWith('\\'));
+      if (!end) unsupportedToml();
+      pattern.lastIndex = closing.lastIndex;
+      raw = source.slice(match.index, pattern.lastIndex);
+    }
+    if (raw === '[' || raw === '{') stack.push(raw === '[' ? ']' : '}');
+    if ((raw === ']' || raw === '}') && stack.pop() !== raw) unsupportedToml();
+    tokens.push({ raw, start: match.index, end: pattern.lastIndex });
+  }
+  if (stack.length) unsupportedToml();
+  if (tokens.length) yield { tokens, end: source.length };
+}
+
+/** @param {string} raw */
+function codexString(raw) {
+  if (!raw || [...raw].some((ch) => (ch < ' ' && ch !== '\t') || ch === '\x7f')) return unsupportedToml();
+  if (raw.startsWith('"') && /\\(?:[^"\\btnfruU]|u(?![\da-fA-F]{4})|U(?![\da-fA-F]{8}))/.test(raw.replaceAll('\\\\', ''))) {
+    return unsupportedToml();
+  }
+  try {
+    const token = parseTomlStringToken(raw);
+    if (!token || token.nextIndex !== raw.length || /[\uD800-\uDFFF]/u.test(token.value)) return unsupportedToml();
+    return token.value;
+  } catch {
+    return unsupportedToml();
   }
 }
 
+/** @param {string} raw */
+function codexKey(raw) {
+  return raw && /^[A-Za-z0-9_-]+$/.test(raw) ? raw : codexString(raw);
+}
+
+/** @param {CodexToken[]} tokens */
+function codexKeyPath(tokens) {
+  if (tokens.length % 2 !== 1) unsupportedToml();
+  const keys = [];
+  for (let i = 0; i < tokens.length; i += 2) {
+    if (i && tokens[i - 1].raw !== '.') unsupportedToml();
+    keys.push(codexKey(tokens[i].raw));
+  }
+  return keys;
+}
+
 /**
- * Lightweight parser for Codex `config.toml` `[mcp_servers.paperquay]` section.
- * Never reads other sections or secrets.
+ * @param {string} source
+ */
+function inspectCodexToml(source) {
+  let server = false;
+  let envTable = false;
+  let section = [];
+  let serverEnd = -1;
+  let envEnd = -1;
+  let inlineStart = -1;
+  let command = '';
+  /** @type {string[]} */
+  const args = [];
+  const env = new Map();
+  const fields = new Set();
+  /** @type {Map<string, CodexToken[]>} */
+  const launch = new Map();
+  /** @type {Map<string, CodexToken[]>} */
+  const managed = new Map();
+  /** @type {{ name: string; comma?: CodexToken }[]} */
+  const inlinePairs = [];
+  const snippets = [];
+  let snippetStart = -1;
+
+  /** @param {string} key @param {CodexToken[]} tokens */
+  function addEnv(key, tokens) {
+    if (env.has(key)) unsupportedToml();
+    env.set(key, codexString(tokens.at(-1)?.raw || ''));
+    if (PAPERQUAY_MANAGED_ENV_KEYS.includes(key)) managed.set(key, tokens);
+  }
+
+  for (const { tokens, end } of codexStatements(source)) {
+    const first = tokens[0];
+    if (first.raw === '[') {
+      if (snippetStart >= 0) snippets.push(source.slice(snippetStart, first.start));
+      if (source.slice(first.start, tokens[tokens.length - 1].end).includes('\n')) unsupportedToml();
+      const array = tokens[1]?.raw === '[';
+      if (tokens.at(-1)?.raw !== ']' || (array && tokens.at(-2)?.raw !== ']')) unsupportedToml();
+      const parts = codexKeyPath(tokens.slice(array ? 2 : 1, array ? -2 : -1));
+      section = parts;
+      const target = parts[0] === 'mcp_servers' && parts[1] === 'paperquay';
+      server = target && parts.length === 2;
+      envTable = target && parts[2] === 'env';
+      if (target && (parts[2] === 'command' || parts[2] === 'args')) unsupportedToml();
+      if (server) {
+        if (array || serverEnd >= 0) unsupportedToml();
+        serverEnd = end;
+      }
+      if (envTable) {
+        if (array || parts.length !== 3 || envEnd >= 0 || inlineStart >= 0 || env.size) unsupportedToml();
+        envEnd = end;
+      }
+      snippetStart = server || envTable ? first.start : -1;
+      continue;
+    }
+    const eq = tokens.findIndex((token) => token.raw === '=');
+    if (eq < 1 || eq === tokens.length - 1) unsupportedToml();
+    const keys = codexKeyPath(tokens.slice(0, eq));
+    if (!server && !envTable) {
+      // An implicit table cannot safely be redefined using a new header.
+      const path = section.concat(keys);
+      if (section.length < 2 && path[0] === 'mcp_servers' && (path.length === 1 || path[1] === 'paperquay')) unsupportedToml();
+      continue;
+    }
+    const value = tokens.slice(eq + 1);
+    const key = keys[0];
+    if (envTable) {
+      if (keys.length !== 1 || value.length !== 1) unsupportedToml();
+      addEnv(key, tokens);
+      continue;
+    }
+    const field = JSON.stringify(keys);
+    if (fields.has(field)) unsupportedToml();
+    fields.add(field);
+    if (key === 'command' || key === 'args') {
+      if (keys.length !== 1) unsupportedToml();
+      launch.set(key, value);
+      if (key === 'command') {
+        if (value.length !== 1) unsupportedToml();
+        command = codexString(value[0].raw);
+      } else {
+        if (value[0].raw !== '[' || value.at(-1)?.raw !== ']') unsupportedToml();
+        for (let i = 1; i < value.length - 1; i += 2) {
+          args.push(codexString(value[i].raw));
+          if (i + 1 < value.length - 1 && value[i + 1].raw !== ',') unsupportedToml();
+        }
+      }
+    } else if (key === 'env') {
+      if (inlineStart >= 0 || envEnd >= 0) unsupportedToml();
+      if (keys.length === 2 && value.length === 1) {
+        addEnv(keys[1], tokens);
+        continue;
+      }
+      if (keys.length !== 1 || env.size || value[0].raw !== '{' || value.at(-1)?.raw !== '}') unsupportedToml();
+      inlineStart = value[0].end;
+      for (let i = 1; i < value.length - 1; i += 4) {
+        if (value[i + 1]?.raw !== '=' || i + 2 >= value.length - 1) unsupportedToml();
+        const comma = value[i + 3];
+        if (i + 3 < value.length - 1 && comma.raw !== ',') unsupportedToml();
+        const name = codexKey(value[i].raw);
+        addEnv(name, value.slice(i, i + 3));
+        inlinePairs.push({ name, comma: comma.raw === ',' ? comma : undefined });
+      }
+    }
+  }
+  if (snippetStart >= 0) snippets.push(source.slice(snippetStart));
+  const entry = serverEnd < 0 && envEnd < 0 ? null : {
+    format: /** @type {const} */ ('codex-toml'), command, args, env: Object.fromEntries(env), description: null,
+  };
+  return { entry, serverEnd, envEnd, inlineStart, launch, managed, inlinePairs, snippet: snippets.join('').trim() };
+}
+
+/**
  * @param {string} tomlText
  * @returns {ParsedMcpConfigEntry | null}
  */
 function parseCodexPaperQuayEntry(tomlText) {
-  const lines = String(tomlText || '').split(/\r?\n/);
-  let section = '';
-  let found = false;
-  let command = '';
-  let argsText = '';
-  let readingArgs = false;
-  /** @type {Record<string, string>} */
-  const parsedEnv = {};
-
-  for (const rawLine of lines) {
-    const line = stripTomlComment(rawLine).trim();
-    if (!line) continue;
-    const header = line.match(/^\[([^\]]+)\]$/);
-    if (header) {
-      section = header[1].trim();
-      readingArgs = false;
-      if (section === 'mcp_servers.paperquay') found = true;
-      continue;
-    }
-    if (section === 'mcp_servers.paperquay') {
-      if (readingArgs) {
-        argsText += ` ${line}`;
-        if (hasUnquotedChar(line, ']')) readingArgs = false;
-        continue;
-      }
-      const cmdMatch = line.match(/^command\s*=\s*(.+)$/);
-      if (cmdMatch) {
-        const parsedCmd = parseTomlStringToken(cmdMatch[1], 0);
-        if (parsedCmd) command = parsedCmd.value;
-      }
-      const argsMatch = line.match(/^args\s*=\s*(\[.*)$/);
-      if (argsMatch) {
-        argsText = argsMatch[1];
-        if (!hasUnquotedChar(argsText, ']')) readingArgs = true;
-      }
-      extractKnownTomlEnvPairs(line, parsedEnv);
-    } else if (section === 'mcp_servers.paperquay.env') {
-      extractKnownTomlEnvPairs(line, parsedEnv);
-    }
-  }
-
-  if (!found) return null;
-  const args = parseTomlStringArray(argsText);
-  return {
-    format: 'codex-toml',
-    command,
-    args,
-    env: parsedEnv,
-    description: null,
-  };
+  return inspectCodexToml(tomlText).entry;
 }
 
 /**
@@ -651,7 +842,7 @@ function inspectMcpBundleManifest({
  *   repoRoot?: string;
  *   includeWorkspaceMcp?: boolean;
  * }} [options]
- * @returns {Array<{ id: string; clientType: McpClientType; label: string; filePath: string }>}
+ * @returns {Array<{ id: string; clientType: McpClientType; label: string; filePath: string; format: McpConfigFormat; detectDirs?: string[] }>}
  */
 function discoverExternalClientConfigPaths({
   homeDir = os.homedir(),
@@ -670,7 +861,7 @@ function discoverExternalClientConfigPaths({
       ? path.join(homeDir, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
       : path.join(homeDir, '.config', 'Claude', 'claude_desktop_config.json');
 
-  /** @type {Array<{ id: string; clientType: McpClientType; label: string; filePath: string }>} */
+  /** @type {Array<{ id: string; clientType: McpClientType; label: string; filePath: string; format: McpConfigFormat; detectDirs?: string[] }>} */
   const candidates = [];
 
   if (includeWorkspaceMcp && repoRoot) {
@@ -679,6 +870,7 @@ function discoverExternalClientConfigPaths({
       clientType: 'workspace',
       label: 'Workspace MCP',
       filePath: path.resolve(repoRoot, '..', 'mcp.json'),
+      format: 'mcpServers-json',
     });
   }
 
@@ -688,30 +880,40 @@ function discoverExternalClientConfigPaths({
       clientType: 'antigravity',
       label: 'Antigravity',
       filePath: path.join(homeDir, '.gemini', 'config', 'mcp_config.json'),
+      format: 'mcpServers-json',
+      detectDirs: [path.join(homeDir, '.gemini', 'config')],
     },
     {
       id: 'claude-code',
       clientType: 'claude-code',
       label: 'Claude Code',
       filePath: path.join(homeDir, '.claude.json'),
+      format: 'mcpServers-json',
+      detectDirs: [path.join(homeDir, '.claude')],
     },
     {
       id: 'claude-desktop',
       clientType: 'claude-desktop',
       label: 'Claude Desktop',
       filePath: claudeDesktop,
+      format: 'mcpServers-json',
+      detectDirs: [path.dirname(claudeDesktop)],
     },
     {
       id: 'codex',
       clientType: 'codex',
       label: 'Codex',
       filePath: path.join(homeDir, '.codex', 'config.toml'),
+      format: 'codex-toml',
+      detectDirs: [path.join(homeDir, '.codex')],
     },
     {
       id: 'cursor',
       clientType: 'cursor',
       label: 'Cursor',
       filePath: path.join(homeDir, '.cursor', 'mcp.json'),
+      format: 'mcpServers-json',
+      detectDirs: [path.join(homeDir, '.cursor')],
     },
   );
 
@@ -723,15 +925,16 @@ function discoverExternalClientConfigPaths({
         .filter((entry) => entry.isDirectory())
         .sort((a, b) => compareCodepoint(a.name, b.name));
       for (const entry of entries) {
-        const wsConfigPath = path.join(promaRoot, entry.name, 'mcp.json');
-        if (isExistingFile(wsConfigPath)) {
-          candidates.push({
-            id: `proma:${entry.name}`,
-            clientType: 'proma',
-            label: `Proma (${entry.name})`,
-            filePath: wsConfigPath,
-          });
-        }
+        const wsDir = path.join(promaRoot, entry.name);
+        const wsConfigPath = path.join(wsDir, 'mcp.json');
+        candidates.push({
+          id: `proma:${entry.name}`,
+          clientType: 'proma',
+          label: `Proma (${entry.name})`,
+          filePath: wsConfigPath,
+          format: 'proma-json',
+          detectDirs: [wsDir],
+        });
       }
     } catch {
       // Ignore unreadable Proma workspace directory.
@@ -739,6 +942,22 @@ function discoverExternalClientConfigPaths({
   }
 
   return candidates;
+}
+
+/**
+ * Determine whether a discovered external client appears installed on disk
+ * (its config file or client config directory exists) even if it does not yet
+ * contain a `paperquay` MCP entry.
+ * @param {{ clientType: McpClientType; filePath: string; detectDirs?: string[] }} candidate
+ * @returns {boolean}
+ */
+function isExternalClientInstalledOnDisk(candidate) {
+  if (candidate.clientType === 'workspace') return false;
+  if (isExistingFile(candidate.filePath)) return true;
+  if (Array.isArray(candidate.detectDirs)) {
+    return candidate.detectDirs.some((dir) => isExistingDir(dir));
+  }
+  return false;
 }
 
 /**
@@ -768,6 +987,8 @@ function normalizeComparablePath(targetPath, platform = process.platform) {
  *   expectedEntry?: string;
  *   expectedCommand?: string;
  *   expectedParallelWrite?: boolean;
+ *   expectedLaunchMode?: 'standard' | 'env-free';
+ *   expectedEnvFreeLauncherPath?: string;
  *   platform?: NodeJS.Platform;
  * }} options
  * @returns {DetectedMcpClient}
@@ -785,6 +1006,8 @@ function diagnoseMcpClientEntry({
   expectedEntry = '',
   expectedCommand = '',
   expectedParallelWrite = undefined,
+  expectedLaunchMode = undefined,
+  expectedEnvFreeLauncherPath = '',
   platform = process.platform,
 }) {
   /** @type {string[]} */
@@ -884,6 +1107,12 @@ function diagnoseMcpClientEntry({
       stalePath = true;
     }
   }
+  if (expectedEnvFreeLauncherPath && entryScript && envFreeLauncher) {
+    if (normalizeComparablePath(entryScript, platform) !== normalizeComparablePath(expectedEnvFreeLauncherPath, platform)) {
+      warnings.push(`env-free launcher path differs from current installation (${entryScript})`);
+      stalePath = true;
+    }
+  }
   if (expectedCommand && command && !envFreeLauncher && !commandIsCmd && !commandIsNode) {
     if (normalizeComparablePath(command, platform) !== normalizeComparablePath(expectedCommand, platform)) {
       warnings.push(`command points to a different installation (${command})`);
@@ -977,12 +1206,14 @@ function diagnoseMcpClientEntry({
     }
   }
 
-  if (typeof expectedParallelWrite === 'boolean' && hasParallelWrite !== expectedParallelWrite) {
-    warnings.push(
-      expectedParallelWrite
-        ? 'missing PAPERQUAY_MCP_ALLOW_PARALLEL=1'
-        : 'PAPERQUAY_MCP_ALLOW_PARALLEL=1 is set while desktop setting is disabled',
-    );
+  const effectiveEnvFree = envFreeLauncher || (expectedLaunchMode === 'env-free' && commandIsNode && !isInstalledBundle);
+
+  if (typeof expectedParallelWrite === 'boolean') {
+    if (expectedParallelWrite === false && hasParallelWrite) {
+      warnings.push('PAPERQUAY_MCP_ALLOW_PARALLEL=1 is set while desktop setting is disabled');
+    } else if (expectedParallelWrite === true && !hasParallelWrite && !effectiveEnvFree) {
+      warnings.push('missing PAPERQUAY_MCP_ALLOW_PARALLEL=1');
+    }
   }
 
   const health = hasHardFailure || issues.length > 0
@@ -990,6 +1221,8 @@ function diagnoseMcpClientEntry({
     : warnings.length > 0
       ? 'warning'
       : 'healthy';
+  /** @type {'healthy' | 'needs-sync' | 'error'} */
+  const status = health === 'error' ? 'error' : health === 'warning' ? 'needs-sync' : 'healthy';
 
   return {
     id: id || `${clientType}:${configPath}`,
@@ -998,6 +1231,9 @@ function diagnoseMcpClientEntry({
     configPath,
     format: entry.format,
     exists: true,
+    configured: true,
+    status,
+    envFree: envFreeLauncher,
     command,
     args,
     env,
@@ -1020,7 +1256,9 @@ function diagnoseMcpClientEntry({
 }
 
 /**
- * Detect and diagnose all configured external MCP clients on this machine.
+ * Detect and diagnose external MCP clients on this machine.
+ * By default returns configured clients only; pass `includeUnconfigured: true`
+ * to also surface installed-but-unconfigured clients with `status: 'not-configured'`.
  *
  * @param {{
  *   homeDir?: string;
@@ -1028,6 +1266,7 @@ function diagnoseMcpClientEntry({
  *   platform?: NodeJS.Platform;
  *   repoRoot?: string;
  *   includeWorkspaceMcp?: boolean;
+ *   includeUnconfigured?: boolean;
  *   expectedVersion?: string;
  *   expectedToolCount?: number;
  *   expectedToolNames?: readonly string[];
@@ -1035,6 +1274,8 @@ function diagnoseMcpClientEntry({
  *   expectedEntry?: string;
  *   expectedCommand?: string;
  *   expectedParallelWrite?: boolean;
+ *   expectedLaunchMode?: 'standard' | 'env-free';
+ *   expectedEnvFreeLauncherPath?: string;
  * }} [options]
  * @returns {DetectedMcpClient[]}
  */
@@ -1047,6 +1288,7 @@ function detectExternalMcpClients(options = {}) {
     includeWorkspaceMcp: options.includeWorkspaceMcp,
   });
 
+  const includeUnconfigured = options.includeUnconfigured === true;
   /** @type {DetectedMcpClient[]} */
   const detected = [];
   const seenPaths = new Set();
@@ -1055,7 +1297,41 @@ function detectExternalMcpClients(options = {}) {
     const key = normalizeComparablePath(candidate.filePath, options.platform);
     if (seenPaths.has(key)) continue;
     const entry = readPaperQuayConfigEntry(candidate.filePath);
-    if (!entry) continue;
+    if (!entry) {
+      if (includeUnconfigured && isExternalClientInstalledOnDisk(candidate)) {
+        seenPaths.add(key);
+        detected.push({
+          id: candidate.id,
+          clientType: candidate.clientType,
+          label: candidate.label,
+          configPath: candidate.filePath,
+          format: candidate.format,
+          exists: isExistingFile(candidate.filePath),
+          configured: false,
+          status: 'not-configured',
+          envFree: false,
+          command: '',
+          args: [],
+          env: {},
+          entryScript: '',
+          bundleDir: '',
+          installedVersion: null,
+          installedToolCount: null,
+          installedToolNamesHash: null,
+          schemaVersion: null,
+          hasRunAsNode: false,
+          hasParallelWrite: false,
+          descriptionStale: false,
+          stalePath: false,
+          health: 'not-configured',
+          needsSync: false,
+          issues: [],
+          warnings: [],
+          notes: ['Installed client detected on disk without a paperquay MCP entry'],
+        });
+      }
+      continue;
+    }
     seenPaths.add(key);
     detected.push(
       diagnoseMcpClientEntry({
@@ -1071,6 +1347,8 @@ function detectExternalMcpClients(options = {}) {
         expectedEntry: options.expectedEntry,
         expectedCommand: options.expectedCommand,
         expectedParallelWrite: options.expectedParallelWrite,
+        expectedLaunchMode: options.expectedLaunchMode,
+        expectedEnvFreeLauncherPath: options.expectedEnvFreeLauncherPath,
         platform: options.platform,
       }),
     );
@@ -1956,6 +2234,7 @@ function detectLocalSkillTargets({
  * @param {{
  *   sourceDir: string;
  *   targetDirs?: string[];
+ *   extraTargetDirs?: string[];
  *   homeDir?: string;
  *   env?: Record<string, string | undefined>;
  *   repoRoot?: string;
@@ -1965,6 +2244,7 @@ function detectLocalSkillTargets({
 function inspectSkillsSyncStatus({
   sourceDir,
   targetDirs = undefined,
+  extraTargetDirs = [],
   homeDir = os.homedir(),
   env = process.env,
   repoRoot = '',
@@ -1972,15 +2252,24 @@ function inspectSkillsSyncStatus({
 }) {
   const sourceExists = Boolean(sourceDir && isExistingDir(sourceDir));
   const sourceSkillNames = sourceExists ? listSkillNames(sourceDir) : [];
-  const targets = Array.isArray(targetDirs)
-    ? targetDirs
-    : detectLocalSkillTargets({ homeDir, env, repoRoot });
+  const normalizedExtraTargetDirs = Array.isArray(extraTargetDirs)
+    ? extraTargetDirs
+      .filter((dir) => typeof dir === 'string' && dir.trim().length > 0)
+      .map((dir) => dir.trim())
+    : [];
+  const pathKey = (/** @type {string} */ dir) => process.platform === 'win32'
+    ? path.resolve(dir).toLowerCase() : path.resolve(dir);
+  const customKeys = new Set(normalizedExtraTargetDirs.map(pathKey));
+  const mergedTargets = [...(Array.isArray(targetDirs)
+    ? targetDirs : detectLocalSkillTargets({ homeDir, env, repoRoot })), ...normalizedExtraTargetDirs];
+  const targets = [...new Map(mergedTargets.map((dir) => [pathKey(dir), dir])).values()];
 
   const inspectedTargets = targets.map((targetDir) => {
     const exists = isExistingDir(targetDir);
     if (!exists || !sourceExists) {
       return {
         targetDir,
+        source: customKeys.has(pathKey(targetDir)) ? 'custom' : 'auto',
         exists,
         inSync: false,
         strictInSync: false,
@@ -1995,6 +2284,7 @@ function inspectSkillsSyncStatus({
     const diff = compareSkillsDirs({ sourceDir, targetDir, version });
     return {
       targetDir,
+      source: customKeys.has(pathKey(targetDir)) ? 'custom' : 'auto',
       exists: true,
       inSync: diff.inSync,
       strictInSync: diff.strictInSync,
@@ -2045,6 +2335,10 @@ function assertSafeSyncTargetPath(rawTargetPath, options = {}) {
   const trimmed = rawTargetPath.trim();
   const resolvedPath = path.resolve(trimmed);
   const expectKind = options.expectKind || 'file';
+
+  if (path.parse(resolvedPath).root === resolvedPath) {
+    throw new Error(`INVALID_SYNC_TARGET: refusing to sync into filesystem root ${resolvedPath}`);
+  }
 
   // Reject symlink on the target itself if it exists (using lstatSync so broken symlinks are caught too).
   /** @type {fs.Stats | null} */
@@ -2265,9 +2559,10 @@ function renderCodexPaperQuaySection(entry) {
     ...entry.args.map((arg) => `  ${quoteToml(arg)},`),
     ']',
   ];
-  const envEntries = Object.entries(entry.env || {}).filter(([, v]) => v !== undefined && v !== null && v !== '');
+  const envEntries = Object.entries(entry.env || {}).filter(([, v]) => v !== undefined && v !== null);
   if (envEntries.length > 0) {
-    const inlinePairs = envEntries.map(([key, value]) => `${key} = ${quoteToml(value)}`).join(', ');
+    const inlinePairs = envEntries.map(([key, value]) =>
+      (/^[A-Za-z0-9_-]+$/.test(key) ? key : quoteToml(key)) + ' = ' + quoteToml(value)).join(', ');
     lines.push(`env = { ${inlinePairs} }`);
   }
   return lines.join('\n');
@@ -2280,63 +2575,125 @@ function renderCodexPaperQuaySection(entry) {
  * @param {{ command: string; args: string[]; env: Record<string, string> }} entry
  * @returns {string}
  */
-function updateCodexTomlPaperQuaySection(existingToml, entry) {
+function updateCodexTomlPaperQuaySection(existingToml, entry, parsed = inspectCodexToml(existingToml)) {
   const eol = existingToml.includes('\r\n') ? '\r\n' : '\n';
-  const rawLines = existingToml.split(/\r?\n/);
-  const renderedBlock = renderCodexPaperQuaySection(entry).split('\n');
-
-  /** @type {string[]} */
-  const output = [];
-  let currentSection = '';
-  let inserted = false;
-
-  for (let index = 0; index < rawLines.length; index += 1) {
-    const rawLine = rawLines[index];
-    const trimmed = stripTomlComment(rawLine).trim();
-    const headerMatch = trimmed.match(/^\[([^\]]+)\]$/);
-    if (headerMatch) {
-      currentSection = headerMatch[1].trim();
-      if (currentSection === 'mcp_servers.paperquay') {
-        if (!inserted) {
-          output.push(...renderedBlock);
-          inserted = true;
-        }
-        continue;
-      }
-      if (currentSection === 'mcp_servers.paperquay.env') {
-        // Replaced by inline env in [mcp_servers.paperquay].
-        continue;
-      }
-    }
-
-    if (currentSection === 'mcp_servers.paperquay' || currentSection === 'mcp_servers.paperquay.env') {
-      continue;
-    }
-
-    output.push(rawLine);
+  const { serverEnd, envEnd, inlineStart, launch, managed, inlinePairs } = parsed;
+  if (!parsed.entry) {
+    const prefix = existingToml && !existingToml.endsWith('\n') ? eol : '';
+    return existingToml + prefix + renderCodexPaperQuaySection(entry).replaceAll('\n', eol) + eol;
   }
-
-  if (!inserted) {
-    if (output.length > 0 && output[output.length - 1].trim() !== '') {
-      output.push('');
+  /** @type {{start: number; end: number; text: string}[]} */
+  const edits = [];
+  /** @param {CodexToken[]} tokens @param {string} text */
+  function replaceTokens(tokens, text) {
+    const start = tokens[0].start;
+    const end = tokens[tokens.length - 1].end;
+    if (tokens.some((token, i) => i && existingToml.slice(tokens[i - 1].end, token.start).includes('#'))) {
+      tokens.forEach((token, index) => edits.push({ ...token, text: index === 0 ? text : '' }));
+    } else {
+      edits.push({ start, end, text });
     }
-    output.push(...renderedBlock);
   }
-
-  const joined = output.join(eol).replace(/(?:\r?\n)+$/, '');
-  return `${joined}${eol}`;
+  const missing = [];
+  const additions = [];
+  for (const [key, text] of [
+    ['command', quoteToml(entry.command)],
+    ['args', '[' + entry.args.map(quoteToml).join(', ') + ']'],
+  ]) {
+    const tokens = launch.get(key);
+    if (!tokens) missing.push(key + ' = ' + text);
+    else if (key === 'command' || JSON.stringify(parsed.entry.args) !== JSON.stringify(entry.args)) {
+      replaceTokens(tokens, text);
+    }
+  }
+  for (const key of PAPERQUAY_MANAGED_ENV_KEYS) {
+    const tokens = managed.get(key);
+    const value = entry.env[key];
+    if (value === undefined) {
+      if (tokens) replaceTokens(tokens, '');
+    } else if (tokens) {
+      edits.push({ ...tokens[tokens.length - 1], text: quoteToml(value) });
+    } else {
+      additions.push(key + ' = ' + quoteToml(value));
+    }
+  }
+  if (inlineStart >= 0) {
+    // Keep exactly one separator between surviving pairs, including when
+    // adjacent managed entries disappear from the end of a TOML 1.0 table.
+    let hasFollowing = false;
+    for (const { name, comma } of [...inlinePairs].reverse()) {
+      const keep = !managed.has(name) || entry.env[name] !== undefined;
+      if (comma && (!keep || (!hasFollowing && name !== inlinePairs.at(-1)?.name))) edits.push({ ...comma, text: '' });
+      hasFollowing ||= keep;
+    }
+    if (additions.length) edits.push({
+      start: inlineStart, end: inlineStart, text: additions.join(', ') + (hasFollowing ? ', ' : ''),
+    });
+  } else if (envEnd < 0) {
+    missing.push(...additions.map((pair) => 'env.' + pair));
+  }
+  /** @param {number} offset @param {string[]} lines */
+  function insertLines(offset, lines) {
+    if (!lines.length) return;
+    const prefix = offset && existingToml[offset - 1] !== '\n' ? eol : '';
+    edits.push({ start: offset, end: offset, text: prefix + lines.join(eol) + eol });
+  }
+  if (serverEnd < 0) missing.unshift('[mcp_servers.paperquay]');
+  insertLines(Math.max(serverEnd, 0), missing);
+  if (envEnd >= 0) insertLines(envEnd, additions);
+  let result = existingToml;
+  for (const edit of edits.sort((a, b) => b.start - a.start || b.end - a.end)) {
+    result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
+  }
+  return result;
 }
 
 /**
- * Compute desired env record by applying `allowParallelWrite` cleanly on top of base env.
+ * Compute SHA-256 fingerprint of a config file's current contents (or `'missing'`
+ * when the file does not yet exist). Used to detect external modifications
+ * between preview and apply.
+ * @param {boolean} exists
+ * @param {string} rawContent
+ * @returns {string}
+ */
+function computeConfigFingerprint(exists, rawContent) {
+  if (!exists) return 'missing';
+  return crypto.createHash('sha256').update(String(rawContent || ''), 'utf8').digest('hex');
+}
+
+/**
+ * Compute desired env record by applying `allowParallelWrite` and `envFree`
+ * cleanly on top of base env.
+ * - In `env-free` mode (`options.envFree === true`), strips all PaperQuay-managed
+ *   env keys (`PAPERQUAY_MANAGED_ENV_KEYS`, including `PAPERQUAY_MCP_ALLOW_PARALLEL`
+ *   and `ELECTRON_RUN_AS_NODE`) while NEVER deleting user-defined custom env vars.
+ * - In standard mode, merges `baseEnv`, sets/removes `PAPERQUAY_MCP_ALLOW_PARALLEL`
+ *   according to `allowParallelWrite`, and preserves all user-defined custom env vars.
+ *
  * @param {Record<string, string>} baseEnv
  * @param {boolean | undefined} allowParallelWrite
  * @param {Record<string, string>} [existingEnv]
+ * @param {{ envFree?: boolean; dropEnvBlock?: boolean; targetLabel?: string }} [options]
  * @returns {Record<string, string>}
  */
-function resolveTargetEnv(baseEnv, allowParallelWrite, existingEnv = {}) {
+function resolveTargetEnv(baseEnv, allowParallelWrite, existingEnv = {}, options = {}) {
+  const envFree = options?.envFree === true;
+  if (options?.dropEnvBlock === true) {
+    assertUserPolicyEnvPreserved(existingEnv, {}, options?.targetLabel || 'MCP client config', {
+      dropEnvBlock: true,
+    });
+    return {};
+  }
   /** @type {Record<string, string>} */
-  const next = { ...existingEnv, ...baseEnv };
+  const next = { ...existingEnv };
+  if (envFree) {
+    for (const managedKey of PAPERQUAY_MANAGED_ENV_KEYS) {
+      delete next[managedKey];
+    }
+    return next;
+  }
+
+  Object.assign(next, baseEnv);
   if (allowParallelWrite === true) {
     next.PAPERQUAY_MCP_ALLOW_PARALLEL = '1';
   } else if (allowParallelWrite === false) {
@@ -2346,15 +2703,332 @@ function resolveTargetEnv(baseEnv, allowParallelWrite, existingEnv = {}) {
 }
 
 /**
- * Atomically sync one or more external MCP client configs with per-target
- * path/symlink validation, unique verified `.bak` creation, and atomic replace.
- * A failure on any target never corrupts or rolls back other targets.
+ * Shared pure calculation engine used by both `previewMcpClientSyncAtomic` and
+ * `syncMcpClientConfigsAtomic`. Validates the target path, reads existing file
+ * state, computes exact before/after snippets, full next file content, action,
+ * and content fingerprint without performing any disk writes.
  *
  * @param {{
- *   targets: Array<{ configPath: string; label?: string; format?: McpConfigFormat }>;
+ *   targetItem: {
+ *     id?: string;
+ *     configPath: string;
+ *     label?: string;
+ *     format?: McpConfigFormat;
+ *     disallowEnv?: boolean;
+ *     dropEnvBlock?: boolean;
+ *     supportsEnv?: boolean;
+ *   };
  *   desiredConfig: { command: string; args: string[]; env?: Record<string, string> };
  *   description?: string;
  *   allowParallelWrite?: boolean;
+ *   envFree?: boolean;
+ *   dropEnvBlock?: boolean;
+ *   allowedRoots?: readonly string[];
+ *   createMissing?: boolean;
+ *   descriptionOnly?: boolean;
+ * }} options
+ */
+function computeMcpClientConfigMutation({
+  targetItem,
+  desiredConfig,
+  description = '',
+  allowParallelWrite = undefined,
+  envFree = false,
+  dropEnvBlock = false,
+  allowedRoots = undefined,
+  createMissing = false,
+  descriptionOnly = false,
+}) {
+  const rawPath = targetItem?.configPath || '';
+  const label = targetItem?.label || rawPath;
+  const shouldDropEnvBlock = Boolean(
+    dropEnvBlock
+    || targetItem?.dropEnvBlock === true
+    || targetItem?.disallowEnv === true
+    || targetItem?.supportsEnv === false,
+  );
+  const { resolvedPath, exists } = assertSafeSyncTargetPath(rawPath, {
+    expectKind: 'file',
+    allowedRoots,
+    allowMissingTarget: createMissing,
+    allowMissingParent: false,
+  });
+
+  const isToml = targetItem?.format === 'codex-toml' || resolvedPath.toLowerCase().endsWith('.toml');
+  const existingRaw = exists ? fs.readFileSync(resolvedPath, 'utf8') : '';
+  const fingerprint = computeConfigFingerprint(exists, existingRaw);
+
+  let nextContent = '';
+  let beforeSnippet = '';
+  let afterSnippet = '';
+  let hadPaperQuayEntry = false;
+  /** @type {McpConfigFormat} */
+  let resolvedFormat = isToml ? 'codex-toml' : (targetItem?.format || 'mcpServers-json');
+
+  if (isToml) {
+    const parsed = inspectCodexToml(existingRaw);
+    const parsedExisting = parsed.entry;
+    hadPaperQuayEntry = Boolean(parsedExisting);
+    beforeSnippet = parsed.snippet;
+    const existingEnv = parsedExisting?.env || {};
+    const nextEnv = resolveTargetEnv(
+      normalizeEnvRecord(desiredConfig?.env),
+      allowParallelWrite,
+      existingEnv,
+      { envFree, dropEnvBlock: shouldDropEnvBlock, targetLabel: resolvedPath },
+    );
+    for (const [key, value] of Object.entries(existingEnv)) {
+      if (PAPERQUAY_MANAGED_ENV_KEYS.includes(key)) continue;
+      if (shouldDropEnvBlock) throw new Error('ENV_POLICY_CONFLICT: cannot discard custom Codex env entries.');
+      nextEnv[key] = value;
+    }
+    assertUserPolicyEnvPreserved(existingEnv, nextEnv, resolvedPath, {
+      dropEnvBlock: shouldDropEnvBlock,
+    });
+    const nextEntry = {
+      command: desiredConfig.command,
+      args: [...desiredConfig.args],
+      env: nextEnv,
+    };
+    nextContent = updateCodexTomlPaperQuaySection(existingRaw, nextEntry, parsed);
+    afterSnippet = inspectCodexToml(nextContent).snippet;
+  } else {
+    /** @type {Record<string, any>} */
+    let doc = {};
+    if (exists) {
+      const parsed = JSON.parse(existingRaw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`INVALID_CONFIG_JSON: expected JSON object in ${resolvedPath}`);
+      }
+      doc = parsed;
+    }
+
+    const isProma = targetItem?.format === 'proma-json'
+      || Boolean(doc.servers && typeof doc.servers === 'object' && !Array.isArray(doc.servers) && doc.servers.paperquay);
+    resolvedFormat = isProma ? 'proma-json' : 'mcpServers-json';
+
+    if (isProma) {
+      if (!doc.servers || typeof doc.servers !== 'object' || Array.isArray(doc.servers)) {
+        doc.servers = {};
+      }
+      const hasPrev = Boolean(doc.servers.paperquay && typeof doc.servers.paperquay === 'object' && !Array.isArray(doc.servers.paperquay));
+      hadPaperQuayEntry = hasPrev;
+      const prev = hasPrev ? doc.servers.paperquay : {};
+      beforeSnippet = hasPrev ? JSON.stringify({ servers: { paperquay: prev } }, null, 2) : '';
+
+      if (descriptionOnly) {
+        if (!doc.servers.paperquay) {
+          throw new Error(`MISSING_PAPERQUAY_ENTRY: no servers.paperquay entry in ${resolvedPath}`);
+        }
+        doc.servers.paperquay = {
+          ...prev,
+          ...(description ? { description } : {}),
+        };
+      } else {
+        const existingEnv = normalizeEnvRecord(prev.env);
+        const nextEnv = resolveTargetEnv(
+          normalizeEnvRecord(desiredConfig?.env),
+          allowParallelWrite,
+          existingEnv,
+          { envFree, dropEnvBlock: shouldDropEnvBlock, targetLabel: resolvedPath },
+        );
+        assertUserPolicyEnvPreserved(existingEnv, nextEnv, resolvedPath, {
+          dropEnvBlock: shouldDropEnvBlock,
+        });
+        /** @type {Record<string, any>} */
+        const updatedEntry = {
+          ...prev,
+          type: typeof prev.type === 'string' && prev.type ? prev.type : 'stdio',
+          command: desiredConfig.command,
+          args: [...desiredConfig.args],
+          enabled: typeof prev.enabled === 'boolean' ? prev.enabled : true,
+        };
+        if (Object.keys(nextEnv).length > 0) {
+          updatedEntry.env = nextEnv;
+        } else {
+          delete updatedEntry.env;
+        }
+        if (description) {
+          updatedEntry.description = description;
+        }
+        doc.servers.paperquay = updatedEntry;
+      }
+      afterSnippet = JSON.stringify({ servers: { paperquay: doc.servers.paperquay } }, null, 2);
+    } else {
+      if (!doc.mcpServers || typeof doc.mcpServers !== 'object' || Array.isArray(doc.mcpServers)) {
+        doc.mcpServers = {};
+      }
+      const hasPrev = Boolean(doc.mcpServers.paperquay && typeof doc.mcpServers.paperquay === 'object' && !Array.isArray(doc.mcpServers.paperquay));
+      hadPaperQuayEntry = hasPrev;
+      const prev = hasPrev ? doc.mcpServers.paperquay : {};
+      beforeSnippet = hasPrev ? JSON.stringify({ mcpServers: { paperquay: prev } }, null, 2) : '';
+
+      const existingEnv = normalizeEnvRecord(prev.env);
+      const nextEnv = resolveTargetEnv(
+        normalizeEnvRecord(desiredConfig?.env),
+        allowParallelWrite,
+        existingEnv,
+        { envFree, dropEnvBlock: shouldDropEnvBlock, targetLabel: resolvedPath },
+      );
+      assertUserPolicyEnvPreserved(existingEnv, nextEnv, resolvedPath, {
+        dropEnvBlock: shouldDropEnvBlock,
+      });
+      /** @type {Record<string, any>} */
+      const updatedEntry = {
+        ...prev,
+        command: desiredConfig.command,
+        args: [...desiredConfig.args],
+      };
+      if (Object.keys(nextEnv).length > 0) {
+        updatedEntry.env = nextEnv;
+      } else {
+        delete updatedEntry.env;
+      }
+      if (typeof prev.description === 'string' && description) {
+        updatedEntry.description = description;
+      }
+      doc.mcpServers.paperquay = updatedEntry;
+      afterSnippet = JSON.stringify({ mcpServers: { paperquay: doc.mcpServers.paperquay } }, null, 2);
+    }
+
+    nextContent = `${JSON.stringify(doc, null, 2)}\n`;
+  }
+
+  /** @type {'create' | 'insert' | 'update' | 'up-to-date'} */
+  const action = !exists
+    ? 'create'
+    : existingRaw === nextContent
+      ? 'up-to-date'
+      : hadPaperQuayEntry
+        ? 'update'
+        : 'insert';
+
+  return {
+    id: targetItem?.id || resolvedPath,
+    label,
+    configPath: resolvedPath,
+    format: resolvedFormat,
+    exists,
+    action,
+    beforeSnippet,
+    afterSnippet,
+    existingRaw,
+    nextContent,
+    fingerprint,
+  };
+}
+
+/**
+ * Preview MCP client config changes without mutating any files on disk.
+ * Shares `computeMcpClientConfigMutation` with `syncMcpClientConfigsAtomic`.
+ *
+ * @param {{
+ *   targets: Array<{
+ *     id?: string;
+ *     configPath: string;
+ *     label?: string;
+ *     format?: McpConfigFormat;
+ *     disallowEnv?: boolean;
+ *     dropEnvBlock?: boolean;
+ *     supportsEnv?: boolean;
+ *   }>;
+ *   desiredConfig: { command: string; args: string[]; env?: Record<string, string> };
+ *   description?: string;
+ *   allowParallelWrite?: boolean;
+ *   envFree?: boolean;
+ *   dropEnvBlock?: boolean;
+ *   allowedRoots?: readonly string[];
+ *   createMissing?: boolean;
+ *   descriptionOnly?: boolean;
+ * }} options
+ * @returns {{ ok: boolean; items: McpClientSyncPreviewItem[] }}
+ */
+function previewMcpClientSyncAtomic({
+  targets,
+  desiredConfig,
+  description = '',
+  allowParallelWrite = undefined,
+  envFree = false,
+  dropEnvBlock = false,
+  allowedRoots = undefined,
+  createMissing = false,
+  descriptionOnly = false,
+}) {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return { ok: true, items: [] };
+  }
+
+  /** @type {McpClientSyncPreviewItem[]} */
+  const items = [];
+  let hasErrors = false;
+
+  for (const targetItem of targets) {
+    const rawPath = targetItem?.configPath || '';
+    const label = targetItem?.label || rawPath;
+    try {
+      const mutation = computeMcpClientConfigMutation({
+        targetItem,
+        desiredConfig,
+        description,
+        allowParallelWrite,
+        envFree,
+        dropEnvBlock,
+        allowedRoots,
+        createMissing,
+        descriptionOnly,
+      });
+      items.push({
+        id: mutation.id,
+        label: mutation.label,
+        configPath: mutation.configPath,
+        format: mutation.format,
+        action: mutation.action,
+        beforeSnippet: mutation.beforeSnippet,
+        afterSnippet: mutation.afterSnippet,
+        fingerprint: mutation.fingerprint,
+        error: null,
+      });
+    } catch (error) {
+      hasErrors = true;
+      items.push({
+        id: targetItem?.id || rawPath,
+        label,
+        configPath: rawPath,
+        format: targetItem?.format || (rawPath.toLowerCase().endsWith('.toml') ? 'codex-toml' : 'mcpServers-json'),
+        action: 'error',
+        beforeSnippet: '',
+        afterSnippet: '',
+        fingerprint: '',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  return { ok: !hasErrors, items };
+}
+
+/**
+ * Atomically sync one or more external MCP client configs with per-target
+ * path/symlink validation, optional fingerprint conflict checking, unique
+ * verified `.bak` creation, and atomic replace.
+ * A failure on any target never corrupts or rolls back other targets.
+ *
+ * @param {{
+ *   targets: Array<{
+ *     id?: string;
+ *     configPath: string;
+ *     label?: string;
+ *     format?: McpConfigFormat;
+ *     disallowEnv?: boolean;
+ *     dropEnvBlock?: boolean;
+ *     supportsEnv?: boolean;
+ *   }>;
+ *   desiredConfig: { command: string; args: string[]; env?: Record<string, string> };
+ *   description?: string;
+ *   allowParallelWrite?: boolean;
+ *   envFree?: boolean;
+ *   dropEnvBlock?: boolean;
+ *   expectedFingerprints?: Record<string, string>;
  *   now?: Date | number | string;
  *   allowedRoots?: readonly string[];
  *   createMissing?: boolean;
@@ -2373,138 +3047,69 @@ function syncMcpClientConfigsAtomic({
   desiredConfig,
   description = '',
   allowParallelWrite = undefined,
+  envFree = false,
+  dropEnvBlock = false,
+  expectedFingerprints = undefined,
   now = new Date(),
   allowedRoots = undefined,
   createMissing = false,
   descriptionOnly = false,
 }) {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return {
+      ok: true,
+      updatedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      results: [],
+    };
+  }
+
   /** @type {AtomicSyncItemResult[]} */
   const results = [];
   let updatedCount = 0;
   let skippedCount = 0;
   let failedCount = 0;
 
-  for (const targetItem of targets || []) {
+  for (const targetItem of targets) {
     const rawPath = targetItem?.configPath || '';
     const label = targetItem?.label || rawPath;
     try {
-      const { resolvedPath, exists } = assertSafeSyncTargetPath(rawPath, {
-        expectKind: 'file',
+      const mutation = computeMcpClientConfigMutation({
+        targetItem,
+        desiredConfig,
+        description,
+        allowParallelWrite,
+        envFree,
+        dropEnvBlock,
         allowedRoots,
-        allowMissingTarget: createMissing,
-        allowMissingParent: false,
+        createMissing,
+        descriptionOnly,
       });
 
-      if (exists) {
-        assertFileWritable(resolvedPath);
-      }
-
-      const isToml = targetItem?.format === 'codex-toml' || resolvedPath.toLowerCase().endsWith('.toml');
-      const existingRaw = exists ? fs.readFileSync(resolvedPath, 'utf8') : '';
-      let nextContent = '';
-
-      if (isToml) {
-        const parsedExisting = exists ? parseCodexPaperQuayEntry(existingRaw) : null;
-        const nextEnv = resolveTargetEnv(
-          normalizeEnvRecord(desiredConfig?.env),
-          allowParallelWrite,
-          parsedExisting?.env,
-        );
-        nextContent = updateCodexTomlPaperQuaySection(existingRaw, {
-          command: desiredConfig.command,
-          args: [...desiredConfig.args],
-          env: nextEnv,
-        });
-      } else {
-        /** @type {Record<string, any>} */
-        let doc = {};
-        if (exists) {
-          const parsed = JSON.parse(existingRaw);
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw new Error(`INVALID_CONFIG_JSON: expected JSON object in ${resolvedPath}`);
-          }
-          doc = parsed;
-        }
-
-        const isProma = targetItem?.format === 'proma-json'
-          || Boolean(doc.servers && typeof doc.servers === 'object' && !Array.isArray(doc.servers) && doc.servers.paperquay);
-
-        if (isProma) {
-          if (!doc.servers || typeof doc.servers !== 'object' || Array.isArray(doc.servers)) {
-            doc.servers = {};
-          }
-          const prev = doc.servers.paperquay && typeof doc.servers.paperquay === 'object'
-            ? doc.servers.paperquay
-            : {};
-          if (descriptionOnly) {
-            if (!doc.servers.paperquay) {
-              throw new Error(`MISSING_PAPERQUAY_ENTRY: no servers.paperquay entry in ${resolvedPath}`);
-            }
-            doc.servers.paperquay = {
-              ...prev,
-              ...(description ? { description } : {}),
-            };
-          } else {
-            const nextEnv = resolveTargetEnv(
-              normalizeEnvRecord(desiredConfig?.env),
-              allowParallelWrite,
-              normalizeEnvRecord(prev.env),
-            );
-            /** @type {Record<string, any>} */
-            const updatedEntry = {
-              ...prev,
-              type: typeof prev.type === 'string' && prev.type ? prev.type : 'stdio',
-              command: desiredConfig.command,
-              args: [...desiredConfig.args],
-              enabled: typeof prev.enabled === 'boolean' ? prev.enabled : true,
-            };
-            if (Object.keys(nextEnv).length > 0) {
-              updatedEntry.env = nextEnv;
-            } else {
-              delete updatedEntry.env;
-            }
-            if (description) {
-              updatedEntry.description = description;
-            }
-            doc.servers.paperquay = updatedEntry;
-          }
-        } else {
-          if (!doc.mcpServers || typeof doc.mcpServers !== 'object' || Array.isArray(doc.mcpServers)) {
-            doc.mcpServers = {};
-          }
-          const prev = doc.mcpServers.paperquay && typeof doc.mcpServers.paperquay === 'object'
-            ? doc.mcpServers.paperquay
-            : {};
-          const nextEnv = resolveTargetEnv(
-            normalizeEnvRecord(desiredConfig?.env),
-            allowParallelWrite,
-            normalizeEnvRecord(prev.env),
+      if (expectedFingerprints != null) {
+        const hasOwn = (/** @type {string} */ key) => Object.prototype.hasOwnProperty.call(expectedFingerprints, key);
+        const expectedFp = hasOwn(rawPath)
+          ? expectedFingerprints[rawPath]
+          : hasOwn(mutation.configPath)
+            ? expectedFingerprints[mutation.configPath]
+            : (targetItem?.id && hasOwn(targetItem.id) ? expectedFingerprints[targetItem.id] : undefined);
+        if (typeof expectedFp !== 'string' || expectedFp.trim().length === 0 || expectedFp !== mutation.fingerprint) {
+          throw new Error(
+            `CONFIG_CONFLICT: ${mutation.configPath} changed externally since preview; refresh preview before syncing`,
           );
-          /** @type {Record<string, any>} */
-          const updatedEntry = {
-            ...prev,
-            command: desiredConfig.command,
-            args: [...desiredConfig.args],
-          };
-          if (Object.keys(nextEnv).length > 0) {
-            updatedEntry.env = nextEnv;
-          } else {
-            delete updatedEntry.env;
-          }
-          if (typeof prev.description === 'string' && description) {
-            updatedEntry.description = description;
-          }
-          doc.mcpServers.paperquay = updatedEntry;
         }
-
-        nextContent = `${JSON.stringify(doc, null, 2)}\n`;
       }
 
-      if (exists && existingRaw === nextContent) {
+      if (mutation.exists) {
+        assertFileWritable(mutation.configPath);
+      }
+
+      if (mutation.action === 'up-to-date') {
         skippedCount += 1;
         results.push({
-          target: resolvedPath,
-          label,
+          target: mutation.configPath,
+          label: mutation.label,
           status: 'up-to-date',
           backupPath: null,
           error: null,
@@ -2514,16 +3119,16 @@ function syncMcpClientConfigsAtomic({
 
       /** @type {string | null} */
       let backupPath = null;
-      if (exists) {
-        const backup = createVerifiedFileBackup(resolvedPath, { now });
+      if (mutation.exists) {
+        const backup = createVerifiedFileBackup(mutation.configPath, { now });
         backupPath = backup.backupPath;
       }
 
-      writeFileAtomically(resolvedPath, nextContent);
+      writeFileAtomically(mutation.configPath, mutation.nextContent);
       updatedCount += 1;
       results.push({
-        target: resolvedPath,
-        label,
+        target: mutation.configPath,
+        label: mutation.label,
         status: 'updated',
         backupPath,
         error: null,
@@ -2647,6 +3252,16 @@ function syncSkillsTargetsAtomic({
   allowedRoots = undefined,
   createMissingDir = false,
 }) {
+  if (!Array.isArray(targetDirs) || targetDirs.length === 0) {
+    return {
+      ok: true,
+      updatedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      results: [],
+    };
+  }
+
   /** @type {AtomicSyncItemResult[]} */
   const results = [];
   let updatedCount = 0;
@@ -2820,13 +3435,18 @@ function syncSkillsTargetsAtomic({
 }
 
 module.exports = {
+  PAPERQUAY_MANAGED_ENV_KEYS,
+  PAPERQUAY_USER_POLICY_ENV_KEYS,
   SKILL_META_FILE,
   SKILL_PREFIX,
   assertFileWritable,
   assertSafeSyncTargetPath,
+  assertUserPolicyEnvPreserved,
   buildPromaDescription,
   compareCodepoint,
   compareSkillsDirs,
+  computeConfigFingerprint,
+  computeMcpClientConfigMutation,
   computeToolNamesHash,
   createVerifiedFileBackup,
   createVerifiedSkillsBackupDir,
@@ -2835,6 +3455,7 @@ module.exports = {
   diagnoseMcpClientEntry,
   diffToolNameSets,
   discoverExternalClientConfigPaths,
+  findUserPolicyEnvKeys,
   formatBackupStamp,
   hasUnquotedChar,
   hashSkillDirectory,
@@ -2842,14 +3463,17 @@ module.exports = {
   inspectCliStatus,
   inspectMcpBundleManifest,
   inspectSkillsSyncStatus,
+  isExternalClientInstalledOnDisk,
   listSkillNames,
   parseCodexPaperQuayEntry,
   parseTomlStringArray,
   parseTomlStringToken,
+  previewMcpClientSyncAtomic,
   quoteToml,
   readPaperQuayConfigEntry,
   renderCodexPaperQuaySection,
   resolveBundledSkillsSourceDir,
+  resolveTargetEnv,
   stripTomlComment,
   syncMcpClientConfigsAtomic,
   syncSkillsTargetsAtomic,

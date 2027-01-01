@@ -629,18 +629,54 @@ function isManagedShimContent(content) {
   return text.includes(CMD_SHIM_MARKER) || text.includes(POSIX_SHIM_MARKER);
 }
 
+const WINDOWS_RENAME_RETRY_DELAYS_MS = Object.freeze([40, 100, 250, 500]);
+const RETRYABLE_RENAME_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
+/**
+ * Bounded synchronous backoff without busy-spinning CPU, used on Windows when
+ * antivirus / Explorer transiently locks a shim file during atomic rename.
+ * @param {number} ms
+ */
+function sleepSync(ms) {
+  const safeMs = Math.max(0, Math.trunc(Number(ms) || 0));
+  if (safeMs <= 0) return;
+  try {
+    const view = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(view, 0, 0, safeMs);
+  } catch {
+    const end = Date.now() + safeMs;
+    while (Date.now() < end) {
+      // Fallback only if SharedArrayBuffer is unavailable.
+    }
+  }
+}
+
 /**
  * Write UTF-8 text atomically to a file via a unique sibling temp file.
+ * On Windows, retries transient `EBUSY`/`EPERM`/`EACCES` rename failures with
+ * bounded `[40, 100, 250, 500]ms` backoff.
  * @param {string} targetPath
  * @param {string} content
  * @param {number} [mode]
+ * @param {{
+ *   platform?: NodeJS.Platform;
+ *   renameSync?: typeof fs.renameSync;
+ *   sleepSync?: (ms: number) => void;
+ *   retryDelaysMs?: readonly number[];
+ * }} [options]
  */
-function writeShimAtomically(targetPath, content, mode = 0o644) {
+function writeShimAtomically(targetPath, content, mode = 0o644, options = {}) {
   const parentDir = path.dirname(targetPath);
   const tempPath = path.join(
     parentDir,
     `.${path.basename(targetPath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
   );
+  const platform = options?.platform || process.platform;
+  const renameFn = typeof options?.renameSync === 'function' ? options.renameSync : fs.renameSync;
+  const sleepFn = typeof options?.sleepSync === 'function' ? options.sleepSync : sleepSync;
+  const retryDelaysMs = Array.isArray(options?.retryDelaysMs)
+    ? options.retryDelaysMs
+    : WINDOWS_RENAME_RETRY_DELAYS_MS;
   let fd = null;
   try {
     fd = fs.openSync(tempPath, 'wx', mode);
@@ -648,7 +684,20 @@ function writeShimAtomically(targetPath, content, mode = 0o644) {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
-    fs.renameSync(tempPath, targetPath);
+
+    const maxRetries = platform === 'win32' ? retryDelaysMs.length : 0;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        renameFn(tempPath, targetPath);
+        break;
+      } catch (renameError) {
+        const code = /** @type {NodeJS.ErrnoException} */ (renameError)?.code;
+        if (attempt >= maxRetries || !RETRYABLE_RENAME_ERROR_CODES.has(String(code || ''))) {
+          throw renameError;
+        }
+        sleepFn(retryDelaysMs[attempt]);
+      }
+    }
   } catch (error) {
     if (fd !== null) {
       try { fs.closeSync(fd); } catch {}
@@ -993,6 +1042,7 @@ function fixCliEnvironment(options = {}) {
 module.exports = {
   CMD_SHIM_MARKER,
   POSIX_SHIM_MARKER,
+  WINDOWS_RENAME_RETRY_DELAYS_MS,
   addInstallDirToUserPath,
   fixCliEnvironment,
   getUserPathStatus,
@@ -1004,4 +1054,5 @@ module.exports = {
   renderPosixShim,
   renderWindowsCmdShim,
   splitPathEntries,
+  writeShimAtomically,
 };

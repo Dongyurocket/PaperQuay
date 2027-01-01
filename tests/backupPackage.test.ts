@@ -153,7 +153,9 @@ test('rejects a pending checksum mismatch without moving or modifying data', asy
     assert.equal(result.restored, false);
     assert.equal(result.error, 'PENDING_CHECKSUM_INVALID');
     assert.equal(await readFile(path.join(temp.dataDir, 'marker.txt'), 'utf8'), 'untouched');
-    assert.deepEqual((await readdir(paths.restoreRoot)).sort(), ['pending.error.json']);
+    // Keep pending.json in place (fail-closed) so a subsequent restart never mistakes a corrupted
+    // or tampered restore record for "no pending restore" and opens a potentially displaced dataDir.
+    assert.deepEqual((await readdir(paths.restoreRoot)).sort(), ['pending.json']);
   } finally {
     await temp.dispose();
   }

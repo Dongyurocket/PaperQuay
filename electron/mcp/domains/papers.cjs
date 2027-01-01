@@ -306,6 +306,9 @@ function listAnnotations(service, { paperId = '', type = 'all', pageNumber = nul
     const rows = notesDb.prepare(`
       SELECT id, type, title, excerpt, content_text AS contentText, content,
         pdf_page_number AS pageNumber, highlight_color AS highlightColor,
+        ${columns.has('pdf_attachment_id') ? 'pdf_attachment_id' : 'NULL'} AS attachmentId,
+        ${columns.has('pdf_content_hash') ? 'pdf_content_hash' : 'NULL'} AS contentHash,
+        ${columns.has('pdf_source_revision') ? 'pdf_source_revision' : 'NULL'} AS sourceRevision,
         pdf_bbox AS bbox, created_at AS createdAt, updated_at AS updatedAt
       FROM notes WHERE ${where}
       ORDER BY COALESCE(pdf_page_number, 0), created_at
@@ -319,6 +322,9 @@ function listAnnotations(service, { paperId = '', type = 'all', pageNumber = nul
       }
       return {
         noteId: row.id,
+        attachmentId: row.attachmentId ?? null,
+        contentHash: row.contentHash ?? null,
+        sourceRevision: row.sourceRevision ?? null,
         type: row.type,
         title: row.title || null,
         pageNumber: row.pageNumber == null ? null : Number(row.pageNumber),

@@ -67,6 +67,14 @@ export interface BuildReaderAssistantSidebarInput extends ReaderResearchModeCont
   screenshotLoading: NonNullable<AssistantSidebarCoreProps['screenshotLoading']>;
   chatFocusSignal?: AssistantSidebarCoreProps['chatFocusSignal'];
   activeNoteTitle?: AssistantSidebarCoreProps['activeNoteTitle'];
+  selectedChapters?: AssistantSidebarCoreProps['selectedChapters'];
+  onRemoveChapterScope?: AssistantSidebarCoreProps['onRemoveChapterScope'];
+  onClearChapterScope?: AssistantSidebarCoreProps['onClearChapterScope'];
+  lockedSectionInfo?: AssistantSidebarCoreProps['lockedSectionInfo'];
+  overviewSourceRevision?: AssistantSidebarCoreProps['overviewSourceRevision'];
+  onOverviewJumpToPage?: AssistantSidebarCoreProps['onOverviewJumpToPage'];
+  onOverviewAskAboutChapter?: AssistantSidebarCoreProps['onOverviewAskAboutChapter'];
+  onOverviewNoteExported?: AssistantSidebarCoreProps['onOverviewNoteExported'];
   onQaInputChange: AssistantSidebarCoreProps['onQaInputChange'];
   onQaSubmit: AssistantSidebarCoreProps['onQaSubmit'];
   onQaStop?: AssistantSidebarCoreProps['onQaStop'];
@@ -176,6 +184,14 @@ export function buildReaderAssistantSidebarProps(
     screenshotLoading: input.screenshotLoading,
     chatFocusSignal: input.chatFocusSignal,
     activeNoteTitle: input.activeNoteTitle,
+    selectedChapters: input.selectedChapters,
+    onRemoveChapterScope: input.onRemoveChapterScope,
+    onClearChapterScope: input.onClearChapterScope,
+    lockedSectionInfo: input.lockedSectionInfo,
+    overviewSourceRevision: input.overviewSourceRevision,
+    onOverviewJumpToPage: input.onOverviewJumpToPage,
+    onOverviewAskAboutChapter: input.onOverviewAskAboutChapter,
+    onOverviewNoteExported: input.onOverviewNoteExported,
     onQaInputChange: input.onQaInputChange,
     onQaSubmit: input.onQaSubmit,
     onQaStop: input.onQaStop,
@@ -580,6 +596,26 @@ export function resolveReaderQaStreamAbortCleanup(
   }
 
   return input.streamedAnswer.trim() ? 'commit-partial' : 'remove-placeholder';
+}
+
+/**
+ * Resolves the session base to commit at stream completion against the latest store state.
+ * Returns `null` when the session was deleted while streaming (never resurrects deleted sessions),
+ * and merges latest `title`, `ragScopeMode`, and `ragScopePaperIds` onto `pendingSession`.
+ */
+export function resolveCommittedQaSessionBase(
+  pendingSession: DocumentChatSession,
+  latestSession: DocumentChatSession | null | undefined,
+): DocumentChatSession | null {
+  if (!latestSession) {
+    return null;
+  }
+  return {
+    ...pendingSession,
+    title: latestSession.title,
+    ragScopeMode: latestSession.ragScopeMode,
+    ragScopePaperIds: latestSession.ragScopePaperIds,
+  };
 }
 
 /**

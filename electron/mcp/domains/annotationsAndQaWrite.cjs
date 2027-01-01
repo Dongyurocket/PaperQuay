@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D2 Annotations & QA Sessions Write MCP + Operation Catalog domain (2 tools: 2 W):
  * - `manage_annotations` (W · Class A/B/C):
@@ -20,7 +22,7 @@ const crypto = require('node:crypto');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { parseMarkdownToTiptap } = require('../../../src/shared/markdownToTiptap.cjs');
 const { appendNoteAnchorBlocks } = require('../../../src/shared/noteAnchorBlocks.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError } = require('../../core/operationCatalog.cjs');
 const {
   createNoteStore,
   enforceCanonicalAnchorNodes,
@@ -47,13 +49,6 @@ const VALID_QA_ACTIONS = Object.freeze(['rename', 'update_scope', 'create', 'ups
 const VALID_QA_SCOPE_TYPES = Object.freeze(['paper', 'global']);
 const VALID_QA_RAG_SCOPE_MODES = Object.freeze(['current', 'selected', 'library']);
 const MAX_CONTENT_JSON_CHARS = 2_000_000;
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-  default: false,
-};
 
 /**
  * @param {any} service
@@ -878,229 +873,14 @@ function manageQaSessions(service, options = {}, ctx = {}) {
   }, guard);
 }
 
-const MANAGE_ANNOTATIONS_SCHEMA = {
-  type: 'object',
-  required: ['action'],
-  properties: {
-    action: {
-      type: 'string',
-      enum: ['create', 'update', 'delete'],
-      description: 'Annotation mutation action: create, update, or delete (soft-delete to trash).',
-    },
-    annotationId: {
-      type: 'string',
-      description: 'Annotation note ID (required for update and delete).',
-    },
-    paperId: {
-      type: 'string',
-      description: 'Target paper ID (required for create).',
-    },
-    annotationType: {
-      type: 'string',
-      enum: ['highlight', 'area'],
-      default: 'highlight',
-      description: 'For create: annotation type ("highlight" or "area", stored in notes.sqlite via noteStore).',
-    },
-    title: {
-      type: 'string',
-      description: 'Optional annotation title.',
-    },
-    content: {
-      type: 'string',
-      description: 'Annotation comment/body in Markdown or plain text (do not combine with contentJson).',
-    },
-    contentJson: {
-      type: 'object',
-      description: 'Structured Tiptap doc ({ type: "doc", content: [...] }) preserving rich blocks and anchors.',
-    },
-    excerpt: {
-      type: 'string',
-      description: 'Highlighted quote or region excerpt text.',
-    },
-    pageNumber: {
-      type: 'integer',
-      minimum: 1,
-      description: '1-based PDF page number shortcut (merged into pdfLocation).',
-    },
-    pdfLocation: {
-      type: 'object',
-      description: 'PDF coordinates object: { pageNumber, boundingRect?, bbox?, bboxCoordinateSystem?, bboxPageSize?, highlightColor?, attachmentId?, contentHash?, sourceRevision? }.',
-    },
-    highlightColor: {
-      type: 'string',
-      description: 'Highlight color string (e.g. "#fef08a", "yellow").',
-    },
-    color: {
-      type: 'string',
-      description: 'Card accent color string.',
-    },
-    tags: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Tags list (leading # stripped).',
-    },
-    folderId: {
-      type: 'string',
-      description: 'Note folder ID (empty string clears folder assignment on update).',
-    },
-    anchors: {
-      type: 'array',
-      items: { type: 'object' },
-      description: 'For create: optional verified source anchors[] (ADR-0002).',
-    },
-    isFavorite: {
-      type: 'boolean',
-      description: 'For update: favorite flag.',
-    },
-    isPinned: {
-      type: 'boolean',
-      description: 'For update: pinned flag.',
-    },
-    expectedUpdatedAt: {
-      type: 'number',
-      description: 'Optimistic lock updatedAt from get_note/search_notes (required in strict parallel mode while app is running).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const MANAGE_ANNOTATIONS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'manage_annotations').inputSchema;
 
-const MANAGE_QA_SESSIONS_SCHEMA = {
-  type: 'object',
-  required: ['action'],
-  properties: {
-    action: {
-      type: 'string',
-      enum: ['rename', 'update_scope', 'create', 'upsert', 'delete'],
-      description: 'QA session mutation action: rename, update_scope, create, upsert (create vs checked overwrite), or delete.',
-    },
-    sessionId: {
-      type: 'string',
-      description: 'QA session ID (required for rename, update_scope, delete; optional for create/upsert).',
-    },
-    title: {
-      type: 'string',
-      description: 'Session title (required for rename; optional for create/upsert).',
-    },
-    scopeType: {
-      type: 'string',
-      enum: ['paper', 'global'],
-      description: 'Session scope type ("paper" or "global").',
-    },
-    paperId: {
-      type: 'string',
-      description: 'Paper ID for paper-scoped sessions (alias of workspaceId).',
-    },
-    workspaceId: {
-      type: 'string',
-      description: 'Workspace ID for paper-scoped sessions (supports paperId or standalone:<path>).',
-    },
-    ragScopeMode: {
-      type: 'string',
-      enum: ['current', 'selected', 'library'],
-      description: 'RAG retrieval scope mode for the QA session.',
-    },
-    scopePaperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Selected paper IDs for multi-paper QA scope.',
-    },
-    presetId: {
-      type: ['string', 'null'],
-      description: 'Optional QA model preset ID (pass null to clear).',
-    },
-    messages: {
-      type: 'array',
-      items: { type: 'object' },
-      description: 'For create/upsert: ordered QA messages [{ id?, role: "user"|"assistant", content, createdAt?, citations?, ... }].',
-    },
-    pruneRemovedMessages: {
-      type: 'boolean',
-      default: true,
-      description: 'For upsert when messages is provided: true replaces the message list; false merges/appends without removing existing messages.',
-    },
-    expectedUpdatedAt: {
-      type: 'number',
-      description: 'Optimistic lock updatedAt from list_qa_sessions/get_qa_session (ALWAYS required when action="upsert" overwrites an existing session; required for rename/update_scope/delete in strict parallel mode).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const MANAGE_QA_SESSIONS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'manage_qa_sessions').inputSchema;
 
-const ANNOTATIONS_AND_QA_WRITE_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'annotation.manage',
-    domain: 'annotationsAndQaWrite',
-    readOnly: false,
-    writeClass: 'C',
-    inputSchema: MANAGE_ANNOTATIONS_SCHEMA,
-    mcpMeta: {
-      name: 'manage_annotations',
-      description:
-        'Create, update, or soft-delete PDF highlight/area annotations in notes.sqlite exclusively via noteStore. Preserves Tiptap content_json, ADR-0002 noteAnchorBlock/noteAnchorLink invariants, optimistic version checks, soft-delete trash recovery, and notes FTS/vector sync.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['annotation', 'manage'],
-      summary: 'Create, update, or soft-delete PDF highlight/area annotations',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => manageAnnotations(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'qa.manage',
-    domain: 'annotationsAndQaWrite',
-    readOnly: false,
-    writeClass: 'C',
-    inputSchema: MANAGE_QA_SESSIONS_SCHEMA,
-    mcpMeta: {
-      name: 'manage_qa_sessions',
-      description:
-        'Create, rename, update_scope, upsert (strictly distinguishing creation vs version-checked overwrite), or delete sidebar QA sessions via qaSessionStore (strict UPSERT, zero INSERT OR REPLACE). Delete counts linked qa_messages inside the transaction and returns deletedMessageCount. Syncs FTS and records an external library write.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['qa', 'manage'],
-      summary: 'Create, rename, update scope, upsert, or delete QA sessions',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => manageQaSessions(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-]);
-
-const ANNOTATIONS_AND_QA_WRITE_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'manage_annotations',
-    domain: 'annotationsAndQaWrite',
-    method: 'manageAnnotations',
-    writeClass: 'C',
-    conditional: true,
-    annotations: ANNOTATIONS_AND_QA_WRITE_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: ANNOTATIONS_AND_QA_WRITE_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: MANAGE_ANNOTATIONS_SCHEMA,
-  },
-  {
-    name: 'manage_qa_sessions',
-    domain: 'annotationsAndQaWrite',
-    method: 'manageQaSessions',
-    writeClass: 'C',
-    conditional: true,
-    annotations: ANNOTATIONS_AND_QA_WRITE_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: ANNOTATIONS_AND_QA_WRITE_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: MANAGE_QA_SESSIONS_SCHEMA,
-  },
-]);
+const { operationDefinitions: ANNOTATIONS_AND_QA_WRITE_OPERATION_DEFINITIONS, toolDefinitions: ANNOTATIONS_AND_QA_WRITE_TOOL_DEFINITIONS } = bindDomainOperations('annotationsAndQaWrite', {
+  "manage_annotations": (ctx, input) => manageAnnotations(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "manage_qa_sessions": (ctx, input) => manageQaSessions(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+});
 
 module.exports = {
   ANNOTATIONS_AND_QA_WRITE_OPERATION_DEFINITIONS,

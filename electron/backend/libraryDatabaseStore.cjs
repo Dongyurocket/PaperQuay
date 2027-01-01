@@ -3954,23 +3954,28 @@ function createLibraryDatabaseStore(appPaths, helpers) {
       writeJsonSync(appPaths.libraryPath, rawLibrary);
     },
 
-    async replaceWithSnapshot(snapshotPath) {
-      const replacementPath = `${appPaths.libraryDatabasePath}.restore-${Date.now()}.tmp`;
-      await fsp.mkdir(path.dirname(appPaths.libraryDatabasePath), { recursive: true });
-      await fsp.copyFile(snapshotPath, replacementPath);
-
-      if (db.isOpen) db.close();
-
-      try {
-        await fsp.rm(appPaths.libraryDatabasePath, { force: true });
-        await fsp.rm(`${appPaths.libraryDatabasePath}-wal`, { force: true });
-        await fsp.rm(`${appPaths.libraryDatabasePath}-shm`, { force: true });
-        await fsp.rename(replacementPath, appPaths.libraryDatabasePath);
-      } finally {
-        await fsp.rm(replacementPath, { force: true }).catch(() => {});
-        db = openDatabase(appPaths.libraryDatabasePath);
-        reconcilePdfAssetsInDb(db, appPaths);
-      }
+    async replaceWithSnapshot(snapshotPath, replaceOptions = {}) {
+      const { replaceSqliteDatabaseWithSnapshot } = require('./sqliteSnapshotReplace.cjs');
+      const dbPath = appPaths.libraryDatabasePath;
+      await replaceSqliteDatabaseWithSnapshot({
+        dbPath, snapshotPath, replaceOptions,
+        validateCandidate(probe) {
+          if (!probe.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'papers'").get()) {
+            throw new Error('SNAPSHOT_SCHEMA_INVALID: Snapshot is missing the papers table.');
+          }
+          const version = Number(probe.prepare('PRAGMA user_version').get()?.user_version);
+          if (Number.isFinite(version) && version > LIBRARY_SCHEMA_VERSION) throw new Error('UNSUPPORTED_LIBRARY_VERSION');
+        },
+        async backupLiveDb(backupPath) {
+          if (db && db.isOpen) db.exec('VACUUM main INTO ' + sqlStringLiteral(backupPath));
+          else if (fs.existsSync(dbPath)) await fsp.copyFile(dbPath, backupPath);
+        },
+        closeLiveDb() { if (db && db.isOpen) db.close(); },
+        reopenLiveDb() {
+          db = openDatabase(dbPath);
+          reconcilePdfAssetsInDb(db, appPaths);
+        },
+      });
     },
   };
 }

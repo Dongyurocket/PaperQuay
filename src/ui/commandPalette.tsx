@@ -52,10 +52,11 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   useEffect(() => subscribeCommands(() => setRevision((value) => value + 1)), []);
 
   const commands = useMemo<AppCommand[]>(() => {
+    if (!open) return [];
     void revision;
 
     return listCommands().sort((left, right) => groupOrder(left.group) - groupOrder(right.group) || (left.group ?? '').localeCompare(right.group ?? '') || left.title.localeCompare(right.title));
-  }, [revision]);
+  }, [open, revision]);
 
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();

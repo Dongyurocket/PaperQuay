@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { getCurrentWebview } from '../../platform/electron/webview';
 
 interface UseDesktopPdfDropOptions {
+  active?: boolean;
   onPdfPaths: (paths: string[]) => void;
   onDragStateChange?: (active: boolean) => void;
 }
@@ -11,15 +12,25 @@ function isPdfPath(path: string): boolean {
 }
 
 export function useDesktopPdfDrop({
+  active = true,
   onPdfPaths,
   onDragStateChange,
 }: UseDesktopPdfDropOptions) {
   useEffect(() => {
+    if (!active) {
+      onDragStateChange?.(false);
+      return undefined;
+    }
+
     let disposed = false;
     let unlisten: (() => void) | null = null;
 
     void getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (disposed) {
+          return;
+        }
+
         if (event.payload.type === 'enter' || event.payload.type === 'over') {
           onDragStateChange?.(true);
           return;
@@ -52,7 +63,8 @@ export function useDesktopPdfDrop({
 
     return () => {
       disposed = true;
+      onDragStateChange?.(false);
       unlisten?.();
     };
-  }, [onDragStateChange, onPdfPaths]);
+  }, [active, onDragStateChange, onPdfPaths]);
 }

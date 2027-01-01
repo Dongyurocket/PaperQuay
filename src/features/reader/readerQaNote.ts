@@ -31,7 +31,7 @@ export function buildQaNoteContent(input: {
     ? `${input.content}\n\n## Sources without a location\n\n${unlocated.map((value) => `- ${value}`).join('\n')}`
     : input.content;
 
-  // Replace inline [S1] / [1] markers (outside code/math) with clickable noteAnchorLink references.
+  // Replace inline [S1] / [1] / [N1] / [ANN1] markers (outside code/math) with clickable noteAnchorLink references.
   const contentWithAnchorLinks = replaceCitationsWithNoteAnchorLinks(
     baseContent,
     anchorByCitationLabel,

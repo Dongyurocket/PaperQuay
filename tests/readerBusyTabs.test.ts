@@ -166,7 +166,7 @@ test('empty assistant placeholders are filtered before persistence', () => {
     ['m-user', 'm-answer'],
   );
 
-  const documentHook = readSource('src/features/reader/hooks/useReaderDocument.ts');
+  const documentHook = readSource('src/features/reader/hooks/useReaderHistoryAndLayout.ts');
   assert.match(documentHook, /qaSessions: stripEmptyAssistantMessages\(qaSessionsRef\.current\)/);
 });
 

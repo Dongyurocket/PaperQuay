@@ -308,10 +308,10 @@ export function applyRagIndexBackgroundUpdate(detail: RagIndexStatusUpdatedDetai
 
   const id = ragBackgroundTaskId(documentKey);
   const title = detail.title?.trim() || documentKey;
-  const sourceType = detail.sourceType?.trim() || '';
+  const sourceKey = detail.sourceType?.trim() || 'default';
 
   if (detail.status === 'pending') {
-    ragSourceSet(documentKey).add(sourceType || 'default');
+    ragSourceSet(documentKey).add(sourceKey);
     upsertBackgroundTask({
       id,
       kind: 'rag',
@@ -325,8 +325,8 @@ export function applyRagIndexBackgroundUpdate(detail: RagIndexStatusUpdatedDetai
   if (detail.status === 'ready') {
     const sources = ragInflightSources.get(documentKey);
 
-    if (sources && sourceType) {
-      sources.delete(sourceType);
+    if (sources) {
+      sources.delete(sourceKey);
     }
 
     if (sources && sources.size > 0) {

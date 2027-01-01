@@ -2057,6 +2057,65 @@ function createQaRetrievalToolbox(deps = {}) {
     return !ids.some((pid) => blocked.has(pid));
   }
 
+  function normalizeSourceRevision(value) {
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  }
+
+  function samePageAnchorSource(raw, pageNumber, paperId) {
+    if (typeof pageNumber !== 'number' || !Number.isInteger(pageNumber) || pageNumber < 1 || !raw) return null;
+    let anchors = raw;
+    if (typeof raw === 'string') {
+      try { anchors = JSON.parse(raw); } catch { return null; }
+    }
+    if (!Array.isArray(anchors)) return null;
+    let source = null;
+    for (const anchor of anchors) {
+      if (paperId && anchor?.paperId && canonicalDocumentKey(anchor.paperId) !== paperId) continue;
+      const location = anchor?.pdfLocation;
+      const locationPage = typeof location?.pageNumber === 'number'
+        && Number.isInteger(location.pageNumber)
+        && location.pageNumber >= 1
+        ? location.pageNumber
+        : null;
+      const indexPage = typeof anchor?.pageIndex === 'number'
+        && Number.isInteger(anchor.pageIndex)
+        && anchor.pageIndex >= 0
+        ? anchor.pageIndex + 1
+        : null;
+      const anchorPage = locationPage ?? indexPage;
+      if (anchorPage !== pageNumber) continue;
+      const locAttachmentId = text(location?.attachmentId);
+      const ancAttachmentId = text(anchor?.attachmentId);
+      if (locAttachmentId && ancAttachmentId && locAttachmentId !== ancAttachmentId) continue;
+      const locContentHash = text(location?.contentHash);
+      const ancContentHash = text(anchor?.contentHash);
+      if (locContentHash && ancContentHash && locContentHash !== ancContentHash) continue;
+      const locSourceRevision = normalizeSourceRevision(location?.sourceRevision);
+      const ancSourceRevision = normalizeSourceRevision(anchor?.sourceRevision);
+      if (locSourceRevision !== undefined && ancSourceRevision !== undefined && locSourceRevision !== ancSourceRevision) continue;
+      const candidateAttachmentId = locAttachmentId || ancAttachmentId;
+      if (!candidateAttachmentId) continue;
+      const candidate = {
+        attachmentId: candidateAttachmentId,
+        contentHash: (locContentHash || ancContentHash) || undefined,
+        sourceRevision: locSourceRevision ?? ancSourceRevision,
+      };
+      // A shared page number cannot disambiguate two versions of the PDF.
+      if (
+        source
+        && (
+          source.attachmentId !== candidate.attachmentId
+          || source.contentHash !== candidate.contentHash
+          || source.sourceRevision !== candidate.sourceRevision
+        )
+      ) {
+        return null;
+      }
+      source = candidate;
+    }
+    return source;
+  }
+
   function normalizeNoteCandidate(row) {
     const type = text(row?.type).toLowerCase() || (row?.kind === 'annotation' ? 'highlight' : 'standalone');
     const isAnnotation = row?.kind === 'annotation' || type === 'highlight' || type === 'area';
@@ -2064,17 +2123,34 @@ function createQaRetrievalToolbox(deps = {}) {
     if (!noteId) return null;
     const paperId = canonicalDocumentKey(row?.paperId ?? row?.paper_id ?? '');
     const linkedPaperId = canonicalDocumentKey(row?.linkedPaperId ?? row?.linked_paper_id ?? '');
-    const rawPage = row?.pageNumber ?? row?.pdf_page_number;
-    const pageNumber = Number.isInteger(Number(rawPage)) && Number(rawPage) >= 1
+    const rawPage = row?.pageNumber ?? row?.pdf_page_number ?? row?.pdfLocation?.pageNumber;
+    const pageNumber = rawPage != null && rawPage !== '' && typeof rawPage !== 'boolean'
+      && Number.isInteger(Number(rawPage)) && Number(rawPage) >= 1
       ? Number(rawPage)
-      : Number.isInteger(row?.pageIndex) && row.pageIndex >= 0
+      : typeof row?.pageIndex === 'number' && Number.isInteger(row.pageIndex) && row.pageIndex >= 0
         ? row.pageIndex + 1
         : null;
     const title = text(row?.title);
     const excerpt = text(row?.excerpt);
+    const attachmentId = text(row.attachmentId) || text(row.pdf_attachment_id) || text(row.pdfLocation?.attachmentId);
+    const contentHash = text(row.contentHash ?? row.pdf_content_hash ?? row.pdfLocation?.contentHash) || undefined;
+    const sourceRevision = normalizeSourceRevision(
+      row.sourceRevision ?? row.pdf_source_revision ?? row.pdfLocation?.sourceRevision,
+    );
+    const candidate = !attachmentId || !contentHash || sourceRevision == null
+      ? samePageAnchorSource(row.anchors, pageNumber, paperId || linkedPaperId)
+      : null;
+    const anchor = candidate
+      && (!attachmentId || !candidate.attachmentId || candidate.attachmentId === attachmentId)
+      && (!contentHash || !candidate.contentHash || candidate.contentHash === contentHash)
+      && (sourceRevision == null || candidate.sourceRevision == null || candidate.sourceRevision === sourceRevision)
+      ? candidate : null;
     const body = text(row?.comment ?? row?.contentText ?? row?.content_text ?? row?.content ?? row?.text);
     return {
       noteId,
+      attachmentId: attachmentId || anchor?.attachmentId,
+      contentHash: contentHash ?? anchor?.contentHash,
+      sourceRevision: sourceRevision ?? anchor?.sourceRevision,
       kind: isAnnotation ? 'annotation' : 'note',
       type,
       paperId: paperId || null,

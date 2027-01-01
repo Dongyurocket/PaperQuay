@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D3 + D4 Library Governance MCP + Operation Catalog domain:
  * - `find_duplicate_papers` (RO)
@@ -14,7 +16,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, } = require('../../core/operationCatalog.cjs');
 const {
   acquireJobLease,
   createProcessOwnerId,
@@ -41,13 +43,6 @@ const {
   isVersionRequiredWrite,
   readExpectedVersions,
 } = require('./shared.cjs');
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  default: false,
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-};
 
 const VALID_EXTRACT_SOURCES = new Set(['auto', 'mineru', 'crossref']);
 const VALID_SAVED_VIEW_ACTIONS = new Set(['create', 'update', 'delete']);
@@ -1166,386 +1161,26 @@ function manageSavedViews(service, options = {}) {
   return { action: 'delete', viewId, deleted };
 }
 
-const FIND_DUPLICATE_PAPERS_SCHEMA = {
-  type: 'object',
-  properties: {
-    titleThreshold: {
-      type: 'number',
-      minimum: 0.5,
-      maximum: 1.0,
-      default: 0.9,
-      description: 'Title similarity threshold for fuzzy duplicate clustering (0.5-1.0, default 0.90).',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 500,
-      default: 50,
-      description: 'Maximum duplicate clusters to return per page (1-500, default 50).',
-    },
-    offset: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Pagination offset into detected clusters (default 0).',
-    },
-  },
-};
+const FIND_DUPLICATE_PAPERS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'find_duplicate_papers').inputSchema;
 
-const MERGE_DUPLICATE_PAPERS_SCHEMA = {
-  type: 'object',
-  required: ['targetPaperId', 'sourcePaperIds'],
-  properties: {
-    targetPaperId: {
-      type: 'string',
-      description: 'Primary paper ID to retain after merging.',
-    },
-    sourcePaperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      minItems: 1,
-      description: 'Duplicate paper IDs to merge into targetPaperId.',
-    },
-    dryRun: {
-      type: 'boolean',
-      default: false,
-      description: 'Preview merge plan, planHash, and file verification without mutating the library (default false).',
-    },
-    deleteMergedFiles: {
-      type: 'boolean',
-      default: false,
-      description: 'Consolidate and delete byte-identical managed PDF copies after merging (default false).',
-    },
-    planHash: {
-      type: 'string',
-      description: 'Optional planHash from a prior dryRun; verified inside the lock before merging.',
-    },
-    expectedUpdatedAt: {
-      type: ['number', 'object'],
-      description: 'Optional optimistic version snapshot (single number or { [paperId]: updatedAt }) required in strict parallel mode.',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const MERGE_DUPLICATE_PAPERS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'merge_duplicate_papers').inputSchema;
 
-const EXTRACT_PAPER_REFERENCES_SCHEMA = {
-  type: 'object',
-  properties: {
-    paperId: {
-      type: 'string',
-      description: 'Single paper ID to extract references for.',
-    },
-    paperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Batch of paper IDs to extract references for.',
-    },
-    source: {
-      type: 'string',
-      enum: ['auto', 'mineru', 'crossref'],
-      default: 'auto',
-      description: "Extraction source: 'auto' (MinerU first, fallback to Crossref), 'mineru', or 'crossref'.",
-    },
-    force: {
-      type: 'boolean',
-      default: false,
-      description: 'Re-extract and overwrite previously extracted references for the selected source (default false).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const EXTRACT_PAPER_REFERENCES_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'extract_paper_references').inputSchema;
 
-const LIST_MISSING_CITED_PAPERS_SCHEMA = {
-  type: 'object',
-  properties: {
-    minCitations: {
-      type: 'integer',
-      minimum: 1,
-      default: 2,
-      description: 'Minimum number of local papers citing a missing work (default 2).',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 500,
-      default: 50,
-      description: 'Maximum ranked candidates to return (1-500, default 50).',
-    },
-    offset: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Pagination offset (default 0).',
-    },
-  },
-};
+const LIST_MISSING_CITED_PAPERS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_missing_cited_papers').inputSchema;
 
-const LIST_SAVED_VIEWS_SCHEMA = {
-  type: 'object',
-  properties: {},
-};
+const LIST_SAVED_VIEWS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_note_folders').inputSchema;
 
-const MANAGE_SAVED_VIEWS_SCHEMA = {
-  type: 'object',
-  required: ['action'],
-  properties: {
-    action: {
-      type: 'string',
-      enum: ['create', 'update', 'delete'],
-      description: "Saved view operation: 'create', 'update', or 'delete'.",
-    },
-    viewId: {
-      type: 'string',
-      description: 'Saved view ID (required for update/delete; optional custom ID for create).',
-    },
-    name: {
-      type: 'string',
-      description: 'Display name of the saved view (required for create).',
-    },
-    filters: {
-      type: 'object',
-      description: 'Filter criteria object (serialized to filterJson when filterJson is omitted).',
-    },
-    filterJson: {
-      type: 'string',
-      description: 'Raw JSON string for the view filter definition.',
-    },
-    sortBy: {
-      type: ['string', 'null'],
-      description: 'Optional sort field name.',
-    },
-    sortDirection: {
-      type: ['string', 'null'],
-      enum: ['asc', 'desc', null],
-      description: "Sort direction: 'asc', 'desc', or null.",
-    },
-    pinned: {
-      type: 'boolean',
-      description: 'Whether the saved view is pinned.',
-    },
-    sortOrder: {
-      type: 'integer',
-      description: 'Optional integer sort order.',
-    },
-    expectedUpdatedAt: {
-      type: 'number',
-      description: 'Optional optimistic version check for update/delete.',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const MANAGE_SAVED_VIEWS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'manage_saved_views').inputSchema;
 
-const LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'paper.duplicates',
-    domain: 'libraryGovernance',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: FIND_DUPLICATE_PAPERS_SCHEMA,
-    mcpMeta: {
-      name: 'find_duplicate_papers',
-      description:
-        'Detect duplicate paper clusters in the library by PDF SHA-256 hash, normalized DOI, or fuzzy title similarity (read-only).',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['paper', 'duplicates'],
-      summary: 'Find duplicate paper groups by SHA-256, DOI, or title similarity',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => findDuplicatePapers(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'paper.merge',
-    domain: 'libraryGovernance',
-    readOnly: false,
-    writeClass: 'C',
-    inputSchema: MERGE_DUPLICATE_PAPERS_SCHEMA,
-    mcpMeta: {
-      name: 'merge_duplicate_papers',
-      description:
-        'Preview (dryRun: true) or merge duplicate papers into targetPaperId under cross-process leases. Re-verifies revisions, attachment fingerprints, and managed file ownership inside the lock, migrates attachments/notes/QA/graph relations, guarantees a single primary original PDF, and marks external writes.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['paper', 'merge'],
-      summary: 'Merge duplicate papers into a single primary paper record',
-      supportsJsonl: true,
-    },
-    handler: (ctx, input) => mergeDuplicatePapers(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'paper.extract_refs',
-    domain: 'libraryGovernance',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: EXTRACT_PAPER_REFERENCES_SCHEMA,
-    mcpMeta: {
-      name: 'extract_paper_references',
-      description:
-        'Extract and store bibliographic references for one or multiple papers using local MinerU parse cache and/or Crossref API (source: auto | mineru | crossref), then record an external library write.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: true,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['paper', 'extract-refs'],
-      summary: 'Extract paper references from MinerU cache and/or Crossref',
-      supportsJsonl: true,
-    },
-    handler: (ctx, input) => extractPaperReferences(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'paper.missing_cited',
-    domain: 'libraryGovernance',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: LIST_MISSING_CITED_PAPERS_SCHEMA,
-    mcpMeta: {
-      name: 'list_missing_cited_papers',
-      description:
-        'Rank frequently cited candidate papers referenced by papers in the local library that are not yet imported (read-only).',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['paper', 'missing-cited'],
-      summary: 'List frequently cited papers missing from the local library',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => listMissingCitedPapers(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'view.list',
-    domain: 'libraryGovernance',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: LIST_SAVED_VIEWS_SCHEMA,
-    mcpMeta: {
-      name: 'list_saved_views',
-      description: 'List saved literature library filter views (read-only).',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['view', 'list'],
-      summary: 'List saved filter views in the literature library',
-      supportsJsonl: false,
-    },
-    handler: (ctx) => listSavedViews(ctx.service),
-  }),
-  defineOperation({
-    operationId: 'view.manage',
-    domain: 'libraryGovernance',
-    readOnly: false,
-    writeClass: 'B',
-    inputSchema: MANAGE_SAVED_VIEWS_SCHEMA,
-    mcpMeta: {
-      name: 'manage_saved_views',
-      description:
-        'Create, update, or delete saved literature library filter views (action: create | update | delete) and record an external library write.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['view', 'manage'],
-      summary: 'Create, update, or delete a saved library filter view',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => manageSavedViews(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-]);
-
-const LIBRARY_GOVERNANCE_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'find_duplicate_papers',
-    domain: 'libraryGovernance',
-    method: 'findDuplicatePapers',
-    writeClass: 'read',
-    annotations: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: FIND_DUPLICATE_PAPERS_SCHEMA,
-  },
-  {
-    name: 'merge_duplicate_papers',
-    domain: 'libraryGovernance',
-    method: 'mergeDuplicatePapers',
-    writeClass: 'C',
-    conditional: true,
-    annotations: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: MERGE_DUPLICATE_PAPERS_SCHEMA,
-  },
-  {
-    name: 'extract_paper_references',
-    domain: 'libraryGovernance',
-    method: 'extractPaperReferences',
-    writeClass: 'A',
-    conditional: true,
-    annotations: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[2].mcpMeta.annotations,
-    description: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[2].mcpMeta.description,
-    inputSchema: EXTRACT_PAPER_REFERENCES_SCHEMA,
-  },
-  {
-    name: 'list_missing_cited_papers',
-    domain: 'libraryGovernance',
-    method: 'listMissingCitedPapers',
-    writeClass: 'read',
-    annotations: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[3].mcpMeta.annotations,
-    description: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[3].mcpMeta.description,
-    inputSchema: LIST_MISSING_CITED_PAPERS_SCHEMA,
-  },
-  {
-    name: 'list_saved_views',
-    domain: 'libraryGovernance',
-    method: 'listSavedViews',
-    writeClass: 'read',
-    annotations: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[4].mcpMeta.annotations,
-    description: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[4].mcpMeta.description,
-    inputSchema: LIST_SAVED_VIEWS_SCHEMA,
-  },
-  {
-    name: 'manage_saved_views',
-    domain: 'libraryGovernance',
-    method: 'manageSavedViews',
-    writeClass: 'B',
-    conditional: true,
-    annotations: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[5].mcpMeta.annotations,
-    description: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS[5].mcpMeta.description,
-    inputSchema: MANAGE_SAVED_VIEWS_SCHEMA,
-  },
-]);
+const { operationDefinitions: LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS, toolDefinitions: LIBRARY_GOVERNANCE_TOOL_DEFINITIONS } = bindDomainOperations('libraryGovernance', {
+  "find_duplicate_papers": (ctx, input) => findDuplicatePapers(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "merge_duplicate_papers": (ctx, input) => mergeDuplicatePapers(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "extract_paper_references": (ctx, input) => extractPaperReferences(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "list_missing_cited_papers": (ctx, input) => listMissingCitedPapers(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "list_saved_views": (ctx) => listSavedViews(ctx.service),
+  "manage_saved_views": (ctx, input) => manageSavedViews(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+});
 
 module.exports = {
   EXTRACT_PAPER_REFERENCES_SCHEMA,

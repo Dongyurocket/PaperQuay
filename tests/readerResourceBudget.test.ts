@@ -162,8 +162,19 @@ test('chooseMountedReaderTabIds enforces byte budget across mounted tabs', () =>
     maxTotalBytes: 100 * 1024 * 1024, // 100 MB 预算
   });
 
-  // tab1 (60MB) 优先挂载。
-  // tab2 (50MB) 加进来会达到 110MB > 100MB，超限因此不挂载！
-  // 最终只有 tab1 挂载
-  assert.deepEqual(mounted, ['tab1']);
+  // tab1 (60MB) 优先挂载；tab2 (50MB) 超出剩余预算被跳过，继续尝试较小的 tab3 (30MB) 可挂载。
+  assert.deepEqual(mounted, ['tab1', 'tab3']);
+
+  const allOversized = chooseMountedReaderTabIds({
+    readerTabIds: ['tab1', 'tab2', 'tab3'],
+    activeTabId: 'tab1',
+    recentTabIds: ['tab2', 'tab3'],
+    tabByteEstimates: {
+      tab1: 60 * 1024 * 1024,
+      tab2: 50 * 1024 * 1024,
+      tab3: 50 * 1024 * 1024,
+    },
+    maxTotalBytes: 100 * 1024 * 1024,
+  });
+  assert.deepEqual(allOversized, ['tab1']);
 });

@@ -83,6 +83,20 @@ export function syncGraphHoverHighlight(
   return true;
 }
 
+export function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const element = target as Partial<HTMLElement>;
+  if (element.isContentEditable) return true;
+  const tagName = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+  if (tagName === 'input' || tagName === 'textarea' || tagName === 'select') {
+    return true;
+  }
+  if (typeof element.closest === 'function') {
+    return Boolean(element.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'));
+  }
+  return false;
+}
+
 export function attachGraphEvents(
   cy: Core,
   { container, handlersRef, workspaceActiveRef }: AttachGraphEventsOptions,
@@ -174,7 +188,9 @@ export function attachGraphEvents(
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key === 'Escape') {
+      if (event.defaultPrevented || event.isComposing) return;
       if (workspaceActiveRef && !workspaceActiveRef.current) return;
+      if (isEditableEventTarget(event.target)) return;
       handlersRef.current.onEscape();
     }
   };

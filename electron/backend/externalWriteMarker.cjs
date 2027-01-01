@@ -100,13 +100,17 @@ function readLegacyState(dataDir) {
   }
 }
 
-function readExternalWriteMarker(dataDir) {
+function readExternalWriteMarker(dataDir, options = {}) {
   const filePath = externalWriteMarkerPath(dataDir);
+  const parsedTimeout = Number(options?.timeoutMs);
+  const timeout = Number.isFinite(parsedTimeout) && parsedTimeout >= 0
+    ? Math.floor(parsedTimeout)
+    : 5000;
 
   if (fs.existsSync(filePath)) {
     let db;
     try {
-      db = new DatabaseSync(filePath, { readOnly: true, timeout: 5000 });
+      db = new DatabaseSync(filePath, { readOnly: true, timeout });
       const state = readStateFromDb(db);
       // 事务提交前崩溃可能留下空库（尚未播种旧 JSON）：此时仍以旧基线为准。
       if (!hasAnyRevision(state)) {
@@ -169,6 +173,7 @@ function recordExternalWrite(dataDir, scope, { source = 'mcp', at = Date.now() }
   const db = new DatabaseSync(filePath, { timeout: 5000 });
 
   try {
+    db.exec('PRAGMA journal_mode = WAL;');
     withTransaction(db, () => {
       db.exec(`
         CREATE TABLE IF NOT EXISTS external_writes (

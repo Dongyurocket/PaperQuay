@@ -124,7 +124,7 @@ test('empty assistant placeholders are filtered before persistence', () => {
   assert.equal(persisted[1], sessions[1]);
 
   const documentReaderHook = readFileSync(
-    path.join(process.cwd(), 'src/features/reader/hooks/useReaderDocument.ts'),
+    path.join(process.cwd(), 'src/features/reader/hooks/useReaderHistoryAndLayout.ts'),
     'utf8',
   );
   assert.match(documentReaderHook, /qaSessions: stripEmptyAssistantMessages\(qaSessionsRef\.current\)/);

@@ -9,8 +9,8 @@ import type { StylesheetJson } from 'cytoscape';
 import { DARK_GRAPH_EDGE_COLORS, DARK_GRAPH_NODE_COLORS, GRAPH_EDGE_COLORS, GRAPH_NODE_COLORS } from './graphPresentation.ts';
 
 export const GRAPH_TEXT_COLORS = {
-  light: '#1f2937',
-  dark: '#e5e7eb',
+  light: '#0f172a',
+  dark: '#e2e8f0',
 } as const;
 
 export interface GraphTheme {
@@ -25,19 +25,19 @@ export interface GraphTheme {
 const LIGHT_THEME: GraphTheme = {
   dark: false,
   text: GRAPH_TEXT_COLORS.light,
-  textMuted: '#6b7280',
+  textMuted: '#475569',
   border: '#ffffff',
-  selection: '#0f172a',
+  selection: '#1e3a6e',
   surface: '#ffffff',
 };
 
 const DARK_THEME: GraphTheme = {
   dark: true,
   text: GRAPH_TEXT_COLORS.dark,
-  textMuted: '#9ca3af',
-  border: '#111827',
-  selection: '#e5e7eb',
-  surface: '#1a1a1a',
+  textMuted: '#94a3b8',
+  border: '#0c0f14',
+  selection: '#8ec2ff',
+  surface: '#131720',
 };
 
 function readToken(

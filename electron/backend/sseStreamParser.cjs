@@ -433,6 +433,48 @@ function mergeResponsesChunks(chunks) {
 }
 
 /**
+ * Identifies harmless non-JSON SSE keepalive/heartbeat frames sent by gateways/proxies
+ * (e.g. `[KEEPALIVE]`, `ping`, `keepalive`, or non-JSON comment/whitespace heartbeat lines).
+ * Never suppresses frames tagged with `event: error`.
+ * @param {string} data
+ * @param {string} [eventName]
+ */
+function isIgnorableSseKeepaliveFrame(data, eventName = '') {
+  const normalizedEvent = cleanString(eventName).toLowerCase();
+  if (normalizedEvent === 'error') {
+    return false;
+  }
+  const trimmed = cleanString(data);
+  if (!trimmed || trimmed === '[DONE]') {
+    return true;
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === '[keepalive]'
+    || lower === 'keepalive'
+    || lower === 'keep-alive'
+    || lower === 'ping'
+    || lower === 'heartbeat'
+  ) {
+    return true;
+  }
+  if (
+    normalizedEvent === 'ping'
+    || normalizedEvent === 'keepalive'
+    || normalizedEvent === 'keep-alive'
+    || normalizedEvent === 'heartbeat'
+  ) {
+    return !trimmed.startsWith('{') && !trimmed.startsWith('[');
+  }
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    if (trimmed.startsWith(':') || /^[\s.:-]+$/.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * @param {string} text
  * @param {string} label
  */
@@ -443,7 +485,7 @@ function parseSseJsonResponse(text, label) {
     onEvent(event) {
       const data = cleanString(event.data);
 
-      if (!data || data === '[DONE]') {
+      if (isIgnorableSseKeepaliveFrame(data, event.event)) {
         return;
       }
 
@@ -604,7 +646,7 @@ async function readOpenAiStreamResponse(response, options = {}, handlers = {}) {
         markUpstreamError(message || 'OpenAI-compatible stream failed');
       }
 
-      if (!data || data === '[DONE]') {
+      if (isIgnorableSseKeepaliveFrame(data, event.event)) {
         return;
       }
 

@@ -115,17 +115,18 @@ test('S7: corrupted key file is never overwritten and encryption fails closed wi
   }
 });
 
-test('S7: concurrent wx key creation handles EEXIST by reading the existing key instead of overwriting', () => {
+test('S7: concurrent atomic key creation handles EEXIST by reading the existing key instead of overwriting', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'paperquay-secrets-s7-race-'));
   const appPaths = createAppPaths(root);
   mkdirSync(appPaths.dataDir, { recursive: true });
   const keyPath = secretsKeyPath(appPaths);
   const existingKey = Buffer.alloc(32, 0x42);
 
-  // Intercept fs.readFileSync + fs.writeFileSync once to simulate another process creating the key between read and wx-create.
+  // Intercept fs.readFileSync + fs.linkSync once to simulate another process publishing the key between read and atomic link.
   const fs = require('node:fs');
   const originalRead = fs.readFileSync;
   const originalWrite = fs.writeFileSync;
+  const originalLink = fs.linkSync;
   let simulatedRace = false;
   fs.readFileSync = function patchedRead(target, ...rest) {
     if (!simulatedRace && String(target) === keyPath) {
@@ -135,17 +136,17 @@ test('S7: concurrent wx key creation handles EEXIST by reading the existing key 
     }
     return Reflect.apply(originalRead, fs, [target, ...rest]);
   };
-  fs.writeFileSync = function patchedWrite(target, data, opts) {
-    if (!simulatedRace && String(target) === keyPath) {
+  fs.linkSync = function patchedLink(src, dest) {
+    if (!simulatedRace && String(dest) === keyPath) {
       simulatedRace = true;
-      assert.equal(/** @type {any} */ (opts)?.flag, 'wx', 'key creation must use exclusive flag wx');
-      // Peer process writes the real key before our wx create finishes
+      assert.equal(originalRead(src).length, 32, 'temp key file must already contain all 32 bytes before publish');
+      // Peer process publishes the real key before our atomic link completes
       Reflect.apply(originalWrite, fs, [keyPath, existingKey, { mode: 0o600 }]);
       const err = /** @type {Error & { code?: string }} */ (new Error('EEXIST'));
       err.code = 'EEXIST';
       throw err;
     }
-    return Reflect.apply(originalWrite, fs, [target, data, opts]);
+    return Reflect.apply(originalLink, fs, [src, dest]);
   };
 
   try {
@@ -155,7 +156,7 @@ test('S7: concurrent wx key creation handles EEXIST by reading the existing key 
     assert.equal(decryptSecretValue(encrypted, appPaths), 'sk-race-safe');
   } finally {
     fs.readFileSync = originalRead;
-    fs.writeFileSync = originalWrite;
+    fs.linkSync = originalLink;
     rmSync(root, { recursive: true, force: true });
   }
 });

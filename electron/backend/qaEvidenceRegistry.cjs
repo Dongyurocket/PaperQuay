@@ -112,6 +112,63 @@ function createEvidenceRegistry(options = {}) {
     return paper ? { ...paper } : null;
   }
 
+  function cleanOptionalString(value) {
+    return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  }
+
+  function cleanOptionalRevision(value) {
+    if (value === null || value === undefined || value === '' || typeof value === 'boolean') return undefined;
+    const num = Number(value);
+    return Number.isInteger(num) && num >= 0 ? num : undefined;
+  }
+
+  function extractPaperAttachmentSource(paper) {
+    if (!paper || typeof paper !== 'object') return {};
+    const attachmentId = cleanOptionalString(paper.attachmentId) ?? cleanOptionalString(paper.primaryAttachmentId);
+    const sourceRevision = cleanOptionalRevision(paper.sourceRevision);
+    let contentHash = cleanOptionalString(paper.contentHash);
+    if (!contentHash && attachmentId && Array.isArray(paper.attachments)) {
+      const matched = paper.attachments.find((entry) => entry && entry.id === attachmentId);
+      contentHash = cleanOptionalString(matched?.contentHash);
+    }
+    return {
+      ...(attachmentId ? { attachmentId } : {}),
+      ...(sourceRevision !== undefined ? { sourceRevision } : {}),
+      ...(contentHash ? { contentHash } : {}),
+    };
+  }
+
+  function resolveEvidenceAttachmentSource(evidence, paper) {
+    const evidenceAttachmentId = cleanOptionalString(evidence?.attachmentId);
+    const evidenceSourceRevision = cleanOptionalRevision(evidence?.sourceRevision);
+    const evidenceContentHash = evidence?.contentHash === null
+      ? null
+      : cleanOptionalString(evidence?.contentHash);
+
+    const paperSource = extractPaperAttachmentSource(paper);
+    const revisionCompatible =
+      evidenceSourceRevision === undefined
+      || paperSource.sourceRevision === undefined
+      || evidenceSourceRevision === paperSource.sourceRevision;
+    const hashCompatible =
+      !evidenceContentHash
+      || !paperSource.contentHash
+      || evidenceContentHash === paperSource.contentHash;
+    const canInheritPaper = !evidenceAttachmentId && revisionCompatible && hashCompatible;
+
+    const attachmentId = evidenceAttachmentId ?? (canInheritPaper ? paperSource.attachmentId : undefined);
+    const sourceRevision = evidenceSourceRevision ?? (canInheritPaper ? paperSource.sourceRevision : undefined);
+    const contentHash = evidenceContentHash !== undefined
+      ? evidenceContentHash
+      : (canInheritPaper ? paperSource.contentHash : undefined);
+
+    return {
+      ...(attachmentId ? { attachmentId } : {}),
+      ...(sourceRevision !== undefined ? { sourceRevision } : {}),
+      ...(contentHash !== undefined ? { contentHash } : {}),
+    };
+  }
+
   function registerEvidence(evidence) {
     const documentKey = evidence?.documentKey;
     const sourceType = evidence?.sourceType;
@@ -131,6 +188,18 @@ function createEvidenceRegistry(options = {}) {
     const paper = resolvePaperRef(documentKey) ?? registerPaper({
       documentKey, paperId: evidence.paperId || canonicalDocumentKey(documentKey), title: evidence.paperTitle,
     });
+    const attachmentMeta = resolveEvidenceAttachmentSource(evidence, paper);
+    // If a seed or earlier citation provides attachment provenance for a paper that had none recorded yet,
+    // keep it on the paper entry so subsequent same-turn tool chunks for the same paper inherit it consistently.
+    if (paper && attachmentMeta.attachmentId && !extractPaperAttachmentSource(paper).attachmentId) {
+      registerPaper({
+        documentKey: paper.documentKey,
+        paperId: paper.paperId,
+        attachmentId: attachmentMeta.attachmentId,
+        ...(attachmentMeta.sourceRevision !== undefined ? { sourceRevision: attachmentMeta.sourceRevision } : {}),
+        ...(typeof attachmentMeta.contentHash === 'string' ? { contentHash: attachmentMeta.contentHash } : {}),
+      });
+    }
     const number = byId.size + 1;
     const citationId = `S${number}`;
     const citation = {
@@ -140,6 +209,7 @@ function createEvidenceRegistry(options = {}) {
       previewText: trimToTokens(text, 200),
       ...(evidence.paperId || paper?.paperId ? { paperId: canonicalDocumentKey(evidence.paperId || paper.paperId) } : {}),
       ...(evidence.paperTitle || paper?.title ? { paperTitle: evidence.paperTitle || paper.title } : {}),
+      ...attachmentMeta,
       ...(evidence.evidenceKind ? { evidenceKind: evidence.evidenceKind } : {}),
       ...(Number.isFinite(evidence.score ?? evidence.distance) ? { score: evidence.score ?? evidence.distance } : {}),
     };
@@ -175,6 +245,9 @@ function createEvidenceRegistry(options = {}) {
       : Number.isInteger(item.pageNumber) && item.pageNumber >= 1
         ? item.pageNumber - 1
         : null;
+    const attachmentId = cleanOptionalString(item.attachmentId);
+    const sourceRevision = cleanOptionalRevision(item.sourceRevision);
+    const contentHash = item.contentHash === null ? null : cleanOptionalString(item.contentHash);
     const number = isAnnotation ? ++annotationCounter : ++noteCounter;
     const citationId = isAnnotation ? `ANN${number}` : `N${number}`;
     const citation = {
@@ -186,6 +259,9 @@ function createEvidenceRegistry(options = {}) {
       evidenceKind: isAnnotation ? 'annotation' : 'note',
       ...(paperId ? { paperId, documentKey: item.documentKey || `native-library:${paperId}` } : {}),
       ...(item.title ? { title: String(item.title) } : {}),
+      ...(attachmentId ? { attachmentId } : {}),
+      ...(sourceRevision !== undefined ? { sourceRevision } : {}),
+      ...(contentHash !== undefined ? { contentHash } : {}),
       pageIndex,
       previewText: trimToTokens(text, 200),
     };

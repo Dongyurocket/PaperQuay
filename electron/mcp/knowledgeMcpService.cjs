@@ -1,7 +1,6 @@
 'use strict';
 
-const fs = require('node:fs');
-const path = require('node:path');
+const { hasPendingBackupRestore } = require('../backend/backupRestoreMarker.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 const { readSources } = require('../backend/pdfAttachmentStore.cjs');
 const { embedTexts } = require('../backend/utils.cjs');
@@ -17,34 +16,41 @@ const {
   resolveAppPaths,
   resolveDefaultDataDir,
 } = require('./domains/shared.cjs');
-const {
-  locateMineruFigureBlock,
-  readMatchingPdfjsRepairPatch,
-  resolveMineruCacheDir,
-} = require('./domains/mineru.cjs');
-const papersDomain = require('./domains/papers.cjs');
-const paperBriefsDomain = require('./domains/paperBriefs.cjs');
-const papersWriteDomain = require('./domains/papersWrite.cjs');
-const ragIndexWriteDomain = require('./domains/ragIndexWrite.cjs');
-const translatedPdfsDomain = require('./domains/translatedPdfs.cjs');
-const pdfNamingDomain = require('./domains/pdfNaming.cjs');
-const notesDomain = require('./domains/notes.cjs');
-const ragDomain = require('./domains/rag.cjs');
-const graphDomain = require('./domains/graph.cjs');
-const zoteroDomain = require('./domains/zotero.cjs');
-const qaSessionsDomain = require('./domains/qaSessions.cjs');
-const indexJobsDomain = require('./domains/indexJobs.cjs');
-const mineruWriteDomain = require('./domains/mineruWrite.cjs');
-const overviewWriteDomain = require('./domains/overviewWrite.cjs');
-const diagnosticsDomain = require('./domains/diagnostics.cjs');
-const settingsAndBackupDomain = require('./domains/settingsAndBackup.cjs');
-const notesGovernanceDomain = require('./domains/notesGovernance.cjs');
-const comparisonMatrixDomain = require('./domains/comparisonMatrix.cjs');
-const pdfBookmarksDomain = require('./domains/pdfBookmarks.cjs');
-const annotationsAndQaWriteDomain = require('./domains/annotationsAndQaWrite.cjs');
-const storageGovernanceDomain = require('./domains/storageGovernance.cjs');
-const libraryGovernanceDomain = require('./domains/libraryGovernance.cjs');
-const attachmentExtrasDomain = require('./domains/attachmentExtras.cjs');
+function locateMineruFigureBlock(...args) { return getDomain('mineru').locateMineruFigureBlock(...args); }
+function readMatchingPdfjsRepairPatch(...args) { return getDomain('mineru').readMatchingPdfjsRepairPatch(...args); }
+function resolveMineruCacheDir(...args) { return getDomain('mineru').resolveMineruCacheDir(...args); }
+
+/** @param {string} domainName @returns {any} */
+function getDomain(domainName) {
+  switch (domainName) {
+    case 'papers': return require('./domains/papers.cjs');
+    case 'paperBriefs': return require('./domains/paperBriefs.cjs');
+    case 'papersWrite': return require('./domains/papersWrite.cjs');
+    case 'ragIndexWrite': return require('./domains/ragIndexWrite.cjs');
+    case 'translatedPdfs': return require('./domains/translatedPdfs.cjs');
+    case 'pdfNaming': return require('./domains/pdfNaming.cjs');
+    case 'notes': return require('./domains/notes.cjs');
+    case 'rag': return require('./domains/rag.cjs');
+    case 'graph': return require('./domains/graph.cjs');
+    case 'zotero': return require('./domains/zotero.cjs');
+    case 'qaSessions': return require('./domains/qaSessions.cjs');
+    case 'indexJobs': return require('./domains/indexJobs.cjs');
+    case 'mineruWrite': return require('./domains/mineruWrite.cjs');
+    case 'overviewWrite': return require('./domains/overviewWrite.cjs');
+    case 'diagnostics': return require('./domains/diagnostics.cjs');
+    case 'settingsAndBackup': return require('./domains/settingsAndBackup.cjs');
+    case 'notesGovernance': return require('./domains/notesGovernance.cjs');
+    case 'comparisonMatrix': return require('./domains/comparisonMatrix.cjs');
+    case 'pdfBookmarks': return require('./domains/pdfBookmarks.cjs');
+    case 'annotationsAndQaWrite': return require('./domains/annotationsAndQaWrite.cjs');
+    case 'storageGovernance': return require('./domains/storageGovernance.cjs');
+    case 'libraryGovernance': return require('./domains/libraryGovernance.cjs');
+    case 'attachmentExtras': return require('./domains/attachmentExtras.cjs');
+    case 'pdfAttachments': return require('./domains/pdfAttachments.cjs');
+    case 'mineru': return require('./domains/mineru.cjs');
+    default: throw new Error('Unknown MCP domain ' + domainName);
+  }
+}
 
 /** @returns {any} */
 function loadLibraryStoreModule() {
@@ -136,7 +142,7 @@ class PaperQuayKnowledgeService {
   async drainBackgroundWork({ timeoutMs = 5000 } = {}) {
     const { drainExternalQueues } = loadNoteEmbeddingModule();
     const [jobsResult, queuesResult] = await Promise.all([
-      indexJobsDomain.drainBackgroundWork(this, { timeoutMs }),
+      getDomain('indexJobs').drainBackgroundWork(this, { timeoutMs }),
       drainExternalQueues({
         timeoutMs,
         ragDatabasePath: this.appPaths?.ragDatabasePath || '',
@@ -324,8 +330,7 @@ class PaperQuayKnowledgeService {
       });
     }
 
-    const pendingRestorePath = path.join(path.dirname(this.appPaths.dataDir), 'PaperQuay-restore', 'pending.json');
-    if (fs.existsSync(pendingRestorePath)) {
+    if (hasPendingBackupRestore(this.appPaths)) {
       throw Object.assign(new Error('PaperQuay backup restore is pending; MCP writes are blocked until startup recovery completes.'), {
         code: 'BACKUP_RESTORE_PENDING',
       });
@@ -397,27 +402,27 @@ class PaperQuayKnowledgeService {
 
   resolveMineruCacheDir() { return resolveMineruCacheDir(this); }
 
-  getKnowledgeBaseStats() { return ragDomain.getKnowledgeBaseStats(this); }
-  resolveEmbeddingConfig() { return ragDomain.resolveEmbeddingConfig(this); }
+  getKnowledgeBaseStats() { return getDomain('rag').getKnowledgeBaseStats(this); }
+  resolveEmbeddingConfig() { return getDomain('rag').resolveEmbeddingConfig(this); }
   /** @param {any} ragDb @param {string} modelKey @param {Set<string> | string[] | null} [excludedPaperIds] */
   pickVectorDimension(ragDb, modelKey, excludedPaperIds) {
-    return ragDomain.pickVectorDimension(ragDb, modelKey, excludedPaperIds);
+    return getDomain('rag').pickVectorDimension(ragDb, modelKey, excludedPaperIds);
   }
   /** @param {any} ragDb @param {any} options */
-  retrieveVectorChunks(ragDb, options) { return ragDomain.retrieveVectorChunks(ragDb, options); }
+  retrieveVectorChunks(ragDb, options) { return getDomain('rag').retrieveVectorChunks(ragDb, options); }
   /** @param {string} queryText @param {Record<string, any>} config */
-  embedQuery(queryText, config) { return ragDomain.embedQuery(this, queryText, config); }
+  embedQuery(queryText, config) { return getDomain('rag').embedQuery(this, queryText, config); }
 
   /** @param {Record<string, any>} [options] */
-  getNotesStats(options = {}) { return notesDomain.getNotesStats(this, options); }
+  getNotesStats(options = {}) { return getDomain('notes').getNotesStats(this, options); }
   /** @param {(store: any, guard: any) => any} mutator @param {{ allowWhileAppRunning?: boolean }} [options] */
-  withWritableNoteStore(mutator, options = {}) { return notesDomain.withWritableNoteStore(this, mutator, options); }
-  listPaperStubsReadOnly() { return notesDomain.listPaperStubsReadOnly(this); }
+  withWritableNoteStore(mutator, options = {}) { return getDomain('notes').withWritableNoteStore(this, mutator, options); }
+  listPaperStubsReadOnly() { return getDomain('notes').listPaperStubsReadOnly(this); }
 
   /** @param {any} options */
-  describeDeletePreview(options) { return papersWriteDomain.describeDeletePreview(options); }
+  describeDeletePreview(options) { return getDomain('papersWrite').describeDeletePreview(options); }
   /** @param {string[]} paperIds */
-  removeRagIndexes(paperIds) { return papersWriteDomain.removeRagIndexes(this, paperIds); }
+  removeRagIndexes(paperIds) { return getDomain('papersWrite').removeRagIndexes(this, paperIds); }
 
   /**
    * Static declarations for the descriptor-backed MCP surface.
@@ -429,44 +434,44 @@ class PaperQuayKnowledgeService {
    * @param {{ nodeId?: string; label?: string; limit?: number; offset?: number }} [options]
    * @returns {any}
    */
-  listGraphRelations(options = {}) { return graphDomain.listGraphRelations(this, options); }
+  listGraphRelations(options = {}) { return getDomain('graph').listGraphRelations(this, options); }
 
   /**
    * @param {Record<string, any>} [options]
    * @returns {any}
    */
-  manageGraphRelation(options = {}) { return graphDomain.manageGraphRelation(this, options); }
+  manageGraphRelation(options = {}) { return getDomain('graph').manageGraphRelation(this, options); }
 
   /**
    * @param {Record<string, any>} [options]
    * @returns {any}
    */
-  createNote(options = {}) { return notesDomain.createNote(this, options); }
+  createNote(options = {}) { return getDomain('notes').createNote(this, options); }
 
   /**
    * @param {{ paperId?: string }} [options]
    * @returns {any}
    */
-  getPaperDetails(options = {}) { return papersDomain.getPaperDetails(this, options); }
+  getPaperDetails(options = {}) { return getDomain('papers').getPaperDetails(this, options); }
 
   /**
    * @param {Record<string, any>} [options]
    * @returns {any}
    */
-  searchKnowledgeBase(options = {}) { return ragDomain.searchKnowledgeBase(this, options); }
+  searchKnowledgeBase(options = {}) { return getDomain('rag').searchKnowledgeBase(this, options); }
 
   /**
    * @param {{ paperId?: string; includeNodeSummaries?: boolean; maxDepth?: number; offset?: number; limit?: number }} [options]
    * @returns {any}
    */
-  getDocumentOverview(options = {}) { return paperBriefsDomain.getDocumentOverview(this, options); }
+  getDocumentOverview(options = {}) { return getDomain('paperBriefs').getDocumentOverview(this, options); }
 
   /**
    * @param {Record<string, any>} [options]
    * @returns {any}
    */
   listRagIndexStatuses(options = {}) {
-    return ragIndexWriteDomain.listRagIndexStatuses(this, options);
+    return getDomain('ragIndexWrite').listRagIndexStatuses(this, options);
   }
 
   /**
@@ -474,7 +479,7 @@ class PaperQuayKnowledgeService {
    * @returns {any}
    */
   previewBatchIndexPapers(options = {}) {
-    return ragIndexWriteDomain.previewBatchIndexPapers(this, options);
+    return getDomain('ragIndexWrite').previewBatchIndexPapers(this, options);
   }
 
   /**
@@ -489,7 +494,7 @@ class PaperQuayKnowledgeService {
       recordMutation: { value: () => {} },
       getLibraryStore: { value: () => this.getLibraryStore() },
     });
-    const result = await ragIndexWriteDomain.indexPapers(runtime, options, ctx);
+    const result = await getDomain('ragIndexWrite').indexPapers(runtime, options, ctx);
     return guard.warning && result && typeof result === 'object' && !Array.isArray(result)
       ? { ...result, warning: guard.warning }
       : result;
@@ -507,7 +512,7 @@ class PaperQuayKnowledgeService {
       recordMutation: { value: () => {} },
       getLibraryStore: { value: () => this.getLibraryStore() },
     });
-    const result = ragIndexWriteDomain.clearPaperRagIndexes(runtime, options, ctx);
+    const result = getDomain('ragIndexWrite').clearPaperRagIndexes(runtime, options, ctx);
     return guard.warning && result && typeof result === 'object' && !Array.isArray(result)
       ? { ...result, warning: guard.warning }
       : result;
@@ -531,7 +536,7 @@ class PaperQuayKnowledgeService {
       },
       getLibraryStore: { value: () => this.getLibraryStore() },
     });
-    const result = papersWriteDomain.setCategoryRagEnabled(runtime, options);
+    const result = getDomain('papersWrite').setCategoryRagEnabled(runtime, options);
     return guard.warning && result && typeof result === 'object' && !Array.isArray(result)
       ? { ...result, warning: guard.warning }
       : result;
@@ -539,37 +544,19 @@ class PaperQuayKnowledgeService {
 }
 
 // Compatibility for direct service callers and inter-domain reads.
-const domains = {
-  mineru: require('./domains/mineru.cjs'),
-  papers: papersDomain,
-  paperBriefs: paperBriefsDomain,
-  graph: graphDomain,
-  rag: ragDomain,
-  ragIndexWrite: ragIndexWriteDomain,
-  qaSessions: qaSessionsDomain,
-  notes: notesDomain,
-  zotero: zoteroDomain,
-  papersWrite: papersWriteDomain,
-  translatedPdfs: translatedPdfsDomain,
-  pdfAttachments: require('./domains/pdfAttachments.cjs'),
-  pdfNaming: pdfNamingDomain,
-  indexJobs: indexJobsDomain,
-  mineruWrite: mineruWriteDomain,
-  overviewWrite: overviewWriteDomain,
-  diagnostics: diagnosticsDomain,
-  settingsAndBackup: settingsAndBackupDomain,
-  notesGovernance: notesGovernanceDomain,
-  comparisonMatrix: comparisonMatrixDomain,
-  pdfBookmarks: pdfBookmarksDomain,
-  annotationsAndQaWrite: annotationsAndQaWriteDomain,
-  storageGovernance: storageGovernanceDomain,
-  libraryGovernance: libraryGovernanceDomain,
-  attachmentExtras: attachmentExtrasDomain,
-};
+const { ALL_OPERATION_SPECS } = require('../core/operations/index.cjs');
+const asyncToolNames = new Set(ALL_OPERATION_SPECS.filter((s) => s.asyncHandler).map((s) => s.name));
 const { TOOL_DESCRIPTORS, bindToolImplementation } = require('./mcpTools.cjs');
 for (const descriptor of TOOL_DESCRIPTORS) {
   const { method, domain } = descriptor;
-  const implementation = domains[domain][method];
+  const invoke = (service, args, ctx) => {
+    const handler = getDomain(domain)[method];
+    if (typeof handler !== 'function') throw new Error('Missing MCP implementation: ' + method);
+    return ctx !== undefined ? handler(service, args, ctx) : handler(service, args);
+  };
+  const implementation = asyncToolNames.has(descriptor.name)
+    ? async (service, args, ctx) => invoke(service, args, ctx)
+    : invoke;
   const execute = domain === 'mineru' || method === 'readPaperContent'
     ? function readCurrentSource(/** @type {any} */ service, /** @type {any} */ args) {
         if (args.paperId && typeof service.isSourceAmbiguous === 'function' && service.isSourceAmbiguous(args.paperId)) {
@@ -584,7 +571,6 @@ for (const descriptor of TOOL_DESCRIPTORS) {
         return implementation(service, args);
       }
     : implementation;
-  if (typeof implementation !== 'function') throw new Error('Missing MCP implementation: ' + method);
   Object.defineProperty(PaperQuayKnowledgeService.prototype, method, {
     configurable: true,
     writable: true,

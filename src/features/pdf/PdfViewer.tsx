@@ -99,7 +99,7 @@ interface PdfViewerProps {
   pdfData: Uint8Array | null;
   scrollPosition?: PdfScrollPosition | null;
   /** 页码同步信号：token 变化时滚动到指定页（1-based），context 必须匹配当前 PDF */
-  pageSyncSignal?: { context: string; page: number; token: number } | null;
+  pageSyncSignal?: { context: string; page: number; pageOffsetRatio?: number; token: number } | null;
   /** 同步信号实际应用后的页码（已按目标 PDF 页数 clamp） */
   onPageSyncApplied?: (page: number, token: number) => void;
   readingHeatmap?: PdfReadingHeatmap | null;
@@ -112,6 +112,8 @@ interface PdfViewerProps {
   hideToolbar?: boolean;
   exitControl?: ReactNode;
   blocks: PositionedMineruBlock[];
+  hiddenBlockIds?: ReadonlySet<string>;
+  getBlockOverrideMarkdown?: (blockId: string) => string | undefined;
   mineruOutlineIndex?: readonly MineruOutlineIndexItem[] | null;
   annotations: PaperAnnotation[];
   activeBlockId: string | null;
@@ -139,7 +141,7 @@ interface PdfViewerProps {
   onDismissAnnotation?: () => void;
   onTextSelect?: (selection: TextSelectionPayload) => void;
   /** 当前页变化通知（1-based），包括工具栏跳页和滚动换页 */
-  onPageChange?: (page: number) => void;
+  onPageChange?: (page: number, pageOffsetRatio?: number) => void;
   onScrollPositionChange?: (position: PdfScrollPosition) => void;
   onReadingHeatmapChange?: (heatmap: PdfReadingHeatmap) => void;
   onSaveSuccess?: (path: string) => void;
@@ -168,6 +170,8 @@ function PdfViewer({
   hideToolbar = false,
   exitControl,
   blocks,
+  hiddenBlockIds,
+  getBlockOverrideMarkdown,
   mineruOutlineIndex,
   annotations,
   activeBlockId,
@@ -346,6 +350,8 @@ function PdfViewer({
     blockById: externalBlockById,
     blockClickOpensQuickActions,
     blocks,
+    hiddenBlockIds,
+    getBlockOverrideMarkdown,
     clearPendingBlockSelect: selection.clearPendingBlockSelect,
     containerRef,
     currentPage,
@@ -474,6 +480,7 @@ function PdfViewer({
     pageCount: lifecycle.pageCount,
     pdfDocumentRef: lifecycle.pdfDocumentRef,
     thumbnailSidebarRef,
+    visible: !marksOpen,
   });
 
   const outline = usePdfOutline({

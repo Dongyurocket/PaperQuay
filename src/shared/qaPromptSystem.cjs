@@ -66,6 +66,28 @@ function buildCoreResearchQaRules(responseLanguage) {
   ].join('\n');
 }
 
+const MAX_LOCKED_SECTION_TITLE_CHARS = 160;
+
+/**
+ * Extract a short, single-line heading label (<= 160 chars) for system-prompt section guidance.
+ * Never allows a multi-line 20k-token locked chapter body to leak into `system` instructions.
+ */
+function normalizeLockedSectionTitle(raw, maxLen = MAX_LOCKED_SECTION_TITLE_CHARS) {
+  const cleaned = cleanString(raw);
+  if (!cleaned) return '';
+  let candidate = cleaned;
+  const headerMatch = cleaned.match(/^\[Locked Chapter Context:\s*([^\r\n\]]+)/i);
+  if (headerMatch && headerMatch[1]) {
+    candidate = headerMatch[1].trim();
+  } else {
+    const firstLine = cleaned.split(/\r?\n/, 1)[0] ?? '';
+    candidate = firstLine.trim();
+  }
+  const singleLine = candidate.replace(/\s+/g, ' ').trim();
+  if (!singleLine) return '';
+  return singleLine.length > maxLen ? singleLine.slice(0, maxLen).trimEnd() : singleLine;
+}
+
 function resolveLongDocumentContext(options = {}) {
   const adaptive = options?.adaptiveRetrieval && typeof options.adaptiveRetrieval === 'object'
     ? options.adaptiveRetrieval
@@ -93,11 +115,13 @@ function resolveLongDocumentContext(options = {}) {
   const selectedNodeIds = Array.isArray(rawSelectedNodes)
     ? rawSelectedNodes.map(cleanString).filter(Boolean)
     : [];
-  const lockedSectionPrefix = cleanString(
-    options?.lockedSectionPrefix
-    ?? adaptive.lockedSectionPrefix
+  const lockedSectionTitle = normalizeLockedSectionTitle(
+    options?.lockedSectionTitle
+    ?? adaptive.lockedSectionTitle
     ?? options?.selectedSectionPathPrefix
-    ?? adaptive.selectedSectionPathPrefix,
+    ?? adaptive.selectedSectionPathPrefix
+    ?? options?.lockedSectionPrefix
+    ?? adaptive.lockedSectionPrefix,
   );
   return {
     pageCount,
@@ -106,7 +130,7 @@ function resolveLongDocumentContext(options = {}) {
     outlinePreferred,
     structureConfidence,
     selectedNodeIds,
-    lockedSectionPrefix,
+    lockedSectionTitle,
   };
 }
 
@@ -145,9 +169,9 @@ function buildLongDocumentPromptGuidance(options = {}, skill = null) {
     );
   }
 
-  if (ctx.lockedSectionPrefix || ctx.selectedNodeIds.length > 0) {
+  if (ctx.lockedSectionTitle || ctx.selectedNodeIds.length > 0) {
     const scopeLabel = [
-      ctx.lockedSectionPrefix ? `section="${ctx.lockedSectionPrefix}"` : '',
+      ctx.lockedSectionTitle ? `section="${ctx.lockedSectionTitle}"` : '',
       ctx.selectedNodeIds.length > 0 ? `nodes=[${ctx.selectedNodeIds.slice(0, 6).join(', ')}]` : '',
     ].filter(Boolean).join(', ');
     lines.push(`- Active section scope (${scopeLabel}): prioritize evidence within the selected section first, and fetch cross-chapter context only when explicitly needed.`);

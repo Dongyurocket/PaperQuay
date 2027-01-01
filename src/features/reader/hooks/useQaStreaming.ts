@@ -19,7 +19,7 @@ import {
 } from '../../../services/localRag';
 import { buildMineruMarkdownDocument, extractPdfTextByPdfJs } from '../../../services/summarySource';
 import { buildAdaptiveRetrievalOptions } from '../adaptiveQaPayload';
-import { hasReaderQaTab, useReaderQaStore } from '../../../stores/useReaderQaStore';
+import { getReaderQaTabSnapshot, hasReaderQaTab, useReaderQaStore } from '../../../stores/useReaderQaStore';
 import type {
   DocumentChatAttachment, DocumentChatMessage, LockedSectionContextPrefix, QaRetrievalMode,
   RagDocumentOutlineTreeResponse, RagOutlineTreeNode, RagRetrievalRangeFilter, RagRetrievalResult,
@@ -31,7 +31,7 @@ import { createNativeLibraryWorkspaceItem, getModelRuntimeConfig } from '../read
 import { buildScopedRagLibraryItems, describeScopedRagFailure, loadScopedRagDocuments } from '../readerQaScope';
 import { buildQaContext } from '../readerQaContext';
 import { awaitQaRequest } from '../readerQaAbort';
-import { buildStreamedQaSession, readerQaStreamStore, resolveReaderQaStreamAbortCleanup } from '../readerAssistantSidebarProps';
+import { buildStreamedQaSession, readerQaStreamStore, resolveCommittedQaSessionBase, resolveReaderQaStreamAbortCleanup } from '../readerAssistantSidebarProps';
 import type { ReaderTabState } from './readerTabContext';
 import type { ReaderDocumentApi } from './useReaderDocument';
 import type { ReaderSummaryApi } from './useReaderSummary';
@@ -40,9 +40,11 @@ import {
   applyLockedSectionToQaPayload, attachRetrievalMetadataToQaContext,
   buildQaEmbeddingConfig, buildQaPendingTurn, buildQaRerankConfig,
   computeQaTokenBudget, createQaAdaptiveStreamTracker,
+  enrichCitationsWithRequestAttachmentSnapshot,
   extractRetrievalTraceMetadata, formatQaSuccessStatus, loadQaDocumentTexts, resetQaRetrievalUi,
   resolveLongDocTurnMeta, resolveLongDocTurnScopeAndPrefix, resolveQaQueryWithShortCircuit,
   shouldEnableQaSynthesisMapReduce, validateQaTurnPreconditions,
+  type QaRequestAttachmentSnapshot,
 } from './qaHookHelpers';
 
 export function useQaStreaming(
@@ -66,7 +68,7 @@ export function useQaStreaming(
   } = state;
   const { blockReparse, loadCachedPdfDocumentText, summaryBlockInputs } = documentApi;
   const { loadMineruMarkdownForSummary } = summaryApi;
-  const { persistSessionToSqlite, removePlaceholderInLocalState, upsertSessionInLocalState } = sessionsApi;
+  const { findSessionById, persistSessionToSqlite, removePlaceholderInLocalState, upsertSessionInLocalState } = sessionsApi;
 
   const resolveQaRequest = useCallback(
     async (
@@ -167,7 +169,10 @@ export function useQaStreaming(
         let currentScopedDocument: ScopedRagDocument | undefined;
         if (effectiveQaScopeMode === 'selected' && currentDocument && qaScopePaperIds.includes(currentDocument.itemKey)) {
           const currentReady = blockReparse.editCount === 0 && typeof localRagService.probeLocalRagReadySources === 'function'
-            ? (await localRagService.probeLocalRagReadySources({ item: currentDocument, settings: retrievalSettings, embedding, signal: options?.signal })).ready
+            ? (await localRagService.probeLocalRagReadySources({
+                item: currentDocument, settings: retrievalSettings, embedding, signal: options?.signal,
+                hasMineruBlocks: blockReparse.effectiveBlocks.length > 0,
+              })).ready
             : false;
           const texts = currentReady ? { mineruDocumentText: '', pdfDocumentText: '' } : await ensureDocumentTexts();
           currentScopedDocument = { item: currentDocument, mineruBlocks: blockReparse.effectiveBlocks, ...texts };
@@ -252,7 +257,8 @@ export function useQaStreaming(
         if (blockReparse.editCount === 0) {
           // SQLite RAG 已就绪时直接走本地索引检索，跳过 full.md 全书加载/重建与 20,000 块分块。
           ragResolution = await resolveLocalRag({
-            ...ragBaseInput, mineruDocumentText: '', pdfDocumentText: '', skipFullTextWhenReady: true,
+            ...ragBaseInput, mineruDocumentText: '', pdfDocumentText: '',
+            skipFullTextWhenReady: true, hasMineruBlocks: blockReparse.effectiveBlocks.length > 0,
           });
         }
         if (blockReparse.editCount > 0 || ragResolution.kind === 'no-sources') {
@@ -355,6 +361,11 @@ export function useQaStreaming(
       const question = expandedTemplate.expanded.trim();
       if (!currentDocument || !question) return;
       const effectiveScope = canUseOriginal(currentDocument) && qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off' ? qaScopeMode : 'current';
+      const requestAttachmentSnapshot: QaRequestAttachmentSnapshot = Object.freeze({
+        ...attachmentSource(currentDocument),
+        paperId: currentDocument.itemKey,
+        scopeMode: effectiveScope,
+      });
       if (turnSkill && !turnSkill.allowedScopes.includes(effectiveScope)) {
         setQaError(lRef.current(
           `「${turnSkill.label}」不支持当前范围，请在模式状态条切换到允许的检索范围。`,
@@ -467,15 +478,14 @@ export function useQaStreaming(
           thinkingStartedAt !== null
             ? Math.max(0, (thinkingFinishedAt ?? Date.now()) - thinkingStartedAt)
             : undefined;
+        const latestSession = typeof findSessionById === 'function'
+          ? findSessionById(pendingSession.id)
+          : pendingSession;
+        const committedBase = resolveCommittedQaSessionBase(pendingSession, latestSession);
+        if (!committedBase) return;
         const committedSession = buildStreamedQaSession(
-          pendingSession,
-          nextMessages,
-          streamAssistantMessage,
-          answer,
-          Date.now(),
-          streamedThinking.trim()
-            ? { thinking: streamedThinking, thinkingDurationMs: durationMs }
-            : undefined,
+          committedBase, nextMessages, streamAssistantMessage, answer, Date.now(),
+          streamedThinking.trim() ? { thinking: streamedThinking, thinkingDurationMs: durationMs } : undefined,
         );
         if (isTabAlive()) upsertSessionInLocalState(committedSession);
         // 无论当前 Tab 是否激活（含后台 Tab），流式完成 commit 后立即落盘 SQLite，并更新轻态 localStorage 选中状态。
@@ -483,7 +493,6 @@ export function useQaStreaming(
         if (isTabAlive()) forceSaveCurrentPaperHistoryRef.current();
       };
 
-      let unlistenSynthesisProgress: (() => void) | null = null;
       try {
         // 解析轻量确定性指令：@page N / @chapter <q> / @refs / @notes / @annotations
         let cachedPdfTextForDirective = '';
@@ -503,8 +512,9 @@ export function useQaStreaming(
           contextWindow: activeQaPreset.contextWindow,
           paperWorkspaceId: currentDocument.workspaceId, paperItemKey: currentDocument.itemKey,
         });
+        const effectiveSelectedChapters = params.selectedChapters ?? getReaderQaTabSnapshot(tabId)?.selectedChapters ?? [];
         const { chapterScope, lockedSection } = resolveLongDocTurnScopeAndPrefix({
-          directiveResolution, selectedChapters: params.selectedChapters, effectiveBlocks: blockReparse.effectiveBlocks,
+          directiveResolution, selectedChapters: effectiveSelectedChapters, effectiveBlocks: blockReparse.effectiveBlocks,
         });
 
         const adaptiveBudgetEnabled = (qaRetrievalMode ?? settings.qaRetrievalMode) === 'adaptive' &&
@@ -547,11 +557,10 @@ export function useQaStreaming(
           );
         }
 
-        const citations = qaRequest.citations.map(citation =>
-          currentDocument.activeAttachmentId && !citation.attachmentId &&
-          (citation.paperId === currentDocument.itemKey || (!citation.paperId && effectiveScope === 'current'))
-            ? { ...citation, ...attachmentSource(currentDocument), paperId: currentDocument.itemKey }
-            : citation);
+        const citations = enrichCitationsWithRequestAttachmentSnapshot(
+          qaRequest.citations,
+          requestAttachmentSnapshot,
+        );
         streamAssistantMessage = {
           ...nextAssistantMessage,
           qaContext: {
@@ -596,6 +605,7 @@ export function useQaStreaming(
           fallbackQaContext: qaRequest.qaContext,
           defaultMaxRounds: settings.qaMaxRounds,
           initialRetrievalMeta: extractRetrievalTraceMetadata(qaRequest.qaContext),
+          requestAttachmentSnapshot,
           isRequestCurrent,
           getAssistantMessage: () => streamAssistantMessage,
           setAssistantMessage: (next) => { streamAssistantMessage = next; },
@@ -614,13 +624,8 @@ export function useQaStreaming(
           isLongDocument: longDocMeta.isLongDocument, pageCount: longDocMeta.pageCount,
         });
         const synthesisSources = synthesisMapReduce
-          ? buildSynthesisSources({ citations: qaRequest.citations, retrievals: qaRequest.retrievals, documentText: qaRequest.documentText })
+          ? buildSynthesisSources({ citations, retrievals: qaRequest.retrievals, documentText: qaRequest.documentText })
           : undefined;
-        if (synthesisMapReduce && typeof desktopService.listenQaSynthesisChapterProgress === 'function') {
-          unlistenSynthesisProgress = await desktopService.listenQaSynthesisChapterProgress((progressEvent) => {
-            adaptiveTracker.onSynthesisChapterProgress(progressEvent);
-          }).catch(() => null);
-        }
 
         const answer = await askDocumentOpenAICompatibleStream(
           {
@@ -629,7 +634,7 @@ export function useQaStreaming(
             ...(longDocMeta.isLongDocument ? { isLongDocument: true } : {}),
             ...(longDocMeta.pageCount ? { pageCount: longDocMeta.pageCount } : {}),
             ...(longDocMeta.docType ? { docType: longDocMeta.docType } : {}),
-            ...(lockedSection ? { lockedSectionPrefix: lockedSection.prefixText } : {}),
+            ...(lockedSection ? { lockedSectionTitle: lockedSection.title, lockedSectionContent: lockedSection.prefixText } : {}),
             baseUrl: activeQaPreset.baseUrl, apiKey: activeQaPreset.apiKey.trim(), model: activeQaPreset.model,
             apiMode: activeQaPreset.apiMode, answerRenderMode: qaAnswerRenderMode,
             temperature: getModelRuntimeConfig(settings, 'qa').temperature,
@@ -646,7 +651,7 @@ export function useQaStreaming(
                   adaptiveRetrieval: buildAdaptiveRetrievalOptions({
                     maxRounds: settings.qaMaxRounds, scopeMode: qaRequest.qaContext.scopeMode ?? 'current',
                     currentDocumentKey: currentDocument.workspaceId, selectedPaperIds: qaScopePaperIds,
-                    notePaperCandidates, embedding, seedCitations: qaRequest.citations,
+                    notePaperCandidates, embedding, seedCitations: citations,
                     supportsVision: Boolean(activeQaPreset.supportsVision), tokenBudget,
                     contextWindow: activeQaPreset.contextWindow,
                     isLongDocument: longDocMeta.isLongDocument, pageCount: longDocMeta.pageCount,
@@ -654,7 +659,8 @@ export function useQaStreaming(
                     outlinePreferred: longDocMeta.outlinePreferred,
                     selectedNodeIds: chapterScope.selectedNodeIds,
                     selectedSectionPathPrefix: chapterScope.selectedSectionPathPrefix,
-                    lockedSectionPrefix: lockedSection?.prefixText,
+                    lockedSectionTitle: lockedSection?.title,
+                    lockedSectionContent: lockedSection?.prefixText,
                     rewrittenQuery: qaRequest.qaContext.rewrittenQuery,
                   }),
                 }
@@ -687,7 +693,6 @@ export function useQaStreaming(
           setQaError(nextError instanceof Error ? nextError.message : lRef.current('文档问答失败', 'Document QA failed'));
         }
       } finally {
-        unlistenSynthesisProgress?.();
         readerQaStreamStore.finish(currentSession.id, nextAssistantMessage.id);
         const abortCleanup = resolveReaderQaStreamAbortCleanup({
           aborted: controller.signal.aborted, sameGeneration: qaHistoryGenerationRef.current === requestGeneration, streamedAnswer,
@@ -710,7 +715,7 @@ export function useQaStreaming(
     },
     [
       activeQaPreset, activeQaSession, activeResearchSkillId, setActiveResearchSkillId, annotations, blockReparse.effectiveBlocks, currentDocument,
-      embeddingApiKey, forceSaveCurrentPaperHistoryRef, lRef, loadCachedPdfDocumentText, localeRef,
+      embeddingApiKey, findSessionById, forceSaveCurrentPaperHistoryRef, lRef, loadCachedPdfDocumentText, localeRef,
       notePaperCandidates, notes, onOpenPreferences, pdfSource, persistSessionToSqlite,
       qaAbortControllersRef, qaAnswerRenderMode, qaConfigured, qaHistoryGenerationRef,
       qaHistoryReadyWorkspaceRef, qaRagEnabled, qaReasoningEffort, qaRetrievalMode,
@@ -725,13 +730,11 @@ export function useQaStreaming(
   const handleSubmitQa = useCallback(async (inputOverride?: string, onAccepted?: () => void) => {
     const currentSession = activeQaSession ?? createQaSession(localeRef.current);
     await submitQaTurn({
-      rawInput: inputOverride ?? qaInput,
-      baseHistoryMessages: currentSession.messages,
-      turnAttachments: qaAttachments,
-      clearComposer: true,
-      onAccepted,
+      rawInput: inputOverride ?? qaInput, baseHistoryMessages: currentSession.messages,
+      turnAttachments: qaAttachments, clearComposer: true,
+      selectedChapters: getReaderQaTabSnapshot(tabId)?.selectedChapters ?? [], onAccepted,
     });
-  }, [activeQaSession, localeRef, qaAttachments, qaInput, submitQaTurn]);
+  }, [activeQaSession, localeRef, qaAttachments, qaInput, submitQaTurn, tabId]);
 
   const handleRegenerateQaMessage = useCallback((messageId: string) => {
     if (!activeQaSession || qaRunningSessionIds.includes(activeQaSession.id)) return;

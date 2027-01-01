@@ -1,12 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { NoteMutationOptions } from '../../../services/notes';
 import type { UpdateNoteRequest } from '../../../types/notes';
+import type {
+  RagOverviewChapterCard,
+  RagOverviewExportNoteResult,
+  SelectedQaChapterScope,
+} from '../../../types/reader';
 import { useReaderQaBridgeStore } from '../../../stores/useReaderQaBridgeStore';
+import {
+  createReaderQaTabActions,
+  useReaderQaStore,
+} from '../../../stores/useReaderQaStore';
 import { resolveReaderNoteAnchorTarget } from '../documentReaderNotes';
 import { noteDisplayTitle } from '../../notes/notesDisplay';
 import { createPdfTextCache } from '../pdfTextCache';
 import { ReaderTabBridgeState } from '../documentReaderShared';
+import {
+  buildLockedSectionPrefix,
+  extractLocalChunksForOutlineNode,
+} from '../longDocQaHelpers';
 import { buildReaderAssistantSidebarProps } from '../readerAssistantSidebarProps';
+import type { QaComposerLockedSectionInfo } from '../chat/QaComposerBar';
 import type { ReaderTabState } from './readerTabContext';
 import type { ReaderDocumentApi } from './useReaderDocument';
 import type { ReaderSummaryApi } from './useReaderSummary';
@@ -15,6 +29,8 @@ import type { ReaderAnnotationsApi } from './useReaderAnnotations';
 import { useQaSessions } from './useQaSessions';
 import { useQaCitations } from './useQaCitations';
 import { useQaStreaming } from './useQaStreaming';
+
+const EMPTY_SELECTED_CHAPTERS: SelectedQaChapterScope[] = [];
 
 export function useReaderQa(
   state: ReaderTabState,
@@ -30,6 +46,7 @@ export function useReaderQa(
     activeQaSession,
     aiConfigured,
     assistantActivePanel,
+    bumpChatFocusSignal,
     chatFocusSignal,
     currentDocument,
     document,
@@ -75,8 +92,13 @@ export function useReaderQa(
     selectedExcerpt,
     selectedQaPresetId,
     selectedQaSessionId,
+    setActiveBlockId,
+    setActiveNoteId,
+    setActivePdfHighlight,
     setAssistantActivePanel,
     setAssistantDetached,
+    setHoveredBlockId,
+    setPdfHighlightSignal,
     setQaAnswerRenderMode,
     setQaInput,
     setQaRagEnabled,
@@ -88,6 +110,9 @@ export function useReaderQa(
     tabId,
   } = state;
   const {
+    activateBlock,
+    blockReparse,
+    blocksByPage,
     currentJsonName,
     currentPdfName,
     documentSource,
@@ -97,6 +122,7 @@ export function useReaderQa(
     handleTranslateDocument,
     handleTranslateSelectedExcerpt,
     openDocumentItem,
+    pdfPageCount,
     selectedExcerptError,
     selectedExcerptTranslating,
     selectedExcerptTranslation,
@@ -116,6 +142,7 @@ export function useReaderQa(
     handleSaveSessionAsNote,
     handleSelectNote,
     handleUpdateNote,
+    reloadNotes,
   } = notesApi;
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt } = annotationsApi;
 
@@ -158,6 +185,133 @@ export function useReaderQa(
     handleSubmitQa,
     resolveQaRequest,
   } = streamingApi;
+
+  const selectedChapters = useReaderQaStore(
+    (storeState) => storeState.tabs[tabId]?.selectedChapters ?? EMPTY_SELECTED_CHAPTERS,
+  );
+  const {
+    addSelectedChapter,
+    removeSelectedChapter,
+    clearSelectedChapters,
+  } = useMemo(() => createReaderQaTabActions(tabId), [tabId]);
+
+  const lockedSectionInfo = useMemo<QaComposerLockedSectionInfo | null>(() => {
+    if (selectedChapters.length !== 1) return null;
+    const single = selectedChapters[0];
+    if (!single?.nodeId) return null;
+    const prefix = buildLockedSectionPrefix({
+      node: {
+        nodeId: single.nodeId,
+        title: single.title,
+        pageStart: single.pageStart,
+        pageEnd: single.pageEnd,
+        pageNumber: single.pageNumber,
+        sectionPath: single.sectionPath ?? [],
+        tokenEstimate: single.tokenEstimate ?? 0,
+      },
+      chunks: extractLocalChunksForOutlineNode(blockReparse?.effectiveBlocks ?? [], single),
+    });
+    if (!prefix) return null;
+    return {
+      nodeId: prefix.nodeId,
+      title: prefix.title,
+      tokenEstimate: prefix.estimatedTokens,
+      cachingActive: prefix.cachingActive,
+    };
+  }, [blockReparse?.effectiveBlocks, selectedChapters]);
+
+  const handleOverviewJumpToPage = useCallback(
+    (pageNumber: number, nodeId?: string) => {
+      if (!Number.isFinite(pageNumber) || pageNumber < 1) return;
+      const pageIndex = Math.max(0, Math.trunc(pageNumber) - 1);
+      if (pdfPageCount > 0 && pageIndex >= pdfPageCount) {
+        setStatusMessage(
+          lRef.current(
+            `章节页码（P${pageIndex + 1}）超出当前 PDF 范围`,
+            `Chapter page (P${pageIndex + 1}) is outside this PDF`,
+          ),
+        );
+        return;
+      }
+      setWorkspaceStage('reading');
+      const pageBlocks =
+        blocksByPage?.get(pageIndex) ??
+        flatBlocks.filter((block) => block.pageIndex === pageIndex);
+      const targetBlock = pageBlocks.find((block) => block.type !== 'title') ?? pageBlocks[0] ?? null;
+      if (targetBlock) {
+        activateBlock(
+          targetBlock,
+          lRef.current(`已跳转到第 ${pageIndex + 1} 页`, `Jumped to page ${pageIndex + 1}`),
+        );
+        return;
+      }
+      setActiveBlockId(null);
+      setHoveredBlockId(null);
+      setActivePdfHighlight({
+        blockId: `overview-page:${nodeId || pageIndex}:${pageIndex}`,
+        pageIndex,
+        bbox: [0, 0, 1000, 1000],
+        bboxCoordinateSystem: 'normalized-1000',
+        bboxPageSize: [1000, 1000],
+      });
+      setPdfHighlightSignal((current) => current + 1);
+      setStatusMessage(
+        lRef.current(`已跳转到第 ${pageIndex + 1} 页`, `Jumped to page ${pageIndex + 1}`),
+      );
+    },
+    [
+      activateBlock,
+      blocksByPage,
+      flatBlocks,
+      lRef,
+      pdfPageCount,
+      setActiveBlockId,
+      setActivePdfHighlight,
+      setHoveredBlockId,
+      setPdfHighlightSignal,
+      setStatusMessage,
+      setWorkspaceStage,
+    ],
+  );
+
+  const handleOverviewAskAboutChapter = useCallback(
+    (chapter: RagOverviewChapterCard) => {
+      if (!chapter?.nodeId) return;
+      addSelectedChapter({
+        nodeId: chapter.nodeId,
+        title: chapter.title,
+        pageStart: chapter.pageStart,
+        pageEnd: chapter.pageEnd,
+        pageNumber: chapter.pageNumber,
+        sectionPath: chapter.sectionPath,
+      });
+      setAssistantActivePanel('chat');
+      bumpChatFocusSignal();
+      setStatusMessage(
+        lRef.current(
+          `已限定提问章节：${chapter.title}`,
+          `Pinned chapter scope: ${chapter.title}`,
+        ),
+      );
+    },
+    [addSelectedChapter, bumpChatFocusSignal, lRef, setAssistantActivePanel, setStatusMessage],
+  );
+
+  const handleOverviewNoteExported = useCallback(
+    (result: RagOverviewExportNoteResult) => {
+      void reloadNotes();
+      if (result?.noteId) {
+        setActiveNoteId(result.noteId);
+      }
+      setStatusMessage(
+        lRef.current(
+          `已导出长文档导览笔记「${result.title}」`,
+          `Exported long-document guide note "${result.title}"`,
+        ),
+      );
+    },
+    [lRef, reloadNotes, setActiveNoteId, setStatusMessage],
+  );
 
   const activeNoteTarget = useMemo(
     () => resolveReaderNoteAnchorTarget(notes, activeNoteId),
@@ -301,6 +455,14 @@ export function useReaderQa(
         screenshotLoading: screenshotBusy,
         chatFocusSignal,
         activeNoteTitle,
+        selectedChapters,
+        onRemoveChapterScope: removeSelectedChapter,
+        onClearChapterScope: clearSelectedChapters,
+        lockedSectionInfo,
+        overviewSourceRevision: currentDocument.sourceRevision,
+        onOverviewJumpToPage: handleOverviewJumpToPage,
+        onOverviewAskAboutChapter: handleOverviewAskAboutChapter,
+        onOverviewNoteExported: handleOverviewNoteExported,
         onQaInputChange: setQaInput,
         onQaSubmit: handleAssistantQaSubmit,
         onQaStop: handleStopQa,
@@ -358,6 +520,7 @@ export function useReaderQa(
       aiConfigured,
       assistantActivePanel,
       chatFocusSignal,
+      clearSelectedChapters,
       currentDocument,
       currentJsonName,
       currentPdfName,
@@ -384,6 +547,9 @@ export function useReaderQa(
       handleEditAndResendQaMessage,
       handleJumpToNoteAnchor,
       handleOpenCitationInNewTab,
+      handleOverviewAskAboutChapter,
+      handleOverviewJumpToPage,
+      handleOverviewNoteExported,
       handlePendingNoteAnchorInsertHandled,
       handlePreviewQaCitationContext,
       handleQaPresetChange,
@@ -400,6 +566,7 @@ export function useReaderQa(
       handleSelectQaSession,
       handleStopQa,
       libraryCategories,
+      lockedSectionInfo,
       notePaperCandidates,
       notes,
       notesError,
@@ -426,6 +593,7 @@ export function useReaderQa(
       readerLocaleText,
       readerNoteEditorSourceId,
       readerNoteExternalUpdate,
+      removeSelectedChapter,
       resolvePaperTitleByWorkspaceId,
       retrievalCitations,
       retrievalMaxRounds,
@@ -433,6 +601,7 @@ export function useReaderQa(
       retrievalSteps,
       retrievalTrace,
       screenshotBusy,
+      selectedChapters,
       selectedExcerpt,
       selectedExcerptError,
       selectedExcerptTranslating,
@@ -466,8 +635,10 @@ export function useReaderQa(
     lastDocumentSignatureRef.current = signature;
     pdfTextCacheRef.current = createPdfTextCache();
     setQaRagEnabled(true);
+    clearSelectedChapters();
     void openDocumentItem();
   }, [
+    clearSelectedChapters,
     document.attachmentKey,
     document.workspaceId,
     lastDocumentSignatureRef,

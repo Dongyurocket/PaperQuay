@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D2 PDF Bookmarks MCP + Operation Catalog domain (2 tools: 1 RO + 1 W):
  * - `list_pdf_bookmarks` (RO): query PDF bookmarks for a paper using a strictly read-only handle
@@ -8,7 +10,7 @@
  */
 
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError } = require('../../core/operationCatalog.cjs');
 const {
   createPdfBookmarkStore,
   ensurePdfBookmarkSchema,
@@ -21,13 +23,6 @@ const {
 } = require('./shared.cjs');
 
 const VALID_BOOKMARK_ACTIONS = Object.freeze(['upsert', 'delete']);
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-  default: false,
-};
 
 /**
  * @param {any} db
@@ -252,133 +247,14 @@ function managePdfBookmarks(service, options = {}, ctx = {}) {
   }, guard);
 }
 
-const LIST_PDF_BOOKMARKS_SCHEMA = {
-  type: 'object',
-  required: ['paperId'],
-  properties: {
-    paperId: {
-      type: 'string',
-      description: 'Paper ID whose PDF bookmarks should be listed.',
-    },
-  },
-};
+const LIST_PDF_BOOKMARKS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_pdf_bookmarks').inputSchema;
 
-const MANAGE_PDF_BOOKMARKS_SCHEMA = {
-  type: 'object',
-  required: ['action'],
-  properties: {
-    action: {
-      type: 'string',
-      enum: ['upsert', 'delete'],
-      description: 'Action to perform: upsert (create or update) or delete.',
-    },
-    bookmarkId: {
-      type: 'string',
-      description: 'Bookmark ID (optional for upsert to update an existing bookmark; required for delete).',
-    },
-    paperId: {
-      type: 'string',
-      description: 'Paper ID (required for upsert).',
-    },
-    pageNumber: {
-      type: 'integer',
-      minimum: 1,
-      description: '1-based PDF page number (required for upsert).',
-    },
-    title: {
-      type: 'string',
-      description: 'Bookmark label/title (required for upsert).',
-    },
-    color: {
-      type: ['string', 'null'],
-      description: 'Optional bookmark color tag (pass null to clear).',
-    },
-    note: {
-      type: ['string', 'null'],
-      description: 'Optional bookmark note text (pass null to clear).',
-    },
-    expectedUpdatedAt: {
-      type: 'number',
-      description: 'Optimistic lock timestamp read from list_pdf_bookmarks (required when updating/deleting in strict parallel mode while app is running).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const MANAGE_PDF_BOOKMARKS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'manage_pdf_bookmarks').inputSchema;
 
-const PDF_BOOKMARKS_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'bookmark.list',
-    domain: 'pdfBookmarks',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: LIST_PDF_BOOKMARKS_SCHEMA,
-    mcpMeta: {
-      name: 'list_pdf_bookmarks',
-      description:
-        'Read-only listing of saved PDF bookmarks (page number, title, color, note, timestamps) for a PaperQuay paper.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['bookmark', 'list'],
-      summary: 'List PDF bookmarks for a paper',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => listPdfBookmarks(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'bookmark.manage',
-    domain: 'pdfBookmarks',
-    readOnly: false,
-    writeClass: 'B',
-    inputSchema: MANAGE_PDF_BOOKMARKS_SCHEMA,
-    mcpMeta: {
-      name: 'manage_pdf_bookmarks',
-      description:
-        'Create/update (upsert) or delete PDF bookmarks for a paper via pdfBookmarkStore, enforcing write guards and recording an external library write.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['bookmark', 'manage'],
-      summary: 'Create, update, or delete PDF bookmarks for a paper',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => managePdfBookmarks(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-]);
-
-const PDF_BOOKMARKS_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'list_pdf_bookmarks',
-    domain: 'pdfBookmarks',
-    method: 'listPdfBookmarks',
-    writeClass: 'read',
-    annotations: PDF_BOOKMARKS_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: PDF_BOOKMARKS_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: LIST_PDF_BOOKMARKS_SCHEMA,
-  },
-  {
-    name: 'manage_pdf_bookmarks',
-    domain: 'pdfBookmarks',
-    method: 'managePdfBookmarks',
-    writeClass: 'B',
-    conditional: true,
-    annotations: PDF_BOOKMARKS_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: PDF_BOOKMARKS_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: MANAGE_PDF_BOOKMARKS_SCHEMA,
-  },
-]);
+const { operationDefinitions: PDF_BOOKMARKS_OPERATION_DEFINITIONS, toolDefinitions: PDF_BOOKMARKS_TOOL_DEFINITIONS } = bindDomainOperations('pdfBookmarks', {
+  "list_pdf_bookmarks": (ctx, input) => listPdfBookmarks(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "manage_pdf_bookmarks": (ctx, input) => managePdfBookmarks(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+});
 
 module.exports = {
   LIST_PDF_BOOKMARKS_SCHEMA,

@@ -669,15 +669,26 @@ function verifyAndBackfillSynthesisReduce(reduceText, mapRecords) {
   }
   const appendix = appendixParts.length ? `\n\n${appendixParts.join('\n')}` : '';
   const augmentedText = `${text}${appendix}`;
-  const preservedCount = uniqueRecords.length;
+  const totalMapSources = uniqueRecords.length;
+  const droppedCount = droppedSources.length;
+  const fabricatedCount = fabricatedSourceIds.length;
+  const preservedCount = totalMapSources;
+  const directFidelityRate = totalMapSources
+    ? Math.max(0, totalMapSources - droppedCount) / totalMapSources
+    : 0;
+  const backfilledCoverageRate = totalMapSources ? preservedCount / totalMapSources : 0;
   return {
     fabricatedSourceIds,
     droppedSources,
     augmentedText,
     provenanceSummary: {
-      totalMapSources: uniqueRecords.length,
+      totalMapSources,
       preservedCount,
-      fidelityRate: uniqueRecords.length ? preservedCount / uniqueRecords.length : 0,
+      fidelityRate: backfilledCoverageRate,
+      directFidelityRate,
+      backfilledCoverageRate,
+      droppedCount,
+      fabricatedCount,
       fabricatedSourceIds,
       droppedSources,
       backfilled: Boolean(appendix || fabricatedSourceIds.length),

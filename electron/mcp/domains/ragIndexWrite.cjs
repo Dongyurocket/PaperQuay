@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch C (P0) RAG indexing & status governance MCP + Operation Catalog domain:
  * - `list_rag_index_statuses` (RO)
@@ -22,7 +24,7 @@ const {
   needsVectorUpgrade,
 } = require('../../../src/shared/ragIndexStatus.cjs');
 const { MINERU_RAG_EXTRACTOR_VERSION } = require('../../../src/shared/ragIndexVersions.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError } = require('../../core/operationCatalog.cjs');
 const { sanitizeErrorForExternal } = require('../../shared/mcpSecretGuard.cjs');
 const {
   acquireJobLease,
@@ -72,13 +74,6 @@ const VALID_SELECTION_MODES = new Set([
   'failed',
   'all',
 ]);
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-  default: false,
-};
 
 /**
  * Normalize string or string[] filter values against an allowed set.
@@ -1083,349 +1078,28 @@ function clearPaperRagIndexes(service, options = {}, ctx = {}) {
   };
 }
 
-const LIST_RAG_INDEX_STATUSES_SCHEMA = {
-  type: 'object',
-  properties: {
-    paperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Optional paper IDs to inspect.',
-    },
-    categoryId: {
-      type: 'string',
-      description: 'Optional category ID (user categories include descendants; system categories follow app semantics).',
-    },
-    status: {
-      type: ['string', 'array'],
-      items: {
-        type: 'string',
-        enum: ['none', 'lexical-only', 'pending', 'ready', 'stale', 'failed', 'excluded', 'paused', 'ambiguous'],
-      },
-      description: 'Optional RAG index status filter (single value or array; includes lexical-only).',
-    },
-    mineruStatus: {
-      type: ['string', 'array'],
-      items: { type: 'string', enum: ['parsed', 'missing', 'unknown'] },
-      description: 'Optional MinerU parse status filter.',
-    },
-    ragEnabled: {
-      type: 'boolean',
-      description: 'Optional filter by paper RAG membership flag.',
-    },
-    cursor: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Pagination cursor (offset into matched papers).',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 500,
-      default: 100,
-      description: 'Maximum rows returned per page (1-500, default 100).',
-    },
-  },
-};
+const LIST_RAG_INDEX_STATUSES_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'list_rag_index_statuses').inputSchema;
 
-const PREVIEW_BATCH_INDEX_PAPERS_SCHEMA = {
-  type: 'object',
-  properties: {
-    paperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Optional explicit list of paper IDs to evaluate.',
-    },
-    categoryId: {
-      type: 'string',
-      description: 'Optional category ID scope (user categories include descendants).',
-    },
-    selectionMode: {
-      type: 'string',
-      enum: ['missing', 'missing-or-stale', 'lexical-only', 'failed', 'all'],
-      description: "Which papers to include (default 'missing-or-stale' for scans, 'all' when paperIds is given).",
-    },
-    indexMode: {
-      type: 'string',
-      enum: ['auto', 'lexical', 'hybrid'],
-      default: 'auto',
-      description: "Indexing mode to evaluate: 'auto' (default), 'lexical' (FTS5 only), or 'hybrid' (FTS5 + vectors).",
-    },
-    sourcePreference: {
-      type: 'string',
-      enum: ['mineru-preferred', 'mineru-markdown', 'pdf-text', 'hybrid'],
-      description: 'Preferred text source strategy (defaults to configured ragSourceMode).',
-    },
-    force: {
-      type: 'boolean',
-      default: false,
-      description: 'Evaluate as a forced re-index even for already-ready papers.',
-    },
-    enableBeforeIndex: {
-      type: 'boolean',
-      default: false,
-      description: 'Include papers with ragEnabled=false by planning to enable them first.',
-    },
-    resumePaused: {
-      type: 'boolean',
-      default: false,
-      description: 'Include verifiable paused papers by planning to resume them.',
-    },
-    cursor: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Pagination cursor.',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 1000,
-      default: 200,
-      description: 'Maximum candidate rows to return (1-1000, default 200).',
-    },
-  },
-};
+const PREVIEW_BATCH_INDEX_PAPERS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'preview_batch_index_papers').inputSchema;
 
-const INDEX_PAPERS_SCHEMA = {
-  type: 'object',
-  properties: {
-    paperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Paper IDs to index (no 50-paper cap; adapts via timeBudgetMs pagination).',
-    },
-    categoryId: {
-      type: 'string',
-      description: 'Category ID to index (user categories include descendants).',
-    },
-    all: {
-      type: 'boolean',
-      default: false,
-      description: 'Set true to scan the whole library with selectionMode when paperIds and categoryId are omitted.',
-    },
-    selectionMode: {
-      type: 'string',
-      enum: ['missing', 'missing-or-stale', 'lexical-only', 'failed', 'all'],
-      description: "Candidate selection mode (default 'missing-or-stale' for scans, 'all' when paperIds is passed).",
-    },
-    indexMode: {
-      type: 'string',
-      enum: ['auto', 'lexical', 'hybrid'],
-      default: 'auto',
-      description:
-        "Indexing mode: 'auto' (default: full FTS5 + vector embedding when Embedding is configured, clear diagnostic otherwise), 'lexical' (zero-cost FTS5 + document outline), or 'hybrid' (require vector completion).",
-    },
-    sourcePreference: {
-      type: 'string',
-      enum: ['mineru-preferred', 'mineru-markdown', 'pdf-text', 'hybrid'],
-      description: 'Preferred source strategy (defaults to configured ragSourceMode).',
-    },
-    force: {
-      type: 'boolean',
-      default: false,
-      description: 'Force re-indexing even when sourceSignature already matches (never unpauses paused papers).',
-    },
-    enableBeforeIndex: {
-      type: 'boolean',
-      default: false,
-      description: 'Enable ragEnabled=true before indexing excluded papers (explicitly reported per paper).',
-    },
-    resumePaused: {
-      type: 'boolean',
-      default: false,
-      description: 'Verify live primary PDF and resume paused papers during indexing.',
-    },
-    cursor: {
-      type: 'integer',
-      minimum: 0,
-      default: 0,
-      description: 'Resume cursor returned as nextCursor from a previous time-budgeted batch call.',
-    },
-    timeBudgetMs: {
-      type: 'integer',
-      minimum: MIN_TIME_BUDGET_MS,
-      maximum: MAX_TIME_BUDGET_MS,
-      default: DEFAULT_TIME_BUDGET_MS,
-      description: 'Synchronous adaptive pagination time budget in milliseconds (5000-120000, default 45000).',
-    },
-    async: {
-      type: 'boolean',
-      default: false,
-      description: 'Run indexing asynchronously in the background and return a jobId immediately. Poll via get_index_job_status and cancel via cancel_index_job.',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const INDEX_PAPERS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'index_papers').inputSchema;
 
-const CLEAR_PAPER_RAG_INDEXES_SCHEMA = {
-  type: 'object',
-  required: ['paperIds'],
-  properties: {
-    paperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Paper IDs whose RAG chunks and vectors should be cleared (ragEnabled is preserved).',
-    },
-    sourceType: {
-      type: 'string',
-      enum: ['all', 'mineru-markdown', 'pdf-text'],
-      default: 'all',
-      description: "Which source index to clear: 'all' (default), 'mineru-markdown', or 'pdf-text'.",
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const CLEAR_PAPER_RAG_INDEXES_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'clear_paper_rag_indexes').inputSchema;
 
 /**
  * Transport-neutral Operation Catalog definitions for Batch C RAG indexing tools.
  */
-const RAG_INDEX_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'rag.list_index_statuses',
-    domain: 'ragIndexWrite',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: LIST_RAG_INDEX_STATUSES_SCHEMA,
-    mcpMeta: {
-      name: 'list_rag_index_statuses',
-      description:
-        'Read-only inventory of paper RAG index statuses (including lexical-only, ready, stale, pending, failed, none, excluded, paused, ambiguous), MinerU parse statuses, and sanitized 3-boolean runtime readiness (configured, supported, migrationRequired).',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full', 'core'],
-    },
-    cliMeta: {
-      path: ['index', 'status'],
-      summary: 'List RAG index and MinerU statuses across the library',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => listRagIndexStatuses(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'rag.preview_batch_index',
-    domain: 'ragIndexWrite',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: PREVIEW_BATCH_INDEX_PAPERS_SCHEMA,
-    mcpMeta: {
-      name: 'preview_batch_index_papers',
-      description:
-        'Optional read-only dry-run preview estimating candidate papers, skip reasons, chunk counts, and resolvedIndexMode before running index_papers. Not a required gate.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['index', 'preview'],
-      summary: 'Preview candidate papers and estimated chunks for batch RAG indexing',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => previewBatchIndexPapers(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'rag.index_papers',
-    domain: 'ragIndexWrite',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: INDEX_PAPERS_SCHEMA,
-    mcpMeta: {
-      name: 'index_papers',
-      description:
-        'Build or refresh full-text (FTS5 + outline) and vector RAG indexes for one, many, or all papers with no 50-paper cap. Defaults to indexMode "auto" (full lexical + vector when Embedding is configured; clear diagnostic otherwise) and supports "lexical" (zero-cost FTS5) or "hybrid". Uses cross-process leases, fencing checks, adaptive timeBudgetMs pagination (nextCursor), enableBeforeIndex, and resumePaused.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: true,
-      },
-      profiles: ['full', 'core'],
-    },
-    cliMeta: {
-      path: ['index', 'run'],
-      summary: 'Build or update full-text and vector RAG indexes for papers',
-      supportsJsonl: true,
-    },
-    handler: (ctx, input) => indexPapers(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'rag.clear_paper_indexes',
-    domain: 'ragIndexWrite',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: CLEAR_PAPER_RAG_INDEXES_SCHEMA,
-    mcpMeta: {
-      name: 'clear_paper_rag_indexes',
-      description:
-        'Clear stored RAG chunks and vectors for specified papers while preserving ragEnabled membership flags, PDF attachments, MinerU caches, and note indexes. Guarded by cross-process leases and records an external rag write.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['index', 'clear'],
-      summary: 'Clear RAG indexes for specified papers without changing ragEnabled',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => clearPaperRagIndexes(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-]);
+const { operationDefinitions: RAG_INDEX_OPERATION_DEFINITIONS, toolDefinitions: RAG_INDEX_TOOL_DEFINITIONS } = bindDomainOperations('ragIndexWrite', {
+  "list_rag_index_statuses": (ctx, input) => listRagIndexStatuses(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "preview_batch_index_papers": (ctx, input) => previewBatchIndexPapers(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "index_papers": (ctx, input) => indexPapers(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "clear_paper_rag_indexes": (ctx, input) => clearPaperRagIndexes(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+});
 
 /**
  * MCP tool descriptor helper matching `mcpTools.cjs` conventions (for Integrator registration).
  */
-const RAG_INDEX_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'list_rag_index_statuses',
-    domain: 'ragIndexWrite',
-    method: 'listRagIndexStatuses',
-    writeClass: 'read',
-    annotations: RAG_INDEX_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: RAG_INDEX_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: LIST_RAG_INDEX_STATUSES_SCHEMA,
-  },
-  {
-    name: 'preview_batch_index_papers',
-    domain: 'ragIndexWrite',
-    method: 'previewBatchIndexPapers',
-    writeClass: 'read',
-    annotations: RAG_INDEX_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: RAG_INDEX_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: PREVIEW_BATCH_INDEX_PAPERS_SCHEMA,
-  },
-  {
-    name: 'index_papers',
-    domain: 'ragIndexWrite',
-    method: 'indexPapers',
-    writeClass: 'A',
-    conditional: true,
-    annotations: RAG_INDEX_OPERATION_DEFINITIONS[2].mcpMeta.annotations,
-    description: RAG_INDEX_OPERATION_DEFINITIONS[2].mcpMeta.description,
-    inputSchema: INDEX_PAPERS_SCHEMA,
-  },
-  {
-    name: 'clear_paper_rag_indexes',
-    domain: 'ragIndexWrite',
-    method: 'clearPaperRagIndexes',
-    writeClass: 'A',
-    conditional: true,
-    annotations: RAG_INDEX_OPERATION_DEFINITIONS[3].mcpMeta.annotations,
-    description: RAG_INDEX_OPERATION_DEFINITIONS[3].mcpMeta.description,
-    inputSchema: CLEAR_PAPER_RAG_INDEXES_SCHEMA,
-  },
-]);
+
 
 module.exports = {
   CLEAR_PAPER_RAG_INDEXES_SCHEMA,

@@ -26,6 +26,21 @@ import type { MineruParseQualitySummary } from './parseQuality';
 import { isSideBySideTranslatedAttachment, resolveAttachmentPdfPath, resolvePaperPdfAttachment, resolvePaperTranslatedPdfAttachment } from '../../utils/libraryPaper.ts';
 import { getFileNameFromPath } from '../../utils/text.ts';
 import { validateCustomResearchSkillsList } from '../../shared/qaResearchSkills.cjs';
+import {
+  AI_REPAIR_BATCH_SIZE_DEFAULT,
+  AI_REPAIR_CONCURRENCY_DEFAULT,
+  OVERVIEW_CONCURRENCY_DEFAULT,
+  normalizeAiRepairBatchSize,
+  normalizeAiRepairConcurrency,
+  normalizeOverviewConcurrency,
+} from '../../shared/appSettingsContract.cjs';
+
+declare module '../../types/reader' {
+  interface ReaderSettings {
+    aiRepairBatchSize?: number;
+    overviewConcurrency?: number;
+  }
+}
 
 export const SETTINGS_STORAGE_KEY = 'paper-reader-settings-v3';
 export const SECRETS_STORAGE_KEY = 'paper-reader-secrets-v1';
@@ -461,12 +476,15 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   qaCustomResearchSkills: [],
   qaActivePresetId: 'default',
   aiRepairPresetId: '',
-  aiRepairConcurrency: 3,
+  aiRepairConcurrency: AI_REPAIR_CONCURRENCY_DEFAULT,
+  aiRepairBatchSize: AI_REPAIR_BATCH_SIZE_DEFAULT,
   aiRepairLowReasoning: false,
+  overviewConcurrency: OVERVIEW_CONCURRENCY_DEFAULT,
   noteCitationStyle: 'gbt7714',
   notesVaultAutoSyncEnabled: false,
   notesVaultAutoSyncIntervalMinutes: 30,
   mcpAllowParallelWrite: false,
+  mcpCustomSkillDirs: [],
 };
 
 export const DEFAULT_QA_PRESET: QaModelPreset = {
@@ -1330,11 +1348,10 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
       normalizeQaQuickTemplates(merged.qaQuickTemplates),
     ).skills as ReaderSettings['qaCustomResearchSkills'],
     aiRepairPresetId: typeof merged.aiRepairPresetId === 'string' ? merged.aiRepairPresetId.trim() : '',
-    aiRepairConcurrency: Math.min(
-      4,
-      Math.max(1, Math.trunc(Number(merged.aiRepairConcurrency)) || DEFAULT_SETTINGS.aiRepairConcurrency),
-    ),
+    aiRepairConcurrency: normalizeAiRepairConcurrency(merged.aiRepairConcurrency),
+    aiRepairBatchSize: normalizeAiRepairBatchSize(merged.aiRepairBatchSize),
     aiRepairLowReasoning: merged.aiRepairLowReasoning === true,
+    overviewConcurrency: normalizeOverviewConcurrency(merged.overviewConcurrency),
     noteCitationStyle:
       merged.noteCitationStyle === 'apa7' || merged.noteCitationStyle === 'ieee'
         ? merged.noteCitationStyle
@@ -1345,6 +1362,16 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
       Math.max(15, Math.trunc(Number(merged.notesVaultAutoSyncIntervalMinutes)) || 30),
     ),
     mcpAllowParallelWrite: merged.mcpAllowParallelWrite === true,
+    mcpCustomSkillDirs: Array.isArray(merged.mcpCustomSkillDirs)
+      ? Array.from(
+          new Set(
+            merged.mcpCustomSkillDirs
+              .filter((item): item is string => typeof item === 'string')
+              .map((item) => item.trim())
+              .filter(Boolean),
+          ),
+        ).slice(0, 16)
+      : [],
   };
   stripRetiredReaderFields(normalized);
   return normalized;

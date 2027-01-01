@@ -74,12 +74,12 @@ function HeaderStageTabs({
     {
       key: 'overview' as const,
       label: l('概览', 'Overview'),
-      icon: <Sparkles className="h-4 w-4" strokeWidth={1.8} />,
+      icon: <Sparkles className="h-4 w-4 shrink-0" strokeWidth={1.8} />,
     },
     {
       key: 'reading' as const,
       label: l('阅读', 'Reading'),
-      icon: <BookOpen className="h-4 w-4" strokeWidth={1.8} />,
+      icon: <BookOpen className="h-4 w-4 shrink-0" strokeWidth={1.8} />,
     },
   ];
 
@@ -115,8 +115,8 @@ function HeaderReadingModeTabs({
 >) {
   const l = useLocaleText();
   const modes = [
-    { key: 'pdf-only' as const, label: l('单栏 PDF', 'Single PDF'), icon: <FileText className="h-4 w-4" strokeWidth={1.8} /> },
-    { key: 'dual-pane' as const, label: l('PDF 双栏', 'PDF Dual Pane'), icon: <Columns2 className="h-4 w-4" strokeWidth={1.8} /> },
+    { key: 'pdf-only' as const, label: l('单栏 PDF', 'Single PDF'), icon: <FileText className="h-4 w-4 shrink-0" strokeWidth={1.8} /> },
+    { key: 'dual-pane' as const, label: l('PDF 双栏', 'PDF Dual Pane'), icon: <Columns2 className="h-4 w-4 shrink-0" strokeWidth={1.8} /> },
     {
       key: 'pdf-compare' as const,
       label: l('PDF 对照', 'PDF Compare'),
@@ -124,7 +124,7 @@ function HeaderReadingModeTabs({
         ? undefined
         : l('PDF 对照（本地文献可附加翻译版 PDF）', 'PDF Compare (available for local library papers)'),
       disabled: !pdfCompareAvailable,
-      icon: <BookCopy className="h-4 w-4" strokeWidth={1.8} />,
+      icon: <BookCopy className="h-4 w-4 shrink-0" strokeWidth={1.8} />,
     },
   ];
 

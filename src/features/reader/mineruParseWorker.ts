@@ -56,6 +56,10 @@ export interface ParseMineruOffThreadOptions {
   sourcePath?: string;
   /** 当传入 Uint8Array 且独占底层 ArrayBuffer 时，以 Transferable 零拷贝移交 Worker。 */
   transferBytes?: boolean;
+  /** 可选取消信号；取消后中止等待并释放 Worker（无其他在途任务时）。 */
+  signal?: AbortSignal;
+  /** 可选超时毫秒数；超时后终止 Worker 并拒绝本次解析。 */
+  timeoutMs?: number;
   onProgress?: (event: MineruParseProgressEvent) => void;
   onOutlineIndex?: (outlineIndex: MineruOutlineIndexItem[], metadata: MineruDocumentMetadata) => void;
   onSegment?: (
@@ -64,7 +68,17 @@ export interface ParseMineruOffThreadOptions {
   ) => void;
 }
 
+const FALLBACK_COPY_MAX_BYTES = 16 * 1024 * 1024;
 const fallbackUtf8Decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+
+function createAbortError(message = 'MinerU parse aborted'): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(message, 'AbortError');
+  }
+  const error = new Error(message);
+  error.name = 'AbortError';
+  return error;
+}
 
 function decodePayloadToSyncInput(payload: string | Uint8Array | unknown): string | unknown {
   if (payload instanceof Uint8Array && fallbackUtf8Decoder) {
@@ -73,29 +87,61 @@ function decodePayloadToSyncInput(payload: string | Uint8Array | unknown): strin
   return payload;
 }
 
+interface PendingParseEntry {
+  pages: MineruPage[];
+  blocks: PositionedMineruBlock[];
+  sawWorkerBlocks: boolean;
+  hasReplacementChar: boolean;
+  metadata?: MineruDocumentMetadata;
+  outlineIndex?: MineruOutlineIndexItem[];
+  options?: ParseMineruOffThreadOptions;
+  /** 崩溃回退用输入副本；对于超大 Transferable 缓冲区可能为 undefined（不可重复读取已移交的 ArrayBuffer）。 */
+  fallbackPayload: string | Uint8Array | unknown;
+  hasFallbackPayload: boolean;
+  cleanup: () => void;
+  resolve: (result: ParseMineruResult) => void;
+  reject: (error: Error) => void;
+}
+
 let worker: Worker | null = null;
 let nextId = 1;
-const pending = new Map<
-  number,
-  {
-    pages: MineruPage[];
-    blocks: PositionedMineruBlock[];
-    sawWorkerBlocks: boolean;
-    hasReplacementChar: boolean;
-    metadata?: MineruDocumentMetadata;
-    outlineIndex?: MineruOutlineIndexItem[];
-    options?: ParseMineruOffThreadOptions;
-    resolve: (result: ParseMineruResult) => void;
-    reject: (error: Error) => void;
-  }
->();
+const pending = new Map<number, PendingParseEntry>();
 
-function failAll(error: Error) {
-  for (const entry of pending.values()) {
-    entry.reject(error);
+function terminateWorkerInstance(instance: Worker | null): void {
+  if (!instance) {
+    return;
   }
+  try {
+    instance.terminate();
+  } catch {
+    // ignore terminate errors in mock workers
+  }
+  if (worker === instance) {
+    worker = null;
+  }
+}
+
+function failOrFallbackAll(instance: Worker | null, reason: Error): void {
+  terminateWorkerInstance(instance);
+  const entries = Array.from(pending.values());
   pending.clear();
-  worker = null;
+
+  for (const entry of entries) {
+    entry.cleanup();
+    if (entry.options?.signal?.aborted) {
+      entry.reject(createAbortError());
+      continue;
+    }
+    if (entry.hasFallbackPayload) {
+      try {
+        entry.resolve(parseSynchronously(entry.fallbackPayload, entry.options));
+      } catch (syncError) {
+        entry.reject(syncError instanceof Error ? syncError : new Error(String(syncError)));
+      }
+      continue;
+    }
+    entry.reject(reason);
+  }
 }
 
 function getWorker(): Worker | null {
@@ -123,6 +169,7 @@ function getWorker(): Worker | null {
 
     if (!message.ok) {
       pending.delete(message.id);
+      entry.cleanup();
       entry.reject(new Error(message.error || 'MinerU JSON 解析失败'));
       return;
     }
@@ -200,6 +247,7 @@ function getWorker(): Worker | null {
 
     if (message.done) {
       pending.delete(message.id);
+      entry.cleanup();
       if (!entry.sawWorkerBlocks && entry.pages.length > 0) {
         entry.blocks = flattenMineruPages(entry.pages);
       }
@@ -224,11 +272,15 @@ function getWorker(): Worker | null {
     }
   };
 
-  worker.onerror = () => {
-    failAll(new Error('MinerU 解析 Worker 失败，已改在当前线程解析。'));
+  const activeWorker = worker;
+  activeWorker.onerror = () => {
+    failOrFallbackAll(
+      activeWorker,
+      new Error('MinerU 解析 Worker 失败且输入缓冲区已移交，无法同步回退。'),
+    );
   };
 
-  return worker;
+  return activeWorker;
 }
 
 function parseSynchronously(
@@ -287,14 +339,10 @@ function parseSynchronously(
 
 /** 仅供单测重置模块级 Worker 单例。 */
 export function resetMineruParseWorkerForTests(): void {
-  if (worker) {
-    try {
-      worker.terminate();
-    } catch {
-      // ignore terminate errors in mock workers
-    }
+  terminateWorkerInstance(worker);
+  for (const entry of pending.values()) {
+    entry.cleanup();
   }
-  worker = null;
   pending.clear();
 }
 
@@ -306,36 +354,117 @@ export function parseMineruPayloadOffThread(
   payload: string | Uint8Array | unknown,
   options?: ParseMineruOffThreadOptions,
 ): Promise<ParseMineruResult> {
+  if (options?.signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
   const current = getWorker();
   if (!current) {
-    return Promise.resolve(parseSynchronously(payload, options));
+    try {
+      return Promise.resolve(parseSynchronously(payload, options));
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
   }
 
   const isBytes = payload instanceof Uint8Array;
+  const canTransfer =
+    isBytes
+    && options?.transferBytes === true
+    && payload.byteOffset === 0
+    && payload.byteLength === payload.buffer.byteLength;
   const jsonText = isBytes
     ? undefined
     : (typeof payload === 'string' ? payload : JSON.stringify(payload ?? ''));
+
+  // Transferable postMessage 会使原 payload.buffer 变为 0 字节 detached 状态；
+  // 中等体积载荷提前留存安全副本，确保 Worker 崩溃时能真正同步回退而不丢块。
+  let hasFallbackPayload = true;
+  let fallbackPayload: string | Uint8Array | unknown = payload;
+  if (canTransfer) {
+    if (payload.byteLength <= FALLBACK_COPY_MAX_BYTES) {
+      fallbackPayload = payload.slice();
+    } else {
+      hasFallbackPayload = false;
+      fallbackPayload = undefined;
+    }
+  }
 
   const id = nextId;
   nextId += 1;
 
   return new Promise((resolve, reject) => {
-    pending.set(id, {
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const signal = options?.signal;
+
+    const cleanup = () => {
+      if (timeoutHandle !== null) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
+      if (signal) {
+        signal.removeEventListener('abort', handleAbort);
+      }
+    };
+
+    const handleAbort = () => {
+      const activeEntry = pending.get(id);
+      if (!activeEntry) {
+        return;
+      }
+      pending.delete(id);
+      activeEntry.cleanup();
+      if (pending.size === 0) {
+        terminateWorkerInstance(current);
+      }
+      activeEntry.reject(createAbortError());
+    };
+
+    const entry: PendingParseEntry = {
       pages: [],
       blocks: [],
       sawWorkerBlocks: false,
       hasReplacementChar: false,
       options,
+      fallbackPayload,
+      hasFallbackPayload,
+      cleanup,
       resolve,
       reject,
-    });
+    };
+
+    pending.set(id, entry);
+
+    if (signal) {
+      if (signal.aborted) {
+        handleAbort();
+        return;
+      }
+      signal.addEventListener('abort', handleAbort, { once: true });
+    }
+
+    const timeoutMs = options?.timeoutMs;
+    if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timeoutHandle = setTimeout(() => {
+        const timedOutEntry = pending.get(id);
+        if (!timedOutEntry) {
+          return;
+        }
+        pending.delete(id);
+        timedOutEntry.cleanup();
+        const timeoutError = new Error(`MinerU 解析 Worker 超时（${Math.round(timeoutMs)}ms）`);
+        if (pending.size > 0) {
+          failOrFallbackAll(current, timeoutError);
+        } else {
+          terminateWorkerInstance(current);
+        }
+        timedOutEntry.reject(timeoutError);
+      }, timeoutMs);
+    }
+
     try {
       if (isBytes) {
         const message = { id, jsonBytes: payload, sourcePath: options?.sourcePath };
-        const canTransfer =
-          options?.transferBytes === true
-          && payload.byteOffset === 0
-          && payload.byteLength === payload.buffer.byteLength;
         if (canTransfer) {
           current.postMessage(message, [payload.buffer]);
         } else {
@@ -345,8 +474,21 @@ export function parseMineruPayloadOffThread(
         current.postMessage({ id, jsonText, sourcePath: options?.sourcePath });
       }
     } catch (error) {
+      const failedEntry = pending.get(id);
+      if (!failedEntry) {
+        return;
+      }
       pending.delete(id);
-      resolve(parseSynchronously(payload, options));
+      failedEntry.cleanup();
+      if (signal?.aborted) {
+        reject(createAbortError());
+        return;
+      }
+      try {
+        resolve(parseSynchronously(hasFallbackPayload ? fallbackPayload : payload, options));
+      } catch (syncError) {
+        reject(syncError instanceof Error ? syncError : new Error(String(syncError)));
+      }
       void error;
     }
   });

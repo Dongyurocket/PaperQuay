@@ -1,7 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { cleanString } = require('./utils.cjs');
+const { cleanString } = require('./textUtils.cjs');
 
 const AES_SECRET_PREFIX = 'enc:v2:';
 const SAFE_STORAGE_SECRET_PREFIX = 'enc:v1:';
@@ -43,6 +43,8 @@ function secretsKeyPath(appPaths) {
   return path.join(path.dirname(dataDir), SECRETS_KEY_FILE);
 }
 
+const NON_HARDLINK_CODES = new Set(['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP']);
+
 function loadSecretsKey(appPaths, { create = false } = {}) {
   const keyPath = secretsKeyPath(appPaths);
   if (!keyPath) return null;
@@ -68,24 +70,71 @@ function loadSecretsKey(appPaths, { create = false } = {}) {
   if (!create) return null;
 
   const key = crypto.randomBytes(32);
-  fs.mkdirSync(path.dirname(keyPath), { recursive: true });
+  const keyDir = path.dirname(keyPath);
+  fs.mkdirSync(keyDir, { recursive: true });
+
+  const readExistingAfterRace = (originalError) => {
+    let lastError = originalError;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return readValidatedExistingKey();
+      } catch (readError) {
+        lastError = readError;
+      }
+    }
+    throw lastError;
+  };
+
+  const tmpPath = path.join(
+    keyDir,
+    `.${SECRETS_KEY_FILE}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`,
+  );
+
+  let fd = null;
   try {
-    // 独占创建（wx）：避免并发进程互相覆盖已生成的主密钥。
-    fs.writeFileSync(keyPath, key, { flag: 'wx', mode: 0o600 });
-    return key;
-  } catch (error) {
-    if (error?.code === 'EEXIST') {
-      let lastError = error;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+    // Write & fsync the complete 32-byte key in a unique sibling temp file first,
+    // then atomically publish via hard link so concurrent processes never observe a 0-byte key file.
+    fd = fs.openSync(tmpPath, 'wx', 0o600);
+    fs.writeFileSync(fd, key);
+    try {
+      fs.fsyncSync(fd);
+    } catch (syncError) {
+      if (!(process.platform === 'win32' && (syncError?.code === 'EPERM' || syncError?.code === 'EINVAL'))) {
+        throw syncError;
+      }
+    }
+    fs.closeSync(fd);
+    fd = null;
+
+    try {
+      fs.linkSync(tmpPath, keyPath);
+      return key;
+    } catch (linkError) {
+      if (linkError?.code === 'EEXIST') {
+        return readExistingAfterRace(linkError);
+      }
+      if (NON_HARDLINK_CODES.has(linkError?.code)) {
         try {
-          return readValidatedExistingKey();
-        } catch (readError) {
-          lastError = readError;
+          fs.writeFileSync(keyPath, key, { flag: 'wx', mode: 0o600 });
+          return key;
+        } catch (writeError) {
+          if (writeError?.code === 'EEXIST') {
+            return readExistingAfterRace(writeError);
+          }
+          throw writeError;
         }
       }
-      throw lastError;
+      throw linkError;
     }
-    throw error;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
   }
 }
 

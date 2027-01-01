@@ -15,15 +15,23 @@ import { normalizeEditableNoteTitle } from './draftRestore';
 
 type LocaleText = (zh: string, en: string) => string;
 
+export function isMetadataOnlyNoteUpdate({
+  incomingSignature,
+  localSignature,
+  lastSavedSignature,
+}: {
+  incomingSignature: string;
+  localSignature: string;
+  lastSavedSignature: string;
+}): boolean {
+  return incomingSignature === localSignature || incomingSignature === lastSavedSignature;
+}
+
 export interface UseNoteExternalUpdateSyncOptions {
   note: Note | null;
   editor: Editor | null;
   l: LocaleText;
   dirty: boolean;
-  title: string;
-  tagText: string;
-  color: string;
-  pageKind: NotePageKind | null;
   externalUpdateNote: Note | null;
   metadataDraftRef: MutableRefObject<{
     title: string;
@@ -58,10 +66,6 @@ export function useNoteExternalUpdateSync({
   editor,
   l,
   dirty,
-  title,
-  tagText,
-  color,
-  pageKind,
   externalUpdateNote,
   metadataDraftRef,
   editorSourceIdRef,
@@ -113,16 +117,21 @@ export function useNoteExternalUpdateSync({
           contentText: incomingSnapshot.contentText,
         });
         const localContent = flushContentSnapshot();
+        const draft = metadataDraftRef.current;
         const localSignature = fastSignature({
-          title,
-          tagText,
-          color,
-          pageKind,
+          title: draft.title,
+          tagText: draft.tagText,
+          color: draft.color,
+          pageKind: draft.pageKind,
           contentJson: localContent.contentJson,
           contentText: localContent.contentText,
         });
 
-        if (incomingSignature === localSignature) {
+        if (isMetadataOnlyNoteUpdate({
+          incomingSignature,
+          localSignature,
+          lastSavedSignature: lastSavedSignatureRef.current,
+        })) {
           if (nextUpdatedAt > appliedUpdatedAt) {
             appliedUpdatedAtRef.current = nextUpdatedAt;
           }
@@ -142,16 +151,14 @@ export function useNoteExternalUpdateSync({
     return () => window.removeEventListener(NOTE_CHANGED_EVENT, handleNoteChanged);
   }, [
     appliedUpdatedAtRef,
-    color,
     editorSourceIdRef,
     externalNoteRef,
     flushContentSnapshot,
+    lastSavedSignatureRef,
     loadedNoteIdRef,
+    metadataDraftRef,
     note,
-    pageKind,
     setExternalUpdateState,
-    tagText,
-    title,
   ]);
 
   useEffect(() => {
@@ -177,24 +184,30 @@ export function useNoteExternalUpdateSync({
     });
     const appliedUpdatedAt = appliedUpdatedAtRef.current ?? 0;
 
-    if (
-      incomingSignature !== localSignature &&
-      (!externalUpdateNote.updatedAt || externalUpdateNote.updatedAt >= appliedUpdatedAt)
-    ) {
+    if (isMetadataOnlyNoteUpdate({
+      incomingSignature,
+      localSignature,
+      lastSavedSignature: lastSavedSignatureRef.current,
+    })) {
+      if (externalUpdateNote.updatedAt && externalUpdateNote.updatedAt > appliedUpdatedAt) {
+        appliedUpdatedAtRef.current = externalUpdateNote.updatedAt;
+      }
+      return;
+    }
+
+    if (!externalUpdateNote.updatedAt || externalUpdateNote.updatedAt >= appliedUpdatedAt) {
       externalNoteRef.current = externalUpdateNote;
       setExternalUpdateState(true, note.id);
     }
   }, [
     appliedUpdatedAtRef,
-    color,
     externalNoteRef,
     externalUpdateNote,
     flushContentSnapshot,
+    lastSavedSignatureRef,
     metadataDraftRef,
     note,
     setExternalUpdateState,
-    tagText,
-    title,
   ]);
 
   const refreshFromExternalUpdate = useCallback(async (restored?: Note) => {

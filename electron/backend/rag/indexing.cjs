@@ -16,7 +16,7 @@ const {
 } = require('../../../src/shared/longDocOutline.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { withTransaction } = require('../nodeSqlite.cjs');
-const { cleanString, toError } = require('../utils.cjs');
+const { cleanString, toError } = require('../textUtils.cjs');
 const {
   DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER,
   DEFAULT_COMPACT_SPARSE_THRESHOLD,

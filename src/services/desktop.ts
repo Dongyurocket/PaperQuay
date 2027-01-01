@@ -990,3 +990,87 @@ export async function listenQaSynthesisChapterProgress(
     });
   });
 }
+
+export interface DesktopMcpSyncTargetInput {
+  id?: string;
+  configPath: string;
+  label?: string;
+  format?: 'proma-json' | 'mcpServers-json' | 'codex-toml';
+}
+
+export interface DesktopMcpClientSyncPreviewItem {
+  id: string;
+  label: string;
+  configPath: string;
+  format: 'proma-json' | 'mcpServers-json' | 'codex-toml';
+  action: 'create' | 'insert' | 'update' | 'up-to-date' | 'error';
+  beforeSnippet: string;
+  afterSnippet: string;
+  fingerprint: string;
+  error: string | null;
+}
+
+export interface DesktopMcpClientSyncPreviewReport {
+  ok: boolean;
+  items: DesktopMcpClientSyncPreviewItem[];
+}
+
+export interface DesktopMcpHealthProbeRow {
+  id: 'env' | 'mcpHandshake' | 'storage';
+  ok: boolean;
+  status: 'pass' | 'warn' | 'fail';
+  durationMs: number;
+  summary: string;
+  detail: string;
+  metrics?: Record<string, string | number | boolean | null>;
+}
+
+export interface DesktopMcpHealthProbeReport {
+  ok: boolean;
+  checkedAt: string;
+  totalDurationMs: number;
+  probes: {
+    env: DesktopMcpHealthProbeRow;
+    mcpHandshake: DesktopMcpHealthProbeRow;
+    storage: DesktopMcpHealthProbeRow;
+  };
+  rows: DesktopMcpHealthProbeRow[];
+}
+
+export async function previewMcpClientSync(options: {
+  targets?: Array<string | DesktopMcpSyncTargetInput>;
+  launchMode?: 'standard' | 'env-free';
+  allowParallelWrite?: boolean;
+  createMissing?: boolean;
+}): Promise<DesktopMcpClientSyncPreviewReport> {
+  return invoke<DesktopMcpClientSyncPreviewReport>(
+    'mcp_preview_client_sync',
+    stripUndefinedFields(options),
+  );
+}
+
+export async function runMcpHealthProbe(options?: {
+  timeoutMs?: number;
+}): Promise<DesktopMcpHealthProbeReport> {
+  return invoke<DesktopMcpHealthProbeReport>(
+    'mcp_run_health_probe',
+    options ? stripUndefinedFields(options) : {},
+  );
+}
+
+export async function syncMcpClientConfigs<T = unknown>(options: {
+  targets?: Array<string | DesktopMcpSyncTargetInput>;
+  launchMode?: 'standard' | 'env-free';
+  allowParallelWrite?: boolean;
+  createMissing?: boolean;
+  expectedFingerprints?: Record<string, string>;
+}): Promise<T> {
+  return invoke<T>('mcp_sync_client_configs', stripUndefinedFields(options));
+}
+
+export async function syncMcpBundledSkills<T = unknown>(options: {
+  targetDirs?: string[];
+  createMissingDir?: boolean;
+}): Promise<T> {
+  return invoke<T>('mcp_sync_bundled_skills', stripUndefinedFields(options));
+}

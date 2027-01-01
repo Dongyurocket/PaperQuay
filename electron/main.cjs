@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { app, BrowserWindow, ipcMain, shell, dialog, session, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, session, clipboard, screen } = require('electron');
 const { createBackend } = require('./backend.cjs');
 const { createAppPaths } = require('./backend/libraryStore.cjs');
 const {
@@ -25,7 +25,6 @@ const { perfMark, perfMeasure } = require('./perfTrace.cjs');
 const { removeDesktopRunMarker, writeDesktopRunMarker } = require('./backend/desktopRunMarker.cjs');
 const { createExternalWriteWatcher } = require('./backend/externalWriteWatch.cjs');
 const {
-  prepareMcpRuntimeDirectory,
   shouldPrepareMcpRuntime,
 } = require('./backend/mcpClientConfig.cjs');
 const {
@@ -41,6 +40,244 @@ let desktopMarkerDataDir = null;
 let externalWriteWatcher = null;
 let rendererRestorePayload = null;
 let restoringAtStartup = false;
+let mcpRuntimeRefreshScheduled = false;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let windowStateSaveTimer = null;
+
+const DEFAULT_WINDOW_WIDTH = 1440;
+const DEFAULT_WINDOW_HEIGHT = 920;
+const MIN_WINDOW_WIDTH = 960;
+const MIN_WINDOW_HEIGHT = 720;
+const MAX_WINDOW_DIMENSION = 16384;
+const WINDOW_STATE_DEBOUNCE_MS = 300;
+
+function getWindowStatePath(dataDir) {
+  if (!dataDir || typeof dataDir !== 'string') return '';
+  return path.join(dataDir, '.settings', 'window-state.json');
+}
+
+function defaultWindowState() {
+  return {
+    width: DEFAULT_WINDOW_WIDTH,
+    height: DEFAULT_WINDOW_HEIGHT,
+    isMaximized: false,
+  };
+}
+
+function isRectVisibleOnDisplay(rect, workArea) {
+  if (!workArea || typeof workArea !== 'object') return true;
+  const areaLeft = Number(workArea.x);
+  const areaTop = Number(workArea.y);
+  const areaWidth = Number(workArea.width);
+  const areaHeight = Number(workArea.height);
+  if (![areaLeft, areaTop, areaWidth, areaHeight].every(Number.isFinite) || areaWidth <= 0 || areaHeight <= 0) {
+    return true;
+  }
+  const overlapLeft = Math.max(rect.x, areaLeft);
+  const overlapTop = Math.max(rect.y, areaTop);
+  const overlapRight = Math.min(rect.x + rect.width, areaLeft + areaWidth);
+  const overlapBottom = Math.min(rect.y + rect.height, areaTop + areaHeight);
+  const overlapW = overlapRight - overlapLeft;
+  const overlapH = overlapBottom - overlapTop;
+  const minVisibleW = Math.min(rect.width, 200);
+  const minVisibleH = Math.min(rect.height, 100);
+  const titlebarVisible = rect.y >= areaTop - 40 && rect.y <= areaTop + areaHeight - 60;
+  return overlapW >= minVisibleW && overlapH >= minVisibleH && titlebarVisible;
+}
+
+function loadWindowState(dataDir) {
+  const filePath = getWindowStatePath(dataDir);
+  if (!filePath) return defaultWindowState();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return defaultWindowState();
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return defaultWindowState();
+  }
+  const width = Math.round(Number(parsed.width));
+  const height = Math.round(Number(parsed.height));
+  if (
+    !Number.isFinite(width)
+    || !Number.isFinite(height)
+    || width < MIN_WINDOW_WIDTH
+    || height < MIN_WINDOW_HEIGHT
+    || width > MAX_WINDOW_DIMENSION
+    || height > MAX_WINDOW_DIMENSION
+  ) {
+    return defaultWindowState();
+  }
+  const isMaximized = parsed.isMaximized === true;
+  const hasX = typeof parsed.x === 'number' && Number.isFinite(parsed.x);
+  const hasY = typeof parsed.y === 'number' && Number.isFinite(parsed.y);
+  if (!hasX || !hasY) {
+    return { width, height, isMaximized };
+  }
+  const x = Math.round(parsed.x);
+  const y = Math.round(parsed.y);
+  if (screen && typeof screen.getDisplayMatching === 'function') {
+    try {
+      const display = screen.getDisplayMatching({ x, y, width, height });
+      if (!isRectVisibleOnDisplay({ x, y, width, height }, display?.workArea)) {
+        return defaultWindowState();
+      }
+    } catch {
+      return defaultWindowState();
+    }
+  }
+  return { x, y, width, height, isMaximized };
+}
+
+function buildWindowStatePayload(targetWindow, lastNormalBounds) {
+  if (!targetWindow || targetWindow.isDestroyed?.()) return null;
+  const isMaximized = Boolean(targetWindow.isMaximized?.());
+  const isMinimized = Boolean(targetWindow.isMinimized?.());
+  let bounds = lastNormalBounds;
+  if (!isMaximized && !isMinimized) {
+    const raw = typeof targetWindow.getNormalBounds === 'function'
+      ? targetWindow.getNormalBounds()
+      : (typeof targetWindow.getBounds === 'function' ? targetWindow.getBounds() : null);
+    if (raw && Number.isFinite(raw.width) && Number.isFinite(raw.height)) {
+      bounds = {
+        x: Math.round(raw.x),
+        y: Math.round(raw.y),
+        width: Math.max(MIN_WINDOW_WIDTH, Math.round(raw.width)),
+        height: Math.max(MIN_WINDOW_HEIGHT, Math.round(raw.height)),
+      };
+    }
+  }
+  if (!bounds || !Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) {
+    return null;
+  }
+  return {
+    ...(Number.isFinite(bounds.x) && Number.isFinite(bounds.y) ? { x: bounds.x, y: bounds.y } : {}),
+    width: bounds.width,
+    height: bounds.height,
+    isMaximized,
+  };
+}
+
+async function writeWindowStateAsync(dataDir, payload) {
+  const filePath = getWindowStatePath(dataDir);
+  if (!filePath || !payload || !fs.promises) return;
+  const dir = path.dirname(filePath);
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    await fs.promises.mkdir(dir, { recursive: true });
+    await fs.promises.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+    try {
+      await fs.promises.rename(tmpPath, filePath);
+    } catch {
+      await fs.promises.writeFile(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      await fs.promises.unlink(tmpPath).catch(() => {});
+    }
+  } catch {
+    await fs.promises.unlink(tmpPath).catch(() => {});
+  }
+}
+
+function writeWindowStateSync(dataDir, payload) {
+  const filePath = getWindowStatePath(dataDir);
+  if (!filePath || !payload) return;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
+  } catch {}
+}
+
+async function pathExistsAsync(targetPath) {
+  try {
+    await fs.promises.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function prepareMcpRuntimeDirectoryAsync({ resourcesPath, targetDir }) {
+  const sourceDir = path.join(resourcesPath || '', 'paperquay-mcp');
+  const sourceEntry = path.join(sourceDir, 'server.cjs');
+  const sourceCliEntry = path.join(sourceDir, 'cli.cjs');
+  const sourcePdfJsDir = path.join(resourcesPath || '', 'pdfjs');
+  if (!targetDir) return { prepared: false, entry: sourceEntry, reason: 'missing-target' };
+  if (!await pathExistsAsync(sourceEntry)) {
+    return { prepared: false, entry: sourceEntry, reason: 'missing-source' };
+  }
+
+  let current = false;
+  try {
+    const [sourceManifest, targetManifest] = await Promise.all([
+      fs.promises.readFile(path.join(sourceDir, 'bundle-manifest.json'), 'utf8'),
+      fs.promises.readFile(path.join(targetDir, 'bundle-manifest.json'), 'utf8'),
+    ]);
+    current = sourceManifest === targetManifest;
+  } catch {
+    current = false;
+  }
+
+  if (!current) {
+    await fs.promises.rm(targetDir, { recursive: true, force: true });
+    await fs.promises.mkdir(targetDir, { recursive: true });
+    const entries = await fs.promises.readdir(sourceDir);
+    for (const name of entries) {
+      await fs.promises.cp(path.join(sourceDir, name), path.join(targetDir, name), { recursive: true });
+    }
+  } else if (await pathExistsAsync(sourceCliEntry) && !await pathExistsAsync(path.join(targetDir, 'cli.cjs'))) {
+    await fs.promises.cp(sourceCliEntry, path.join(targetDir, 'cli.cjs'));
+  }
+
+  const targetPdfJsDir = path.join(targetDir, 'pdfjs');
+  if (await pathExistsAsync(sourcePdfJsDir) && (!current || !await pathExistsAsync(targetPdfJsDir))) {
+    await fs.promises.rm(targetPdfJsDir, { recursive: true, force: true });
+    await fs.promises.cp(sourcePdfJsDir, targetPdfJsDir, { recursive: true });
+  }
+
+  if (!await pathExistsAsync(path.join(targetDir, 'server.cjs'))) {
+    return { prepared: false, entry: sourceEntry, reason: 'entry-missing' };
+  }
+
+  const targetCliEntry = path.join(targetDir, 'cli.cjs');
+  return {
+    prepared: true,
+    entry: path.join(targetDir, 'server.cjs'),
+    cliEntry: await pathExistsAsync(targetCliEntry) ? targetCliEntry : null,
+    pdfjsDir: await pathExistsAsync(targetPdfJsDir) ? targetPdfJsDir : null,
+  };
+}
+
+function schedulePostShowMcpRuntimeRefresh() {
+  if (mcpRuntimeRefreshScheduled || !desktopMarkerDataDir) return;
+  if (
+    !shouldPrepareMcpRuntime({
+      env: process.env,
+      isPackaged: app.isPackaged,
+      dataDir: desktopMarkerDataDir,
+    })
+  ) {
+    return;
+  }
+  mcpRuntimeRefreshScheduled = true;
+  const runtimeTargetDir = path.join(desktopMarkerDataDir, 'mcp-runtime');
+  const timer = setTimeout(() => {
+    void prepareMcpRuntimeDirectoryAsync({
+      resourcesPath: process.resourcesPath,
+      targetDir: runtimeTargetDir,
+    })
+      .then((prepared) => {
+        if (!prepared.prepared) {
+          console.warn(
+            `[paperquay] Startup AppImage MCP runtime refresh skipped (${prepared.reason || 'unknown'}).`,
+          );
+        }
+      })
+      .catch((error) => {
+        console.warn('[paperquay] Startup AppImage MCP runtime refresh failed.', error);
+      });
+  }, 0);
+  timer.unref?.();
+}
 
 async function applyStartupRestore(backupImport, appPaths) {
   const root = appPaths.userDataDir || path.dirname(appPaths.dataDir);
@@ -214,16 +451,24 @@ function assertTrustedIpcWebContents(event) {
 }
 
 function createWindow() {
+  const restoredState = loadWindowState(desktopMarkerDataDir);
+  let lastNormalBounds = Number.isFinite(restoredState.x) && Number.isFinite(restoredState.y)
+    ? { x: restoredState.x, y: restoredState.y, width: restoredState.width, height: restoredState.height }
+    : { width: restoredState.width, height: restoredState.height };
+
   const mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 920,
+    width: restoredState.width,
+    height: restoredState.height,
+    ...(Number.isFinite(restoredState.x) && Number.isFinite(restoredState.y)
+      ? { x: restoredState.x, y: restoredState.y }
+      : {}),
     minWidth: 960,
-    minHeight: 720,
+    minHeight: MIN_WINDOW_HEIGHT,
     title: 'PaperQuay',
     frame: false,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
     icon: getAppIconPath(),
-    backgroundColor: '#eef2f8',
+    backgroundColor: '#f8f9fb',
     show: false,
     webPreferences: {
       // sandbox preload 不能 require 本地模块；dev/build 先把 preload 及其
@@ -236,10 +481,57 @@ function createWindow() {
     },
   });
 
+  if (typeof mainWindow.on === 'function') {
+    const schedulePersistWindowState = () => {
+      if (!desktopMarkerDataDir || mainWindow.isDestroyed?.()) return;
+      const payload = buildWindowStatePayload(mainWindow, lastNormalBounds);
+      if (!payload) return;
+      if (!payload.isMaximized) {
+        lastNormalBounds = {
+          ...(Number.isFinite(payload.x) && Number.isFinite(payload.y) ? { x: payload.x, y: payload.y } : {}),
+          width: payload.width,
+          height: payload.height,
+        };
+      }
+      if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
+      const targetDataDir = desktopMarkerDataDir;
+      windowStateSaveTimer = setTimeout(() => {
+        windowStateSaveTimer = null;
+        void writeWindowStateAsync(targetDataDir, payload);
+      }, WINDOW_STATE_DEBOUNCE_MS);
+      windowStateSaveTimer.unref?.();
+    };
+
+    mainWindow.on('resize', schedulePersistWindowState);
+    mainWindow.on('move', schedulePersistWindowState);
+    mainWindow.on('maximize', schedulePersistWindowState);
+    mainWindow.on('unmaximize', schedulePersistWindowState);
+    mainWindow.on('close', () => {
+      if (windowStateSaveTimer) {
+        clearTimeout(windowStateSaveTimer);
+        windowStateSaveTimer = null;
+      }
+      if (!desktopMarkerDataDir) return;
+      const payload = buildWindowStatePayload(mainWindow, lastNormalBounds);
+      if (payload) writeWindowStateSync(desktopMarkerDataDir, payload);
+    });
+    mainWindow.on('closed', () => {
+      if (windowStateSaveTimer) {
+        clearTimeout(windowStateSaveTimer);
+        windowStateSaveTimer = null;
+      }
+    });
+  }
+
   mainWindow.once('ready-to-show', () => {
     perfMark('window:ready-to-show');
     perfMeasure('startup:window-visible', 'app:ready');
+    if (restoredState.isMaximized && typeof mainWindow.maximize === 'function') {
+      mainWindow.maximize();
+    }
     mainWindow.show();
+    // Linux AppImage 升级后在首帧显示后再异步刷新 <dataDir>/mcp-runtime，避免阻塞主线程启动。
+    schedulePostShowMcpRuntimeRefresh();
   });
 
   mainWindowContentsId = mainWindow.webContents.id;
@@ -539,14 +831,17 @@ app.whenReady().then(async () => {
   });
   try {
     const appPaths = createAppPaths(app);
-    writeDesktopRunMarker(appPaths.dataDir);
-    desktopMarkerDataDir = appPaths.dataDir;
-
     const backupImport = require('./backend/backupImport.cjs');
     const restoreResult = await applyStartupRestore(backupImport, appPaths);
     if (restoreResult?.error) {
-      throw Object.assign(new Error('A pending backup restore record is invalid. Local data was not opened; inspect PaperQuay-restore/pending.error.json.'), { code: 'PENDING_CHECKSUM_INVALID' });
+      throw Object.assign(new Error('A pending backup restore record is invalid. Local data was not opened. Inspect PaperQuay-restore/pending.json.'), {
+        code: restoreResult.error, pendingPreserved: true,
+      });
     }
+    // Only write the desktop run marker AFTER startup restore finishes (or confirms no restore is needed)
+    // so an interrupted directory-swap resume never sees a freshly pre-created marker-only dataDir.
+    desktopMarkerDataDir = restoreResult?.dataDir || appPaths.dataDir;
+    writeDesktopRunMarker(desktopMarkerDataDir);
     try {
       await backupImport.repairRestoredBackupPaths(appPaths);
     } catch (error) {
@@ -559,17 +854,11 @@ app.whenReady().then(async () => {
     } else if (typeof backupImport.getRendererRestorePayload === 'function') {
       rendererRestorePayload = backupImport.getRendererRestorePayload(appPaths);
     }
-    if (restoreResult?.dataDir) {
-      desktopMarkerDataDir = restoreResult.dataDir;
-      writeDesktopRunMarker(desktopMarkerDataDir);
-    } else {
-      writeDesktopRunMarker(appPaths.dataDir);
-    }
 
     getBackend();
   } catch (error) {
     console.error('[paperquay] Failed to apply pending backup restore or initialize stores.', error);
-    if (error?.code === 'PENDING_CHECKSUM_INVALID') {
+    if (error?.code === 'PENDING_CHECKSUM_INVALID' && !error.pendingPreserved) {
       showPendingRestoreError(dialog);
     } else if (!['RESTORE_APPLY_FAILED', 'STAGING_MISSING'].includes(error?.code)) {
       dialog.showErrorBox('PaperQuay startup failed', error.message || 'PaperQuay could not initialize its local data stores.');
@@ -580,34 +869,6 @@ app.whenReady().then(async () => {
   }
   perfMark('backend:ready');
   perfMeasure('startup:backend-init', 'app:ready');
-
-  // Linux AppImage 升级后在应用启动初始化阶段异步刷新 <dataDir>/mcp-runtime，
-  // 避免未打开 MCP 设置页时外部客户端继续执行旧版 server.cjs / cli.cjs / pdfjs。
-  if (
-    desktopMarkerDataDir &&
-    shouldPrepareMcpRuntime({
-      env: process.env,
-      isPackaged: app.isPackaged,
-      dataDir: desktopMarkerDataDir,
-    })
-  ) {
-    const runtimeTargetDir = path.join(desktopMarkerDataDir, 'mcp-runtime');
-    void Promise.resolve().then(() => {
-      try {
-        const prepared = prepareMcpRuntimeDirectory({
-          resourcesPath: process.resourcesPath,
-          targetDir: runtimeTargetDir,
-        });
-        if (!prepared.prepared) {
-          console.warn(
-            `[paperquay] Startup AppImage MCP runtime refresh skipped (${prepared.reason || 'unknown'}).`,
-          );
-        }
-      } catch (error) {
-        console.warn('[paperquay] Startup AppImage MCP runtime refresh failed.', error);
-      }
-    });
-  }
 
   if (desktopMarkerDataDir) {
     externalWriteWatcher = createExternalWriteWatcher({
@@ -712,17 +973,28 @@ app.on('before-quit', (event) => {
 
   // Keep the advisory run state through store shutdown so MCP writes cannot
   // enter while the note index queue is still draining or stores are closing.
+  if (windowStateSaveTimer) {
+    clearTimeout(windowStateSaveTimer);
+    windowStateSaveTimer = null;
+  }
   externalWriteWatcher?.close();
   externalWriteWatcher = null;
 
-  const finish = () => {
+  const finish = (forced = false) => {
     if (quitFinished) return;
     quitFinished = true;
     clearTimeout(forceExitTimer);
     try {
-      backend?.close();
+      backend?.close?.();
     } catch (error) {
       console.warn('[paperquay] Backend close failed during quit.', error);
+    }
+    if (forced) {
+      try {
+        backend?.closeDatabasesSync?.();
+      } catch (error) {
+        console.warn('[paperquay] Synchronous backend database close failed during force quit.', error);
+      }
     }
     if (desktopMarkerDataDir) {
       removeDesktopRunMarker(desktopMarkerDataDir);
@@ -734,8 +1006,8 @@ app.on('before-quit', (event) => {
 
   // 兜底：后端资源（如 RAG worker 线程卡在同步 SQLite 调用里）关闭耗时过长、
   // 或笔记索引队列迟迟不排空时，3 秒后强制退出，避免留下无窗口的驻留进程，
-  // 导致覆盖安装被误判为"正在运行"。
-  const forceExitTimer = setTimeout(finish, 3000);
+  // 导致覆盖安装被误判为"正在运行"。强退前同步关闭 SQLite WAL 句柄。
+  const forceExitTimer = setTimeout(() => finish(true), 3000);
   forceExitTimer.unref?.();
 
   if (backend && typeof backend.shutdown === 'function') {
@@ -751,8 +1023,8 @@ app.on('before-quit', (event) => {
       .catch((error) => {
         console.warn('[paperquay] Graceful backend shutdown failed.', error);
       })
-      .finally(finish);
+      .finally(() => finish(false));
   } else {
-    finish();
+    finish(false);
   }
 });

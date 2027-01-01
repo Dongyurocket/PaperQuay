@@ -6,12 +6,13 @@ import type {
   OpenAICompatibleQaOptions,
   QaRetrievalStep,
   QaRetrievalTrace,
+  QaSynthesisChapterProgress,
 } from '../types/reader';
 import { cleanQaAssistantOutput } from '../utils/qaOutput';
 
 const QA_STREAM_EVENT = 'paperquay://qa-stream';
 
-interface QaStreamEventPayload {
+export interface QaStreamEventPayload {
   requestId: string;
   kind:
     | 'delta'
@@ -20,6 +21,7 @@ interface QaStreamEventPayload {
     | 'tool_step'
     | 'citations_snapshot'
     | 'draft_text_to_step'
+    | 'synthesis_chapter_progress'
     | 'done'
     | 'error';
   text?: string | null;
@@ -35,9 +37,15 @@ interface QaStreamEventPayload {
   usage?: QaRetrievalTrace['usage'];
   fallbackReason?: string;
   provenanceSummary?: QaRetrievalTrace['provenanceSummary'];
+  chapterIndex?: number;
+  totalChapters?: number;
+  nodeId?: string;
+  chapterTitle?: string;
+  status?: QaSynthesisChapterProgress['status'];
+  claimCount?: number;
 }
 
-interface QaStreamHandlers {
+export interface QaStreamHandlers {
   onDelta?: (text: string, fullText: string) => void;
   onThinkingDelta?: (text: string, fullThinking: string) => void;
   onRoundStart?: (round: number, maxRounds: number) => void;
@@ -47,6 +55,7 @@ interface QaStreamHandlers {
     qaContextPatch?: Partial<DocumentChatQaContext>,
   ) => void;
   onDraftTextToStep?: (round: number, text: string) => void;
+  onSynthesisChapterProgress?: (progress: QaSynthesisChapterProgress) => void;
   onRetrievalDone?: (payload: {
     finalCitations?: DocumentChatCitation[];
     retrievalTrace?: QaRetrievalTrace;
@@ -163,6 +172,27 @@ export async function askDocumentOpenAICompatibleStream(
     if (payload.kind === 'draft_text_to_step') {
       answer = '';
       handlers.onDraftTextToStep?.(payload.round ?? 0, payload.text ?? '');
+      return;
+    }
+
+    if (payload.kind === 'synthesis_chapter_progress') {
+      if (
+        typeof payload.chapterIndex === 'number'
+        && typeof payload.totalChapters === 'number'
+        && typeof payload.nodeId === 'string'
+      ) {
+        handlers.onSynthesisChapterProgress?.({
+          chapterIndex: payload.chapterIndex,
+          totalChapters: payload.totalChapters,
+          nodeId: payload.nodeId,
+          chapterTitle: typeof payload.chapterTitle === 'string' ? payload.chapterTitle : '',
+          status:
+            payload.status === 'done' || payload.status === 'failed'
+              ? payload.status
+              : 'running',
+          claimCount: typeof payload.claimCount === 'number' ? payload.claimCount : 0,
+        });
+      }
       return;
     }
 

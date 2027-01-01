@@ -386,6 +386,9 @@ test('H1/H3/H4/L2: Reader.tsx and useQaSessions.ts wire all required state-sync 
   const readerSource = readFileSync(
     path.resolve(process.cwd(), 'src/features/reader/Reader.tsx'),
     'utf8',
+  ) + readFileSync(
+    path.resolve(process.cwd(), 'src/features/reader/hooks/useReaderLibrarySync.ts'),
+    'utf8',
   );
   const qaSessionsSource = readFileSync(
     path.resolve(process.cwd(), 'src/features/reader/hooks/useQaSessions.ts'),

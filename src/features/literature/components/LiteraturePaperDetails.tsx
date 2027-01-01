@@ -1,4 +1,4 @@
-import type { UpdateLibraryPaperRequest } from '../../../services/library';
+import { getLibraryPaper, type UpdateLibraryPaperRequest } from '../../../services/library';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   BookOpenText, Check, X, ChevronDown, Copy, ExternalLink, FileText, Languages,
@@ -91,6 +91,7 @@ interface LiteraturePaperDetailsProps {
   onDeletePaper?: (paper: LiteraturePaper) => void;
   onNormalizePdfNames?: (paper: LiteraturePaper) => void;
   onNormalizeTranslatedPdfNames?: (paper: LiteraturePaper) => void;
+  onDirtyStateChange?: (dirty: boolean) => void;
 }
 
 type InlineFieldKey = 'title' | 'titleZh' | 'year' | 'doi';
@@ -255,6 +256,7 @@ export default function LiteraturePaperDetails({
   onDeletePaper,
   onNormalizePdfNames,
   onNormalizeTranslatedPdfNames,
+  onDirtyStateChange,
 }: LiteraturePaperDetailsProps) {
   const l = useLocaleText();
   const rootRef = useRef<HTMLElement | null>(null);
@@ -274,6 +276,8 @@ export default function LiteraturePaperDetails({
   const [conflictRetry, setConflictRetry] = useState<{
     request: UpdateLibraryPaperRequest;
   } | null>(null);
+  const [conflictSnapshot, setConflictSnapshot] = useState<LiteraturePaper | null>(null);
+  const [reloadingSnapshot, setReloadingSnapshot] = useState(false);
   const [inlineValue, setInlineValue] = useState('');
   const [inlineError, setInlineError] = useState('');
   const [sections, setSections] = useState<PaperDetailsSectionState>(loadPaperDetailsSections);
@@ -321,6 +325,8 @@ export default function LiteraturePaperDetails({
     }
     setExternalNotice(null);
     setConflictRetry(null);
+    setConflictSnapshot(null);
+    setReloadingSnapshot(false);
     setOpenMenu(null);
     setRecognitionOpen(false);
     setCitationExportOpen(false);
@@ -389,12 +395,45 @@ export default function LiteraturePaperDetails({
   );
   const titleDisplay = paper ? resolvePaperTitleDisplay(paper, titleDisplayMode) : null;
 
+  const isInlineDirty = Boolean(
+    paper && inlineField && inlineValue !== (paper[inlineField] ?? ''),
+  );
+  const isEditFormDirty = Boolean(
+    paper && draft && editing && paperDraftChanged(paper, draft),
+  );
+  const hasUnsavedChanges = isInlineDirty || isEditFormDirty;
+  const onDirtyStateChangeRef = useRef(onDirtyStateChange);
+  onDirtyStateChangeRef.current = onDirtyStateChange;
+  useEffect(() => {
+    onDirtyStateChangeRef.current?.(hasUnsavedChanges);
+  }, [hasUnsavedChanges]);
+  useEffect(() => () => {
+    onDirtyStateChangeRef.current?.(false);
+  }, []);
+
+  const latestExternalPaper = useMemo(() => {
+    if (!paper) return null;
+    const candidates = [
+      selectedPaper?.id === paper.id ? selectedPaper : null,
+      conflictSnapshot?.id === paper.id ? conflictSnapshot : null,
+    ].filter((item): item is LiteraturePaper => Boolean(item));
+    if (candidates.length === 0) return null;
+    return candidates.reduce((best, item) => (
+      item.updatedAt > best.updatedAt
+      || (item.updatedAt === best.updatedAt && (item.sourceRevision ?? 0) > (best.sourceRevision ?? 0))
+        ? item
+        : best
+    ));
+  }, [conflictSnapshot, paper, selectedPaper]);
+
   const closeEdit = () => {
     const latest = selectedPaper?.id === paper?.id ? selectedPaper : paper;
     setPaper(latest);
     if (latest) setDraft(createPaperDetailsDraft(latest));
     setExternalNotice(null);
     setConflictRetry(null);
+    setConflictSnapshot(null);
+    setReloadingSnapshot(false);
     setEditing(false);
     setInlineField(null);
     setInlineError('');
@@ -420,42 +459,89 @@ export default function LiteraturePaperDetails({
       setInlineField(null);
       setExternalNotice(null);
       setConflictRetry(null);
+      setConflictSnapshot(null);
       toast({ tone: 'success', message: l('文献信息已保存', 'Paper metadata saved') });
       return saved;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error ?? '');
       if (paperRef.current?.id === request.paperId && message.includes('PAPER_CONFLICT')) {
         setConflictRetry({ request: update });
+        setConflictSnapshot(null);
         setExternalNotice('conflict');
+        void getLibraryPaper(request.paperId)
+          .then((fresh) => {
+            if (fresh && paperRef.current?.id === request.paperId) {
+              setConflictSnapshot(fresh);
+            }
+          })
+          .catch(() => {});
       }
       throw error;
     }
   };
 
-  const reloadExternalPaper = () => {
-    if (!selectedPaper) return;
-    setPaper(selectedPaper);
-    setDraft(createPaperDetailsDraft(selectedPaper));
+  const applyReloadedPaper = (nextPaper: LiteraturePaper) => {
+    setPaper(nextPaper);
+    setDraft(createPaperDetailsDraft(nextPaper));
     setDraftErrors({});
     setExternalNotice(null);
     setConflictRetry(null);
+    setConflictSnapshot(null);
     setEditing(false);
     setInlineField(null);
     setInlineError('');
   };
 
+  const reloadExternalPaper = async () => {
+    if (!paper || saving || reloadingSnapshot) return;
+    const retryBaseSnapshot = conflictRetry?.request;
+    const snapshotIsFresh = Boolean(
+      latestExternalPaper && (
+        latestExternalPaper.updatedAt !== (retryBaseSnapshot?.expectedUpdatedAt ?? paper.updatedAt) ||
+        !sameCategoryIds(latestExternalPaper.categoryIds, retryBaseSnapshot?.expectedCategoryIds ?? paper.categoryIds)
+      ),
+    );
+    if (snapshotIsFresh && latestExternalPaper) {
+      applyReloadedPaper(latestExternalPaper);
+      return;
+    }
+    const targetPaperId = paper.id;
+    setReloadingSnapshot(true);
+    try {
+      const fresh = await getLibraryPaper(targetPaperId);
+      if (paperRef.current?.id !== targetPaperId) return;
+      if (!fresh) {
+        toast({ tone: 'error', message: l('未找到这篇文献，可能已被删除。', 'This paper could not be found and may have been deleted.') });
+        return;
+      }
+      applyReloadedPaper(fresh);
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', { detail: { paper: fresh } }));
+      }
+    } catch (error) {
+      if (paperRef.current?.id !== targetPaperId) return;
+      const message = error instanceof Error ? error.message : l('重新加载文献失败', 'Failed to reload paper');
+      toast({ tone: 'error', message });
+    } finally {
+      if (paperRef.current?.id === targetPaperId) {
+        setReloadingSnapshot(false);
+      }
+    }
+  };
+
   const overwriteExternalPaper = async () => {
     if (!conflictRetry || conflictRetry.request.paperId !== paper?.id || saving) return;
-    if (!selectedPaper || selectedPaper.id !== paper.id) return;
+    const target = latestExternalPaper;
+    if (!target || target.id !== paper.id) return;
     const { request } = conflictRetry;
-    const retry = { ...request, expectedUpdatedAt: selectedPaper.updatedAt };
+    const retry = { ...request, expectedUpdatedAt: target.updatedAt };
     if (request.expectedCategoryIds) {
-      retry.expectedCategoryIds = [...selectedPaper.categoryIds];
+      retry.expectedCategoryIds = [...target.categoryIds];
       if (request.categoryIds) {
         const original = new Set(request.expectedCategoryIds);
         const desired = new Set(request.categoryIds);
         retry.categoryIds = [...new Set([
-          ...selectedPaper.categoryIds.filter(id => !original.has(id) || desired.has(id)),
+          ...target.categoryIds.filter(id => !original.has(id) || desired.has(id)),
           ...request.categoryIds.filter(id => !original.has(id)),
         ])];
       }
@@ -466,6 +552,8 @@ export default function LiteraturePaperDetails({
   const switchToPending = () => {
     const target = pendingPaper;
     setConflictRetry(null);
+    setConflictSnapshot(null);
+    setReloadingSnapshot(false);
     setExternalNotice(null);
     setOpenMenu(null);
     setPaper(target);
@@ -671,9 +759,11 @@ export default function LiteraturePaperDetails({
   }
 
   const retryBase = conflictRetry?.request;
-  const hasFreshSnapshot = selectedPaper?.id === paper.id && (
-    selectedPaper.updatedAt !== (retryBase?.expectedUpdatedAt ?? paper.updatedAt) ||
-    !sameCategoryIds(selectedPaper.categoryIds, retryBase?.expectedCategoryIds ?? paper.categoryIds)
+  const hasFreshSnapshot = Boolean(
+    latestExternalPaper && (
+      latestExternalPaper.updatedAt !== (retryBase?.expectedUpdatedAt ?? paper.updatedAt) ||
+      !sameCategoryIds(latestExternalPaper.categoryIds, retryBase?.expectedCategoryIds ?? paper.categoryIds)
+    ),
   );
   const authors = paper.authors.length ? paper.authors : [];
   const titleField = titleDisplayMode !== 'original' && paper.titleZh?.trim() ? 'titleZh' : 'title';
@@ -743,11 +833,11 @@ export default function LiteraturePaperDetails({
                   : l('重新加载会丢弃当前未保存的编辑。', 'Reloading discards the current unsaved edits.')}
               </div>
               <div className="mt-2 flex flex-wrap gap-2">
-                <Button size="sm" disabled={saving || (externalNotice === 'conflict' && !hasFreshSnapshot)} onClick={reloadExternalPaper}>
-                  {l('重新加载', 'Reload')}
+                <Button size="sm" disabled={saving || reloadingSnapshot} onClick={() => void reloadExternalPaper()}>
+                  {reloadingSnapshot ? l('正在重新加载…', 'Reloading…') : l('重新加载', 'Reload')}
                 </Button>
                 {externalNotice === 'conflict' && conflictRetry ? (
-                  <Button size="sm" disabled={saving || !hasFreshSnapshot} onClick={() => void overwriteExternalPaper().catch(() => undefined)}>
+                  <Button size="sm" disabled={saving || reloadingSnapshot || !hasFreshSnapshot} onClick={() => void overwriteExternalPaper().catch(() => undefined)}>
                     {l('覆盖保存', 'Overwrite')}
                   </Button>
                 ) : null}

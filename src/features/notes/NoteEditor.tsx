@@ -123,6 +123,7 @@ interface NoteEditorProps {
   pendingHeadingJump?: { requestId: string; index: number; level: number; text: string } | null;
   compact?: boolean;
   workspaceActive?: boolean;
+  active?: boolean;
   editorSourceId?: string;
   externalUpdateNote?: Note | null;
   onExternalUpdateChange?: (noteId: string, externalUpdate: boolean) => void;
@@ -148,6 +149,7 @@ export function NoteEditor({
   pendingHeadingJump = null,
   compact = false,
   workspaceActive = true,
+  active = true,
   editorSourceId,
   externalUpdateNote = null,
   onExternalUpdateChange,
@@ -575,10 +577,6 @@ export function NoteEditor({
     editor,
     l,
     dirty,
-    title,
-    tagText,
-    color,
-    pageKind,
     externalUpdateNote,
     metadataDraftRef,
     editorSourceIdRef,
@@ -681,8 +679,28 @@ export function NoteEditor({
     });
     if (!keepPendingDraftSync) clearPendingDraftSync();
 
+    const incomingMatchesSaved = incomingSignature === lastSavedSignatureRef.current;
+    if (
+      sameNote &&
+      !forceApplyIncoming &&
+      !externalUpdateAvailableRef.current &&
+      incomingMatchesSaved &&
+      incomingUpdatedAt >= appliedUpdatedAt
+    ) {
+      if (incomingUpdatedAt > appliedUpdatedAt) {
+        appliedUpdatedAtRef.current = incomingUpdatedAt;
+      }
+      if (dirtyRef.current) {
+        return;
+      }
+    }
+
     const incomingHasUnappliedChanges =
-      sameNote && !forceApplyIncoming && incomingUpdatedAt > appliedUpdatedAt && localSignature !== incomingSignature;
+      sameNote &&
+      !forceApplyIncoming &&
+      incomingUpdatedAt > appliedUpdatedAt &&
+      localSignature !== incomingSignature &&
+      !incomingMatchesSaved;
     if (incomingHasUnappliedChanges) {
       if (isNoteRecord(note, noteId)) externalNoteRef.current = note;
       setExternalUpdateState(true, noteId ?? undefined);
@@ -927,14 +945,17 @@ export function NoteEditor({
           : appliedUpdatedAtRef.current ?? note.updatedAt },
       );
     } catch (error) {
-      if (error instanceof Error && error.message.includes('NOTE_CONFLICT') &&
+      const isConflict = error instanceof Error && error.message.includes('NOTE_CONFLICT');
+      if (isConflict &&
           noteSessionRef.current.generation === noteSession && noteSessionRef.current.noteId === note.id) {
         const current = await getNote(note.id).catch(() => null);
         if (noteSessionRef.current.generation !== noteSession || noteSessionRef.current.noteId !== note.id) return;
         externalNoteRef.current = current;
         setExternalUpdateState(true, note.id);
       }
-      if (automatic) toast.error(noteErrorMessage(error, l));
+      if (automatic || !isConflict) {
+        toast.error(noteErrorMessage(error, l));
+      }
       return;
     } finally {
       inFlight.current = false;
@@ -995,14 +1016,27 @@ export function NoteEditor({
     return () => { removeLocationRef.current = null; };
   }, [editor, l, note, removeLocationRef, saving]);
 
+  const isEditorActive = workspaceActive && active;
+
+  useEffect(() => {
+    if (active) return;
+    setTagEditorOpen(false);
+    setReferencePickerOpen(false);
+    setEditorContextMenu(null);
+    if (editor && !editor.isDestroyed && editor.isFocused) {
+      editor.commands.blur();
+    }
+  }, [active, editor, setEditorContextMenu]);
+
   const handleEditorKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+    if (!active) return;
     if (isImeComposing(event)) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLocaleLowerCase() === 's') {
       event.preventDefault();
       if (!dirty || saving) return;
       void save();
     }
-  }, [dirty, save, saving]);
+  }, [active, dirty, save, saving]);
 
   if (!note) {
     return (
@@ -1100,7 +1134,7 @@ export function NoteEditor({
         onScroll={() => setEditorContextMenu(null)}
       >
         <EditorContent editor={editor} className={cn('pq-tiptap-editor', compact ? 'is-compact' : '')} />
-        {workspaceActive ? <NoteBlockControls editor={editor} compact={compact} /> : null}
+        {isEditorActive ? <NoteBlockControls editor={editor} compact={compact} /> : null}
       </div>
 
       {editorContextMenu ? (

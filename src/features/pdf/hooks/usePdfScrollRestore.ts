@@ -34,7 +34,73 @@ const PDF_READING_HEATMAP_BAR_VISIBLE_STORAGE_KEY =
   'paperquay-pdf-reading-heatmap-bar-visible-v1';
 const USER_SCROLL_RESTORE_GUARD_MS = 700;
 const SCROLL_EMIT_TRAILING_MS = 360;
+const PAGE_SYNC_RETRY_DELAY_MS = 40;
+const PAGE_SYNC_MAX_RETRIES = 16;
 export const READING_PROGRESS_QUANTIZE_STEPS = 500;
+
+export interface PdfPageSyncSignal {
+  context: string;
+  page: number;
+  pageOffsetRatio?: number;
+  token: number;
+}
+
+export function buildEmittedScrollPositionKey(position: PdfScrollPosition): string {
+  return [
+    position.sourceKey,
+    position.updatedAt,
+    position.page,
+    Math.round(position.top),
+    Math.round(position.left),
+    Math.round(position.pageOffsetTop),
+    Math.round((position.pageOffsetRatio ?? -1) * 100000),
+  ].join(':');
+}
+
+export function shouldSkipIncomingScrollPosition(options: {
+  incoming: PdfScrollPosition | null;
+  sourceSignature: string;
+  currentPosition: PdfScrollPosition | null;
+  lastEmittedKey: string;
+  externalScrollRestoreKey: string;
+  restoredScrollKey: string;
+}): boolean {
+  const {
+    incoming,
+    sourceSignature,
+    currentPosition,
+    lastEmittedKey,
+    externalScrollRestoreKey,
+    restoredScrollKey,
+  } = options;
+
+  if (!incoming || !sourceSignature || incoming.sourceKey !== sourceSignature) {
+    return true;
+  }
+
+  if (lastEmittedKey && buildEmittedScrollPositionKey(incoming) === lastEmittedKey) {
+    return true;
+  }
+
+  if (
+    currentPosition &&
+    currentPosition.sourceKey === incoming.sourceKey &&
+    currentPosition.updatedAt > incoming.updatedAt
+  ) {
+    return true;
+  }
+
+  const restoreKey = buildScrollRestoreKey(incoming);
+
+  if (
+    externalScrollRestoreKey === restoreKey &&
+    restoredScrollKey === restoreKey
+  ) {
+    return true;
+  }
+
+  return false;
+}
 
 export function quantizeReadingProgressRatio(ratio: number): number {
   if (!Number.isFinite(ratio)) {
@@ -131,14 +197,14 @@ interface UsePdfScrollRestoreOptions {
   highlightScrollSignal: number;
   lastPageSyncTokenRef: MutableRef<number>;
   loading: boolean;
-  onPageChange?: (page: number) => void;
+  onPageChange?: (page: number, pageOffsetRatio?: number) => void;
   onPageSyncApplied?: (page: number, token: number) => void;
   onReadingHeatmapChange?: (heatmap: PdfReadingHeatmap) => void;
   onScrollPositionChange?: (position: PdfScrollPosition) => void;
   pageCount: number;
   pageCountRef: MutableRef<number>;
   pageHosts: Record<number, PageHostState>;
-  pageSyncSignal?: { context: string; page: number; token: number } | null;
+  pageSyncSignal?: PdfPageSyncSignal | null;
   pagesInitialized: boolean;
   pdfDocumentRef: MutableRef<PdfJsLoose>;
   pdfViewerRef: MutableRef<PdfJsLoose>;
@@ -203,12 +269,17 @@ export function usePdfScrollRestore({
     loadStoredBoolean(PDF_READING_HEATMAP_BAR_VISIBLE_STORAGE_KEY, true),
   );
   const scrollPositionRef = useRef<PdfScrollPosition | null>(scrollPosition);
+  const lastEmittedScrollPositionKeyRef = useRef('');
   const pageSyncSignalRef = useRef(pageSyncSignal);
   pageSyncSignalRef.current = pageSyncSignal;
   if (
     scrollPosition &&
     sourceSignature &&
     scrollPosition.sourceKey === sourceSignature &&
+    (
+      !lastEmittedScrollPositionKeyRef.current ||
+      buildEmittedScrollPositionKey(scrollPosition) !== lastEmittedScrollPositionKeyRef.current
+    ) &&
     (
       !scrollPositionRef.current ||
       scrollPositionRef.current.sourceKey !== sourceSignature ||
@@ -303,6 +374,7 @@ export function usePdfScrollRestore({
       return;
     }
 
+    lastEmittedScrollPositionKeyRef.current = buildEmittedScrollPositionKey(nextPosition);
     onScrollPositionChange(nextPosition);
   }, [onScrollPositionChange, sourceSignatureRef, updateLocalScrollPosition]);
 
@@ -501,6 +573,7 @@ export function usePdfScrollRestore({
     restoredScrollKeyRef.current = '';
     externalScrollRestoreKeyRef.current = '';
     pendingScrollRestoreKeyRef.current = '';
+    lastEmittedScrollPositionKeyRef.current = '';
     lastUserScrollAtRef.current = 0;
     setOutlineCollapsedIds(loadOutlineCollapsedIds(sourceSignature));
   }, [restoredScrollKeyRef, setOutlineCollapsedIds, sourceSignature, sourceSignatureRef]);
@@ -517,6 +590,13 @@ export function usePdfScrollRestore({
     }
 
     if (scrollPosition.sourceKey !== sourceSignature) {
+      return;
+    }
+
+    if (
+      lastEmittedScrollPositionKeyRef.current &&
+      buildEmittedScrollPositionKey(scrollPosition) === lastEmittedScrollPositionKeyRef.current
+    ) {
       return;
     }
 
@@ -538,39 +618,42 @@ export function usePdfScrollRestore({
       !restoringScrollRef.current &&
       !hasPendingExternalScrollRestore()
     ) {
-      onPageChange?.(currentPage);
+      const ratio =
+        scrollPositionRef.current?.sourceKey === sourceSignatureRef.current &&
+        scrollPositionRef.current?.page === currentPage
+          ? scrollPositionRef.current.pageOffsetRatio
+          : undefined;
+      if (ratio !== undefined) {
+        onPageChange?.(currentPage, ratio);
+      } else {
+        onPageChange?.(currentPage);
+      }
     }
-  }, [active, currentPage, currentPageRef, hasPendingExternalScrollRestore, onPageChange, pageCount]);
+  }, [active, currentPage, currentPageRef, hasPendingExternalScrollRestore, onPageChange, pageCount, sourceSignatureRef]);
 
   useEffect(() => {
-    if (!scrollPosition || !sourceSignature || scrollPosition.sourceKey !== sourceSignature) {
-      return;
-    }
-
-    const currentPosition = scrollPositionRef.current;
-
     if (
-      currentPosition &&
-      currentPosition.sourceKey === scrollPosition.sourceKey &&
-      currentPosition.updatedAt > scrollPosition.updatedAt
+      shouldSkipIncomingScrollPosition({
+        incoming: scrollPosition,
+        sourceSignature,
+        currentPosition: scrollPositionRef.current,
+        lastEmittedKey: lastEmittedScrollPositionKeyRef.current,
+        externalScrollRestoreKey: externalScrollRestoreKeyRef.current,
+        restoredScrollKey: restoredScrollKeyRef.current,
+      })
     ) {
       return;
     }
 
-    const restoreKey = buildScrollRestoreKey(scrollPosition);
+    const nextPosition = scrollPosition!;
+    const restoreKey = buildScrollRestoreKey(nextPosition);
 
-    if (
-      externalScrollRestoreKeyRef.current === restoreKey &&
-      restoredScrollKeyRef.current === restoreKey
-    ) {
-      return;
-    }
-
-    scrollPositionRef.current = scrollPosition;
-    currentPageRef.current = Math.max(1, scrollPosition.page || 1);
+    scrollPositionRef.current = nextPosition;
+    currentPageRef.current = Math.max(1, nextPosition.page || 1);
     restoredScrollKeyRef.current = '';
     externalScrollRestoreKeyRef.current = restoreKey;
     pendingScrollRestoreKeyRef.current = restoreKey;
+    lastEmittedScrollPositionKeyRef.current = '';
     restoreSavedScroll({ force: true });
   }, [currentPageRef, restoreSavedScroll, restoredScrollKeyRef, scrollPosition, sourceSignature]);
 
@@ -604,8 +687,13 @@ export function usePdfScrollRestore({
   ]);
 
   const scrollToPage = useCallback(
-    (pageIndex: number, _behavior?: ScrollBehavior) => {
-      const pageHost = pageHosts[pageIndex]?.element;
+    (pageIndex: number, _behavior?: ScrollBehavior, pageOffsetRatio?: number) => {
+      const pageHost =
+        pageHosts[pageIndex]?.element ??
+        viewerRef.current?.querySelector<HTMLDivElement>(
+          `.page[data-page-number="${pageIndex + 1}"]`,
+        ) ??
+        null;
       const container = containerRef.current;
 
       const appliedPage = pageIndex + 1;
@@ -626,9 +714,14 @@ export function usePdfScrollRestore({
       }
 
       if (pageHost && container) {
+        const pageHeight = getPageElementHeight(pageHost);
+        const pageOffsetTop =
+          typeof pageOffsetRatio === 'number' && Number.isFinite(pageOffsetRatio) && pageHeight > 0
+            ? clampScrollRatio(pageOffsetRatio) * pageHeight
+            : 0;
         const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
         container.scrollTo({
-          top: Math.min(Math.max(0, pageHost.offsetTop), maxTop),
+          top: Math.min(Math.max(0, pageHost.offsetTop + pageOffsetTop), maxTop),
           left: container.scrollLeft,
           behavior: 'auto',
         });
@@ -649,7 +742,7 @@ export function usePdfScrollRestore({
         window.requestAnimationFrame(syncPageHosts);
       });
     },
-    [containerRef, currentPageRef, pageHosts, pdfViewerRef, setCurrentPage, syncPageHosts],
+    [containerRef, currentPageRef, pageHosts, pdfViewerRef, setCurrentPage, syncPageHosts, viewerRef],
   );
 
   useEffect(() => {
@@ -675,9 +768,18 @@ export function usePdfScrollRestore({
       Math.max(0, Math.round(pageSyncSignal.page) - 1),
       pageCount - 1,
     );
+    const safeOffsetRatio =
+      typeof pageSyncSignal.pageOffsetRatio === 'number' &&
+      Number.isFinite(pageSyncSignal.pageOffsetRatio)
+        ? clampScrollRatio(pageSyncSignal.pageOffsetRatio)
+        : undefined;
 
-    const frame = window.requestAnimationFrame(() => {
-      if (pageSyncSignal.token === lastPageSyncTokenRef.current) {
+    let cancelled = false;
+    let frame = 0;
+    let retryTimer = 0;
+
+    const attemptSync = (attempt: number) => {
+      if (cancelled || pageSyncSignal.token === lastPageSyncTokenRef.current) {
         return;
       }
 
@@ -685,25 +787,58 @@ export function usePdfScrollRestore({
       // non-zero geometry; consuming the token while hidden or before page-width
       // rescale clamps scrollTo at 0 and bounces page 1 back to the paired pane.
       const container = containerRef.current;
-      const targetElement = pageHosts[targetIndex]?.element;
+      const targetElement =
+        pageHosts[targetIndex]?.element ??
+        viewerRef.current?.querySelector<HTMLDivElement>(
+          `.page[data-page-number="${targetIndex + 1}"]`,
+        ) ??
+        null;
       const targetHeight = targetElement ? getPageElementHeight(targetElement) : 0;
-      if (
-        !container ||
-        container.clientHeight <= 0 ||
-        !targetElement ||
-        targetHeight <= 0 ||
-        (targetIndex > 0 && (container.scrollHeight <= container.clientHeight || targetElement.offsetTop <= 0))
-      ) {
+      const geometryReady =
+        Boolean(container) &&
+        (container?.clientHeight ?? 0) > 0 &&
+        Boolean(targetElement) &&
+        targetHeight > 0 &&
+        !(
+          targetIndex > 0 &&
+          ((container?.scrollHeight ?? 0) <= (container?.clientHeight ?? 0) ||
+            (targetElement?.offsetTop ?? 0) <= 0)
+        );
+
+      if (!geometryReady || !container || !targetElement) {
+        if (attempt < PAGE_SYNC_MAX_RETRIES) {
+          syncPageHosts();
+          retryTimer = window.setTimeout(() => {
+            retryTimer = 0;
+            if (!cancelled) {
+              frame = window.requestAnimationFrame(() => attemptSync(attempt + 1));
+            }
+          }, PAGE_SYNC_RETRY_DELAY_MS);
+          return;
+        }
+
+        // Bounded retry budget exhausted: release the token so the paired pane never stays stuck.
+        lastPageSyncTokenRef.current = pageSyncSignal.token;
+        onPageSyncApplied?.(currentPageRef.current || targetIndex + 1, pageSyncSignal.token);
         return;
       }
 
       lastPageSyncTokenRef.current = pageSyncSignal.token;
       const appliedPage = targetIndex + 1;
       const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-      const expectedTargetTop = Math.min(Math.max(0, targetElement.offsetTop), maxTop);
+      const expectedPageOffsetTop =
+        safeOffsetRatio !== undefined ? safeOffsetRatio * targetHeight : 0;
+      const expectedTargetTop = Math.min(
+        Math.max(0, targetElement.offsetTop + expectedPageOffsetTop),
+        maxTop,
+      );
+      const tolerance =
+        safeOffsetRatio !== undefined
+          ? Math.max(24, targetHeight * 0.08)
+          : Math.max(24, targetHeight * 0.25);
       const alreadyAtTarget =
         appliedPage === currentPageRef.current &&
-        Math.abs(container.scrollTop - expectedTargetTop) <= Math.max(24, targetHeight * 0.25);
+        Math.abs(container.scrollTop - expectedTargetTop) <= tolerance;
 
       if (alreadyAtTarget) {
         onPageSyncApplied?.(appliedPage, pageSyncSignal.token);
@@ -711,11 +846,21 @@ export function usePdfScrollRestore({
       }
 
       // 对照同步必须即时定位，避免平滑滚动途经中间页时反向触发另一栏。
-      scrollToPage(targetIndex, 'auto');
+      scrollToPage(targetIndex, 'auto', safeOffsetRatio);
       onPageSyncApplied?.(appliedPage, pageSyncSignal.token);
-    });
+    };
 
-    return () => window.cancelAnimationFrame(frame);
+    frame = window.requestAnimationFrame(() => attemptSync(0));
+
+    return () => {
+      cancelled = true;
+      if (frame !== 0) {
+        window.cancelAnimationFrame(frame);
+      }
+      if (retryTimer !== 0) {
+        window.clearTimeout(retryTimer);
+      }
+    };
   }, [
     active,
     containerRef,
@@ -729,6 +874,8 @@ export function usePdfScrollRestore({
     pdfDocumentRef,
     scrollToPage,
     sourceSignature,
+    syncPageHosts,
+    viewerRef,
   ]);
 
   const scrollToReadingProgress = useCallback(

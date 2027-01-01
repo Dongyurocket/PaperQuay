@@ -72,6 +72,7 @@ import type { LibraryCatalog } from './useLibraryCatalog';
 type LocaleText = (zh: string, en: string) => string;
 
 export interface ImportFlowOptions {
+  active?: boolean;
   catalog: LibraryCatalog;
   demoMode: boolean;
   l: LocaleText;
@@ -337,6 +338,7 @@ export async function runDesktopZoteroLocalSync(
 
 /** 导入流程：文件选择、桌面拖放、元数据确认、自动补全与导入进度。 */
 export function useImportFlow({
+  active = true,
   catalog,
   demoMode,
   l,
@@ -354,6 +356,8 @@ export function useImportFlow({
   const pendingImportSourceRef = useRef<'local' | 'drop'>('local');
   const zoteroSyncInFlightRef = useRef(false);
   const [importDrafts, setImportDrafts] = useState<ImportDraftItem[]>([]);
+  const importDraftsRef = useRef<ImportDraftItem[]>(importDrafts);
+  importDraftsRef.current = importDrafts;
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const [metadataAttemptedPaths, setMetadataAttemptedPaths] = useState<Set<string>>(
@@ -407,7 +411,7 @@ export function useImportFlow({
 
       const { pdfPaths, drafts: nextDrafts } = buildImportDraftsFromPdfPaths({
         paths,
-        existingDrafts: importDrafts,
+        existingDrafts: importDraftsRef.current,
         categories,
         selectedCategoryId,
       });
@@ -418,7 +422,13 @@ export function useImportFlow({
       }
 
       pendingImportSourceRef.current = source;
-      setImportDrafts((current) => [...current, ...nextDrafts]);
+      setImportDrafts((current) => {
+        const existingPaths = new Set(current.map((draft) => draft.path));
+        const additions = nextDrafts.filter((draft) => !existingPaths.has(draft.path));
+        const merged = additions.length > 0 ? [...current, ...additions] : current;
+        importDraftsRef.current = merged;
+        return merged;
+      });
       setImportDialogOpen(true);
       setStatusMessage(
         l(
@@ -435,7 +445,6 @@ export function useImportFlow({
       categories,
       demoMode,
       hydrateImportDraftsFromLocalPdf,
-      importDrafts,
       l,
       selectedCategoryId,
       setStatusMessage,
@@ -451,6 +460,7 @@ export function useImportFlow({
   );
 
   useDesktopPdfDrop({
+    active,
     onPdfPaths: handleDropPdfPaths,
     onDragStateChange: setDropActive,
   });

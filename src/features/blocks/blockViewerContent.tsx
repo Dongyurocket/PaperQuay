@@ -2079,8 +2079,9 @@ function BlockItemComponent({
           />
           {showBilingual && translatedText ? (
             <div className="mt-4 rounded-[18px] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-4 py-3 dark:border-white/10 dark:bg-[var(--pq-surface-1)]">
-              <div data-pq-selection-ignore="true" className="select-none mb-2 flex items-center gap-2 text-[11px] font-semibold text-[var(--pq-accent)]">
-                <Languages className="h-3.5 w-3.5" />{l('译文（基于原始识别）', 'Translation (original OCR)')}
+              <div data-pq-selection-ignore="true" className="select-none mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--pq-accent)]">
+                <Languages className="h-3.5 w-3.5" strokeWidth={1.9} />
+                {l('译文', 'Translation')}
               </div>
               <MarkdownContent
                 markdown={translatedText}

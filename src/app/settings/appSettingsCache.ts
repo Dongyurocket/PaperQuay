@@ -15,6 +15,15 @@ import {
   normalizeQaModelPresets,
   normalizeReaderSettings,
 } from '../../features/reader/readerShared.ts';
+import {
+  AI_REPAIR_BATCH_SIZE_DEFAULT,
+  AI_REPAIR_CONCURRENCY_DEFAULT,
+  AI_REPAIR_CONCURRENCY_MAX,
+  AI_REPAIR_CONCURRENCY_MIN,
+  OVERVIEW_CONCURRENCY_DEFAULT,
+  normalizeAiRepairBatchSize,
+  normalizeOverviewConcurrency,
+} from '../../shared/appSettingsContract.cjs';
 import type { PdfReadingAppearance, ReaderSecrets, ReaderSettings } from '../../types/reader';
 
 /**
@@ -52,6 +61,8 @@ let nextPatchId = 1;
 let writeQueue: Promise<unknown> = Promise.resolve();
 const listeners = new Set<Listener>();
 const unhydratedAiRepairFallback: Partial<AiRepairPreferences> = {};
+let unhydratedAiRepairBatchSizeFallback: number | undefined;
+let unhydratedOverviewConcurrencyFallback: number | undefined;
 let unhydratedPdfReadingAppearanceFallback: PdfReadingAppearance | null = null;
 
 export const LEGACY_AI_REPAIR_PRESET_STORAGE_KEY = 'paperquay:ai-repair:preset-id';
@@ -175,6 +186,8 @@ export function resetAppSettingsCache(): void {
   delete unhydratedAiRepairFallback.aiRepairPresetId;
   delete unhydratedAiRepairFallback.aiRepairConcurrency;
   delete unhydratedAiRepairFallback.aiRepairLowReasoning;
+  unhydratedAiRepairBatchSizeFallback = undefined;
+  unhydratedOverviewConcurrencyFallback = undefined;
   unhydratedPdfReadingAppearanceFallback = null;
   nextPatchId = 1;
   writeQueue = Promise.resolve();
@@ -418,18 +431,21 @@ function removeLegacyLocalStorageItem(key: string): void {
   }
 }
 
-function hasExplicitSettingKey(key: keyof AiRepairPreferences): boolean {
+function hasExplicitSettingKey(key: keyof ReaderSettings): boolean {
   if (canonicalSettingsKeys.has(key)) {
     return true;
   }
   return pendingSettings.some((entry) => Object.prototype.hasOwnProperty.call(entry.patch, key));
 }
 
-function clampAiRepairConcurrencyPref(value: number, fallback = 3): number {
+function clampAiRepairConcurrencyPref(
+  value: number,
+  fallback = AI_REPAIR_CONCURRENCY_DEFAULT,
+): number {
   if (!Number.isFinite(value)) {
     return fallback;
   }
-  return Math.min(4, Math.max(1, Math.trunc(value)));
+  return Math.min(AI_REPAIR_CONCURRENCY_MAX, Math.max(AI_REPAIR_CONCURRENCY_MIN, Math.trunc(value)));
 }
 
 /**
@@ -509,6 +525,82 @@ export function saveAiRepairPreferences(
   }
 
   return patchAppSettingsAndSync(normalizedPatch);
+}
+
+/**
+ * 读取 AI 视觉修复每批块数量偏好（0 表示处理全部剩余块）。
+ */
+export function getAiRepairBatchSizePreference(): number {
+  const currentSettings = snapshot?.settings;
+  if (hasExplicitSettingKey('aiRepairBatchSize') && currentSettings) {
+    return normalizeAiRepairBatchSize(currentSettings.aiRepairBatchSize);
+  }
+  if (unhydratedAiRepairBatchSizeFallback !== undefined) {
+    return normalizeAiRepairBatchSize(unhydratedAiRepairBatchSizeFallback);
+  }
+  if (currentSettings && typeof currentSettings.aiRepairBatchSize === 'number') {
+    return normalizeAiRepairBatchSize(currentSettings.aiRepairBatchSize);
+  }
+  return AI_REPAIR_BATCH_SIZE_DEFAULT;
+}
+
+/**
+ * 持久化 AI 视觉修复每批块数量偏好（保留 0 = 全部）。
+ */
+export function saveAiRepairBatchSizePreference(
+  batchSize: number,
+): Promise<SettingsPatchOutcome> {
+  const normalized = normalizeAiRepairBatchSize(batchSize);
+  unhydratedAiRepairBatchSizeFallback = normalized;
+
+  const hasBridge =
+    canonical !== null ||
+    (typeof window !== 'undefined' &&
+      Boolean((window as unknown as { paperquay?: unknown }).paperquay));
+  if (!hasBridge) {
+    emit();
+    return Promise.resolve({ ok: true, snapshot });
+  }
+
+  return patchAppSettingsAndSync({ aiRepairBatchSize: normalized });
+}
+
+/**
+ * 读取长文档章节概览并发偏好（1..6，默认 3）。
+ */
+export function getOverviewConcurrencyPreference(): number {
+  const currentSettings = snapshot?.settings;
+  if (hasExplicitSettingKey('overviewConcurrency') && currentSettings) {
+    return normalizeOverviewConcurrency(currentSettings.overviewConcurrency);
+  }
+  if (unhydratedOverviewConcurrencyFallback !== undefined) {
+    return normalizeOverviewConcurrency(unhydratedOverviewConcurrencyFallback);
+  }
+  if (currentSettings && typeof currentSettings.overviewConcurrency === 'number') {
+    return normalizeOverviewConcurrency(currentSettings.overviewConcurrency);
+  }
+  return OVERVIEW_CONCURRENCY_DEFAULT;
+}
+
+/**
+ * 持久化长文档章节概览并发偏好（1..6，默认 3）。
+ */
+export function saveOverviewConcurrencyPreference(
+  concurrency: number,
+): Promise<SettingsPatchOutcome> {
+  const normalized = normalizeOverviewConcurrency(concurrency);
+  unhydratedOverviewConcurrencyFallback = normalized;
+
+  const hasBridge =
+    canonical !== null ||
+    (typeof window !== 'undefined' &&
+      Boolean((window as unknown as { paperquay?: unknown }).paperquay));
+  if (!hasBridge) {
+    emit();
+    return Promise.resolve({ ok: true, snapshot });
+  }
+
+  return patchAppSettingsAndSync({ overviewConcurrency: normalized });
 }
 
 /**

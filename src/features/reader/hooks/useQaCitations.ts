@@ -1,4 +1,3 @@
-import { locationAttachmentId, matchesAttachment } from '../readerAttachments';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { emitJumpToNoteAnchor } from '../../../app/appEvents';
 import {
@@ -6,13 +5,11 @@ import {
   captureSystemScreenshot,
   selectChatAttachmentPaths,
 } from '../../../services/desktop';
-import { extractTextFromMineruBlock } from '../../../services/mineru';
 import { getPdfBlockCropDataUrl } from '../../pdf/pdfBlockCrop';
 import { isValidBBox } from '../../../utils/bbox';
 import type {
   DocumentChatAttachment,
   DocumentChatCitation,
-  PdfHighlightTarget,
   PositionedMineruBlock,
   RagChunkContextSlice,
 } from '../../../types/reader';
@@ -21,27 +18,24 @@ import {
   buildScreenshotAttachmentFromPath,
 } from '../documentReaderShared';
 import { appendUniqueChatAttachments } from '../documentReaderAttachments';
+import { formatCitationBracketLabel } from '../readerQaCitations';
 import type { ReaderTabState } from './readerTabContext';
 import type { ReaderDocumentApi } from './useReaderDocument';
 import { MAX_QA_IMAGE_BYTES } from './qaHookHelpers';
+import {
+  buildQaPageHighlightTarget,
+  isValidPageIndex,
+  resolveAskAiBlockText,
+  resolveQaCitationJumpAction,
+  type QaCitationJumpAction,
+} from './qaCitationJump';
 
-function buildQaPageHighlightTarget(blockId: string, pageIndex: number): PdfHighlightTarget {
-  return {
-    blockId,
-    pageIndex,
-    bbox: [0, 0, 1000, 1000],
-    bboxCoordinateSystem: 'normalized-1000',
-    bboxPageSize: [1000, 1000],
-  };
-}
-
-function isValidPageIndex(pageIndex: number | null | undefined): pageIndex is number {
-  return typeof pageIndex === 'number' && Number.isInteger(pageIndex) && pageIndex >= 0;
-}
+export { resolveAskAiBlockText, resolveQaCitationJumpAction, type QaCitationJumpAction };
 
 export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumentApi) {
   const {
     activeQaPreset,
+    annotations,
     assistantDetached,
     bumpChatFocusSignal,
     capturingScreenshot,
@@ -49,8 +43,10 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     flatBlocks,
     lRef,
     localeRef,
+    notes,
     pdfSource,
     setActiveBlockId,
+    setActiveNoteId,
     setActivePdfHighlight,
     setAssistantActivePanel,
     setCapturingScreenshot,
@@ -59,10 +55,11 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     setQaAttachments,
     setQaError,
     setQaInput,
+    setSelectedAnnotationId,
     setStatusMessage,
     setWorkspaceStage,
   } = state;
-  const { activateBlock, blockById, blocksByPage, pdfPageCount } = documentApi;
+  const { activateBlock, blockById, blockReparse, blocksByPage, pdfPageCount } = documentApi;
 
   const resolveBlockById = useCallback(
     (blockId: string) =>
@@ -196,18 +193,19 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
         citation.pageIndex !== null && citation.pageIndex !== undefined
           ? `P${citation.pageIndex + 1}`
           : citation.label;
+      const bracketLabel = formatCitationBracketLabel(citation.label);
       const jump = {
         requestId: `qa-cite-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
         jumpSource: 'agent-rag' as const,
         attachmentId: citation.attachmentId,
         contentHash: citation.contentHash,
         targetPaperId,
-        noteId: `qa-citation:${citation.id}`,
-        noteTitle: citation.paperTitle || targetPaperId,
+        noteId: citation.noteId || `qa-citation:${citation.id}`,
+        noteTitle: citation.paperTitle || citation.title || targetPaperId,
         notePaperId: targetPaperId,
         anchorId: citation.id,
         anchorPaperId: targetPaperId,
-        anchorLabel: `[S${citation.label}] ${pageLabel}`,
+        anchorLabel: `${bracketLabel} ${pageLabel}`,
         blockId: citation.blockId ?? null,
         pageIndex: citation.pageIndex ?? null,
         previewText: citation.previewText ?? null,
@@ -226,65 +224,149 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
 
   const handleSelectQaCitation = useCallback(
     (citation: DocumentChatCitation) => {
-      if (citation.paperId && citation.paperId !== currentDocument.itemKey) {
+      const bracketLabel = formatCitationBracketLabel(citation.label) || citation.label;
+      const action = resolveQaCitationJumpAction(citation, {
+        currentDocument,
+        notes,
+        annotations,
+        pdfPageCount,
+        resolveBlockById,
+        resolveBlocksOnPage,
+      });
+
+      if (action.kind === 'open-new-tab') {
         handleOpenCitationInNewTab(citation);
         return;
       }
-      if (!matchesAttachment(currentDocument, citation)) {
-        if (locationAttachmentId(citation) && citation.paperId) handleOpenCitationInNewTab(citation);
+
+      if (action.kind === 'mismatch-attachment') {
+        if (action.openInNewTab) handleOpenCitationInNewTab(citation);
         else setStatusMessage(lRef.current('旧版来源待确认，请核对引用文件', 'Check the source PDF for this historical citation'));
         return;
       }
-      const samePageBlocks =
-        citation.pageIndex !== null && citation.pageIndex !== undefined
-          ? resolveBlocksOnPage(citation.pageIndex)
-          : [];
-      const samePageBodyBlock =
-        samePageBlocks.find((block) => block.type !== 'title') ?? samePageBlocks[0] ?? null;
-      const targetBlock =
-        (citation.blockId
-          ? resolveBlockById(citation.blockId)
-          : null) ??
-        samePageBodyBlock;
 
-      if (!targetBlock) {
-        if (isValidPageIndex(citation.pageIndex)) {
-          if (pdfPageCount > 0 && citation.pageIndex >= pdfPageCount) {
-            setStatusMessage(
-              lRef.current(
-                `引用 [S${citation.label}] 的页码（P${citation.pageIndex + 1}）超出当前 PDF 范围`,
-                `Citation [S${citation.label}] page (P${citation.pageIndex + 1}) is outside this PDF`,
-              ),
-            );
-            return;
-          }
-
-          setWorkspaceStage('reading');
-          if (!assistantDetached) {
-            setAssistantActivePanel('chat');
-          }
+      if (action.kind === 'open-note') {
+        setWorkspaceStage('reading');
+        setSelectedAnnotationId(null);
+        if (action.noteId) {
+          setActiveNoteId(action.noteId);
+        }
+        if (!assistantDetached) {
+          setAssistantActivePanel('notes');
+        }
+        if (action.highlightTarget) {
           setActiveBlockId(null);
           setHoveredBlockId(null);
-          setActivePdfHighlight(
-            buildQaPageHighlightTarget(
-              `qa-citation-page:${citation.id || citation.label}:${citation.pageIndex}`,
-              citation.pageIndex,
-            ),
-          );
+          setActivePdfHighlight(action.highlightTarget);
           setPdfHighlightSignal((current) => current + 1);
+        }
+        if (action.sourceVerificationHint === 'check-source-pdf') {
           setStatusMessage(
+            action.noteTitle
+              ? lRef.current(
+                  `已打开引用笔记 ${bracketLabel} · ${action.noteTitle}（旧版来源待确认，请核对引用文件）`,
+                  `Opened cited note ${bracketLabel} · ${action.noteTitle} (check the source PDF for this historical citation)`,
+                )
+              : lRef.current(
+                  `已打开引用笔记 ${bracketLabel}（旧版来源待确认，请核对引用文件）`,
+                  `Opened cited note ${bracketLabel} (check the source PDF for this historical citation)`,
+                ),
+          );
+          return;
+        }
+        setStatusMessage(
+          action.noteTitle
+            ? lRef.current(
+                `已打开引用笔记 ${bracketLabel} · ${action.noteTitle}`,
+                `Opened cited note ${bracketLabel} · ${action.noteTitle}`,
+              )
+            : lRef.current(
+                `已打开引用笔记 ${bracketLabel}`,
+                `Opened cited note ${bracketLabel}`,
+              ),
+        );
+        return;
+      }
+
+      if (action.kind === 'focus-annotation') {
+        setWorkspaceStage('reading');
+        if (action.annotationId) {
+          setSelectedAnnotationId(action.annotationId);
+        }
+        if (action.noteId) {
+          setActiveNoteId(action.noteId);
+        }
+        if (action.openNotesPanel && !assistantDetached) {
+          setAssistantActivePanel('notes');
+        } else if (!assistantDetached) {
+          setAssistantActivePanel('chat');
+        }
+        if (action.block) {
+          activateBlock(
+            action.block,
             lRef.current(
-              `已定位到引用 [S${citation.label}] · 第 ${citation.pageIndex + 1} 页`,
-              `Focused citation [S${citation.label}] · Page ${citation.pageIndex + 1}`,
+              `已定位到引用批注 ${bracketLabel} · ${action.block.blockId}`,
+              `Focused cited annotation ${bracketLabel} · ${action.block.blockId}`,
             ),
           );
           return;
         }
-
+        if (action.highlightTarget && action.pageIndex !== null) {
+          setActiveBlockId(null);
+          setHoveredBlockId(null);
+          setActivePdfHighlight(action.highlightTarget);
+          setPdfHighlightSignal((current) => current + 1);
+          setStatusMessage(
+            lRef.current(
+              `已定位到引用批注 ${bracketLabel} · 第 ${action.pageIndex + 1} 页`,
+              `Focused cited annotation ${bracketLabel} · Page ${action.pageIndex + 1}`,
+            ),
+          );
+          return;
+        }
         setStatusMessage(
           lRef.current(
-            `未找到引用 ${citation.label} 对应的结构块`,
-            `Could not find the block for citation ${citation.label}`,
+            `已打开引用批注 ${bracketLabel}`,
+            `Opened cited annotation ${bracketLabel}`,
+          ),
+        );
+        return;
+      }
+
+      if (action.kind === 'page-out-of-range') {
+        setStatusMessage(
+          lRef.current(
+            `引用 ${bracketLabel} 的页码（P${action.pageIndex + 1}）超出当前 PDF 范围`,
+            `Citation ${bracketLabel} page (P${action.pageIndex + 1}) is outside this PDF`,
+          ),
+        );
+        return;
+      }
+
+      if (action.kind === 'focus-page') {
+        setWorkspaceStage('reading');
+        if (!assistantDetached) {
+          setAssistantActivePanel('chat');
+        }
+        setActiveBlockId(null);
+        setHoveredBlockId(null);
+        setActivePdfHighlight(action.highlightTarget);
+        setPdfHighlightSignal((current) => current + 1);
+        setStatusMessage(
+          lRef.current(
+            `已定位到引用 ${bracketLabel} · 第 ${action.pageIndex + 1} 页`,
+            `Focused citation ${bracketLabel} · Page ${action.pageIndex + 1}`,
+          ),
+        );
+        return;
+      }
+
+      if (action.kind === 'not-found') {
+        const displayLabel = citation.label || bracketLabel;
+        setStatusMessage(
+          lRef.current(
+            `未找到引用 ${displayLabel} 对应的结构块`,
+            `Could not find the block for citation ${displayLabel}`,
           ),
         );
         return;
@@ -295,27 +377,31 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
         setAssistantActivePanel('chat');
       }
       activateBlock(
-        targetBlock,
+        action.block,
         lRef.current(
-          `已定位到引用 [S${citation.label}] · ${targetBlock.blockId}`,
-          `Focused citation [S${citation.label}] · ${targetBlock.blockId}`,
+          `已定位到引用 ${bracketLabel} · ${action.block.blockId}`,
+          `Focused citation ${bracketLabel} · ${action.block.blockId}`,
         ),
       );
     },
     [
       activateBlock,
+      annotations,
       assistantDetached,
       currentDocument,
       handleOpenCitationInNewTab,
       lRef,
+      notes,
       pdfPageCount,
       resolveBlockById,
       resolveBlocksOnPage,
       setActiveBlockId,
+      setActiveNoteId,
       setActivePdfHighlight,
       setAssistantActivePanel,
       setHoveredBlockId,
       setPdfHighlightSignal,
+      setSelectedAnnotationId,
       setStatusMessage,
       setWorkspaceStage,
     ],
@@ -422,7 +508,7 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
             : block.type === 'equation'
               ? 'formula'
               : 'block';
-      const blockText = extractTextFromMineruBlock(block).trim();
+      const blockText = resolveAskAiBlockText(block, blockReparse?.getOverrideMarkdown);
       const pageNum = block.pageIndex + 1;
       let attachedImage = false;
 
@@ -482,6 +568,7 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     [
       activeQaPreset,
       assistantDetached,
+      blockReparse,
       bumpChatFocusSignal,
       handleAddQaAttachments,
       lRef,

@@ -33,8 +33,8 @@ export const PDF_ANNOTATION_COLOR_PRESETS: PdfAnnotationColorPreset[] = [
   {
     id: 'blue',
     label: 'Blue',
-    highlightHex: '#99f6e4',
-    editorHex: '#0d9488',
+    highlightHex: '#bfdbfe',
+    editorHex: '#1e427c',
   },
   {
     id: 'pink',

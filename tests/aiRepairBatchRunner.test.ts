@@ -7,8 +7,10 @@ import { JSDOM } from 'jsdom';
 import {
   DEFAULT_AI_REPAIR_CONCURRENCY,
   MAX_AI_REPAIR_CONCURRENCY,
+  MAX_AI_REPAIR_RATE_LIMIT_RETRIES,
   MIN_AI_REPAIR_CONCURRENCY,
   clampAiRepairConcurrency,
+  extractAiRepairRetryAfterMs,
   isCancelledAiRepairError,
   isFatalAiRepairError,
   isRateLimitAiRepairError,
@@ -51,10 +53,10 @@ function flushTurns(): Promise<void> {
   });
 }
 
-test('clampAiRepairConcurrency clamps valid values into [1, 4] and falls back for invalid values', () => {
+test('clampAiRepairConcurrency clamps valid values into [1, 16] and preserves default 3', () => {
   assert.equal(DEFAULT_AI_REPAIR_CONCURRENCY, 3);
   assert.equal(MIN_AI_REPAIR_CONCURRENCY, 1);
-  assert.equal(MAX_AI_REPAIR_CONCURRENCY, 4);
+  assert.equal(MAX_AI_REPAIR_CONCURRENCY, 16);
 
   assert.equal(clampAiRepairConcurrency(undefined), 3);
   assert.equal(clampAiRepairConcurrency(null), 3);
@@ -70,7 +72,9 @@ test('clampAiRepairConcurrency clamps valid values into [1, 4] and falls back fo
   assert.equal(clampAiRepairConcurrency(1), 1);
   assert.equal(clampAiRepairConcurrency(2.6), 3);
   assert.equal(clampAiRepairConcurrency('4'), 4);
-  assert.equal(clampAiRepairConcurrency(99), 4);
+  assert.equal(clampAiRepairConcurrency('12'), 12);
+  assert.equal(clampAiRepairConcurrency(16), 16);
+  assert.equal(clampAiRepairConcurrency(99), 16);
 });
 
 test('orderAiRepairTargets sorts by pageIndex then blockIndex and preserves tie order', () => {
@@ -461,7 +465,8 @@ test('HTTP 429 degrades concurrency to 1, cools down via sleep, and retries once
   assert.equal(result.failed.length, 0);
 });
 
-test('HTTP 429 fails block after single retry without infinite loop; non-fatal errors do not abort batch', async () => {
+test('HTTP 429 fails block after 3 exponential backoff retries without infinite loop; non-fatal errors do not abort batch', async () => {
+  assert.equal(MAX_AI_REPAIR_RATE_LIMIT_RETRIES, 3);
   const targets = [makeBlock(0, 0), makeBlock(0, 1), makeBlock(0, 2), makeBlock(0, 3)];
   const attempts = new Map<string, number>();
   const sleepCalls: number[] = [];
@@ -469,7 +474,7 @@ test('HTTP 429 fails block after single retry without infinite loop; non-fatal e
   const result = await runAiRepairBatch({
     targets,
     concurrency: 1,
-    rateLimitBackoffMs: 1500,
+    rateLimitBackoffMs: 2000,
     sleep: async (ms) => {
       sleepCalls.push(ms);
     },
@@ -491,11 +496,15 @@ test('HTTP 429 fails block after single retry without infinite loop; non-fatal e
     flushOverrides: async () => undefined,
   });
 
-  assert.equal(attempts.get('p0-b0'), 2);
+  // 1 initial attempt + 3 retries = 4 total attempts with 2000 -> 4000 -> 8000 exponential backoff
+  assert.equal(attempts.get('p0-b0'), 4);
   assert.equal(attempts.get('p0-b1'), 1);
   assert.equal(attempts.get('p0-b2'), 1);
   assert.equal(attempts.get('p0-b3'), 1);
-  assert.equal(sleepCalls.length, 1);
+  assert.equal(sleepCalls.length, 4);
+  assert.ok(sleepCalls[0] >= 1800 && sleepCalls[0] <= 2000, `1st backoff ~2000ms, got ${sleepCalls[0]}`);
+  assert.ok(sleepCalls[1] >= 3800 && sleepCalls[1] <= 4000, `2nd backoff ~4000ms, got ${sleepCalls[1]}`);
+  assert.ok(sleepCalls[2] >= 7800 && sleepCalls[2] <= 8000, `3rd backoff ~8000ms, got ${sleepCalls[2]}`);
   assert.equal(result.rateLimited, true);
   assert.equal(result.abortedFatalReason, '');
   assert.equal(result.cancelled, false);
@@ -508,6 +517,155 @@ test('HTTP 429 fails block after single retry without infinite loop; non-fatal e
     ['p0-b0', 'p0-b1', 'p0-b2'],
   );
   assert.equal(result.failed.some((e) => e.fatal), false);
+});
+
+test('AIMD halves concurrency on structured 429, honors clamped Retry-After, and recovers +1 after effectiveConcurrency*2 successes', async () => {
+  assert.equal(extractAiRepairRetryAfterMs({ retryAfterMs: 100 }), 500);
+  assert.equal(extractAiRepairRetryAfterMs({ retryAfterMs: 4200 }), 4200);
+  assert.equal(extractAiRepairRetryAfterMs({ retryAfterMs: 99_000 }), 30_000);
+  assert.equal(extractAiRepairRetryAfterMs({ retryAfterMs: 0 }), null);
+
+  // Start at concurrency 4: one 429 halves 4 -> 2, honors retryAfterMs=3500,
+  // then 2*2=4 consecutive non-429 successes recover 2 -> 3, then 3*2=6 recover 3 -> 4.
+  const targets = Array.from({ length: 14 }, (_, i) => makeBlock(0, i));
+  const sleepCalls: number[] = [];
+  const observedEffective: number[] = [];
+  let hit429 = false;
+
+  const result = await runAiRepairBatch({
+    targets,
+    concurrency: 4,
+    sleep: async (ms) => {
+      sleepCalls.push(ms);
+    },
+    repairBlock: async (block) => {
+      if (block.blockId === 'p0-b0' && !hit429) {
+        hit429 = true;
+        const err = new Error('gateway throttled') as Error & {
+          httpStatus?: number;
+          retryable?: boolean;
+          retryAfterMs?: number;
+        };
+        err.httpStatus = 429;
+        err.retryable = true;
+        err.retryAfterMs = 3500;
+        throw err;
+      }
+      return `fixed:${block.blockId}`;
+    },
+    flushOverrides: async () => undefined,
+    onProgress: (progress) => {
+      if (typeof progress.effectiveConcurrency === 'number') {
+        observedEffective.push(progress.effectiveConcurrency);
+      }
+    },
+  });
+
+  assert.equal(result.rateLimited, true);
+  assert.equal(result.succeeded.length, 14);
+  assert.equal(result.failed.length, 0);
+  assert.equal(sleepCalls.length, 1);
+  assert.ok(sleepCalls[0] >= 3300 && sleepCalls[0] <= 3500, `expected Retry-After ~3500ms, got ${sleepCalls[0]}`);
+  // Verify AIMD trajectory: dropped from 4 -> 2, recovered to 3, then back to 4 (never exceeding 4).
+  assert.ok(observedEffective.includes(2), `expected halving to 2 in ${JSON.stringify(observedEffective)}`);
+  assert.ok(observedEffective.includes(3), `expected additive recovery to 3 in ${JSON.stringify(observedEffective)}`);
+  assert.equal(observedEffective[observedEffective.length - 1], 4, 'should recover back to target 4');
+  assert.ok(observedEffective.every((c) => c >= 1 && c <= 4), 'must never exceed target concurrency');
+});
+
+test('exhausted final 429 honors Retry-After before dispatching the next block', async () => {
+  const sleepCalls: number[] = [];
+  const starts: string[] = [];
+  const result = await runAiRepairBatch({
+    targets: [makeBlock(0, 0), makeBlock(0, 1)],
+    concurrency: 1,
+    maxRateLimitRetries: 0,
+    sleep: async (ms) => { sleepCalls.push(ms); },
+    repairBlock: async (block) => {
+      starts.push(block.blockId);
+      if (block.blockIndex === 0) {
+        throw Object.assign(new Error('throttled'), { httpStatus: 429, retryAfterMs: 4200 });
+      }
+      assert.equal(sleepCalls.length, 1);
+      assert.ok(sleepCalls[0] >= 4000 && sleepCalls[0] <= 4200);
+      return 'fixed';
+    },
+    flushOverrides: async () => undefined,
+  });
+  assert.deepEqual(starts, ['p0-b0', 'p0-b1']);
+  assert.equal(result.failed.length, 1);
+  assert.equal(result.succeeded.length, 1);
+});
+
+test('concurrent exhausted 429 responses preserve the longest shared cooldown', async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, 'now', () => now);
+  const pending = [createDeferred<string>(), createDeferred<string>()];
+  const sleeps: number[] = [];
+  const run = runAiRepairBatch({
+    targets: [makeBlock(0, 0), makeBlock(0, 1), makeBlock(0, 2)],
+    concurrency: 2,
+    maxRateLimitRetries: 0,
+    sleep: async (ms) => { sleeps.push(ms); now += ms; },
+    repairBlock: async (block) => {
+      if (block.blockIndex < 2) return pending[block.blockIndex].promise;
+      assert.equal(now, 109_000);
+      return 'fixed';
+    },
+    flushOverrides: async () => undefined,
+  });
+  pending[0].reject(Object.assign(new Error('throttled'), { httpStatus: 429, retryAfterMs: 9000 }));
+  await flushTurns();
+  now += 1000;
+  pending[1].reject(Object.assign(new Error('throttled'), { httpStatus: 429, retryAfterMs: 2000 }));
+  const result = await run;
+  assert.deepEqual(sleeps, [8000]);
+  assert.equal(result.failed.length, 2);
+  assert.equal(result.succeeded.length, 1);
+});
+
+test('independent flush timer persists buffered completed block even while sibling request stalls', async () => {
+  const targets = [makeBlock(0, 0), makeBlock(0, 1)];
+  const b1Deferred = createDeferred<string>();
+  const flushedBatches: string[][] = [];
+  let flushResolved!: () => void;
+  const firstFlushDone = new Promise<void>((resolve) => {
+    flushResolved = resolve;
+  });
+
+  const runPromise = runAiRepairBatch({
+    targets,
+    concurrency: 2,
+    flushBatchSize: 10,
+    flushIntervalMs: 35,
+    repairBlock: (block) => {
+      if (block.blockId === 'p0-b0') {
+        return Promise.resolve('fixed-0');
+      }
+      return b1Deferred.promise;
+    },
+    flushOverrides: async (entries) => {
+      flushedBatches.push(entries.map((e) => e.block.blockId));
+      if (flushedBatches.length === 1) {
+        flushResolved();
+      }
+    },
+  });
+
+  // b0 finishes immediately while b1 stays stalled; the independent timer must still flush b0!
+  await Promise.race([
+    firstFlushDone,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('independent flush timer did not fire while sibling stalled')), 1000),
+    ),
+  ]);
+  assert.deepEqual(flushedBatches, [['p0-b0']]);
+
+  // Now let b1 complete and verify final flush writes b1.
+  b1Deferred.resolve('fixed-1');
+  const result = await runPromise;
+  assert.equal(result.succeeded.length, 2);
+  assert.deepEqual(flushedBatches, [['p0-b0'], ['p0-b1']]);
 });
 
 test('fatal auth (HTTP 401) and vision-unsupported errors trigger immediate circuit breaker', async () => {

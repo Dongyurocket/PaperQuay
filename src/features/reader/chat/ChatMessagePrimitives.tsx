@@ -12,6 +12,7 @@ import {
 import type { DocumentChatCitation } from '../../../types/reader';
 import { copyTextToClipboard } from '../../../utils/clipboard';
 import { cn } from '../../../utils/cn';
+import { formatCitationBracketLabel, formatCitationDisplayId } from '../readerQaCitations';
 import { extractReactNodeText, type ReaderChatLocaleText } from './chatHelpers';
 
 export function CopyableCodeBlock({
@@ -89,10 +90,16 @@ export function InlineCitationBadge({
     return () => row?.removeAttribute('data-pq-tooltip-open');
   }, [open]);
 
+  const displayId = formatCitationDisplayId(citation.label);
+  const bracketLabel = formatCitationBracketLabel(citation.label);
   const pageLabel =
     citation.pageIndex !== null && citation.pageIndex !== undefined
       ? l(`第 ${citation.pageIndex + 1} 页`, `Page ${citation.pageIndex + 1}`)
-      : citation.sourceType;
+      : citation.sourceType === 'note'
+        ? l('笔记', 'Note')
+        : citation.sourceType === 'annotation'
+          ? l('批注', 'Annotation')
+          : citation.sourceType;
 
   return (
     <span className="inline-block align-baseline">
@@ -105,17 +112,17 @@ export function InlineCitationBadge({
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         className="mx-0.5 focus-visible:outline-[var(--pq-accent)] inline-flex h-[18px] min-w-[18px] -translate-y-[1px] items-center justify-center rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-1.5 text-[11px] font-semibold leading-none text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg-hover)]"
-        aria-label={l(`引用 S${citation.label}`, `Source S${citation.label}`)}
+        aria-label={l(`引用 ${displayId}`, `Source ${displayId}`)}
       >
         {label}
       </button>
       {open ? (
         <ChatAnchoredPopover anchor={badgeRef} id={id} width={288} onClose={close}
-          label={l(`引用 S${citation.label}`, `Source S${citation.label}`)}
+          label={l(`引用 ${displayId}`, `Source ${displayId}`)}
           className="p-2.5 text-left text-xs leading-5 text-[var(--pq-text)]">
           <span className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[var(--pq-accent)]">
             <span className="truncate">
-              [S{citation.label}] {pageLabel}
+              {bracketLabel} {pageLabel}
             </span>
             {citation.evidenceKind && citation.evidenceKind !== 'text' ? (
               <span className="rounded-full bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] uppercase text-[var(--pq-text-muted)]">
@@ -123,9 +130,9 @@ export function InlineCitationBadge({
               </span>
             ) : null}
           </span>
-          {citation.paperTitle ? (
+          {citation.paperTitle || citation.title ? (
             <span className="mt-0.5 block truncate text-[11px] font-medium text-[var(--pq-text)]">
-              {citation.paperTitle}
+              {citation.paperTitle || citation.title}
             </span>
           ) : null}
           {citation.previewText ? (

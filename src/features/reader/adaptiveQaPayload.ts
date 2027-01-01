@@ -32,6 +32,8 @@ export interface BuildAdaptiveRetrievalOptionsInput {
   contextWindow?: number;
   selectedNodeIds?: string[];
   selectedSectionPathPrefix?: string;
+  lockedSectionTitle?: string;
+  lockedSectionContent?: string;
   lockedSectionPrefix?: string;
   rewrittenQuery?: string;
   includeLongDocTools?: boolean;
@@ -90,6 +92,8 @@ export function buildAdaptiveRetrievalOptions(
     ? Array.from(new Set(params.selectedNodeIds.map((id) => String(id).trim()).filter(Boolean)))
     : [];
   const selectedSectionPathPrefix = params.selectedSectionPathPrefix?.trim() || undefined;
+  const lockedSectionTitle = params.lockedSectionTitle?.trim() || undefined;
+  const lockedSectionContent = params.lockedSectionContent?.trim() || undefined;
   const lockedSectionPrefix = params.lockedSectionPrefix?.trim() || undefined;
   const rewrittenQuery = params.rewrittenQuery?.trim() || undefined;
 
@@ -115,6 +119,8 @@ export function buildAdaptiveRetrievalOptions(
     ...(params.outlinePreferred !== undefined ? { outlinePreferred: params.outlinePreferred } : {}),
     ...(selectedNodeIds.length > 0 ? { selectedNodeIds } : {}),
     ...(selectedSectionPathPrefix ? { selectedSectionPathPrefix } : {}),
+    ...(lockedSectionTitle ? { lockedSectionTitle } : {}),
+    ...(lockedSectionContent ? { lockedSectionContent } : {}),
     ...(lockedSectionPrefix ? { lockedSectionPrefix } : {}),
     ...(rewrittenQuery ? { rewrittenQuery } : {}),
     ...(typeof params.includeLongDocTools === 'boolean'

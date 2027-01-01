@@ -29,6 +29,7 @@ import { readerQaStreamStore, type ReaderQaStreamEntry } from '../readerAssistan
 import type { ReaderChatCopyFeedback } from '../readerChatCopyFeedback';
 import {
   findCitationByHref,
+  formatCitationBracketLabel,
   injectCitationLinks,
   selectCitationCapsules,
 } from '../readerQaCitations';
@@ -253,14 +254,57 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 </span>
               ) : null}
               {message.evidenceAudit?.singleRoundFallback ? <span className="break-words text-[var(--pq-warning)]">{l('单轮受限检索（覆盖范围小于多轮模式）', 'Single-round retrieval (less coverage than adaptive)')}</span> : null}
-              {message.evidenceAudit?.provenanceSummary ? (
-                <span className="break-words text-[var(--pq-success)]">
-                  {l(
-                    `多篇溯源保真率 ${Math.round(message.evidenceAudit.provenanceSummary.fidelityRate * 100)}%`,
-                    `Multi-paper provenance fidelity ${Math.round(message.evidenceAudit.provenanceSummary.fidelityRate * 100)}%`,
-                  )}
-                </span>
-              ) : null}
+              {message.evidenceAudit?.provenanceSummary ? (() => {
+                const ps = message.evidenceAudit.provenanceSummary;
+                const droppedCount = ps.droppedCount ?? ps.droppedSources?.length ?? 0;
+                const fabricatedCount = ps.fabricatedCount ?? ps.fabricatedSourceIds?.length ?? 0;
+                const directRate =
+                  typeof ps.directFidelityRate === 'number'
+                    ? ps.directFidelityRate
+                    : ps.totalMapSources > 0
+                      ? Math.max(0, ps.totalMapSources - droppedCount) / ps.totalMapSources
+                      : ps.fidelityRate;
+                const coverageRate = ps.backfilledCoverageRate ?? ps.fidelityRate;
+                const hasIssue = droppedCount > 0 || fabricatedCount > 0 || directRate < 1;
+                const directPct = Math.round(directRate * 100);
+                const coveragePct = Math.round(coverageRate * 100);
+                const warningLabel = droppedCount > 0 && fabricatedCount > 0
+                  ? l(
+                      `正文直引 ${directPct}%（补录后 ${coveragePct}%，遗漏 ${droppedCount}、未登记 ${fabricatedCount}）`,
+                      `Direct citations ${directPct}% (${coveragePct}% with backfill; ${droppedCount} dropped, ${fabricatedCount} unregistered)`,
+                    )
+                  : droppedCount > 0
+                    ? l(
+                        `正文直引 ${directPct}%（补录后 ${coveragePct}%，遗漏 ${droppedCount} 项）`,
+                        `Direct citations ${directPct}% (${coveragePct}% with backfill; ${droppedCount} dropped)`,
+                      )
+                    : fabricatedCount > 0
+                      ? l(
+                          `正文直引 ${directPct}%（含 ${fabricatedCount} 项未登记引用）`,
+                          `Direct citations ${directPct}% (${fabricatedCount} unregistered citations)`,
+                        )
+                      : l(
+                          `正文直引 ${directPct}%（补录后 ${coveragePct}%）`,
+                          `Direct citations ${directPct}% (${coveragePct}% with backfill)`,
+                        );
+                return (
+                  <span
+                    data-testid="qa-provenance-summary"
+                    data-provenance-tone={hasIssue ? 'warning' : 'success'}
+                    className={cn(
+                      'break-words',
+                      hasIssue ? 'text-[var(--pq-warning)]' : 'text-[var(--pq-success)]',
+                    )}
+                  >
+                    {hasIssue
+                      ? warningLabel
+                      : l(
+                          `多篇溯源保真率 ${directPct}%`,
+                          `Multi-paper provenance fidelity ${directPct}%`,
+                        )}
+                  </span>
+                );
+              })() : null}
               {message.evidenceAudit && (message.evidenceAudit.danglingCitations.length > 0 || message.evidenceAudit.noteAsPaperWarnings.length > 0 || message.evidenceAudit.unanchoredQuantCount > 0) ? (
                 <details className="max-w-full">
                   <summary className="cursor-pointer text-[var(--pq-warning)]">{l('证据审计提醒', 'Evidence audit reminders')}</summary>
@@ -357,7 +401,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                         .join('\n')
                     }
                   >
-                    <span className="font-semibold">[S{citation.label}]</span>
+                    <span className="font-semibold">{formatCitationBracketLabel(citation.label)}</span>
                     {citation.paperTitle ? (
                       <span className="max-w-[140px] truncate opacity-85">{citation.paperTitle}</span>
                     ) : null}

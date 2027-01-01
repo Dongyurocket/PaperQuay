@@ -14,7 +14,10 @@ export const DEFAULT_CROP_CACHE_BUDGET_BYTES = 32 * 1024 * 1024;
  * PDF.js 文档对象内存开销保守估算：
  * 基础开销 4 MB（xref 表、catalog、Worker 通信与初始字体表），每页保守按 128 KB 计入已缓存页与流式数据。
  */
-export function estimatePdfDocumentBytes(doc?: { numPages?: number } | null): number {
+export function estimatePdfDocumentBytes(
+  doc?: { numPages?: number; readingViewMode?: string | null } | null,
+  options?: { readingViewMode?: string | null },
+): number {
   if (!doc) {
     return 0;
   }
@@ -23,7 +26,9 @@ export function estimatePdfDocumentBytes(doc?: { numPages?: number } | null): nu
     : 1;
   const baseBytes = 4 * 1024 * 1024; // 4 MB
   const perPageBytes = 128 * 1024; // 128 KB
-  return baseBytes + pages * perPageBytes;
+  const singlePdfBytes = baseBytes + pages * perPageBytes;
+  const readingViewMode = options?.readingViewMode ?? doc.readingViewMode;
+  return readingViewMode === 'pdf-compare' ? singlePdfBytes * 2 : singlePdfBytes;
 }
 
 /**
@@ -486,8 +491,8 @@ export function chooseMountedReaderTabIds(input: {
     if (input.tabByteEstimates) {
       const tabBytes = getTabBytes(id);
       if (mounted.size > 0 && accumulatedBytes + tabBytes > maxBytes) {
-        // 超出总字节预算，不再挂载其他后台标签
-        break;
+        // 跳过当前超出剩余预算的大标签，允许后续较小的近期标签继续常驻
+        continue;
       }
       accumulatedBytes += tabBytes;
     }

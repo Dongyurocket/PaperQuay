@@ -251,8 +251,39 @@ function boundedInt(value, fallback, min, max) {
   return Math.max(min, Math.min(max, Math.floor(parsed)));
 }
 
+const NON_DESKTOP_CMDLINE_PATTERN = 'paperquay-mcp|paperquay-cli|mcp-runtime[\\\\/](?:server|cli)\\.cjs|__internal-job-worker|--type=(?:renderer|gpu-process|utility)';
+const NON_DESKTOP_CMDLINE_REGEX = new RegExp(NON_DESKTOP_CMDLINE_PATTERN, 'i');
+
+/**
+ * Determine whether a POSIX `ps -ax -o pid=,args=` command line belongs to a PaperQuay desktop main process
+ * (and NOT a sibling MCP/CLI/worker/Electron helper process or an unrelated command mentioning PaperQuay in args).
+ * @param {string} cmdline
+ * @param {string} platform
+ * @returns {boolean}
+ */
+function isPosixDesktopPaperQuayCommand(cmdline, platform) {
+  const trimmed = String(cmdline || '').trim();
+  if (!trimmed) return false;
+  if (NON_DESKTOP_CMDLINE_REGEX.test(trimmed)) return false;
+
+  const isLinux = platform === 'linux';
+  // macOS `.app` bundle paths may contain spaces before `/PaperQuay.app/Contents/MacOS/PaperQuay`.
+  if (/^\/[^\0]*?\/PaperQuay\.app\/Contents\/MacOS\/PaperQuay(?:\s|$)/.test(trimmed)) {
+    return true;
+  }
+
+  // Otherwise inspect argv[0] (the executable token before whitespace).
+  const firstToken = trimmed.split(/\s+/, 1)[0] || '';
+  const baseName = path.posix.basename(firstToken);
+  if (isLinux) {
+    return baseName === 'PaperQuay' || baseName === 'paperquay';
+  }
+  return baseName === 'PaperQuay';
+}
+
 /**
  * 返回 true（在运行）/ false（未运行）/ null（无法检测）。
+ * Never caches negative ("not running") write-authorization conclusions.
  * deps 仅用于测试注入：execFileSync / selfPid / platform。
  * @param {{ execFileSync?: Function; selfPid?: number | string; platform?: string }} [deps]
  * @returns {boolean | null}
@@ -263,7 +294,7 @@ function detectDesktopAppRunning(deps = {}) {
   const platform = deps.platform ?? process.platform;
   try {
     if (platform === 'win32') {
-      const output = String(exec('tasklist', ['/FI', 'IMAGENAME eq PaperQuay.exe', '/NH', '/FO', 'CSV'], { encoding: 'utf8' }));
+      const output = String(exec('tasklist', ['/FI', 'IMAGENAME eq PaperQuay.exe', '/NH', '/FO', 'CSV'], { encoding: 'utf8', windowsHide: true }));
       const otherPids = output
         .split(/\r?\n/)
         .map((line) => /^"PaperQuay\.exe","(\d+)"/i.exec(line.trim())?.[1])
@@ -271,36 +302,34 @@ function detectDesktopAppRunning(deps = {}) {
       if (otherPids.length === 0) return false;
 
       const script = "Get-CimInstance Win32_Process -Filter \"Name='PaperQuay.exe'\""
-        + " | Where-Object { $_.CommandLine -notmatch 'paperquay-mcp' }"
+        + ` | Where-Object { $_.CommandLine -notmatch '${NON_DESKTOP_CMDLINE_PATTERN}' }`
         + ' | Select-Object -ExpandProperty ProcessId';
       const desktopPids = String(exec(
         'powershell',
         ['-NoProfile', '-NonInteractive', '-Command', script],
-        { encoding: 'utf8' },
+        { encoding: 'utf8', windowsHide: true },
       ));
       return desktopPids
         .split(/\r?\n/)
         .map((line) => line.trim())
         .some((pid) => pid && pid !== selfPid);
     }
-    const processNames = platform === 'linux' ? ['PaperQuay', 'paperquay'] : ['PaperQuay'];
-    let anySucceeded = false;
-    for (const procName of processNames) {
-      try {
-        const output = String(exec('pgrep', ['-x', procName], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
-        anySucceeded = true;
-        if (output.split(/\s+/).some((pid) => pid && pid !== selfPid)) {
-          return true;
-        }
-      } catch (error) {
-        if (error && typeof error === 'object' && /** @type {any} */ (error).status === 1) {
-          anySucceeded = true;
-          continue;
-        }
-        throw error;
+
+    const output = String(exec('ps', ['-ax', '-o', 'pid=,args='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }));
+    for (const line of output.split(/\r?\n/)) {
+      const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
+      if (!match) continue;
+      const pid = match[1];
+      const cmdline = match[2];
+      if (!pid || pid === selfPid) continue;
+      if (isPosixDesktopPaperQuayCommand(cmdline, platform)) {
+        return true;
       }
     }
-    return anySucceeded ? false : null;
+    return false;
   } catch (error) {
     if (error && typeof error === 'object' && /** @type {any} */ (error).status === 1) return false;
     return null;

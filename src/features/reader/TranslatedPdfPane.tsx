@@ -28,13 +28,14 @@ interface TranslatedPdfPaneProps {
   translatedPdfVariants?: Array<Omit<ReaderPdfOption, 'title'> & { title?: string }>;
   onTranslatedPdfVariantChange?: (value: string) => void;
   /** 来自原版 PDF 栏的页码同步信号 */
-  pageSyncSignal?: { context: string; page: number; token: number } | null;
+  pageSyncSignal?: { context: string; page: number; pageOffsetRatio?: number; token: number } | null;
   syncEnabled: boolean;
   onSyncEnabledChange: (enabled: boolean) => void;
   /** 本栏页码变化（用于反向同步到原版栏） */
-  onPageChange?: (page: number) => void;
+  onPageChange?: (page: number, pageOffsetRatio?: number) => void;
   /** 来自原版栏的同步信号已实际应用 */
   onPageSyncApplied?: (page: number, token: number) => void;
+  onDocumentErrorChange?: (error: string) => void;
   onGenerateTranslatedPdf?: () => void;
   onAttachTranslatedPdf?: () => void;
   attaching?: boolean;
@@ -67,6 +68,7 @@ export default function TranslatedPdfPane({
   onSyncEnabledChange,
   onPageChange,
   onPageSyncApplied,
+  onDocumentErrorChange,
   onGenerateTranslatedPdf,
   onAttachTranslatedPdf,
   attaching = false,
@@ -107,9 +109,13 @@ export default function TranslatedPdfPane({
   const handlePageCountChange = useCallback((count: number) => {
     setPageCountSnapshot({ workspaceKey, path: translatedPdfPath, count });
   }, [translatedPdfPath, workspaceKey]);
-  const handlePageChange = useCallback((page: number) => {
+  const handlePageChange = useCallback((page: number, pageOffsetRatio?: number) => {
     setPageSnapshot({ workspaceKey, path: translatedPdfPath, page });
-    onPageChange?.(page);
+    if (pageOffsetRatio !== undefined) {
+      onPageChange?.(page, pageOffsetRatio);
+    } else {
+      onPageChange?.(page);
+    }
   }, [onPageChange, translatedPdfPath, workspaceKey]);
   const handleZoomOut = useCallback(() => {
     zoomControllerRef.current?.zoomOut();
@@ -227,6 +233,7 @@ export default function TranslatedPdfPane({
         <PdfViewer
           pane="compare-translated"
           onPageCountChange={handlePageCountChange}
+          onDocumentErrorChange={onDocumentErrorChange}
           zoomControllerRef={zoomControllerRef}
           onZoomLabelChange={onZoomLabelChange}
           source={source}

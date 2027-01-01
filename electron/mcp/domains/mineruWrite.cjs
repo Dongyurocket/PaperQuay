@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D1 MinerU write & status calibration domain:
  * - `trigger_mineru_parse` (W · Class A · openWorldHint: true)
@@ -22,7 +24,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { buildMineruCachePaths } = require('../../../src/shared/mineruCachePaths.cjs');
-const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, } = require('../../core/operationCatalog.cjs');
 const { safeRealpathSync } = require('../../shared/pathUtils.cjs');
 const {
   sanitizeErrorForExternal,
@@ -86,13 +88,6 @@ const SENSITIVE_URL_QUERY_KEYS = new Set([
   'sig',
   'signature',
 ]);
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-  default: false,
-};
 
 /**
  * Reject any attempt by an external agent to override MinerU endpoint or credentials.
@@ -993,168 +988,14 @@ async function calibrateMineruStatus(service, options = {}, ctx = {}) {
   };
 }
 
-const TRIGGER_MINERU_PARSE_SCHEMA = {
-  type: 'object',
-  properties: {
-    paperId: {
-      type: 'string',
-      description: 'Single paper ID to parse with MinerU.',
-    },
-    paperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Multiple paper IDs to parse with MinerU (no 3-paper cap).',
-    },
-    categoryId: {
-      type: 'string',
-      description: 'Optional category ID scope (user categories include descendants).',
-    },
-    all: {
-      type: 'boolean',
-      default: false,
-      description: 'Set true to parse unparsed papers across the entire library.',
-    },
-    force: {
-      type: 'boolean',
-      default: false,
-      description: 'Re-parse papers even if paper_processing_status is already marked parsed.',
-    },
-    async: {
-      type: 'boolean',
-      default: false,
-      description: 'Run MinerU parsing in the background and return a jobId immediately.',
-    },
-    autoIndex: {
-      type: 'string',
-      enum: ['none', 'auto', 'lexical', 'hybrid'],
-      default: 'none',
-      description: "Optional automatic RAG indexing after each paper finishes parsing: 'none' (default), 'auto', 'lexical', or 'hybrid'.",
-    },
-    isOcr: {
-      type: 'boolean',
-      description: 'Override OCR mode for MinerU parsing.',
-    },
-    enableFormula: {
-      type: 'boolean',
-      default: true,
-      description: 'Enable formula recognition (default true).',
-    },
-    enableTable: {
-      type: 'boolean',
-      default: true,
-      description: 'Enable table recognition (default true).',
-    },
-    language: {
-      type: 'string',
-      description: 'Document language hint (defaults to configured mineruLanguage, e.g. ch or en).',
-    },
-    modelVersion: {
-      type: 'string',
-      description: 'MinerU model version override (defaults to configured mineruModelVersion).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const TRIGGER_MINERU_PARSE_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'trigger_mineru_parse').inputSchema;
 
-const CALIBRATE_MINERU_STATUS_SCHEMA = {
-  type: 'object',
-  properties: {
-    paperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Optional subset of paper IDs to scan on disk.',
-    },
-    force: {
-      type: 'boolean',
-      default: false,
-      description: 'Re-scan already calibrated papers in addition to unknown ones.',
-    },
-    limit: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 50000,
-      default: 500,
-      description: 'Maximum papers to inspect per calibration pass (default 500).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const CALIBRATE_MINERU_STATUS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'calibrate_mineru_status').inputSchema;
 
-const MINERU_WRITE_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'mineru.parse',
-    domain: 'mineruWrite',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: TRIGGER_MINERU_PARSE_SCHEMA,
-    mcpMeta: {
-      name: 'trigger_mineru_parse',
-      description:
-        'Trigger single-paper or batch MinerU PDF parsing using only the desktop-trusted endpoint and credentials (custom endpoints/tokens are rejected). Supports async: true background jobs and optional autoIndex (none/auto/lexical/hybrid). Strips usedToken and credential metadata from all responses and errors.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true,
-      },
-      profiles: ['full', 'core'],
-    },
-    cliMeta: {
-      path: ['mineru', 'parse'],
-      summary: 'Trigger MinerU PDF parsing for one, many, or all papers',
-      supportsJsonl: true,
-    },
-    handler: (ctx, input) => triggerMineruParse(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'mineru.calibrate',
-    domain: 'mineruWrite',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: CALIBRATE_MINERU_STATUS_SCHEMA,
-    mcpMeta: {
-      name: 'calibrate_mineru_status',
-      description:
-        'Pure local disk scan of MinerU cache directories to calibrate paper_processing_status in library.sqlite (idempotent, zero network requests).',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['mineru', 'calibrate'],
-      summary: 'Calibrate paper_processing_status from local MinerU cache directories',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => calibrateMineruStatus(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-]);
-
-const MINERU_WRITE_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'trigger_mineru_parse',
-    domain: 'mineruWrite',
-    method: 'triggerMineruParse',
-    writeClass: 'A',
-    conditional: true,
-    annotations: MINERU_WRITE_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: MINERU_WRITE_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: TRIGGER_MINERU_PARSE_SCHEMA,
-  },
-  {
-    name: 'calibrate_mineru_status',
-    domain: 'mineruWrite',
-    method: 'calibrateMineruStatus',
-    writeClass: 'A',
-    conditional: true,
-    annotations: MINERU_WRITE_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: MINERU_WRITE_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: CALIBRATE_MINERU_STATUS_SCHEMA,
-  },
-]);
+const { operationDefinitions: MINERU_WRITE_OPERATION_DEFINITIONS, toolDefinitions: MINERU_WRITE_TOOL_DEFINITIONS } = bindDomainOperations('mineruWrite', {
+  "trigger_mineru_parse": (ctx, input) => triggerMineruParse(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "calibrate_mineru_status": (ctx, input) => calibrateMineruStatus(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+});
 
 module.exports = {
   CALIBRATE_MINERU_STATUS_SCHEMA,

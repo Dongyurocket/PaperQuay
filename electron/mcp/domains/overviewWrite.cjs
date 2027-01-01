@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D1 Long-Document Overview domain (3 tools):
  * - `estimate_document_overview` (RO, zero LLM calls)
@@ -12,7 +14,7 @@
 
 const fs = require('node:fs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, } = require('../../core/operationCatalog.cjs');
 const { sanitizeErrorForExternal, stripSensitiveMineruFields } = require('../../shared/mcpSecretGuard.cjs');
 const {
   acquireJobLease,
@@ -35,13 +37,6 @@ const {
 } = require('../../backend/secretStorage.cjs');
 const { cleanString, getTableColumns, slimNote } = require('./shared.cjs');
 const { isBackupRestorePending, startAsyncJob } = require('./indexJobs.cjs');
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-  default: false,
-};
 
 const FORBIDDEN_LLM_OVERRIDE_KEYS = Object.freeze([
   'apiKey',
@@ -884,226 +879,17 @@ async function exportOverviewToNoteTool(service, options = {}, ctx = {}) {
   }
 }
 
-const ESTIMATE_DOCUMENT_OVERVIEW_SCHEMA = {
-  type: 'object',
-  required: ['paperId'],
-  properties: {
-    paperId: {
-      type: 'string',
-      description: 'Paper ID to estimate long-document overview cost for.',
-    },
-    sourceType: {
-      type: 'string',
-      enum: ['mineru-markdown', 'pdf-text'],
-      description: 'Optional RAG source type override.',
-    },
-    docType: {
-      type: 'string',
-      description: 'Optional document type hint (e.g. paper, book, thesis, textbook, report).',
-    },
-    includeCompleted: {
-      type: 'boolean',
-      default: false,
-      description: 'Include already-summarized nodes in the token/call estimate (as if forceRegenerate: true).',
-    },
-    excludeRoles: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Optional outline node roles to exclude (defaults to ["references", "index"]).',
-    },
-  },
-};
+const ESTIMATE_DOCUMENT_OVERVIEW_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'estimate_document_overview').inputSchema;
 
-const GENERATE_DOCUMENT_OVERVIEW_SCHEMA = {
-  type: 'object',
-  properties: {
-    paperId: {
-      type: 'string',
-      description: 'Single paper ID to generate (or resume) a long-document chapter overview for.',
-    },
-    paperIds: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Optional batch list of paper IDs to generate overviews for.',
-    },
-    sourceType: {
-      type: 'string',
-      enum: ['mineru-markdown', 'pdf-text'],
-      description: 'Optional RAG source type override.',
-    },
-    docType: {
-      type: 'string',
-      description: 'Optional document type hint (e.g. paper, book, thesis, textbook, report).',
-    },
-    responseLanguage: {
-      type: 'string',
-      description: 'Target language for generated summaries (default "Simplified Chinese").',
-    },
-    concurrency: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 4,
-      default: 3,
-      description: 'Per-paper node summary concurrency (1-4, default 3).',
-    },
-    forceRegenerate: {
-      type: 'boolean',
-      default: false,
-      description: 'Ignore cached node summaries and regenerate from scratch.',
-    },
-    excludeRoles: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Optional outline node roles to exclude (defaults to ["references", "index"]).',
-    },
-    async: {
-      type: 'boolean',
-      default: false,
-      description: 'Run overview generation asynchronously in the background and return a jobId immediately.',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const GENERATE_DOCUMENT_OVERVIEW_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'generate_document_overview').inputSchema;
 
-const EXPORT_OVERVIEW_TO_NOTE_SCHEMA = {
-  type: 'object',
-  required: ['paperId'],
-  properties: {
-    paperId: {
-      type: 'string',
-      description: 'Paper ID whose persisted overview should be exported to a PaperQuay note.',
-    },
-    sourceType: {
-      type: 'string',
-      enum: ['mineru-markdown', 'pdf-text'],
-      description: 'Optional RAG source type override.',
-    },
-    locale: {
-      type: 'string',
-      description: 'Note heading language locale (e.g. "zh-CN" or "en").',
-    },
-    folderId: {
-      type: 'string',
-      description: 'Optional target note folder ID.',
-    },
-    tags: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Optional additional tags to attach to the exported overview note.',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const EXPORT_OVERVIEW_TO_NOTE_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'export_overview_to_note').inputSchema;
 
-const OVERVIEW_WRITE_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'overview.estimate',
-    domain: 'overviewWrite',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: ESTIMATE_DOCUMENT_OVERVIEW_SCHEMA,
-    mcpMeta: {
-      name: 'estimate_document_overview',
-      description:
-        'Read-only deterministic pre-flight token and LLM call estimator for generating a two-layer long-document chapter overview (zero network/LLM calls, ADR-0003 compliant).',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['overview', 'estimate'],
-      summary: 'Estimate token and call cost for generating a document overview',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => estimateDocumentOverviewTool(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'overview.generate',
-    domain: 'overviewWrite',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: GENERATE_DOCUMENT_OVERVIEW_SCHEMA,
-    mcpMeta: {
-      name: 'generate_document_overview',
-      description:
-        'Generate or resume a two-layer chapter and document overview for one or more indexed papers using desktop-configured LLM settings. Supports async: true background execution and cancellation without duplicate billing.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['overview', 'generate'],
-      summary: 'Generate or resume a long-document chapter overview',
-      supportsJsonl: true,
-    },
-    handler: (ctx, input) => generateDocumentOverviewTool(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'overview.export_note',
-    domain: 'overviewWrite',
-    readOnly: false,
-    writeClass: 'A',
-    inputSchema: EXPORT_OVERVIEW_TO_NOTE_SCHEMA,
-    mcpMeta: {
-      name: 'export_overview_to_note',
-      description:
-        'Export a persisted long-document overview into PaperQuay internal SQLite notes via noteStore.cjs with valid Tiptap JSON, paperquay://anchor/<id> links, and noteAnchorBlock cards (ADR-0002 compliant; never mutates Obsidian Vault).',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['overview', 'export-note'],
-      summary: 'Export a persisted document overview to an anchored PaperQuay note',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => exportOverviewToNoteTool(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-]);
-
-const OVERVIEW_WRITE_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'estimate_document_overview',
-    domain: 'overviewWrite',
-    method: 'estimateDocumentOverview',
-    writeClass: 'read',
-    annotations: OVERVIEW_WRITE_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: OVERVIEW_WRITE_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: ESTIMATE_DOCUMENT_OVERVIEW_SCHEMA,
-  },
-  {
-    name: 'generate_document_overview',
-    domain: 'overviewWrite',
-    method: 'generateDocumentOverview',
-    writeClass: 'A',
-    conditional: true,
-    annotations: OVERVIEW_WRITE_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: OVERVIEW_WRITE_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: GENERATE_DOCUMENT_OVERVIEW_SCHEMA,
-  },
-  {
-    name: 'export_overview_to_note',
-    domain: 'overviewWrite',
-    method: 'exportOverviewToNote',
-    writeClass: 'A',
-    conditional: true,
-    annotations: OVERVIEW_WRITE_OPERATION_DEFINITIONS[2].mcpMeta.annotations,
-    description: OVERVIEW_WRITE_OPERATION_DEFINITIONS[2].mcpMeta.description,
-    inputSchema: EXPORT_OVERVIEW_TO_NOTE_SCHEMA,
-  },
-]);
+const { operationDefinitions: OVERVIEW_WRITE_OPERATION_DEFINITIONS, toolDefinitions: OVERVIEW_WRITE_TOOL_DEFINITIONS } = bindDomainOperations('overviewWrite', {
+  "estimate_document_overview": (ctx, input) => estimateDocumentOverviewTool(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "generate_document_overview": (ctx, input) => generateDocumentOverviewTool(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "export_overview_to_note": (ctx, input) => exportOverviewToNoteTool(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+});
 
 module.exports = {
   ESTIMATE_DOCUMENT_OVERVIEW_SCHEMA,

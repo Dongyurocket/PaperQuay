@@ -262,7 +262,7 @@ test('stale cloud parse failure does not write error or clear loading on newly o
 
 test('useReaderDocument.runDocumentParse guards state writes with documentOpenGenerationRef and useReaderLibraryActions avoids duplicate JSON parse', () => {
   const readerDocSource = fs.readFileSync(
-    path.resolve('src/features/reader/hooks/useReaderDocument.ts'),
+    path.resolve('src/features/reader/hooks/useReaderCloudParse.ts'),
     'utf8',
   );
   const parseStart = readerDocSource.indexOf('const runDocumentParse = useCallback(');

@@ -1,5 +1,6 @@
 const path = require('node:path');
 const { Worker } = require('node:worker_threads');
+const retrieval = require('./rag/retrieval.cjs');
 
 const RAG_WORKER_METHODS = [
   'appendAgentRunEvent',
@@ -9,6 +10,7 @@ const RAG_WORKER_METHODS = [
   'drainBackgroundFtsRebuild',
   'expandPostRerankContext',
   'finalizeDocumentIndex',
+  'finalizeRerankRetrieval',
   'finishAgentRun',
   'getAgentRun',
   'getAgentRunEvents',
@@ -25,6 +27,7 @@ const RAG_WORKER_METHODS = [
   'listIndexedChunkIds',
   'listIndexStatuses',
   'migrateVectorQuantization',
+  'prepareRerankRetrieval',
   'prepareStagedRebuild',
   'pruneOrphanRagIndexes',
   'reclaimSupersededPdfText',
@@ -83,6 +86,7 @@ const LONG_RUNNING_METHODS = new Set([
 
 const READ_ONLY_METHODS = new Set([
   'expandPostRerankContext',
+  'finalizeRerankRetrieval',
   'getAgentRun',
   'getAgentRunEvents',
   'getChunkContext',
@@ -95,6 +99,7 @@ const READ_ONLY_METHODS = new Set([
   'listIndexedChunkIds',
   'listIndexStatuses',
   'listInterruptedAgentRuns',
+  'prepareRerankRetrieval',
   'readDocumentPages',
   'readDocumentSection',
   'retrieveDocumentChunks',
@@ -124,9 +129,53 @@ function makeWorkerError(message, code) {
   return error;
 }
 
+function stripNonCloneableWorkerOptions(options) {
+  if (!options || typeof options !== 'object') return {};
+  const {
+    createWorker: _cw,
+    createReadWorker: _crw,
+    rerankFetchImpl: _rfi,
+    rerankChatRequestImpl: _rci,
+    resolveRerankConfig: _rrc,
+    ...cloneable
+  } = options;
+  return cloneable;
+}
+
+function toCloneableRerankRequest(request) {
+  if (!request || typeof request !== 'object') return request;
+  const {
+    signal: _signal,
+    fetchImpl: _fetchImpl,
+    chatRequestImpl: _chatRequestImpl,
+    resolveRerankConfig: _resolveRerankConfig,
+    ...rest
+  } = request;
+  if (rest.rerank && typeof rest.rerank === 'object') {
+    const {
+      signal: _rerankSignal,
+      fetchImpl: _rerankFetchImpl,
+      chatRequestImpl: _rerankChatImpl,
+      resolveRerankConfig: _rerankResolver,
+      ...cloneableRerank
+    } = rest.rerank;
+    rest.rerank = cloneableRerank;
+  }
+  return rest;
+}
+
+function isRerankEnabledRequest(request) {
+  return Boolean(
+    request?.rerank &&
+    typeof request.rerank === 'object' &&
+    (request.rerank.enabled === true || request.rerank.llmFallbackEnabled === true),
+  );
+}
+
 function createRagWorkerStore(appPaths, options = {}) {
   const customWorkerInjected = typeof options.createWorker === 'function';
   const customReadWorkerInjected = typeof options.createReadWorker === 'function';
+  const workerDataOptions = stripNonCloneableWorkerOptions(options);
   const hasRealDbFile = Boolean(
     typeof appPaths?.ragDatabasePath === 'string' &&
     appPaths.ragDatabasePath.trim() &&
@@ -140,18 +189,28 @@ function createRagWorkerStore(appPaths, options = {}) {
   const spawnWorker = customWorkerInjected
     ? options.createWorker
     : () => new Worker(path.join(__dirname, 'ragWorker.cjs'), {
-      workerData: { appPaths, options, role: 'writer' },
+      workerData: { appPaths, options: workerDataOptions, role: 'writer' },
     });
 
   const spawnReadWorker = customReadWorkerInjected
     ? options.createReadWorker
     : () => new Worker(path.join(__dirname, 'ragWorker.cjs'), {
-      workerData: { appPaths, options, role: 'reader' },
+      workerData: { appPaths, options: workerDataOptions, role: 'reader' },
     });
+
+  const resolveRerankConfig = retrieval.createRerankConfigResolver(appPaths, options);
+  const hostRerankCallOptions = {
+    ...(resolveRerankConfig ? { resolveRerankConfig } : {}),
+    ...(typeof options.rerankFetchImpl === 'function' ? { fetchImpl: options.rerankFetchImpl } : {}),
+    ...(typeof options.rerankChatRequestImpl === 'function' ? { chatRequestImpl: options.rerankChatRequestImpl } : {}),
+  };
 
   const defaultCallTimeoutMs = Number.isFinite(Number(options.callTimeoutMs))
     ? Math.max(0, Number(options.callTimeoutMs))
     : null;
+  const barrierReadCloseTimeoutMs = Number.isFinite(Number(options.barrierReadCloseTimeoutMs))
+    ? Math.max(0, Number(options.barrierReadCloseTimeoutMs))
+    : 2000;
   const methodTimeouts = options.methodTimeouts && typeof options.methodTimeouts === 'object'
     ? options.methodTimeouts
     : {};
@@ -168,12 +227,17 @@ function createRagWorkerStore(appPaths, options = {}) {
   let writerReady = customWorkerInjected;
   let readWorker = null;
   let readWorkerClosing = false;
+  let readNeedsRestart = false;
   let readRestartTimestamps = [];
   let closed = false;
   let needsRestart = false;
   let restartTimestamps = [];
   let activeBarriers = 0;
   let barrierTail = Promise.resolve();
+  /** @type {Promise<{ timedOut: boolean }> | null} */
+  let terminatingWriterPromise = null;
+  /** @type {Promise<{ timedOut: boolean }> | null} */
+  let terminatingReadWorkerPromise = null;
 
   function resolveCallTimeout(method) {
     if (defaultCallTimeoutMs !== null) return defaultCallTimeoutMs;
@@ -210,14 +274,15 @@ function createRagWorkerStore(appPaths, options = {}) {
     if (readWorker === source) {
       readWorker = null;
       if (!readWorkerClosing) {
+        readNeedsRestart = true;
         rejectPendingForLane('reader', error);
       }
     }
   }
 
-  function handleMessage(message) {
+  function handleMessage(source, message) {
     if (message?.type === 'ready') {
-      if (message.role !== 'reader') {
+      if (message.role !== 'reader' && source === worker) {
         writerReady = true;
       }
       return;
@@ -242,7 +307,7 @@ function createRagWorkerStore(appPaths, options = {}) {
   }
 
   function attachWorker(nextWorker, lane) {
-    nextWorker.on('message', handleMessage);
+    nextWorker.on('message', (message) => handleMessage(nextWorker, message));
     nextWorker.on('error', (error) => {
       handleCrash(nextWorker, error instanceof Error ? error : makeWorkerError(String(error), 'RAG_WORKER_CRASHED'));
     });
@@ -291,19 +356,25 @@ function createRagWorkerStore(appPaths, options = {}) {
     }
     if (readWorker) return readWorker;
 
-    const now = Date.now();
-    readRestartTimestamps = pruneTimestamps(readRestartTimestamps, now);
-    if (readRestartTimestamps.length >= Math.max(1, maxRestarts)) {
-      return null;
+    // A-P2-5: Only consume crash restart budget after an unexpected read-worker crash,
+    // never on initial lazy spawn or intentional barrier suspension respawn.
+    if (readNeedsRestart) {
+      const now = Date.now();
+      readRestartTimestamps = pruneTimestamps(readRestartTimestamps, now);
+      if (readRestartTimestamps.length >= maxRestarts) {
+        return null;
+      }
+      readRestartTimestamps.push(now);
     }
-    readRestartTimestamps.push(now);
 
     try {
       const nextReader = spawnReadWorker();
       attachWorker(nextReader, 'reader');
       readWorker = nextReader;
+      readNeedsRestart = false;
       return nextReader;
     } catch {
+      readNeedsRestart = true;
       return null;
     }
   }
@@ -372,9 +443,20 @@ function createRagWorkerStore(appPaths, options = {}) {
     if (!currentReader) return;
     readWorkerClosing = true;
     readWorker = null;
+    terminatingReadWorkerPromise = closeSingleWorker(currentReader, 'reader', { timeoutMs: barrierReadCloseTimeoutMs });
     try {
-      await closeSingleWorker(currentReader, 'reader', { timeoutMs: 2000 });
+      await terminatingReadWorkerPromise;
     } finally {
+      terminatingReadWorkerPromise = null;
+      // A-P2-5: Promptly reject any orphaned 'reader' calls whose worker was terminated
+      // by the barrier instead of hanging until RAG_WORKER_TIMEOUT (30s).
+      rejectPendingForLane(
+        'reader',
+        makeWorkerError(
+          'RAG read worker was closed for a storage barrier before completing the read',
+          'RAG_READ_WORKER_BARRIER_CLOSED',
+        ),
+      );
       readWorkerClosing = false;
     }
   }
@@ -418,10 +500,43 @@ function createRagWorkerStore(appPaths, options = {}) {
     if (BARRIER_METHODS.has(method)) {
       activeBarriers += 1;
       const runBarrier = async () => {
+        let writer = null;
         try {
-          const writer = ensureWorker();
+          writer = ensureWorker();
           await suspendReadWorkerForBarrier();
+          if (closed || worker !== writer || !writerReady) {
+            throw makeWorkerError('RAG writer unavailable after storage barrier suspension', 'RAG_WORKER_CLOSED');
+          }
           return await postCallToWorker(writer, 'writer', method, args);
+        } catch (error) {
+          const errObj = /** @type {any} */ (error);
+          const isTimeout = errObj?.code === 'RAG_WORKER_TIMEOUT' || errObj?.name === 'TimeoutError';
+          if (isTimeout && writer) {
+            // P1-06: Force-terminate the hung writer thread and wait for terminate() to settle
+            // BEFORE finally decrements activeBarriers so ensureReadWorker() can never spawn
+            // a read worker while the old writer may still be mutating/replacing the SQLite file.
+            writerReady = false;
+            if (worker === writer) {
+              worker = null;
+              needsRestart = true;
+            }
+            const terminationError = makeWorkerError(
+              `RAG writer was terminated after barrier "${method}" timed out`,
+              'RAG_WORKER_BARRIER_TIMEOUT_TERMINATED',
+            );
+            rejectPendingForLane('writer', terminationError);
+            const terminationPromise = closeSingleWorker(writer, 'writer', { timeoutMs: 0 });
+            terminatingWriterPromise = terminationPromise;
+            try {
+              await terminationPromise;
+            } finally {
+              if (terminatingWriterPromise === terminationPromise) {
+                terminatingWriterPromise = null;
+              }
+              rejectPendingForLane('writer', terminationError);
+            }
+          }
+          throw error;
         } finally {
           activeBarriers = Math.max(0, activeBarriers - 1);
         }
@@ -461,6 +576,37 @@ function createRagWorkerStore(appPaths, options = {}) {
     return postCallToWorker(current, 'writer', method, args);
   }
 
+  async function runDecoupledRerank(request, callOptions = {}) {
+    const cloneableRequest = toCloneableRerankRequest(request);
+    // Step 1 (inside SQLite read worker): fast local hybrid retrieval + candidate pool +
+    // source version snapshot; releases the read worker immediately before outbound HTTP.
+    const step1 = await call('prepareRerankRetrieval', [cloneableRequest]);
+    if (!step1 || step1.prepared?.empty) {
+      return step1?.prepared?.emptyResponse ?? (request?.includeDiagnostics === true ? { results: [] } : []);
+    }
+
+    // Step 2 (in host async layer, outside serial SQLite worker queue):
+    // execute layered HTTP / LLM reranking under a unified deadline budget.
+    const mergedRerankOptions = {
+      ...hostRerankCallOptions,
+      ...(callOptions && typeof callOptions === 'object' ? callOptions : {}),
+    };
+    const rerankOutcome = await retrieval.executeRerankCandidatesAsync(
+      step1.prepared,
+      request,
+      mergedRerankOptions,
+    );
+
+    // Step 3 (inside SQLite read worker): validate source version barrier, apply dynamic
+    // exclusions, and execute post-rerank citation/context expansion.
+    return call('finalizeRerankRetrieval', [{
+      prepared: step1.prepared,
+      rerankOutcome,
+      request: cloneableRequest,
+      barrierSnapshot: step1.barrierSnapshot,
+    }]);
+  }
+
   const api = {
     available: true,
     execution: 'worker',
@@ -470,6 +616,15 @@ function createRagWorkerStore(appPaths, options = {}) {
     api[method] = (...args) => call(method, args);
   }
 
+  api.retrieveDocumentChunks = (request) => (
+    isRerankEnabledRequest(request)
+      ? runDecoupledRerank(request)
+      : call('retrieveDocumentChunks', [request])
+  );
+  api.retrieveDocumentChunksWithRerank = (request, callOptions = {}) => (
+    runDecoupledRerank(request, callOptions)
+  );
+
   api.close = async (closeOptions = {}) => {
     if (closed) {
       return { timedOut: false };
@@ -478,22 +633,27 @@ function createRagWorkerStore(appPaths, options = {}) {
 
     const currentWriter = worker;
     const currentReader = readWorker;
+    const pendingWriterTermination = terminatingWriterPromise;
+    const pendingReaderTermination = terminatingReadWorkerPromise;
     worker = null;
+    writerReady = false;
     readWorker = null;
     readWorkerClosing = true;
 
     // Pending calls can no longer complete once the store is closing.
     rejectPendingForLane('all', makeWorkerError('RAG worker store is closed', 'RAG_WORKER_CLOSED'));
 
-    if (!currentWriter && !currentReader) {
+    if (!currentWriter && !currentReader && !pendingWriterTermination && !pendingReaderTermination) {
       return { timedOut: false };
     }
 
-    const [writerRes, readerRes] = await Promise.all([
+    const [writerRes, readerRes, detachedReaderRes] = await Promise.all([
       closeSingleWorker(currentWriter, 'writer', closeOptions),
       closeSingleWorker(currentReader, 'reader', closeOptions),
+      pendingReaderTermination,
+      pendingWriterTermination ? pendingWriterTermination.catch(() => ({ timedOut: true })) : Promise.resolve(null),
     ]);
-    const timedOut = Boolean(writerRes?.timedOut || readerRes?.timedOut);
+    const timedOut = Boolean(writerRes?.timedOut || readerRes?.timedOut || detachedReaderRes?.timedOut);
 
     if (timedOut) {
       rejectPendingForLane('all', makeWorkerError(

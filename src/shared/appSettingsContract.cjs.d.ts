@@ -1,5 +1,12 @@
 import type { ReaderSecrets, ReaderSettings } from '../types/reader';
 
+declare module '../types/reader' {
+  interface ReaderSettings {
+    aiRepairBatchSize?: number;
+    overviewConcurrency?: number;
+  }
+}
+
 export type RerankProvider = 'siliconflow' | 'dashscope' | 'cohere' | 'jina' | 'custom';
 
 export interface RerankSettingsValues {
@@ -12,7 +19,10 @@ export interface RerankSettingsValues {
 }
 
 export type AppSettingsValues = Partial<ReaderSettings> & {
+  aiRepairBatchSize?: number;
+  overviewConcurrency?: number;
   ragEmbeddingConcurrency?: number;
+  mcpCustomSkillDirs?: string[];
 } & Partial<RerankSettingsValues>;
 
 export type AppSecretsValues = Partial<ReaderSecrets> & {
@@ -35,7 +45,12 @@ export interface AppSettingsDocument {
 export interface AppSettingsPublicDocument {
   version: number;
   revision: number;
-  settings: AppSettingsValues & { ragEmbeddingConcurrency: number } & RerankSettingsValues;
+  settings: AppSettingsValues & {
+    aiRepairBatchSize: number;
+    overviewConcurrency: number;
+    ragEmbeddingConcurrency: number;
+    mcpCustomSkillDirs: string[];
+  } & RerankSettingsValues;
   zoteroLocalDataDir: string;
   leftSidebarCollapsed: boolean;
   updatedAt: number;
@@ -49,6 +64,16 @@ export interface LegacyAppSettingsSnapshot {
 }
 
 export const APP_SETTINGS_VERSION: number;
+export const AI_REPAIR_CONCURRENCY_MIN: number;
+export const AI_REPAIR_CONCURRENCY_DEFAULT: number;
+export const AI_REPAIR_CONCURRENCY_MAX: number;
+export const AI_REPAIR_BATCH_SIZE_DEFAULT: number;
+export const AI_REPAIR_BATCH_SIZE_MIN: number;
+export const AI_REPAIR_BATCH_SIZE_MAX: number;
+export const AI_REPAIR_BATCH_SIZE_PRESETS: readonly number[];
+export const OVERVIEW_CONCURRENCY_MIN: number;
+export const OVERVIEW_CONCURRENCY_DEFAULT: number;
+export const OVERVIEW_CONCURRENCY_MAX: number;
 export const DEFAULT_RAG_EMBEDDING_CONCURRENCY: number;
 export const MIN_RAG_EMBEDDING_CONCURRENCY: number;
 export const MAX_RAG_EMBEDDING_CONCURRENCY: number;
@@ -61,6 +86,8 @@ export const NOTE_CITATION_STYLES: readonly string[];
 export const PDF_READING_APPEARANCES: readonly string[];
 export const SETTING_KEYS: readonly (
   | keyof ReaderSettings
+  | 'aiRepairBatchSize'
+  | 'overviewConcurrency'
   | 'ragEmbeddingConcurrency'
   | keyof RerankSettingsValues
 )[];
@@ -81,7 +108,10 @@ export function mergeLegacyAppSettings(
   options?: { legacyZoteroDir?: string },
 ): AppSettingsDocument;
 export function migrateAppSettingsDocument(raw: unknown): AppSettingsDocument;
+export function normalizeAiRepairBatchSize(value: unknown): number;
+export function normalizeAiRepairConcurrency(value: unknown): number;
 export function normalizeNoteCitationStyle(value: unknown): string | null;
+export function normalizeOverviewConcurrency(value: unknown): number;
 export function normalizeRagEmbeddingConcurrency(value: unknown): number;
 export function normalizeRerankProvider(value: unknown): RerankProvider;
 export function normalizeRerankTopN(value: unknown): number;

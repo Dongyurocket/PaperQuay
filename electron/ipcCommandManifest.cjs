@@ -284,11 +284,43 @@ const COMMAND_SCHEMAS = {
   list_openai_compatible_models: { args: fields({ options: record }) },
   lookup_literature_metadata: { args: requestSchema() },
   mcp_get_client_config: { args: objectSchema() },
+  mcp_preview_client_sync: {
+    args: objectSchema({
+      targets: { type: 'array', items: { type: ['string', 'object'] } },
+      launchMode: { type: 'string', enum: ['standard', 'env-free'] },
+      allowParallelWrite: bool,
+      createMissing: bool,
+    }),
+    result: objectSchema(
+      {
+        ok: bool,
+        items: { type: 'array', items: record },
+      },
+      { required: ['ok', 'items'], additionalProperties: true },
+    ),
+  },
+  mcp_run_health_probe: {
+    args: objectSchema({
+      timeoutMs: { type: 'integer', minimum: 500, maximum: 30000 },
+    }),
+    result: objectSchema(
+      {
+        ok: bool,
+        checkedAt: string,
+        totalDurationMs: { type: 'number', minimum: 0 },
+        probes: record,
+        rows: { type: 'array', items: record },
+      },
+      { required: ['ok', 'checkedAt', 'totalDurationMs', 'probes', 'rows'], additionalProperties: true },
+    ),
+  },
   mcp_sync_client_configs: {
     args: objectSchema({
       targets: { type: 'array', items: { type: ['string', 'object'] } },
       launchMode: { type: 'string', enum: ['standard', 'env-free'] },
       allowParallelWrite: bool,
+      createMissing: bool,
+      expectedFingerprints: record,
     }),
     result: objectSchema(
       {
@@ -304,6 +336,7 @@ const COMMAND_SCHEMAS = {
   mcp_sync_bundled_skills: {
     args: objectSchema({
       targetDirs: stringArraySchema(),
+      createMissingDir: bool,
     }),
     result: objectSchema(
       {
@@ -642,7 +675,7 @@ const COMMAND_SCHEMAS = {
       llmConfig: { type: ['object', 'null'] },
       modelKey: optionalString,
       responseLanguage: optionalString,
-      concurrency: { type: 'integer', minimum: 1, maximum: 4 },
+      concurrency: { type: 'integer', minimum: 1, maximum: 6 },
       forceRegenerate: bool,
       excludeRoles: stringArraySchema(),
       excludedDocumentKeys: stringArraySchema(),
@@ -662,7 +695,7 @@ const COMMAND_SCHEMAS = {
             llmConfig: { type: ['object', 'null'] },
             modelKey: optionalString,
             responseLanguage: optionalString,
-            concurrency: { type: 'integer', minimum: 1, maximum: 4 },
+            concurrency: { type: 'integer', minimum: 1, maximum: 6 },
             forceRegenerate: bool,
             excludeRoles: stringArraySchema(),
             excludedDocumentKeys: stringArraySchema(),

@@ -77,17 +77,47 @@ function buildAnchorsFromQaCitations(citations, context) {
   for (let index = 0; index < list.length; index += 1) {
     const citation = list[index];
     if (!citation || typeof citation !== 'object') continue;
-    const rawPageIndex = Number(citation.pageIndex);
+    const hasPageIndex =
+      citation.pageIndex !== null
+      && citation.pageIndex !== undefined
+      && citation.pageIndex !== ''
+      && typeof citation.pageIndex !== 'boolean';
+    const rawPageIndex = hasPageIndex ? Number(citation.pageIndex) : NaN;
+    const hasPageNumber =
+      citation.pageNumber !== null
+      && citation.pageNumber !== undefined
+      && citation.pageNumber !== ''
+      && typeof citation.pageNumber !== 'boolean';
+    const rawPageNumber = hasPageNumber ? Number(citation.pageNumber) : NaN;
     const pageIndex = Number.isInteger(rawPageIndex) && rawPageIndex >= 0
       ? rawPageIndex
-      : (Number.isInteger(Number(citation.pageNumber)) && Number(citation.pageNumber) >= 1
-        ? Number(citation.pageNumber) - 1
+      : (Number.isInteger(rawPageNumber) && rawPageNumber >= 1
+        ? rawPageNumber - 1
         : null);
     const blockId = cleanText(citation.blockId) || null;
     if (pageIndex === null && !blockId) {
-      unlocated.push(`${cleanText(citation.label)}: ${cleanText(citation.previewText)}`.trim());
+      const preview = cleanText(citation.previewText) || cleanText(citation.excerpt);
+      unlocated.push(`${cleanText(citation.label)}: ${preview}`.trim());
       continue;
     }
+    const attachmentId = cleanText(citation.attachmentId) || undefined;
+    const contentHash = cleanText(citation.contentHash) || undefined;
+    const hasSourceRevision =
+      citation.sourceRevision !== null
+      && citation.sourceRevision !== undefined
+      && citation.sourceRevision !== ''
+      && typeof citation.sourceRevision !== 'boolean';
+    const rawSourceRevision = hasSourceRevision ? Number(citation.sourceRevision) : NaN;
+    const sourceRevision = Number.isInteger(rawSourceRevision) && rawSourceRevision >= 0
+      ? rawSourceRevision
+      : undefined;
+    const attachmentMeta = attachmentId
+      ? {
+          attachmentId,
+          ...(contentHash ? { contentHash } : {}),
+          ...(sourceRevision !== undefined ? { sourceRevision } : {}),
+        }
+      : (contentHash ? { contentHash } : {});
     const anchor = {
       id: `qa:${context.messageId}:${index}`,
       paperId: cleanText(citation.paperId) || context.paperId,
@@ -99,11 +129,21 @@ function buildAnchorsFromQaCitations(citations, context) {
       source: citation.sourceType === 'pdf-text' || (!blockId && pageIndex !== null) ? 'pdf' : 'blocks',
       pageIndex,
       blockId,
-      ...(pageIndex !== null && !blockId ? { pdfLocation: { pageNumber: pageIndex + 1 } } : {}),
+      ...attachmentMeta,
+      ...(pageIndex !== null && (!blockId || attachmentId)
+        ? { pdfLocation: { pageNumber: pageIndex + 1, ...attachmentMeta } }
+        : {}),
       createdAt: context.createdAt,
     };
     anchors.push(anchor);
-    const normalizedLabel = cleanText(citation.label).replace(/^[sS]/, '');
+    const rawLabel = cleanText(citation.label).replace(/^\[|\]$/g, '').trim();
+    const noteMatch = rawLabel.match(/^[nN](\d+)$/);
+    const annMatch = rawLabel.match(/^(?:ann|ANN)(\d+)$/);
+    const normalizedLabel = noteMatch
+      ? `N${noteMatch[1]}`
+      : annMatch
+        ? `ANN${annMatch[1]}`
+        : rawLabel.replace(/^[sS]/, '');
     if (normalizedLabel) {
       anchorByCitationLabel.set(normalizedLabel, { id: anchor.id, label: anchor.label });
     }

@@ -17,6 +17,8 @@ const {
 } = require('./backend/libraryMetadata.cjs');
 const {
   createMcpClientConfigCommands,
+  previewMcpClientSync,
+  runMcpHealthProbe,
   syncBundledSkills,
   syncMcpClientConfigs,
   updateCliPathRegistration,
@@ -418,6 +420,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
   context.withPaperRagLock = paperRagLock.withPaperRagLock;
   const libraryResearch = createLibraryMergeAndMissingRefs(context);
   let closePromise = null;
+  let databasesClosedSync = false;
   let calibrationClosed = false;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let calibrationTimer = null;
@@ -447,23 +450,58 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     }
   }
 
+  function closeDatabasesSync() {
+    if (databasesClosedSync) return;
+    databasesClosedSync = true;
+    calibrationClosed = true;
+    if (calibrationTimer) {
+      try {
+        clearTimeout(calibrationTimer);
+      } catch (error) {
+        console.warn('[paperquay] Failed to clear MinerU calibration timer during sync close.', error);
+      }
+      calibrationTimer = null;
+    }
+    try {
+      context.noteIndexer?.close?.();
+    } catch (error) {
+      console.warn('[paperquay] Note indexer close failed during sync close.', error);
+    }
+    try {
+      noteStore.close();
+    } catch (error) {
+      console.warn('[paperquay] Note store close failed during sync close.', error);
+    }
+    try {
+      store.close();
+    } catch (error) {
+      console.warn('[paperquay] Library store close failed during sync close.', error);
+    }
+  }
+
   function closeBackend({ ragCloseTimeoutMs = null } = {}) {
     if (closePromise) return closePromise;
     calibrationClosed = true;
     if (calibrationTimer) {
-      clearTimeout(calibrationTimer);
+      try {
+        clearTimeout(calibrationTimer);
+      } catch (error) {
+        console.warn('[paperquay] Failed to clear MinerU calibration timer during closeBackend.', error);
+      }
       calibrationTimer = null;
     }
-    context.noteIndexer.close();
+    try {
+      context.noteIndexer?.close?.();
+    } catch (error) {
+      console.warn('[paperquay] Note indexer close failed during closeBackend.', error);
+    }
     const draining = comparisonMatrixStore.close();
-    const closeDatabases = () => {
-      noteStore.close();
-      store.close();
-    };
-    if (!draining) closeDatabases();
+    if (!draining) {
+      closeDatabasesSync();
+    }
     // RAG 执行单元可能是 worker 线程：在剩余退出预算内等待它关闭，
     // 超时由 ragWorkerHost 直接终止线程，避免只靠外层 3 秒强制退出。
-    closePromise = (draining ? draining.then(closeDatabases) : Promise.resolve())
+    closePromise = (draining ? draining.then(() => closeDatabasesSync(), () => closeDatabasesSync()) : Promise.resolve())
       .then(() => (
         ragCloseTimeoutMs === null
           ? ragStore.close()
@@ -588,6 +626,45 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
   }, args);
   commands.library_cancel_fetch_all_references = () => cancelLibraryFetchAllReferences();
   commands.library_cancel_backfill_author_affiliations = () => cancelLibraryBackfillAuthorAffiliations();
+  commands.mcp_preview_client_sync = (args = {}) => {
+    const publicSettings = typeof appSettings?.getPublic === 'function'
+      ? appSettings.getPublic()
+      : null;
+    const defaultAllowParallel = Boolean(publicSettings?.settings?.mcpAllowParallelWrite === true);
+    const appPath = typeof app?.getAppPath === 'function'
+      ? app.getAppPath()
+      : path.resolve(__dirname, '..');
+    return previewMcpClientSync({
+      targets: args?.targets,
+      launchMode: args?.launchMode,
+      allowParallelWrite: typeof args?.allowParallelWrite === 'boolean'
+        ? args.allowParallelWrite
+        : defaultAllowParallel,
+      createMissing: args?.createMissing === true,
+      isPackaged: Boolean(app?.isPackaged),
+      execPath: process.execPath,
+      resourcesPath: process.resourcesPath,
+      appPath,
+      dataDir: appPaths?.dataDir || '',
+      env: process.env,
+      platform: process.platform,
+    });
+  };
+  commands.mcp_run_health_probe = (args = {}) => {
+    const appPath = typeof app?.getAppPath === 'function'
+      ? app.getAppPath()
+      : path.resolve(__dirname, '..');
+    return runMcpHealthProbe({
+      timeoutMs: typeof args?.timeoutMs === 'number' ? args.timeoutMs : undefined,
+      isPackaged: Boolean(app?.isPackaged),
+      execPath: process.execPath,
+      resourcesPath: process.resourcesPath,
+      appPath,
+      dataDir: appPaths?.dataDir || '',
+      env: process.env,
+      platform: process.platform,
+    });
+  };
   commands.mcp_sync_client_configs = (args = {}) => {
     const publicSettings = typeof appSettings?.getPublic === 'function'
       ? appSettings.getPublic()
@@ -602,6 +679,10 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
       allowParallelWrite: typeof args?.allowParallelWrite === 'boolean'
         ? args.allowParallelWrite
         : defaultAllowParallel,
+      createMissing: args?.createMissing === true,
+      expectedFingerprints: args?.expectedFingerprints && typeof args.expectedFingerprints === 'object'
+        ? args.expectedFingerprints
+        : undefined,
       isPackaged: Boolean(app?.isPackaged),
       execPath: process.execPath,
       resourcesPath: process.resourcesPath,
@@ -618,6 +699,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     const version = typeof app?.getVersion === 'function' ? app.getVersion() : '';
     return syncBundledSkills({
       targetDirs: args?.targetDirs,
+      createMissingDir: args?.createMissingDir === true,
       isPackaged: Boolean(app?.isPackaged),
       resourcesPath: process.resourcesPath,
       appPath,
@@ -681,6 +763,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
       };
     },
     close: closeBackend,
+    closeDatabasesSync,
     shutdown,
     listRegisteredCommands: () => Object.keys(commands).sort(),
     invoke: createCommandInvoker(commands, context),

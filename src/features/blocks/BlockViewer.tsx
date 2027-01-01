@@ -15,9 +15,16 @@ import {
   isPaneResizeActive,
 } from '../reader/usePointerDragResize';
 import {
+  getAiRepairBatchSizePreference,
   getAiRepairPreferences,
+  saveAiRepairBatchSizePreference,
   saveAiRepairPreferences,
 } from '../../app/settings/appSettingsCache';
+import {
+  AI_REPAIR_BATCH_SIZE_DEFAULT,
+  AI_REPAIR_BATCH_SIZE_PRESETS,
+  normalizeAiRepairBatchSize,
+} from '../../shared/appSettingsContract.cjs';
 import {
   AlertTriangle,
   ArrowDown,
@@ -118,7 +125,10 @@ import { BlockReparseModal } from './BlockReparseModal';
 import { ParseEditsDialog } from './ParseEditsDialog';
 import {
   clampAiRepairConcurrency,
+  createAiRepairPageCropScheduler,
   DEFAULT_AI_REPAIR_CONCURRENCY,
+  DEFAULT_AI_REPAIR_CROP_MAX_BYTES,
+  DEFAULT_AI_REPAIR_CROP_PAGE_WINDOW,
   runAiRepairBatch,
   type AiRepairBatchProgress,
 } from './aiRepairBatchRunner';
@@ -245,6 +255,40 @@ export function allocateBlockToolbarOverflow(
   };
 }
 
+export interface BlockViewerLayoutParams {
+  scale: number;
+  compactMode: boolean;
+  bilingual: boolean;
+  translationDisplayMode: TranslationDisplayMode;
+  readerFontFamily: ReaderFontFamily;
+}
+
+export function hasBlockViewerLayoutChanged(
+  previous: BlockViewerLayoutParams,
+  next: BlockViewerLayoutParams,
+): boolean {
+  return (
+    previous.scale !== next.scale ||
+    previous.compactMode !== next.compactMode ||
+    previous.bilingual !== next.bilingual ||
+    previous.translationDisplayMode !== next.translationDisplayMode ||
+    previous.readerFontFamily !== next.readerFontFamily
+  );
+}
+
+export function isOnlyBlockViewerScaleChanged(
+  previous: BlockViewerLayoutParams,
+  next: BlockViewerLayoutParams,
+): boolean {
+  return (
+    previous.scale !== next.scale &&
+    previous.compactMode === next.compactMode &&
+    previous.bilingual === next.bilingual &&
+    previous.translationDisplayMode === next.translationDisplayMode &&
+    previous.readerFontFamily === next.readerFontFamily
+  );
+}
+
 export interface BlockViewerProps {
   paperId?: string;
   workspaceId?: string;
@@ -301,7 +345,7 @@ export interface BlockViewerProps {
 const CONTENT_MIN_SCALE = 0.85;
 const CONTENT_MAX_SCALE = 1.45;
 const CONTENT_SCALE_STEP = 0.05;
-const AI_REPAIR_CONCURRENCY_OPTIONS = [1, 2, 3, 4] as const;
+const AI_REPAIR_CONCURRENCY_OPTIONS = [1, 2, 3, 4, 6, 8, 12, 16] as const;
 const ASYNC_PARSE_QUALITY_BLOCK_THRESHOLD = 500;
 const VISUAL_RESIZE_INVARIANT_TYPES = new Set(['image', 'table', 'equation']);
 const SCALAR_ESTIMATE_SKIP_KEYS = new Set([
@@ -1031,6 +1075,9 @@ function BlockViewer({
   const [aiRepairConcurrency, setAiRepairConcurrency] = useState<number>(() =>
     clampAiRepairConcurrency(getAiRepairPreferences().aiRepairConcurrency, DEFAULT_AI_REPAIR_CONCURRENCY),
   );
+  const [aiRepairBatchSize, setAiRepairBatchSize] = useState<number>(() =>
+    normalizeAiRepairBatchSize(getAiRepairBatchSizePreference()),
+  );
   const [aiRepairLowReasoning, setAiRepairLowReasoning] = useState<boolean>(() =>
     getAiRepairPreferences().aiRepairLowReasoning,
   );
@@ -1050,6 +1097,7 @@ function BlockViewer({
   const [aiRepairSummary, setAiRepairSummary] = useState('');
   const [aiRepairError, setAiRepairError] = useState('');
   const aiRepairAbortControllerRef = useRef<AbortController | null>(null);
+  const aiRepairBatchGenerationRef = useRef(0);
   useEffect(() => {
     if (!active || !multiSelectMode) return;
     const handleEscape = (event: KeyboardEvent) => {
@@ -1101,6 +1149,7 @@ function BlockViewer({
   useEffect(() => {
     setAiRepairRunning(false);
     return () => {
+      aiRepairBatchGenerationRef.current += 1;
       aiRepairAbortControllerRef.current?.abort();
       aiRepairAbortControllerRef.current = null;
     };
@@ -1161,7 +1210,12 @@ function BlockViewer({
     }
     return targets;
   }, [pdfSource, residualBlockIdSet, residualBlockIds, visibleBlockIndexById, visibleBlocks]);
-  const aiRepairBatchTargets = residualTargetBlocks.slice(0, 20);
+  const aiRepairBatchTargets = useMemo(() => {
+    if (aiRepairBatchSize === 0) {
+      return residualTargetBlocks;
+    }
+    return residualTargetBlocks.slice(0, aiRepairBatchSize);
+  }, [aiRepairBatchSize, residualTargetBlocks]);
   const diagnosticDismissed = dismissedDiagnosticPaths.has(mineruPath);
 
   const handleSelectVisionPreset = useCallback((nextPresetId: string) => {
@@ -1173,6 +1227,12 @@ function BlockViewer({
     const clamped = clampAiRepairConcurrency(nextConcurrency, DEFAULT_AI_REPAIR_CONCURRENCY);
     setAiRepairConcurrency(clamped);
     void saveAiRepairPreferences({ aiRepairConcurrency: clamped });
+  }, []);
+
+  const handleSelectAiRepairBatchSize = useCallback((nextBatchSize: number) => {
+    const normalized = normalizeAiRepairBatchSize(nextBatchSize);
+    setAiRepairBatchSize(normalized);
+    void saveAiRepairBatchSizePreference(normalized);
   }, []);
 
   const handleToggleAiRepairLowReasoning = useCallback((enabled: boolean) => {
@@ -1192,6 +1252,7 @@ function BlockViewer({
         .filter((block) => Boolean(translations[block.blockId]?.trim()))
         .map((block) => block.blockId),
     );
+    const batchGeneration = ++aiRepairBatchGenerationRef.current;
     const abortController = new AbortController();
     aiRepairAbortControllerRef.current = abortController;
     const runScopeMineruPath = mineruPath;
@@ -1210,13 +1271,17 @@ function BlockViewer({
       total: snapshotTargets.length,
       savedCount: 0,
       rateLimited: false,
+      effectiveConcurrency: aiRepairConcurrency,
     });
 
+    const isStaleBatch = () =>
+      aiRepairBatchGenerationRef.current !== batchGeneration ||
+      aiRepairAbortControllerRef.current !== abortController ||
+      aiRepairScopeRef.current.mineruPath !== runScopeMineruPath ||
+      aiRepairScopeRef.current.parsePath !== runScopeParsePath;
+
     const persistBatch = async (entries: Array<{ block: PositionedMineruBlock; reparsedText: string }>) => {
-      if (
-        aiRepairScopeRef.current.mineruPath !== runScopeMineruPath ||
-        aiRepairScopeRef.current.parsePath !== runScopeParsePath
-      ) {
+      if (isStaleBatch()) {
         const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
         abortErr.name = 'AbortError';
         throw abortErr;
@@ -1235,55 +1300,36 @@ function BlockViewer({
       }
     };
 
-    // 同页多块共享一次 PDF getPage 解码与 WebP/分级倍率批切，避免反复解码同一页面。
-    const blocksByPage = new Map<number, PositionedMineruBlock[]>();
-    for (const block of snapshotTargets) {
-      const group = blocksByPage.get(block.pageIndex);
-      if (group) {
-        group.push(block);
-      } else {
-        blocksByPage.set(block.pageIndex, [block]);
-      }
-    }
-    const pageCropPromises = new Map<number, Promise<Map<string, string>>>();
-    const resolveBatchCropDataUrl = async (
-      block: PositionedMineruBlock,
-      signal: AbortSignal,
-    ): Promise<string | null> => {
-      if (abortController.signal.aborted || signal.aborted) {
-        const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      let pagePromise = pageCropPromises.get(block.pageIndex);
-      if (!pagePromise) {
-        const pageBlocks = blocksByPage.get(block.pageIndex) ?? [block];
-        pagePromise = getPdfPageBlockCropDataUrls(pdfSource, block.pageIndex, pageBlocks, {
+    // 页窗口 + 24MB 字节预算 + 按页引用计数驱逐：同页多块共享一次 PDF getPage 解码，
+    // 消费后立即释放 base64 字符串与整页条目，防止 100-500 块批量任务内存无限增长。
+    const activePageNumber = (blocks.find((block) => block.blockId === activeBlockId)?.pageIndex ?? 0) + 1;
+    const cropScheduler = createAiRepairPageCropScheduler({
+      targets: snapshotTargets,
+      maxBytes: DEFAULT_AI_REPAIR_CROP_MAX_BYTES,
+      maxActivePages: DEFAULT_AI_REPAIR_CROP_PAGE_WINDOW,
+      signal: abortController.signal,
+      loadPageCrops: (pageIndex, pageBlocks, cropSignal) =>
+        getPdfPageBlockCropDataUrls(pdfSource, pageIndex, [...pageBlocks], {
           mode: 'ai',
           format: 'webp',
           quality: DEFAULT_AI_CROP_QUALITY,
           scaleByBlockType: true,
-          signal: abortController.signal,
-        });
-        pageCropPromises.set(block.pageIndex, pagePromise);
-      }
-      const pageCrops = await pagePromise;
-      if (abortController.signal.aborted || signal.aborted) {
-        const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      const cached = pageCrops.get(block.blockId);
-      if (cached) return cached;
-      return await getPdfBlockCropDataUrl(pdfSource, block, {
-        mode: 'ai',
-        format: 'webp',
-        quality: DEFAULT_AI_CROP_QUALITY,
-        blockType: block.type,
-        scaleByBlockType: true,
-        signal: abortController.signal,
-      });
-    };
+          signal: cropSignal,
+          skipCache: true,
+          activePageNumber,
+        }),
+      loadFallbackCrop: (block, cropSignal) =>
+        getPdfBlockCropDataUrl(pdfSource, block, {
+          mode: 'ai',
+          format: 'webp',
+          quality: DEFAULT_AI_CROP_QUALITY,
+          blockType: block.type,
+          scaleByBlockType: true,
+          signal: cropSignal,
+          skipCache: true,
+          activePageNumber,
+        }),
+    });
 
     try {
       const result = await runAiRepairBatch({
@@ -1291,13 +1337,13 @@ function BlockViewer({
         concurrency: aiRepairConcurrency,
         signal: abortController.signal,
         repairBlock: async (block, signal) => {
-          if (signal.aborted) {
+          if (signal.aborted || isStaleBatch()) {
             const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
             abortErr.name = 'AbortError';
             throw abortErr;
           }
-          const imageDataUrl = await resolveBatchCropDataUrl(block, signal);
-          if (abortController.signal.aborted || signal.aborted) {
+          const imageDataUrl = await cropScheduler.resolveCrop(block, signal);
+          if (abortController.signal.aborted || signal.aborted || isStaleBatch()) {
             const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
             abortErr.name = 'AbortError';
             throw abortErr;
@@ -1319,12 +1365,12 @@ function BlockViewer({
         },
         flushOverrides: persistBatch,
         onProgress: (progress) => {
-          if (aiRepairAbortControllerRef.current !== abortController) return;
+          if (isStaleBatch()) return;
           setAiRepairProgress(progress);
         },
       });
 
-      if (aiRepairAbortControllerRef.current !== abortController) {
+      if (isStaleBatch()) {
         return;
       }
 
@@ -1375,13 +1421,19 @@ function BlockViewer({
         );
       }
     } finally {
-      if (aiRepairAbortControllerRef.current === abortController) {
+      cropScheduler.dispose();
+      if (
+        aiRepairBatchGenerationRef.current === batchGeneration &&
+        aiRepairAbortControllerRef.current === abortController
+      ) {
         aiRepairAbortControllerRef.current = null;
         setAiRepairRunning(false);
       }
     }
   }, [
     aiRepairBatchTargets,
+    activeBlockId,
+    blocks,
     aiRepairConcurrency,
     aiRepairLowReasoning,
     aiRepairRunning,
@@ -1706,10 +1758,12 @@ function BlockViewer({
     });
   }, [updateListWindow]);
 
-  const prevLayoutParamsRef = useRef({
+  const prevLayoutParamsRef = useRef<BlockViewerLayoutParams>({
     scale: contentScale,
     compactMode,
     bilingual: bilingualReading,
+    translationDisplayMode,
+    readerFontFamily,
   });
   const prevOverridesRef = useRef(blockOverrides);
 
@@ -1717,10 +1771,14 @@ function BlockViewer({
     const documentChanged = documentKeyRef.current !== mineruPath;
     const blocksChanged = visibleBlocksIdentityRef.current !== visibleBlocks;
     const prevLayout = prevLayoutParamsRef.current;
-    const layoutChanged =
-      prevLayout.scale !== contentScale ||
-      prevLayout.compactMode !== compactMode ||
-      prevLayout.bilingual !== bilingualReading;
+    const nextLayout: BlockViewerLayoutParams = {
+      scale: contentScale,
+      compactMode,
+      bilingual: bilingualReading,
+      translationDisplayMode,
+      readerFontFamily,
+    };
+    const layoutChanged = hasBlockViewerLayoutChanged(prevLayout, nextLayout);
     const overridesChanged = prevOverridesRef.current !== blockOverrides;
     const sizeIndex = getSizeIndex();
 
@@ -1757,11 +1815,7 @@ function BlockViewer({
       }
       documentKeyRef.current = mineruPath;
       visibleBlocksIdentityRef.current = visibleBlocks;
-      prevLayoutParamsRef.current = {
-        scale: contentScale,
-        compactMode,
-        bilingual: bilingualReading,
-      };
+      prevLayoutParamsRef.current = nextLayout;
       prevOverridesRef.current = blockOverrides;
 
       sizeIndex.reset(visibleBlocks.length, (index) =>
@@ -1780,8 +1834,25 @@ function BlockViewer({
         scroller.scrollTop = transition.nextScrollTop;
       }
     } else if (layoutChanged) {
-      const onlyScaleChanged =
-        prevLayout.compactMode === compactMode && prevLayout.bilingual === bilingualReading;
+      const scroller = listRef.current;
+      let anchorIndex = -1;
+      let anchorWithinRatio = 0;
+      if (
+        scroller &&
+        visibleBlocks.length > 0 &&
+        sizeIndex.length === visibleBlocks.length &&
+        scroller.scrollTop > 0
+      ) {
+        anchorIndex = sizeIndex.findIndexAtOffset(scroller.scrollTop);
+        const anchorStart = sizeIndex.getOffset(anchorIndex);
+        const anchorHeight = sizeIndex.getSize(anchorIndex);
+        anchorWithinRatio =
+          anchorHeight > 0
+            ? Math.min(1, Math.max(0, (scroller.scrollTop - anchorStart) / anchorHeight))
+            : 0;
+      }
+
+      const onlyScaleChanged = isOnlyBlockViewerScaleChanged(prevLayout, nextLayout);
       if (onlyScaleChanged && prevLayout.scale > 0 && contentScale > 0) {
         const scaleRatio = contentScale / prevLayout.scale;
         const scaledHeightMap: Record<string, number> = {};
@@ -1792,11 +1863,7 @@ function BlockViewer({
       } else {
         heightMapRef.current = {};
       }
-      prevLayoutParamsRef.current = {
-        scale: contentScale,
-        compactMode,
-        bilingual: bilingualReading,
-      };
+      prevLayoutParamsRef.current = nextLayout;
       prevOverridesRef.current = blockOverrides;
       sizeIndex.reset(visibleBlocks.length, (index) =>
         computeBlockRowSize(
@@ -1809,6 +1876,13 @@ function BlockViewer({
           bilingualReading,
         ),
       );
+      if (scroller && anchorIndex >= 0 && anchorIndex < sizeIndex.length) {
+        const nextAnchorTop =
+          sizeIndex.getOffset(anchorIndex) + anchorWithinRatio * sizeIndex.getSize(anchorIndex);
+        if (Math.abs(scroller.scrollTop - nextAnchorTop) > 0.5) {
+          scroller.scrollTop = nextAnchorTop;
+        }
+      }
     } else if (overridesChanged) {
       const prevOverrides = prevOverridesRef.current;
       prevOverridesRef.current = blockOverrides;
@@ -3413,16 +3487,16 @@ function BlockViewer({
               <p className="mt-1 text-xs leading-5 text-[var(--pq-text-muted)]">
                 {aiRepairRunning
                   ? l(
-                      `正在并发处理本批 ${aiRepairSnapshotTotal} 个带 PDF 切片的目标块（最大并发 ${aiRepairConcurrency}）。结果将分批保存为 局部修正记录。`,
-                      `Processing ${aiRepairSnapshotTotal} blocks with PDF crops in parallel (concurrency ${aiRepairConcurrency}). Results are saved in batches as local corrections.`,
+                      `正在并发处理本批 ${aiRepairSnapshotTotal} 个带 PDF 切片的目标块（最大并发 ${aiRepairConcurrency}）。结果将分批保存为局部修正记录。`,
+                      `Processing ${aiRepairSnapshotTotal} blocks with PDF crops in parallel (max concurrency ${aiRepairConcurrency}). Results are saved in batches as local corrections.`,
                     )
                   : l(
-                      `将并发处理 ${aiRepairBatchTargets.length} 个带 PDF 切片的目标块${residualTargetBlocks.length > aiRepairBatchTargets.length ? `（本批最多 20 个，共 ${residualTargetBlocks.length} 个）` : ''}。每块调用一次选定的视觉模型，结果分批保存为 局部修正记录。`,
-                      `This will process ${aiRepairBatchTargets.length} blocks with PDF crops${residualTargetBlocks.length > aiRepairBatchTargets.length ? ` (up to 20 in this batch, ${residualTargetBlocks.length} total)` : ''}. Each block uses one vision-model request, saved in batches as local corrections.`,
+                      `将并发处理 ${aiRepairBatchTargets.length} 个带 PDF 切片的目标块${residualTargetBlocks.length > aiRepairBatchTargets.length ? `（本批最多 ${aiRepairBatchSize} 个，共 ${residualTargetBlocks.length} 个）` : `（共 ${residualTargetBlocks.length} 个）`}。每块调用一次选定的视觉模型，结果分批保存为局部修正记录。`,
+                      `This will process ${aiRepairBatchTargets.length} blocks with PDF crops${residualTargetBlocks.length > aiRepairBatchTargets.length ? ` (up to ${aiRepairBatchSize} in this batch, ${residualTargetBlocks.length} total)` : ` (${residualTargetBlocks.length} total)`}. Each block uses one vision-model request, saved in batches as local corrections.`,
                     )}
               </p>
             </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_8.5rem]">
+            <div className="space-y-3">
               <label className="block space-y-1.5 text-xs font-medium text-[var(--pq-text-muted)]">
                 <span className="flex items-center gap-1.5">
                   <Bot className="h-3.5 w-3.5" />
@@ -3444,25 +3518,56 @@ function BlockViewer({
                   ))}
                 </select>
               </label>
-              <label className="block space-y-1.5 text-xs font-medium text-[var(--pq-text-muted)]">
-                <span>{l('并发数', 'Concurrency')}</span>
-                <select
-                  value={aiRepairConcurrency}
-                  disabled={aiRepairRunning}
-                  onChange={(event) => handleSelectAiRepairConcurrency(Number(event.target.value))}
-                  className="w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-xs text-[var(--pq-text)] outline-none focus:border-[color-mix(in_srgb,var(--pq-accent)_45%,transparent)] disabled:opacity-60"
-                >
-                  {AI_REPAIR_CONCURRENCY_OPTIONS.map((count) => (
-                    <option key={count} value={count}>
-                      {count === 1
-                        ? l('1（串行）', '1 (Serial)')
-                        : count === DEFAULT_AI_REPAIR_CONCURRENCY
-                          ? l(`${count}（推荐）`, `${count} (Recommended)`)
-                          : String(count)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block space-y-1.5 text-xs font-medium text-[var(--pq-text-muted)]">
+                  <span>{l('本批数量', 'Batch size')}</span>
+                  <select
+                    aria-label={l('本批数量', 'Batch size')}
+                    value={aiRepairBatchSize}
+                    disabled={aiRepairRunning}
+                    onChange={(event) => handleSelectAiRepairBatchSize(Number(event.target.value))}
+                    className="w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-xs text-[var(--pq-text)] outline-none focus:border-[color-mix(in_srgb,var(--pq-accent)_45%,transparent)] disabled:opacity-60"
+                  >
+                    {AI_REPAIR_BATCH_SIZE_PRESETS.map((size) => (
+                      <option key={size} value={size}>
+                        {size === 0
+                          ? l(`全部 (${residualTargetBlocks.length})`, `All (${residualTargetBlocks.length})`)
+                          : size === AI_REPAIR_BATCH_SIZE_DEFAULT
+                            ? l(`${size}（默认）`, `${size} (Default)`)
+                            : String(size)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block space-y-1.5 text-xs font-medium text-[var(--pq-text-muted)]">
+                  <span>{l('并发数', 'Concurrency')}</span>
+                  <select
+                    aria-label={l('并发数', 'Concurrency')}
+                    value={aiRepairConcurrency}
+                    disabled={aiRepairRunning}
+                    onChange={(event) => handleSelectAiRepairConcurrency(Number(event.target.value))}
+                    className="w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-xs text-[var(--pq-text)] outline-none focus:border-[color-mix(in_srgb,var(--pq-accent)_45%,transparent)] disabled:opacity-60"
+                  >
+                    {AI_REPAIR_CONCURRENCY_OPTIONS.map((count) => (
+                      <option key={count} value={count}>
+                        {count === 1
+                          ? l('1（串行）', '1 (Serial)')
+                          : count === DEFAULT_AI_REPAIR_CONCURRENCY
+                            ? l(`${count}（推荐）`, `${count} (Recommended)`)
+                            : String(count)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {aiRepairConcurrency >= 8 ? (
+                <p className="rounded-xl border border-[color-mix(in_srgb,var(--pq-info)_28%,transparent)] bg-[var(--pq-info-bg)] px-3 py-2 text-[11px] leading-5 text-[var(--pq-info)]">
+                  {l(
+                    '高并发（≥8）适合高配额网关；若触发 HTTP 429 限流将自动减半降速（AIMD）并在连续成功后逐步恢复。',
+                    'High concurrency (≥8) suits high-quota gateways; HTTP 429 automatically halves concurrency (AIMD) and recovers after sustained successes.',
+                  )}
+                </p>
+              ) : null}
             </div>
             <label className="flex items-start gap-2 rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs text-[var(--pq-text-muted)]">
               <input
@@ -3503,7 +3608,10 @@ function BlockViewer({
                 </div>
                 {aiRepairProgress.rateLimited ? (
                   <p className="text-[11px] text-[var(--pq-warning)]">
-                    {l('检测到接口限流（429），已自动降速为单并发并重试。', 'Rate limit (429) detected; throttled to single concurrency automatically.')}
+                    {l(
+                      `检测到接口限流（429），已自动 AIMD 降速（当前并发 ${aiRepairProgress.effectiveConcurrency ?? 1}）并退避重试。`,
+                      `Rate limit (429) detected; throttled via AIMD (current concurrency ${aiRepairProgress.effectiveConcurrency ?? 1}) with backoff retry.`,
+                    )}
                   </p>
                 ) : null}
               </div>

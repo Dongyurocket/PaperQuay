@@ -391,7 +391,8 @@ test('longDocQaHelpers builds deterministic <=20K locked-chapter prefix, rejects
   assert.equal(deduped.removedCount, 3);
   assert.deepEqual(deduped.kept.map((item) => item.chunkId), ['c-ch-7']);
 
-  // applyLockedSectionToQaPayload prepends immutable prefix and strips duplicate citations
+  // applyLockedSectionToQaPayload separates lockedSectionTitle/lockedSectionContent from documentText
+  // (so backend injects lockedSectionContent ONCE in a fixed pre-history slot) and strips duplicate citations.
   const citations: DocumentChatCitation[] = [
     { id: 's1', label: '1', sourceType: 'mineru-markdown', pageIndex: 20, chunkId: 'c-1' },
     { id: 's2', label: '2', sourceType: 'mineru-markdown', pageIndex: 88, chunkId: 'c-ch-7' },
@@ -405,7 +406,10 @@ test('longDocQaHelpers builds deterministic <=20K locked-chapter prefix, rejects
     lockedSection: prefixA,
     chapterScopeLabels: ['Chapter 3 Rotor Acoustics (p. 21–35)'],
   });
-  assert.ok(applied.documentText.startsWith('[Locked Chapter Context:'));
+  assert.equal(applied.documentText, '[S2] Cross-chapter wind tunnel validation in Chapter 7.');
+  assert.equal(applied.documentText.includes('[Locked Chapter Context:'), false);
+  assert.equal(applied.lockedSectionTitle, 'Chapter 3 Rotor Acoustics');
+  assert.ok(applied.lockedSectionContent?.startsWith('[Locked Chapter Context:'));
   assert.equal(
     prependLockedSectionPrefix('Body', prefixA).startsWith(prefixA.prefixText),
     true,
@@ -413,6 +417,30 @@ test('longDocQaHelpers builds deterministic <=20K locked-chapter prefix, rejects
   assert.deepEqual(applied.citations.map((c) => c.chunkId), ['c-ch-7']);
   assert.equal(applied.qaContext.lockedSectionPrefixCached, true);
   assert.equal(applied.qaContext.lockedSectionTitle, 'Chapter 3 Rotor Acoustics');
+
+  // Verify backend buildQaMessages places lockedSectionContent ONCE in a fixed pre-history slot,
+  // never inside system prompt and never duplicated in historyMessages[lastUserIndex].
+  const { buildQaMessages } = require('../electron/backend/prompts/qaPrompt.cjs');
+  const qaMsgs = buildQaMessages({
+    isLongDocument: true,
+    pageCount: 120,
+    lockedSectionTitle: applied.lockedSectionTitle,
+    lockedSectionContent: applied.lockedSectionContent,
+    documentText: applied.documentText,
+    messages: [
+      { role: 'user', content: 'Turn 1 question' },
+      { role: 'assistant', content: 'Turn 1 answer' },
+      { role: 'user', content: 'Turn 2 follow-up' },
+    ],
+  });
+  assert.equal(qaMsgs[0].role, 'system');
+  assert.equal(qaMsgs[0].content.includes(prefixA.prefixText), false);
+  assert.equal(qaMsgs[0].content.includes('section="Chapter 3 Rotor Acoustics"'), true);
+  assert.equal(qaMsgs[1].role, 'user');
+  assert.equal(qaMsgs[1].content, prefixA.prefixText);
+  const occurrences = qaMsgs.filter((m: { content: string }) => m.content.includes('[Locked Chapter Context:')).length;
+  assert.equal(occurrences, 1, 'lockedSectionContent must appear in exactly one message slot');
+  assert.equal(qaMsgs[qaMsgs.length - 1].content.includes('[Locked Chapter Context:'), false);
 
   // Chapter scope filter + single long-doc Map-Reduce helper + chapter progress reducer
   const scopeResolved = resolveSelectedChapterScopeFilter([

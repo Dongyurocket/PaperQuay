@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { DatabaseSync, sqlStringLiteral, withTransaction } = require('./nodeSqlite.cjs');
-const { cleanString, id, now } = require('./utils.cjs');
+const { cleanString, id, now } = require('./textUtils.cjs');
 const { canonicalPaperId, isSamePaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 const { appendNoteAnchorBlocks } = require('../../src/shared/noteAnchorBlocks.cjs');
 
@@ -27,6 +27,9 @@ function openDatabase(databasePath) {
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
   const db = new DatabaseSync(databasePath, { timeout: 5000 });
   db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA temp_store = MEMORY;');
+  db.exec('PRAGMA cache_size = -32768;');
   db.exec('PRAGMA foreign_keys = ON;');
   createSchema(db);
   return db;
@@ -60,6 +63,9 @@ function createSchema(db) {
       linked_paper_id TEXT,
       folder_id TEXT,
       pdf_page_number INTEGER,
+      pdf_attachment_id TEXT,
+      pdf_content_hash TEXT,
+      pdf_source_revision INTEGER,
       pdf_bounding_rect TEXT,
       pdf_bbox TEXT,
       pdf_bbox_coordinate_system TEXT,
@@ -112,6 +118,9 @@ function createSchema(db) {
   ensureColumn(db, 'notes', 'linked_paper_id', 'TEXT');
   ensureColumn(db, 'notes', 'folder_id', 'TEXT');
   ensureColumn(db, 'notes', 'pdf_page_number', 'INTEGER');
+  ensureColumn(db, 'notes', 'pdf_attachment_id', 'TEXT');
+  ensureColumn(db, 'notes', 'pdf_content_hash', 'TEXT');
+  ensureColumn(db, 'notes', 'pdf_source_revision', 'INTEGER');
   ensureColumn(db, 'notes', 'pdf_bounding_rect', 'TEXT');
   ensureColumn(db, 'notes', 'pdf_bbox', 'TEXT');
   ensureColumn(db, 'notes', 'pdf_bbox_coordinate_system', 'TEXT');
@@ -360,11 +369,9 @@ function normalizePdfLocation(value) {
 
   return {
     pageNumber,
-    ...(cleanString(value.attachmentId) ? {
-      attachmentId: cleanString(value.attachmentId),
-      contentHash: cleanString(value.contentHash) || undefined,
-      sourceRevision: Number.isSafeInteger(value.sourceRevision) ? value.sourceRevision : undefined,
-    } : {}),
+    ...(cleanString(value.attachmentId) ? { attachmentId: cleanString(value.attachmentId) } : {}),
+    ...(cleanString(value.contentHash) ? { contentHash: cleanString(value.contentHash) } : {}),
+    ...(Number.isSafeInteger(value.sourceRevision) ? { sourceRevision: value.sourceRevision } : {}),
     boundingRect: boundingRect ?? undefined,
     bbox: bbox ?? undefined,
     bboxCoordinateSystem,
@@ -1258,6 +1265,9 @@ function rowToNote(row, tags = [], linkedNoteIds = [], linkedPaperIds = [], back
   const pdfLocation = row.pdf_page_number
     ? {
         pageNumber: Number(row.pdf_page_number),
+        ...(row.pdf_attachment_id != null ? { attachmentId: row.pdf_attachment_id } : {}),
+        ...(row.pdf_content_hash != null ? { contentHash: row.pdf_content_hash } : {}),
+        ...(row.pdf_source_revision != null ? { sourceRevision: row.pdf_source_revision } : {}),
         boundingRect: parseJson(row.pdf_bounding_rect, undefined),
         bbox: parseJson(row.pdf_bbox, undefined),
         bboxCoordinateSystem: row.pdf_bbox_coordinate_system || undefined,
@@ -1509,6 +1519,9 @@ function upsertNote(db, note) {
       linked_paper_id,
       folder_id,
       pdf_page_number,
+      pdf_attachment_id,
+      pdf_content_hash,
+      pdf_source_revision,
       pdf_bounding_rect,
       pdf_bbox,
       pdf_bbox_coordinate_system,
@@ -1524,7 +1537,7 @@ function upsertNote(db, note) {
       is_favorite,
       is_pinned
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       paper_id = excluded.paper_id,
       type = excluded.type,
@@ -1539,6 +1552,9 @@ function upsertNote(db, note) {
       linked_paper_id = excluded.linked_paper_id,
       folder_id = excluded.folder_id,
       pdf_page_number = excluded.pdf_page_number,
+      pdf_attachment_id = excluded.pdf_attachment_id,
+      pdf_content_hash = excluded.pdf_content_hash,
+      pdf_source_revision = excluded.pdf_source_revision,
       pdf_bounding_rect = excluded.pdf_bounding_rect,
       pdf_bbox = excluded.pdf_bbox,
       pdf_bbox_coordinate_system = excluded.pdf_bbox_coordinate_system,
@@ -1567,6 +1583,9 @@ function upsertNote(db, note) {
     note.linkedPaperId,
     note.folderId,
     note.pdfLocation?.pageNumber ?? null,
+    note.pdfLocation?.attachmentId ?? null,
+    note.pdfLocation?.contentHash ?? null,
+    note.pdfLocation?.sourceRevision ?? null,
     toJson(note.pdfLocation?.boundingRect),
     toJson(note.pdfLocation?.bbox),
     note.pdfLocation?.bboxCoordinateSystem ?? null,
@@ -2206,24 +2225,27 @@ function createNoteStore(appPaths) {
     const name = cleanString(request?.name);
     if (!name) throw new Error('folder name is required');
     const parentId = cleanString(request?.parentId) || null;
+    const requestedId = cleanString(request?.id) || null;
 
-    if (parentId) {
-      const parent = db.prepare('SELECT id FROM note_folders WHERE id = ?').get(parentId);
-      if (!parent) throw new Error(`Parent folder does not exist: ${parentId}`);
-    }
+    return withTransaction(db, () => {
+      if (parentId) {
+        const parent = db.prepare('SELECT id FROM note_folders WHERE id = ?').get(parentId);
+        if (!parent) throw new Error(`Parent folder does not exist: ${parentId}`);
+      }
 
-    const timestamp = now();
-    const folderId = cleanString(request?.id) || id('note-folder');
-    const maxSort = db.prepare(
-      'SELECT COALESCE(MAX(sort_order), 0) AS maxSort FROM note_folders WHERE parent_id IS ?',
-    ).get(parentId);
+      const timestamp = now();
+      const folderId = requestedId || id('note-folder');
+      const maxSort = db.prepare(
+        'SELECT COALESCE(MAX(sort_order), 0) AS maxSort FROM note_folders WHERE parent_id IS ?',
+      ).get(parentId);
 
-    db.prepare(`
-      INSERT INTO note_folders (id, name, parent_id, sort_order, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(folderId, name, parentId, (Number(maxSort?.maxSort) || 0) + 1, timestamp, timestamp);
+      db.prepare(`
+        INSERT INTO note_folders (id, name, parent_id, sort_order, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(folderId, name, parentId, (Number(maxSort?.maxSort) || 0) + 1, timestamp, timestamp);
 
-    return rowToFolder(db.prepare('SELECT * FROM note_folders WHERE id = ?').get(folderId));
+      return rowToFolder(db.prepare('SELECT * FROM note_folders WHERE id = ?').get(folderId));
+    });
   }
 
   function renameFolder(request) {
@@ -2372,22 +2394,25 @@ function createNoteStore(appPaths) {
       db.exec(`VACUUM main INTO ${sqlStringLiteral(targetPath)}`);
       return targetPath;
     },
-    async replaceWithSnapshot(snapshotPath) {
-      const replacementPath = `${appPaths.notesDatabasePath}.restore-${Date.now()}.tmp`;
-      await fsp.mkdir(path.dirname(appPaths.notesDatabasePath), { recursive: true });
-      await fsp.copyFile(snapshotPath, replacementPath);
-
-      if (db.isOpen) db.close();
-
-      try {
-        await fsp.rm(appPaths.notesDatabasePath, { force: true });
-        await fsp.rm(`${appPaths.notesDatabasePath}-wal`, { force: true });
-        await fsp.rm(`${appPaths.notesDatabasePath}-shm`, { force: true });
-        await fsp.rename(replacementPath, appPaths.notesDatabasePath);
-      } finally {
-        await fsp.rm(replacementPath, { force: true }).catch(() => {});
-        db = openDatabase(appPaths.notesDatabasePath);
-      }
+    async replaceWithSnapshot(snapshotPath, replaceOptions = {}) {
+      const { replaceSqliteDatabaseWithSnapshot } = require('./sqliteSnapshotReplace.cjs');
+      const dbPath = appPaths.notesDatabasePath;
+      await replaceSqliteDatabaseWithSnapshot({
+        dbPath, snapshotPath, replaceOptions,
+        validateCandidate(probe) {
+          if (!probe.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'notes'").get()) {
+            throw new Error('SNAPSHOT_SCHEMA_INVALID: Snapshot is missing the notes table.');
+          }
+        },
+        async backupLiveDb(backupPath) {
+          if (db && db.isOpen) db.exec('VACUUM main INTO ' + sqlStringLiteral(backupPath));
+          else if (fs.existsSync(dbPath)) await fsp.copyFile(dbPath, backupPath);
+        },
+        closeLiveDb() { if (db && db.isOpen) db.close(); },
+        reopenLiveDb() {
+          db = openDatabase(dbPath);
+        },
+      });
     },
   };
 }

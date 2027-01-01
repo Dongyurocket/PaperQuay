@@ -37,6 +37,51 @@ interface RetainPdfTranslationPanelProps {
 
 type LocaleText = (zh: string, en: string) => string;
 
+const ACTIVE_RETAINPDF_STATUSES = new Set([
+  'starting',
+  'uploading',
+  'submitting',
+  'queued',
+  'running',
+  'downloading',
+  'attaching',
+]);
+
+function shouldAcceptRetainPdfEvent(
+  currentJob: RetainPdfJob | null,
+  incomingJob: RetainPdfJob,
+): boolean {
+  if (!currentJob) return true;
+  if (currentJob.paperId !== incomingJob.paperId) return false;
+
+  const currentRunToken = (currentJob.runToken ?? '').trim();
+  const incomingRunToken = (incomingJob.runToken ?? '').trim();
+  const currentActive = ACTIVE_RETAINPDF_STATUSES.has(currentJob.status);
+
+  if (currentRunToken && incomingRunToken) {
+    if (currentRunToken === incomingRunToken) return true;
+    if (currentActive) {
+      return incomingJob.createdAt > currentJob.createdAt;
+    }
+    return incomingJob.createdAt >= currentJob.createdAt;
+  }
+
+  const currentJobId = (currentJob.jobId ?? '').trim();
+  const incomingJobId = (incomingJob.jobId ?? '').trim();
+  if (currentActive && currentJobId && incomingJobId && currentJobId !== incomingJobId) {
+    if (currentJob.status === 'submitting' && incomingJob.updatedAt >= currentJob.updatedAt) {
+      return true;
+    }
+    return incomingJob.createdAt > currentJob.createdAt;
+  }
+
+  if (incomingJob.createdAt > 0 && currentJob.createdAt > 0 && incomingJob.createdAt < currentJob.createdAt) {
+    return false;
+  }
+
+  return true;
+}
+
 /**
  * 文献详情里的 RetainPDF 译版状态卡。
  *
@@ -143,6 +188,12 @@ export default function RetainPdfTranslationPanel({
   const eventVersionRef = useRef(0);
   const statusRef = useRef<RetainPdfStatus | null>(null);
   statusRef.current = status;
+  const jobRef = useRef<RetainPdfJob | null>(null);
+  jobRef.current = job;
+  const updateJob = useCallback((nextJob: RetainPdfJob | null) => {
+    jobRef.current = nextJob;
+    setJob(nextJob);
+  }, []);
   const sideBySideEventNotifiedRef = useRef(false);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
@@ -169,7 +220,7 @@ export default function RetainPdfTranslationPanel({
     // 重新检测/切换文献时清掉上一轮操作态，避免旧请求的 busy 残留。
     setBusy(null);
     setStatus(null);
-    setJob(null);
+    updateJob(null);
     setStageActionsState(null);
     stageActionsRequestRef.current = '';
     stageActionsSeqRef.current += 1;
@@ -192,13 +243,13 @@ export default function RetainPdfTranslationPanel({
     const statusJobs = statusResult.status === 'fulfilled' ? statusResult.value.jobs : [];
     if (eventVersionRef.current === eventVersion) {
       if (jobResult.status === 'fulfilled') {
-        setJob(jobResult.value ?? statusJobs.find((item) => item.paperId === paperId) ?? null);
+        updateJob(jobResult.value ?? statusJobs.find((item) => item.paperId === paperId) ?? null);
       } else {
-        setJob(statusJobs.find((item) => item.paperId === paperId) ?? null);
+        updateJob(statusJobs.find((item) => item.paperId === paperId) ?? null);
       }
     }
     setLoading(false);
-  }, [paperId]);
+  }, [paperId, updateJob]);
 
   useEffect(() => {
     void load();
@@ -218,8 +269,9 @@ export default function RetainPdfTranslationPanel({
     listen<RetainPdfTranslationEvent>(RETAINPDF_TRANSLATION_EVENT, ({ payload }) => {
       const nextJob = payload?.job;
       if (!nextJob || nextJob.paperId !== paperId) return;
+      if (!shouldAcceptRetainPdfEvent(jobRef.current, nextJob)) return;
       eventVersionRef.current += 1;
-      setJob(nextJob);
+      updateJob(nextJob);
       setActionError(null);
       const transitionedToTerminal =
         payload.phase === 'attached' || payload.phase === 'failed' || payload.phase === 'canceled';
@@ -246,7 +298,7 @@ export default function RetainPdfTranslationPanel({
       disposed = true;
       unsubscribe?.();
     };
-  }, [paperId, refreshStatusQuietly]);
+  }, [paperId, refreshStatusQuietly, updateJob]);
 
   const ui = useMemo(
     () => deriveRetainPdfUiState({
@@ -290,11 +342,11 @@ export default function RetainPdfTranslationPanel({
 
   const refreshJob = useCallback(async () => {
     try {
-      setJob(await getRetainPdfTranslation(paperId));
+      updateJob(await getRetainPdfTranslation(paperId));
     } catch {
       // 刷新失败保留当前状态，错误已由 actionError 呈现。
     }
-  }, [paperId]);
+  }, [paperId, updateJob]);
 
   const handleStart = async () => {
     if (busy) return;
@@ -302,7 +354,7 @@ export default function RetainPdfTranslationPanel({
     setActionError(null);
 
     try {
-      setJob(await startRetainPdfTranslationOnce(paperId));
+      updateJob(await startRetainPdfTranslationOnce(paperId));
       if (!statusRef.current?.running) {
         void refreshStatusQuietly();
       }
@@ -320,7 +372,7 @@ export default function RetainPdfTranslationPanel({
     setActionError(null);
 
     try {
-      setJob(await cancelRetainPdfTranslation(paperId));
+      updateJob(await cancelRetainPdfTranslation(paperId));
     } catch (error) {
       setActionError(mapRetainPdfError(error));
       void refreshJob();
@@ -375,7 +427,7 @@ export default function RetainPdfTranslationPanel({
     setBusy('retry');
     setActionError(null);
     try {
-      setJob(await retryRetainPdfStage(paperId, request));
+      updateJob(await retryRetainPdfStage(paperId, request));
       stageActionsRequestRef.current = '';
       if (!statusRef.current?.running) {
         void refreshStatusQuietly();
@@ -394,7 +446,7 @@ export default function RetainPdfTranslationPanel({
     setActionError(null);
     sideBySideEventNotifiedRef.current = false;
     try {
-      setJob(await downloadRetainPdfSideBySide(paperId));
+      updateJob(await downloadRetainPdfSideBySide(paperId));
       if (!statusRef.current?.running) {
         void refreshStatusQuietly();
       }

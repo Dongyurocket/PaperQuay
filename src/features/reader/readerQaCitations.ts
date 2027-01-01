@@ -4,16 +4,38 @@ export function buildCitationHref(label: string): string {
   return `#cite-${label}`;
 }
 
+export function formatCitationDisplayId(label: string): string {
+  const cleaned = label.trim().replace(/^\[|\]$/g, '').trim();
+  if (!cleaned) return '';
+  const numericMatch = cleaned.match(/^[sS]?(\d+)$/);
+  if (numericMatch) return `S${numericMatch[1]}`;
+  const noteMatch = cleaned.match(/^[nN](\d+)$/);
+  if (noteMatch) return `N${noteMatch[1]}`;
+  const annMatch = cleaned.match(/^(?:ann|ANN)(\d+)$/);
+  if (annMatch) return `ANN${annMatch[1]}`;
+  return cleaned;
+}
+
+export function formatCitationBracketLabel(label: string): string {
+  const id = formatCitationDisplayId(label);
+  return id ? `[${id}]` : '';
+}
+
 export function selectCitationCapsules<T extends Pick<DocumentChatCitation, 'label'>>(
   citations: T[],
   answerText: string,
 ): { visible: T[]; hiddenCount: number } {
-  const referenced = citations.filter(({ label }) =>
-    answerText.includes(`[S${label}]`) || answerText.includes(`[${label}]`),
-  );
-  const unreferenced = citations.filter(({ label }) =>
-    !answerText.includes(`[S${label}]`) && !answerText.includes(`[${label}]`),
-  );
+  const isReferenced = (label: string) => {
+    const bracket = formatCitationBracketLabel(label);
+    const normalized = normalizeCitationLabel(label);
+    return (
+      (bracket ? answerText.includes(bracket) : false) ||
+      answerText.includes(`[${label}]`) ||
+      (normalized ? answerText.includes(`[${normalized}]`) : false)
+    );
+  };
+  const referenced = citations.filter(({ label }) => isReferenced(label));
+  const unreferenced = citations.filter(({ label }) => !isReferenced(label));
   if (citations.length <= 12) return { visible: citations, hiddenCount: 0 };
   const unreferencedVisibleCount = Math.max(0, 12 - referenced.length);
   return {
@@ -160,7 +182,12 @@ function transformOutsideCodeAndMath(
 }
 
 function normalizeCitationLabel(raw: string): string {
-  return raw.trim().replace(/^[sS]/, '');
+  const trimmed = raw.trim().replace(/^\[|\]$/g, '').trim();
+  const noteMatch = trimmed.match(/^[nN](\d+)$/);
+  if (noteMatch) return `N${noteMatch[1]}`;
+  const annMatch = trimmed.match(/^(?:ann|ANN)(\d+)$/);
+  if (annMatch) return `ANN${annMatch[1]}`;
+  return trimmed.replace(/^[sS]/, '');
 }
 
 function canExpandCitationGroup(
@@ -168,7 +195,7 @@ function canExpandCitationGroup(
   knownLabel: (label: string) => boolean,
   precedingText: string,
 ): boolean {
-  if (items.some((item) => /^[sS]/.test(item))) {
+  if (items.some((item) => /^(?:[sS]|[nN]|ann|ANN)\d+$/.test(item))) {
     return items.some((item) => knownLabel(normalizeCitationLabel(item)));
   }
   return items.every(knownLabel)
@@ -176,9 +203,9 @@ function canExpandCitationGroup(
 }
 
 /**
- * Injects Markdown citation links for `[S1]` (preferred) and legacy `[1]` (backward compat),
- * expanding grouped brackets like `[S1, S2]` or `[1，2]` while strictly skipping code blocks,
- * inline code, `$...$`, `$$...$$`, `\(...\)`, and `\[...\]`.
+ * Injects Markdown citation links for `[S1]` / `[N1]` / `[ANN1]` (preferred) and legacy `[1]`
+ * (backward compat), expanding grouped brackets like `[S1, S2]`, `[S1, N1]` or `[1，2]` while
+ * strictly skipping code blocks, inline code, `$...$`, `$$...$$`, `\(...\)`, and `\[...\]`.
  */
 export function injectCitationLinks(
   content: string,
@@ -191,30 +218,30 @@ export function injectCitationLinks(
   const labels = new Set(citations.map((citation) => normalizeCitationLabel(citation.label)));
 
   return transformOutsideCodeAndMath(content, (prose) => {
-    // Expand grouped markers: [S1, S2], [S1，S2], [1, 2], [1、2]
+    // Expand grouped markers: [S1, S2], [S1, N1], [N1, ANN1], [1, 2], [1、2]
     const expanded = prose
-      .replace(/\[((?:[sS]?\d+)(?:\s*[,，、]\s*[sS]?\d+)+)\](?!\()/g, (match, group: string, offset: number) => {
+      .replace(/\[((?:(?:[sS]|[nN]|ann|ANN)?\d+)(?:\s*[,，、]\s*(?:[sS]|[nN]|ann|ANN)?\d+)+)\](?!\()/g, (match, group: string, offset: number) => {
         const items = group.split(/\s*[,，、]\s*/).map((item) => item.trim());
         if (!canExpandCitationGroup(items, (label) => labels.has(label), prose.slice(0, offset))) {
           return match;
         }
         return items.map((item) => `[${item}]`).join(' ');
       })
-      .replace(/\](?=\[[sS]?\d+\])/g, '] ');
+      .replace(/\](?=\[(?:[sS]|[nN]|ann|ANN)?\d+\])/g, '] ');
 
-    // Link [S1] or [1] (not already followed by a markdown link target `(...)`)
-    return expanded.replace(/\[((?:[sS]|N|ANN)?)(\d+)\](?!\()/g, (match, prefix: string, number: string) => {
-      const num = prefix === 'N' || prefix === 'ANN' ? `${prefix}${number}` : number;
-      if (!labels.has(num)) {
+    // Link [S1], [N1], [ANN1], or [1] (not already followed by a markdown link target `(...)`)
+    return expanded.replace(/\[((?:[sS]|[nN]|ann|ANN)?)(\d+)\](?!\()/g, (match, prefix: string, number: string) => {
+      const normalized = normalizeCitationLabel(`${prefix}${number}`);
+      if (!labels.has(normalized)) {
         return match;
       }
-      return `[${num}](${buildCitationHref(num)})`;
+      return `[${normalized}](${buildCitationHref(normalized)})`;
     });
   });
 }
 
 /**
- * Replaces `[S1]` / `[1]` outside code/math with `paperquay://anchor/<id>` links for note saving.
+ * Replaces `[S1]` / `[1]` / `[N1]` / `[ANN1]` outside code/math with `paperquay://anchor/<id>` links for note saving.
  */
 export function replaceCitationsWithNoteAnchorLinks(
   content: string,
@@ -226,7 +253,7 @@ export function replaceCitationsWithNoteAnchorLinks(
 
   return transformOutsideCodeAndMath(content, (prose) => {
     const expanded = prose
-      .replace(/\[((?:[sS]?\d+)(?:\s*[,，、]\s*[sS]?\d+)+)\](?!\()/g, (match, group: string, offset: number) => {
+      .replace(/\[((?:(?:[sS]|[nN]|ann|ANN)?\d+)(?:\s*[,，、]\s*(?:[sS]|[nN]|ann|ANN)?\d+)+)\](?!\()/g, (match, group: string, offset: number) => {
         const items = group.split(/\s*[,，、]\s*/).map((item) => item.trim());
         if (!canExpandCitationGroup(items, (label) => anchorByLabel.has(label), prose.slice(0, offset))) {
           return match;
@@ -234,8 +261,9 @@ export function replaceCitationsWithNoteAnchorLinks(
         return items.map((item) => `[${item}]`).join(' ');
       });
 
-    return expanded.replace(/\[([sS]?)(\d+)\](?!\()/g, (match, _prefix: string, num: string) => {
-      const target = anchorByLabel.get(num);
+    return expanded.replace(/\[((?:[sS]|[nN]|ann|ANN)?)(\d+)\](?!\()/g, (match, prefix: string, number: string) => {
+      const normalized = normalizeCitationLabel(`${prefix}${number}`);
+      const target = anchorByLabel.get(normalized);
       if (!target) {
         return match;
       }
@@ -290,6 +318,7 @@ export function findCitationByHref(
   return (
     citations.find((citation) => normalizeCitationLabel(citation.label) === label) ??
     citations.find((citation) => citation.id === `cite:${label}`) ??
+    citations.find((citation) => citation.citationId && normalizeCitationLabel(citation.citationId) === label) ??
     null
   );
 }
@@ -354,13 +383,13 @@ export function enhanceHtmlFragmentForSandbox(
       }
 
       if (validLabels.size > 0) {
-        // Transform [S1, S2] / [S1] / [1] outside rendered math HTML tags
+        // Transform [S1, S2] / [S1] / [1] / [N1] / [ANN1] outside rendered math HTML tags
         const subParts = next.split(/(<[^>]+>)/g);
         next = subParts
           .map((sub) => {
             if (!sub || sub.startsWith('<')) return sub;
             const expanded = sub.replace(
-              /\[((?:[sS]?\d+)(?:\s*[,，、]\s*[sS]?\d+)+)\]/g,
+              /\[((?:(?:[sS]|[nN]|ann|ANN)?\d+)(?:\s*[,，、]\s*(?:[sS]|[nN]|ann|ANN)?\d+)+)\]/g,
               (match, group: string) => {
                 const items = group.split(/\s*[,，、]\s*/).map((item) => item.trim());
                 if (!items.some((item) => validLabels.has(normalizeCitationLabel(item)))) {
@@ -369,9 +398,11 @@ export function enhanceHtmlFragmentForSandbox(
                 return items.map((item) => `[${item}]`).join(' ');
               },
             );
-            return expanded.replace(/\[([sS]?)(\d+)\]/g, (match, _prefix: string, num: string) => {
-              if (!validLabels.has(num)) return match;
-              return `<button type="button" class="pq-cite-badge" data-pq-cite="${num}" title="Source S${num}">${num}</button>`;
+            return expanded.replace(/\[((?:[sS]|[nN]|ann|ANN)?)(\d+)\]/g, (match, prefix: string, number: string) => {
+              const normalized = normalizeCitationLabel(`${prefix}${number}`);
+              if (!validLabels.has(normalized)) return match;
+              const displayId = formatCitationDisplayId(normalized);
+              return `<button type="button" class="pq-cite-badge" data-pq-cite="${normalized}" title="Source ${displayId}">${normalized}</button>`;
             });
           })
           .join('');

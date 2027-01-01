@@ -108,7 +108,7 @@ test('assistant panel resize sync clamps once and defers during an active drag',
 });
 
 test('reader assistant sidebar wiring re-clamps window resize and release against current host width', () => {
-  const source = readFileSync(path.resolve('src/features/reader/Reader.tsx'), 'utf8');
+  const source = readFileSync(path.resolve('src/features/reader/ActiveAssistantSidebar.tsx'), 'utf8');
 
   assert.doesNotMatch(source, /boundedMaxWidth/);
   assert.match(source, /syncAssistantPanelWidthToHost\(\{/);

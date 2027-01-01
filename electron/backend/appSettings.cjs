@@ -1,7 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
-const { writeJsonSync } = require('./utils.cjs');
+const { writeJsonSync } = require('./textUtils.cjs');
 const {
   SECRET_KEYS,
   assertSettingsRevision,

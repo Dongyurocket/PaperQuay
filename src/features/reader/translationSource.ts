@@ -238,6 +238,17 @@ export interface ReconcileTranslationsResult {
   sourceHashes: TranslationSourceHashes;
 }
 
+function isTranslationEntryCurrent(
+  blockId: string,
+  storedHash: string,
+  currentHash: string,
+  customBlockIds: ReadonlySet<string>,
+): boolean {
+  return storedHash
+    ? storedHash === currentHash
+    : !customBlockIds.has(blockId);
+}
+
 /**
  * 只保留“译文确实对应当前源文本”的条目，并返回这些条目当前的指纹。
  *
@@ -288,11 +299,7 @@ export function reconcileTranslations({
     }
 
     const storedHash = (storedHashes?.[blockId] ?? '').trim();
-    const isCurrent = storedHash
-      ? storedHash === currentHash
-      : !customBlockIds.has(blockId);
-
-    if (!isCurrent) {
+    if (!isTranslationEntryCurrent(blockId, storedHash, currentHash, customBlockIds)) {
       continue;
     }
 
@@ -301,6 +308,89 @@ export function reconcileTranslations({
   }
 
   return { translations: normalizedTranslations, sourceHashes: nextHashes };
+}
+
+/** 找出在对账前后被剔除的 blockId（用于同步清理磁盘缓存中的失效块）。 */
+export function collectPrunedTranslationBlockIds(
+  previous: TranslationMap | null | undefined,
+  reconciled: TranslationMap | null | undefined,
+): string[] {
+  const pruned: string[] = [];
+
+  if (!previous) {
+    return pruned;
+  }
+
+  const next = reconciled ?? {};
+
+  for (const rawBlockId of Object.keys(previous)) {
+    const blockId = rawBlockId.trim();
+
+    if (blockId && !(blockId in next)) {
+      pruned.push(blockId);
+    }
+  }
+
+  return pruned;
+}
+
+export interface VerifyTranslationBlockChunkInput {
+  blockIds: readonly string[];
+  translations: TranslationMap;
+  storedHashes?: TranslationSourceHashes | null;
+  currentHashes: TranslationSourceHashes;
+  customSourceBlockIds?: ReadonlySet<string> | null;
+  knownBlockIds?: ReadonlySet<string> | null;
+}
+
+export interface VerifyTranslationBlockChunkResult {
+  staleBlockIds: string[];
+  verifiedHashes: TranslationSourceHashes;
+}
+
+/**
+ * 分块异步校验已恢复译文的源文本指纹（与 `reconcileTranslations` 共享同一判定规则）：
+ * - 保留无指纹旧版缓存兼容（未处于 customSourceBlockIds 时视为有效并回填当前指纹）；
+ * - 发现指纹失配或块已不存在时返回 `staleBlockIds`，供调用方在代次校验通过后清理内存与磁盘。
+ */
+export function verifyTranslationBlockChunk({
+  blockIds,
+  translations,
+  storedHashes,
+  currentHashes,
+  customSourceBlockIds,
+  knownBlockIds,
+}: VerifyTranslationBlockChunkInput): VerifyTranslationBlockChunkResult {
+  const staleBlockIds: string[] = [];
+  const verifiedHashes: TranslationSourceHashes = {};
+  const customBlockIds = customSourceBlockIds ?? new Set<string>();
+
+  for (const rawBlockId of blockIds) {
+    const blockId = rawBlockId.trim();
+    if (!blockId || !(blockId in translations)) {
+      continue;
+    }
+
+    if (knownBlockIds && !knownBlockIds.has(blockId)) {
+      staleBlockIds.push(blockId);
+      continue;
+    }
+
+    const currentHash = currentHashes[blockId];
+    if (!currentHash) {
+      continue;
+    }
+
+    const storedHash = (storedHashes?.[blockId] ?? '').trim();
+    if (!isTranslationEntryCurrent(blockId, storedHash, currentHash, customBlockIds)) {
+      staleBlockIds.push(blockId);
+      continue;
+    }
+
+    verifiedHashes[blockId] = currentHash;
+  }
+
+  return { staleBlockIds, verifiedHashes };
 }
 
 export function sameTranslationMap(left: TranslationMap, right: TranslationMap): boolean {

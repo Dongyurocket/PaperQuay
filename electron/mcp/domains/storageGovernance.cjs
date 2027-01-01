@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D3 Storage Governance MCP + Operation Catalog domain:
  * - `audit_storage` (RO)
@@ -24,7 +26,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { isLexicalOnlyEntry } = require('../../../src/shared/ragIndexStatus.cjs');
-const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, } = require('../../core/operationCatalog.cjs');
 const {
   acquireJobLease,
   createProcessOwnerId,
@@ -49,13 +51,6 @@ const { createRagStore } = require('../../backend/ragStore.cjs');
 const ragIndexing = require('../../backend/rag/indexing.cjs');
 const ragSchema = require('../../backend/rag/schema.cjs');
 const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  default: false,
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-};
 
 const DEBUG_OR_ORIGIN_PDF_PATTERN = /_(?:origin|layout|spans)\.pdf$/i;
 const MODEL_JSON_PATTERN = /_model\.json$/i;
@@ -1439,139 +1434,14 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
   }
 }
 
-const AUDIT_STORAGE_SCHEMA = {
-  type: 'object',
-  properties: {
-    topN: {
-      type: 'integer',
-      minimum: 1,
-      maximum: 50,
-      default: 10,
-      description: 'Maximum number of top storage-consuming papers to include (1-50, default 10).',
-    },
-    includeTopPapers: {
-      type: 'boolean',
-      default: true,
-      description: 'Whether to include the per-paper top storage breakdown (default true).',
-    },
-  },
-};
+const AUDIT_STORAGE_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'audit_storage').inputSchema;
 
-const RECLAIM_STORAGE_SCHEMA = {
-  type: 'object',
-  properties: {
-    dryRun: {
-      type: 'boolean',
-      default: false,
-      description: 'Set true to preview reclaimable bytes and per-file checks without deleting anything (default false).',
-    },
-    allSafe: {
-      type: 'boolean',
-      default: false,
-      description: 'Convenience shortcut enabling orphanRag, supersededPdfText, and all four MinerU cache cleanup actions.',
-    },
-    actions: {
-      type: 'object',
-      description: 'Explicit reclaim action flags.',
-      properties: {
-        orphanRag: { type: 'boolean', default: false, description: 'Prune RAG indexes for deleted papers.' },
-        supersededPdfText: { type: 'boolean', default: false, description: 'Reclaim legacy pdf-text indexes superseded by ready MinerU markdown indexes.' },
-        mineruDebugPdfs: { type: 'boolean', default: false, description: 'Remove MinerU *_origin.pdf, *_layout.pdf, and *_spans.pdf debug artifacts.' },
-        mineruRedundantJson: { type: 'boolean', default: false, description: 'Remove redundant MinerU *_model.json, layout.json, and superseded v1 content_list.json files.' },
-        mineruUnreferencedImages: { type: 'boolean', default: false, description: 'Remove images inside MinerU caches not referenced by full.md or content_list*.json.' },
-        mineruDeletedPaperCaches: { type: 'boolean', default: false, description: 'Remove MinerU cache directories belonging to deleted papers.' },
-        compactRag: { type: 'boolean', default: false, description: 'Compact sparse vector tables and VACUUM paperquay-rag.sqlite.' },
-        forceCompact: { type: 'boolean', default: false, description: 'Force RAG compaction even when below sparsity threshold.' },
-        quantizeInt8: { type: 'boolean', default: false, description: 'Offline float32-to-int8 vector quantization (zero API cost).' },
-      },
-    },
-    planHash: {
-      type: 'string',
-      description: 'Optional planHash returned by audit_storage or a prior dryRun; verified against live state inside lock.',
-    },
-    includeDisabled: {
-      type: 'boolean',
-      default: false,
-      description: 'Include rag_enabled=0 papers when reclaiming superseded pdf-text indexes (default false, preserving paused papers).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const RECLAIM_STORAGE_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'reclaim_storage').inputSchema;
 
-const STORAGE_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'storage.audit',
-    domain: 'storageGovernance',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: AUDIT_STORAGE_SCHEMA,
-    mcpMeta: {
-      name: 'audit_storage',
-      description:
-        'Read-only storage diagnostic summarizing RAG SQLite size, orphan RAG indexes, separate lexicalOnlyCount (never misclassified as reclaimable vectors), superseded pdf-text indexes, MinerU cache redundancies, vector fragmentation, reclaimable items, and a planHash.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['storage', 'audit'],
-      summary: 'Audit library, RAG, and MinerU cache storage usage and reclaimable space',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => auditStorage(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'storage.reclaim',
-    domain: 'storageGovernance',
-    readOnly: false,
-    writeClass: 'C',
-    inputSchema: RECLAIM_STORAGE_SCHEMA,
-    mcpMeta: {
-      name: 'reclaim_storage',
-      description:
-        'Preview (dryRun: true) or execute storage reclamation across orphan RAG indexes, superseded pdf-text, MinerU cache redundancies, and RAG vector compaction. Recomputes the live plan under a cross-process lease, rejects active jobs, symlinks, hardlinks, and out-of-root paths, skips rag_enabled=0 papers by default (unless includeDisabled: true), preserves lexical-only indexes, reports per-file outcomes, and marks an external rag write.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['storage', 'reclaim'],
-      summary: 'Preview or execute safe RAG and MinerU cache storage reclamation',
-      supportsJsonl: true,
-    },
-    handler: (ctx, input) => reclaimStorage(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-]);
-
-const STORAGE_GOVERNANCE_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'audit_storage',
-    domain: 'storageGovernance',
-    method: 'auditStorage',
-    writeClass: 'read',
-    annotations: STORAGE_GOVERNANCE_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: STORAGE_GOVERNANCE_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: AUDIT_STORAGE_SCHEMA,
-  },
-  {
-    name: 'reclaim_storage',
-    domain: 'storageGovernance',
-    method: 'reclaimStorage',
-    writeClass: 'C',
-    conditional: true,
-    annotations: STORAGE_GOVERNANCE_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: STORAGE_GOVERNANCE_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: RECLAIM_STORAGE_SCHEMA,
-  },
-]);
+const { operationDefinitions: STORAGE_GOVERNANCE_OPERATION_DEFINITIONS, toolDefinitions: STORAGE_GOVERNANCE_TOOL_DEFINITIONS } = bindDomainOperations('storageGovernance', {
+  "audit_storage": (ctx, input) => auditStorage(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "reclaim_storage": (ctx, input) => reclaimStorage(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+});
 
 module.exports = {
   AUDIT_STORAGE_SCHEMA,

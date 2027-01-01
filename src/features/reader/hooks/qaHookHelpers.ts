@@ -12,10 +12,8 @@ import type {
   PositionedMineruBlock,
   QaModelPreset,
   QaRetrievalStep,
-  QaRetrievalTrace,
   QaSessionScopeType,
   QaSessionSearchHit,
-  QaSynthesisChapterProgress,
   ReaderQaScopeMode,
   ReaderSettings,
   SummaryBlockInput,
@@ -42,16 +40,13 @@ import {
   updateQaSession,
 } from '../documentReaderShared';
 import { formatQaContextStatus } from '../readerQaContext';
-import { readerQaStreamStore } from '../readerAssistantSidebarProps';
-import {
-  mergeRetrievalMetaIntoTrace,
-  type RagRetrievalTraceMetadata,
-} from '../readerRag';
-import {
-  buildSynthesisChapterProgressTrace,
-  upsertSynthesisChapterProgress,
-} from '../longDocQaHelpers';
 import type { ReaderTabState } from './readerTabContext';
+
+export {
+  createQaAdaptiveStreamTracker,
+  enrichCitationsWithRequestAttachmentSnapshot,
+  type QaRequestAttachmentSnapshot,
+} from './qaAdaptiveStreamTracker';
 
 export {
   applyLockedSectionToQaPayload, buildLockedSectionPrefix, dedupeRagChunksAgainstLockedSection,
@@ -649,134 +644,6 @@ export function formatQaSuccessStatus(params: {
       : []),
   ];
   return extras.length > 0 ? `${baseStatus} · ${extras.join(' · ')}` : baseStatus;
-}
-
-export function createQaAdaptiveStreamTracker(params: {
-  sessionId: string;
-  messageId: string;
-  fallbackQaContext: DocumentChatQaContext;
-  defaultMaxRounds: number;
-  initialRetrievalMeta?: Partial<RagRetrievalTraceMetadata>;
-  isRequestCurrent: () => boolean;
-  getAssistantMessage: () => DocumentChatMessage;
-  setAssistantMessage: (next: DocumentChatMessage) => void;
-  resetStreamedAnswer: () => void;
-}) {
-  const {
-    sessionId, messageId, fallbackQaContext, defaultMaxRounds, initialRetrievalMeta,
-    isRequestCurrent, getAssistantMessage, setAssistantMessage, resetStreamedAnswer,
-  } = params;
-
-  let currentRetrievalRound = 0;
-  let currentRetrievalMaxRounds = 0;
-  let currentRetrievalSteps: QaRetrievalStep[] = [];
-  let currentRetrievalDraftNotes: Array<{ round: number; text: string }> = [];
-  let currentChapterProgress: QaSynthesisChapterProgress[] = [];
-  let finalRetrievalTrace: QaRetrievalTrace | undefined;
-
-  const updateStreamingCitations = (
-    citations: DocumentChatCitation[],
-    qaContextPatch?: Record<string, unknown>,
-  ) => {
-    if (!isRequestCurrent()) return;
-    const current = getAssistantMessage();
-    const baseContext = current.qaContext ?? fallbackQaContext;
-    const nextQaContext = qaContextPatch ? { ...baseContext, ...qaContextPatch } : baseContext;
-    setAssistantMessage({ ...current, citations, qaContext: nextQaContext });
-    readerQaStreamStore.updateMeta(sessionId, messageId, {
-      citations,
-      retrievalCitations: citations,
-      qaContext: nextQaContext,
-    });
-  };
-
-  return {
-    onRoundStart: (round: number, maxRounds: number) => {
-      if (!isRequestCurrent()) return;
-      currentRetrievalRound = round; currentRetrievalMaxRounds = maxRounds;
-      readerQaStreamStore.updateMeta(sessionId, messageId, { retrievalRound: round, retrievalMaxRounds: maxRounds });
-    },
-    onToolStep: (step: QaRetrievalStep) => {
-      if (!isRequestCurrent()) return;
-      const index = currentRetrievalSteps.findIndex((item) => item.id === step.id && item.round === step.round);
-      currentRetrievalSteps = index < 0 ? [...currentRetrievalSteps, step]
-        : currentRetrievalSteps.map((item, idx) => (idx === index ? step : item));
-      readerQaStreamStore.updateMeta(sessionId, messageId, {
-        retrievalSteps: currentRetrievalSteps, retrievalActiveTool: step.status === 'running' ? step.tool : null,
-      });
-    },
-    onSynthesisChapterProgress: (event: QaSynthesisChapterProgress) => {
-      if (!isRequestCurrent()) return;
-      currentChapterProgress = upsertSynthesisChapterProgress(currentChapterProgress, event);
-      const liveTrace = mergeRetrievalMetaIntoTrace(
-        buildSynthesisChapterProgressTrace({
-          existingTrace: finalRetrievalTrace, round: currentRetrievalRound,
-          maxRounds: currentRetrievalMaxRounds, steps: currentRetrievalSteps,
-          roundNotes: currentRetrievalDraftNotes,
-          evidenceCount: getAssistantMessage().citations?.length ?? 0,
-          event, chapterProgress: currentChapterProgress,
-        }),
-        initialRetrievalMeta,
-      );
-      readerQaStreamStore.updateMeta(sessionId, messageId, {
-        retrievalRound: event.chapterIndex, retrievalMaxRounds: event.totalChapters, retrievalTrace: liveTrace,
-      });
-    },
-    onCitationsSnapshot: updateStreamingCitations,
-    onDraftTextToStep: (round: number, text: string) => {
-      if (!isRequestCurrent()) return;
-      currentRetrievalDraftNotes = [...currentRetrievalDraftNotes, { round, text: text.slice(0, 400) }];
-      const draftTrace: QaRetrievalTrace = mergeRetrievalMetaIntoTrace({
-        ...(finalRetrievalTrace ?? {
-          mode: 'adaptive',
-          roundsUsed: currentRetrievalRound || round,
-          maxRounds: currentRetrievalMaxRounds || defaultMaxRounds,
-          toolCallCount: currentRetrievalSteps.length,
-          totalEvidenceCount: getAssistantMessage().citations?.length ?? 0,
-          totalDurationMs: 0,
-          steps: currentRetrievalSteps,
-          roundNotes: [],
-        }),
-        steps: currentRetrievalSteps,
-        roundNotes: currentRetrievalDraftNotes,
-        ...(currentChapterProgress.length > 0 ? { chapterProgress: currentChapterProgress } : {}),
-      }, initialRetrievalMeta);
-      resetStreamedAnswer();
-      readerQaStreamStore.update(sessionId, messageId, '', {
-        retrievalDraftNotes: currentRetrievalDraftNotes,
-        retrievalTrace: draftTrace,
-      });
-    },
-    onRetrievalDone: ({
-      finalCitations,
-      retrievalTrace,
-      fallbackReason,
-      provenanceSummary,
-    }: {
-      finalCitations?: DocumentChatCitation[];
-      retrievalTrace?: QaRetrievalTrace;
-      fallbackReason?: string;
-      provenanceSummary?: QaRetrievalTrace['provenanceSummary'];
-    }) => {
-      if (!isRequestCurrent()) return;
-      if (finalCitations) updateStreamingCitations(finalCitations);
-      if (retrievalTrace) {
-        finalRetrievalTrace = mergeRetrievalMetaIntoTrace({
-          ...retrievalTrace,
-          ...(fallbackReason ? { fallbackReason } : {}),
-          ...(provenanceSummary ? { provenanceSummary } : {}),
-          ...(currentChapterProgress.length > 0 ? { chapterProgress: currentChapterProgress } : {}),
-        }, initialRetrievalMeta);
-        setAssistantMessage({ ...getAssistantMessage(), retrievalTrace: finalRetrievalTrace });
-        readerQaStreamStore.updateMeta(sessionId, messageId, {
-          retrievalTrace: finalRetrievalTrace,
-          retrievalSteps: finalRetrievalTrace.steps,
-          retrievalRound: finalRetrievalTrace.roundsUsed,
-          retrievalMaxRounds: finalRetrievalTrace.maxRounds,
-        });
-      }
-    },
-  };
 }
 
 const qaSessionPersistenceQueues = new Map<string, Promise<void>>();

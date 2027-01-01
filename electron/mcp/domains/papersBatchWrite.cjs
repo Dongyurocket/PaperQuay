@@ -1,9 +1,11 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 const fs = require('node:fs');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { UPDATABLE_PAPER_FIELDS } = require('../../backend/paperMetadataFields.cjs');
-const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, } = require('../../core/operationCatalog.cjs');
 const {
   cleanString,
   isVersionRequiredWrite,
@@ -410,66 +412,13 @@ function setCategoryRagEnabled(service, {
   };
 }
 
-const SET_CATEGORY_RAG_ENABLED_SCHEMA = {
-  type: 'object',
-  required: ['categoryId', 'ragEnabled'],
-  properties: {
-    categoryId: {
-      type: 'string',
-      description: 'Non-system category ID (includes all descendant categories).',
-    },
-    ragEnabled: {
-      type: 'boolean',
-      description: 'true to include all papers in the category subtree in RAG; false to exclude them losslessly.',
-    },
-    expectedUpdatedAt: {
-      type: ['number', 'object'],
-      description: 'Optional version snapshot (single number or { [paperId]: updatedAt }) required in strict parallel mode.',
-    },
-    allowWhileAppRunning: {
-      type: 'boolean',
-      default: false,
-      description: 'Allow a checked parallel write while PaperQuay desktop is running (default false).',
-    },
-  },
-};
+const SET_CATEGORY_RAG_ENABLED_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'set_category_rag_enabled').inputSchema;
 
-const SET_CATEGORY_RAG_ENABLED_OPERATION = defineOperation({
-  operationId: 'category.set_rag_enabled',
-  domain: 'papersWrite',
-  readOnly: false,
-  writeClass: 'B',
-  inputSchema: SET_CATEGORY_RAG_ENABLED_SCHEMA,
-  mcpMeta: {
-    name: 'set_category_rag_enabled',
-    description:
-      'Losslessly toggle RAG membership (ragEnabled) for every paper in a non-system category and all its descendant categories in a single transaction, preserving existing RAG indexes and returning sharedPaperCount.',
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    profiles: ['full'],
-  },
-  cliMeta: {
-    path: ['category', 'rag'],
-    summary: 'Toggle RAG membership for a category subtree in one transaction',
-    supportsJsonl: false,
-  },
-  handler: (ctx, input) => setCategoryRagEnabled(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+const { operationDefinitions: categoryOperations, toolDefinitions: categoryTools } = bindDomainOperations('papersWrite', {
+  "set_category_rag_enabled": (ctx, input) => setCategoryRagEnabled(ctx.service, /** @type {Record<string, any>} */ (input || {})),
 });
-
-const SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION = Object.freeze({
-  name: 'set_category_rag_enabled',
-  domain: 'papersWrite',
-  method: 'setCategoryRagEnabled',
-  writeClass: 'B',
-  conditional: true,
-  annotations: SET_CATEGORY_RAG_ENABLED_OPERATION.mcpMeta.annotations,
-  description: SET_CATEGORY_RAG_ENABLED_OPERATION.mcpMeta.description,
-  inputSchema: SET_CATEGORY_RAG_ENABLED_SCHEMA,
-});
+const [SET_CATEGORY_RAG_ENABLED_OPERATION] = categoryOperations;
+const SET_CATEGORY_RAG_ENABLED_TOOL_DEFINITION = Object.freeze(categoryTools[0]);
 
 module.exports = {
   MAX_BATCH_PAPER_MUTATIONS,

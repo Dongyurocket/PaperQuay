@@ -50,10 +50,42 @@ export function locationAttachmentId(location?: object | null) {
 export function matchesAttachment(item: ReaderSource, source: object): boolean {
   if (item.source !== 'native-library') return true;
   const active = attachmentSource(item);
-  const { attachmentId, contentHash } = source as ReturnType<typeof attachmentSource>;
+  const candidate = source as {
+    attachmentId?: unknown;
+    contentHash?: unknown;
+    sourceRevision?: unknown;
+  };
+  const attachmentId = typeof candidate.attachmentId === 'string' && candidate.attachmentId.trim()
+    ? candidate.attachmentId.trim()
+    : undefined;
+  const contentHash = typeof candidate.contentHash === 'string' && candidate.contentHash.trim()
+    ? candidate.contentHash.trim()
+    : undefined;
+  const sourceRevision = typeof candidate.sourceRevision === 'number' && Number.isFinite(candidate.sourceRevision)
+    ? candidate.sourceRevision
+    : undefined;
+  const activeAttachmentId = typeof active.attachmentId === 'string' && active.attachmentId.trim()
+    ? active.attachmentId.trim()
+    : undefined;
+  const activeContentHash = typeof active.contentHash === 'string' && active.contentHash.trim()
+    ? active.contentHash.trim()
+    : undefined;
+  const activeSourceRevision = typeof active.sourceRevision === 'number' && Number.isFinite(active.sourceRevision)
+    ? active.sourceRevision
+    : undefined;
+
+  if (attachmentId && activeAttachmentId && attachmentId !== activeAttachmentId) {
+    return false;
+  }
+  if (contentHash && activeContentHash && contentHash !== activeContentHash) {
+    return false;
+  }
+  if (sourceRevision !== undefined && activeSourceRevision !== undefined && sourceRevision !== activeSourceRevision) {
+    return false;
+  }
+
   if (attachmentId) {
-    return attachmentId === active.attachmentId &&
-      (!contentHash || !active.contentHash || contentHash === active.contentHash);
+    return attachmentId === activeAttachmentId;
   }
   return !item.sourceRevision && item.primaryAttachmentId !== null &&
     (!item.activeAttachmentId || item.activeAttachmentId === item.primaryAttachmentId);

@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
-const { execFile, execFileSync } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 const {
   buildPromaDescription,
   computeToolNamesHash,
@@ -10,6 +10,7 @@ const {
   inspectCliEnvironment,
   inspectMcpBundleManifest,
   inspectSkillsSyncStatus,
+  previewMcpClientSyncAtomic,
   resolveBundledSkillsSourceDir,
   syncMcpClientConfigsAtomic,
   syncSkillsTargetsAtomic,
@@ -22,6 +23,8 @@ const {
   removeInstallDirFromUserPath,
   splitPathEntries,
 } = require('../cli/setupShim.cjs');
+const { DatabaseSync } = require('./nodeSqlite.cjs');
+const { loadSqliteVec } = require('../shared/sqliteVec.cjs');
 
 /** @returns {string} */
 function readAppPackageVersion() {
@@ -577,13 +580,24 @@ function buildMcpClientConfig({
 }
 
 /**
- * 同步外部 Agent 客户端 MCP 配置（供 Merge 1c 注册 IPC `mcp_sync_client_configs`）。
- * 逐目标校验路径与符号链接、写前留唯一已验证 `.bak`、原子替换，单目标失败不污损其他目标。
+ * Resolve shared MCP client sync plan used identically by both
+ * `previewMcpClientSync` and `syncMcpClientConfigs`.
+ * Strictly distinguishes `targets === undefined` (auto-detect configured clients)
+ * from explicit empty array `targets: []` (ZERO writes).
  *
  * @param {{
- *   targets?: Array<string | { configPath: string; label?: string; format?: 'proma-json' | 'mcpServers-json' | 'codex-toml' }>;
+ *   targets?: Array<string | {
+ *     id?: string;
+ *     configPath: string;
+ *     label?: string;
+ *     format?: 'proma-json' | 'mcpServers-json' | 'codex-toml';
+ *     disallowEnv?: boolean;
+ *     dropEnvBlock?: boolean;
+ *     supportsEnv?: boolean;
+ *   }>;
  *   launchMode?: 'standard' | 'env-free';
  *   allowParallelWrite?: boolean;
+ *   dropEnvBlock?: boolean;
  *   isPackaged?: boolean;
  *   execPath?: string;
  *   resourcesPath?: string;
@@ -595,10 +609,11 @@ function buildMcpClientConfig({
  *   installedEntry?: string;
  *   allowedRoots?: readonly string[];
  *   createMissing?: boolean;
+ *   expectedFingerprints?: Record<string, string>;
  *   now?: Date | number | string;
  * }} [options]
  */
-function syncMcpClientConfigs(options = {}) {
+function resolveMcpClientSyncPlan(options = {}) {
   const isPackaged = Boolean(options.isPackaged);
   const resourcesPath = options.resourcesPath ?? process.resourcesPath ?? '';
   const appPath = options.appPath || path.resolve(__dirname, '../..');
@@ -606,6 +621,17 @@ function syncMcpClientConfigs(options = {}) {
   const env = options.env || process.env;
   const platform = options.platform || process.platform;
   const allowParallelWrite = options.allowParallelWrite === true;
+
+  if (Array.isArray(options.targets) && options.targets.length === 0) {
+    return {
+      emptyExplicit: true,
+      resolvedTargets: /** @type {Array<{ id?: string; configPath: string; label?: string; format?: 'proma-json' | 'mcpServers-json' | 'codex-toml' }>} */ ([]),
+      desiredConfig: { command: '', args: /** @type {string[]} */ ([]), env: /** @type {Record<string, string>} */ ({}) },
+      description: '',
+      allowParallelWrite,
+      useEnvFree: false,
+    };
+  }
 
   let installedEntry = options.installedEntry || '';
   if (!installedEntry && shouldPrepareMcpRuntime({ env, isPackaged, dataDir })) {
@@ -649,36 +675,103 @@ function syncMcpClientConfigs(options = {}) {
   const toolNames = readRegisteredToolNames();
   const description = buildPromaDescription({ version, toolCount: toolNames.length });
 
-  const resolvedTargets = Array.isArray(options.targets) && options.targets.length > 0
+  const resolvedTargets = Array.isArray(options.targets)
     ? options.targets.map((item) => (typeof item === 'string'
       ? { configPath: item }
       : {
+        id: item?.id,
         configPath: String(item?.configPath || ''),
         label: item?.label,
         format: item?.format,
+        ...(item?.disallowEnv === true ? { disallowEnv: true } : {}),
+        ...(item?.dropEnvBlock === true ? { dropEnvBlock: true } : {}),
+        ...(item?.supportsEnv === false ? { supportsEnv: false } : {}),
       }))
     : detectExternalMcpClients({
       homeDir: options.homeDir,
       env,
       platform,
       repoRoot: isPackaged ? '' : appPath,
+      includeUnconfigured: false,
       expectedVersion: version,
       expectedToolCount: toolNames.length,
       expectedToolNames: toolNames,
       expectedEntry: clientConfig.entry,
       expectedCommand: clientConfig.command,
       expectedParallelWrite: allowParallelWrite,
+      expectedLaunchMode: useEnvFree ? 'env-free' : 'standard',
+      expectedEnvFreeLauncherPath: clientConfig.envFreeLauncher?.launcherPath || '',
     }).map((client) => ({
+      id: client.id,
       configPath: client.configPath,
       label: client.label,
       format: client.format,
     }));
 
-  return syncMcpClientConfigsAtomic({
-    targets: resolvedTargets,
+  return {
+    emptyExplicit: false,
+    resolvedTargets,
     desiredConfig,
     description,
-    allowParallelWrite: useEnvFree ? undefined : allowParallelWrite,
+    allowParallelWrite,
+    useEnvFree,
+  };
+}
+
+/**
+ * 预览外部 Agent 客户端 MCP 配置变更（共享与 `syncMcpClientConfigs` 完全一致的计算引擎），
+ * 返回逐目标 `{ id, label, configPath, action, beforeSnippet, afterSnippet, fingerprint }`，
+ * 绝不写入任何文件。
+ *
+ * @param {Parameters<typeof resolveMcpClientSyncPlan>[0]} [options]
+ */
+function previewMcpClientSync(options = {}) {
+  const plan = resolveMcpClientSyncPlan(options);
+  if (plan.emptyExplicit) {
+    return {
+      ok: true,
+      items: [],
+    };
+  }
+  return previewMcpClientSyncAtomic({
+    targets: plan.resolvedTargets,
+    desiredConfig: plan.desiredConfig,
+    description: plan.description,
+    allowParallelWrite: plan.allowParallelWrite,
+    envFree: plan.useEnvFree,
+    dropEnvBlock: options.dropEnvBlock === true,
+    allowedRoots: options.allowedRoots,
+    createMissing: options.createMissing === true,
+  });
+}
+
+/**
+ * 同步外部 Agent 客户端 MCP 配置（供 Merge 1c 注册 IPC `mcp_sync_client_configs`）。
+ * 逐目标校验路径与符号链接、可选校验预览指纹防外部并发覆写、写前留唯一已验证 `.bak`、原子替换，
+ * 单目标失败不污损其他目标；显式空数组 `targets: []` 严格执行零写入。
+ *
+ * @param {Parameters<typeof resolveMcpClientSyncPlan>[0]} [options]
+ */
+function syncMcpClientConfigs(options = {}) {
+  const plan = resolveMcpClientSyncPlan(options);
+  if (plan.emptyExplicit) {
+    return {
+      ok: true,
+      updatedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      results: [],
+    };
+  }
+
+  return syncMcpClientConfigsAtomic({
+    targets: plan.resolvedTargets,
+    desiredConfig: plan.desiredConfig,
+    description: plan.description,
+    allowParallelWrite: plan.allowParallelWrite,
+    envFree: plan.useEnvFree,
+    dropEnvBlock: options.dropEnvBlock === true,
+    expectedFingerprints: options.expectedFingerprints,
     now: options.now,
     allowedRoots: options.allowedRoots,
     createMissing: options.createMissing === true,
@@ -687,7 +780,8 @@ function syncMcpClientConfigs(options = {}) {
 
 /**
  * 同步内置 `paperquay-skills` 到本机目标目录（供 Merge 1c 注册 IPC `mcp_sync_bundled_skills`）。
- * 逐目标校验路径与符号链接、写前留唯一已验证 `.bak`、原子替换，单目标失败不污损其他目标。
+ * 逐目标校验路径与符号链接、写前留唯一已验证 `.bak`、原子替换，单目标失败不污损其他目标；
+ * 显式空数组 `targetDirs: []` 严格执行零写入。
  *
  * @param {{
  *   targetDirs?: string[];
@@ -705,6 +799,16 @@ function syncMcpClientConfigs(options = {}) {
  * }} [options]
  */
 function syncBundledSkills(options = {}) {
+  if (Array.isArray(options.targetDirs) && options.targetDirs.length === 0) {
+    return {
+      ok: true,
+      updatedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      results: [],
+    };
+  }
+
   const isPackaged = Boolean(options.isPackaged);
   const resourcesPath = options.resourcesPath ?? process.resourcesPath ?? '';
   const appPath = options.appPath || path.resolve(__dirname, '../..');
@@ -716,7 +820,7 @@ function syncBundledSkills(options = {}) {
     appPath,
     repoRoot,
   });
-  const targetDirs = Array.isArray(options.targetDirs) && options.targetDirs.length > 0
+  const targetDirs = Array.isArray(options.targetDirs)
     ? options.targetDirs
     : detectLocalSkillTargets({
       homeDir: options.homeDir,
@@ -732,6 +836,621 @@ function syncBundledSkills(options = {}) {
     allowedRoots: options.allowedRoots,
     createMissingDir: options.createMissingDir === true,
   });
+}
+
+/**
+ * Resolve a Node-capable executable and env for short-lived health probe child processes.
+ * @param {{
+ *   isPackaged: boolean;
+ *   execPath: string;
+ *   env: Record<string, string | undefined>;
+ *   clientCommand?: string;
+ * }} options
+ */
+function resolveProbeRuntime({ isPackaged, execPath, env, clientCommand = '' }) {
+  const runningUnderElectron = Boolean(process.versions?.electron);
+  if (isPackaged) {
+    const command = clientCommand || resolveInstalledCommand({ execPath, env });
+    return {
+      command,
+      env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+    };
+  }
+  if (!runningUnderElectron) {
+    return {
+      command: execPath || process.execPath,
+      env: { ...env },
+    };
+  }
+  if (clientCommand && clientCommand !== 'node' && fs.existsSync(clientCommand)) {
+    return {
+      command: clientCommand,
+      env: { ...env },
+    };
+  }
+  return {
+    command: execPath || process.execPath,
+    env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+  };
+}
+
+/**
+ * Probe 1: Run `pq doctor env --json` (or Node runtime check fallback) with bounded timeout.
+ * @param {{
+ *   isPackaged: boolean;
+ *   execPath: string;
+ *   resourcesPath: string;
+ *   appPath: string;
+ *   dataDir: string;
+ *   env: Record<string, string | undefined>;
+ *   platform: NodeJS.Platform;
+ *   timeoutMs: number;
+ *   clientCommand: string;
+ * }} options
+ */
+async function probeCliAndNodeEnv(options) {
+  const startMs = Date.now();
+  const { isPackaged, execPath, resourcesPath, appPath, dataDir, env, platform, timeoutMs, clientCommand } = options;
+  const cliEnvStatic = inspectCliEnvironment({
+    isPackaged,
+    resourcesPath,
+    appPath,
+    repoRoot: isPackaged ? '' : appPath,
+    execPath,
+    dataDir,
+    env,
+    platform,
+    probeVersion: false,
+  });
+
+  const cliEntry = cliEnvStatic.entry;
+  const nodeVersion = process.versions.node || '';
+  const nodeOk = nodeSatisfiesSqlite(nodeVersion);
+
+  if (cliEntry && fs.existsSync(cliEntry)) {
+    const runtime = resolveProbeRuntime({ isPackaged, execPath, env, clientCommand });
+    const args = [cliEntry, 'doctor', 'env', '--json', ...(dataDir ? ['--data-dir', dataDir] : [])];
+    try {
+      const stdout = await new Promise((resolve, reject) => {
+        execFile(
+          runtime.command,
+          args,
+          {
+            encoding: 'utf8',
+            timeout: timeoutMs,
+            windowsHide: true,
+            env: runtime.env,
+            maxBuffer: 2 * 1024 * 1024,
+          },
+          (error, out, errOut) => {
+            if (error) {
+              reject(new Error(String(errOut || error.message || error).trim()));
+              return;
+            }
+            resolve(String(out || ''));
+          },
+        );
+      });
+      const parsed = JSON.parse(String(stdout).trim());
+      const diag = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+      const issues = Array.isArray(diag?.issues) ? diag.issues : [];
+      const shadowers = Array.isArray(diag?.shadowers) ? diag.shadowers : [];
+      const hasError = shadowers.length > 0 || issues.some((item) => item?.severity === 'error');
+      const hasWarning = issues.length > 0;
+      const status = !nodeOk || hasError ? 'fail' : hasWarning ? 'warn' : 'pass';
+      const ok = status !== 'fail';
+      const firstHint = shadowers[0]?.reason || issues[0]?.message || '';
+      const durationMs = Math.max(0, Date.now() - startMs);
+      return {
+        id: 'env',
+        ok,
+        status,
+        durationMs,
+        summary: status === 'pass'
+          ? `Node v${nodeVersion} · pq doctor env OK`
+          : status === 'warn'
+            ? `Node v${nodeVersion} · pq CLI (${issues.length} warning)`
+            : `Node v${nodeVersion} · CLI environment error`,
+        detail: firstHint || (diag?.resolvedPathCommand
+          ? `pq resolved at ${diag.resolvedPathCommand}`
+          : `CLI entry verified at ${cliEntry}`),
+        metrics: {
+          nodeVersion,
+          nodeSatisfiesSqlite: nodeOk,
+          cliInstalled: Boolean(diag?.installed),
+          onPath: Boolean(diag?.onPath),
+          issueCount: issues.length,
+          shadowerCount: shadowers.length,
+        },
+      };
+    } catch (error) {
+      const durationMs = Math.max(0, Date.now() - startMs);
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        id: 'env',
+        ok: false,
+        status: 'fail',
+        durationMs,
+        summary: `pq doctor env failed (Node v${nodeVersion})`,
+        detail: message.slice(0, 320),
+        metrics: {
+          nodeVersion,
+          nodeSatisfiesSqlite: nodeOk,
+          cliInstalled: true,
+          onPath: Boolean(cliEnvStatic.onPath),
+        },
+      };
+    }
+  }
+
+  const durationMs = Math.max(0, Date.now() - startMs);
+  return {
+    id: 'env',
+    ok: nodeOk,
+    status: nodeOk ? 'warn' : 'fail',
+    durationMs,
+    summary: nodeOk ? `Node v${nodeVersion} OK (pq CLI entry missing)` : `Node v${nodeVersion} below 22.13`,
+    detail: nodeOk
+      ? 'node:sqlite runtime is compatible, but pq CLI entry was not found.'
+      : 'Node.js 22.13 or newer is required for node:sqlite.',
+    metrics: {
+      nodeVersion,
+      nodeSatisfiesSqlite: nodeOk,
+      cliInstalled: false,
+      onPath: Boolean(cliEnvStatic.onPath),
+    },
+  };
+}
+
+/**
+ * Probe 2: Spawn the MCP server over stdio and execute JSON-RPC `initialize` + `tools/list`.
+ * Guarantees child process termination on completion, error, or timeout.
+ * @param {{
+ *   isPackaged: boolean;
+ *   execPath: string;
+ *   entry: string;
+ *   dataDir: string;
+ *   env: Record<string, string | undefined>;
+ *   timeoutMs: number;
+ *   clientCommand: string;
+ * }} options
+ */
+async function probeMcpStdioHandshake(options) {
+  const startMs = Date.now();
+  const { isPackaged, execPath, entry, dataDir, env, timeoutMs, clientCommand } = options;
+
+  if (!entry || !fs.existsSync(entry)) {
+    return {
+      id: 'mcpHandshake',
+      ok: false,
+      status: 'fail',
+      durationMs: Math.max(0, Date.now() - startMs),
+      summary: 'MCP server entry missing',
+      detail: `Server entry not found: ${entry || '(empty)'}`,
+      metrics: {
+        toolCount: null,
+        serverVersion: null,
+        protocolVersion: null,
+      },
+    };
+  }
+
+  const runtime = resolveProbeRuntime({ isPackaged, execPath, env, clientCommand });
+  const spawnArgs = [entry, ...(dataDir ? ['--data-dir', dataDir] : [])];
+  const spawnEnv = {
+    ...runtime.env,
+    PAPERQUAY_MCP_WRITE: 'off',
+  };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdoutBuffer = '';
+    let stderrText = '';
+    /** @type {any} */
+    let initResult = null;
+    /** @type {any} */
+    let toolsResult = null;
+
+    const child = spawn(runtime.command, spawnArgs, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: spawnEnv,
+      windowsHide: true,
+    });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      try { child.stdin?.end(); } catch {}
+      try {
+        if (!child.killed) child.kill();
+      } catch {}
+    };
+
+    /**
+     * @param {{ ok: boolean; status: 'pass' | 'warn' | 'fail'; summary: string; detail: string; metrics?: Record<string, string | number | boolean | null> }} payload
+     */
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        id: 'mcpHandshake',
+        durationMs: Math.max(0, Date.now() - startMs),
+        ...payload,
+      });
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        ok: false,
+        status: 'fail',
+        summary: `MCP handshake timed out (${timeoutMs}ms)`,
+        detail: stderrText.trim().slice(0, 320) || 'No JSON-RPC initialize / tools/list response within timeout.',
+        metrics: {
+          toolCount: null,
+          serverVersion: null,
+          protocolVersion: null,
+        },
+      });
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.on('error', (error) => {
+      finish({
+        ok: false,
+        status: 'fail',
+        summary: 'Failed to spawn MCP server',
+        detail: error instanceof Error ? error.message : String(error),
+        metrics: {
+          toolCount: null,
+          serverVersion: null,
+          protocolVersion: null,
+        },
+      });
+    });
+
+    child.stderr?.on('data', (chunk) => {
+      if (stderrText.length < 4096) {
+        stderrText += String(chunk);
+      }
+    });
+
+    child.stdout?.on('data', (chunk) => {
+      stdoutBuffer += String(chunk);
+      let newlineIdx = stdoutBuffer.indexOf('\n');
+      while (newlineIdx >= 0) {
+        const line = stdoutBuffer.slice(0, newlineIdx).trim();
+        stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+        newlineIdx = stdoutBuffer.indexOf('\n');
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg?.id === 1) {
+            if (msg.error) {
+              finish({
+                ok: false,
+                status: 'fail',
+                summary: 'MCP initialize returned error',
+                detail: String(msg.error.message || JSON.stringify(msg.error)),
+                metrics: { toolCount: null, serverVersion: null, protocolVersion: null },
+              });
+              return;
+            }
+            initResult = msg.result || {};
+          } else if (msg?.id === 2) {
+            if (msg.error) {
+              finish({
+                ok: false,
+                status: 'fail',
+                summary: 'MCP tools/list returned error',
+                detail: String(msg.error.message || JSON.stringify(msg.error)),
+                metrics: { toolCount: null, serverVersion: null, protocolVersion: null },
+              });
+              return;
+            }
+            toolsResult = msg.result || {};
+          }
+        } catch {
+          // Ignore non-JSON lines on stdout.
+        }
+      }
+
+      if (initResult && toolsResult) {
+        const tools = Array.isArray(toolsResult.tools) ? toolsResult.tools : [];
+        const serverVersion = typeof initResult?.serverInfo?.version === 'string'
+          ? initResult.serverInfo.version
+          : null;
+        const protocolVersion = typeof initResult?.protocolVersion === 'string'
+          ? initResult.protocolVersion
+          : null;
+        finish({
+          ok: tools.length > 0,
+          status: tools.length > 0 ? 'pass' : 'warn',
+          summary: `MCP${serverVersion ? ` v${serverVersion}` : ''} · ${tools.length} tools`,
+          detail: `JSON-RPC initialize (${protocolVersion || 'ok'}) + tools/list succeeded (${tools.length} tools).`,
+          metrics: {
+            toolCount: tools.length,
+            serverVersion,
+            protocolVersion,
+          },
+        });
+      }
+    });
+
+    child.on('exit', (code, signal) => {
+      if (!settled) {
+        finish({
+          ok: false,
+          status: 'fail',
+          summary: `MCP server exited early (code=${code ?? 'null'}, signal=${signal ?? 'none'})`,
+          detail: stderrText.trim().slice(0, 320) || 'MCP server closed before completing JSON-RPC handshake.',
+          metrics: {
+            toolCount: null,
+            serverVersion: null,
+            protocolVersion: null,
+          },
+        });
+      }
+    });
+
+    try {
+      const initReq = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'paperquay-health-probe', version: readAppPackageVersion() || '1.0.0' },
+        },
+      });
+      const listReq = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/list',
+        params: {},
+      });
+      child.stdin?.write(`${initReq}\n${listReq}\n`);
+    } catch (writeError) {
+      finish({
+        ok: false,
+        status: 'fail',
+        summary: 'Failed to send MCP handshake messages',
+        detail: writeError instanceof Error ? writeError.message : String(writeError),
+        metrics: { toolCount: null, serverVersion: null, protocolVersion: null },
+      });
+    }
+  });
+}
+
+/**
+ * Probe 3: Verify `node:sqlite`, `sqlite-vec` extension loading, and read-only
+ * database reachability inside the configured `dataDir`.
+ * @param {{ dataDir: string; timeoutMs: number }} options
+ */
+function probeStorageAndSqliteVec({ dataDir, timeoutMs }) {
+  const startMs = Date.now();
+  /** @type {string | null} */
+  let sqliteVersion = null;
+  /** @type {string | null} */
+  let vecVersion = null;
+
+  try {
+    const memDb = new DatabaseSync(':memory:', { allowExtension: true });
+    try {
+      const verRow = /** @type {{ v?: string } | undefined} */ (memDb.prepare('SELECT sqlite_version() AS v').get());
+      sqliteVersion = typeof verRow?.v === 'string' ? verRow.v : null;
+      memDb.enableLoadExtension(true);
+      try {
+        loadSqliteVec(memDb);
+      } finally {
+        memDb.enableLoadExtension(false);
+      }
+      const vecRow = /** @type {{ v?: string } | undefined} */ (memDb.prepare('SELECT vec_version() AS v').get());
+      vecVersion = typeof vecRow?.v === 'string' ? vecRow.v : null;
+    } finally {
+      try { memDb.close(); } catch {}
+    }
+  } catch (error) {
+    return {
+      id: 'storage',
+      ok: false,
+      status: 'fail',
+      durationMs: Math.max(0, Date.now() - startMs),
+      summary: sqliteVersion
+        ? `SQLite ${sqliteVersion} · sqlite-vec load failed`
+        : 'SQLite / sqlite-vec unavailable',
+      detail: error instanceof Error ? error.message : String(error),
+      metrics: {
+        sqliteVersion,
+        vecVersion,
+        dataDirExists: Boolean(dataDir && fs.existsSync(dataDir)),
+        libraryDbReadable: false,
+        notesDbReadable: false,
+        ragDbReadable: false,
+      },
+    };
+  }
+
+  const dataDirExists = Boolean(dataDir && fs.existsSync(dataDir));
+  const dbTimeout = Math.min(timeoutMs, 2500);
+  const probeReadOnlyDb = (fileName) => {
+    if (!dataDirExists) return { present: false, readable: false, error: null };
+    const fullPath = path.join(dataDir, fileName);
+    if (!fs.existsSync(fullPath)) return { present: false, readable: false, error: null };
+    try {
+      const db = new DatabaseSync(fullPath, { readOnly: true, timeout: dbTimeout });
+      try {
+        db.prepare('SELECT 1 AS ok').get();
+      } finally {
+        db.close();
+      }
+      return { present: true, readable: true, error: null };
+    } catch (error) {
+      return {
+        present: true,
+        readable: false,
+        error: `${fileName}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  };
+
+  const libraryRes = probeReadOnlyDb('paperquay-library.sqlite');
+  const notesRes = probeReadOnlyDb('paperquay-notes.sqlite');
+  const ragRes = probeReadOnlyDb('paperquay-rag.sqlite');
+  const dbErrors = [libraryRes.error, notesRes.error, ragRes.error].filter(Boolean);
+  const presentCount = [libraryRes, notesRes, ragRes].filter((r) => r.present).length;
+  const readableCount = [libraryRes, notesRes, ragRes].filter((r) => r.readable).length;
+  const durationMs = Math.max(0, Date.now() - startMs);
+
+  if (dbErrors.length > 0) {
+    return {
+      id: 'storage',
+      ok: false,
+      status: 'fail',
+      durationMs,
+      summary: `SQLite ${sqliteVersion} · sqlite-vec ${vecVersion} · DB error`,
+      detail: dbErrors.join('; '),
+      metrics: {
+        sqliteVersion,
+        vecVersion,
+        dataDirExists,
+        libraryDbReadable: libraryRes.readable,
+        notesDbReadable: notesRes.readable,
+        ragDbReadable: ragRes.readable,
+      },
+    };
+  }
+
+  if (!dataDirExists) {
+    return {
+      id: 'storage',
+      ok: false,
+      status: 'warn',
+      durationMs,
+      summary: `SQLite ${sqliteVersion} · sqlite-vec ${vecVersion} · dataDir missing`,
+      detail: `Configured dataDir does not exist yet: ${dataDir || '(empty)'}`,
+      metrics: {
+        sqliteVersion,
+        vecVersion,
+        dataDirExists,
+        libraryDbReadable: false,
+        notesDbReadable: false,
+        ragDbReadable: false,
+      },
+    };
+  }
+
+  return {
+    id: 'storage',
+    ok: true,
+    status: 'pass',
+    durationMs,
+    summary: `SQLite ${sqliteVersion} · sqlite-vec ${vecVersion}`,
+    detail: presentCount > 0
+      ? `Verified ${readableCount}/${presentCount} SQLite database(s) read-only in ${dataDir}.`
+      : `SQLite & sqlite-vec ready; dataDir reachable (${dataDir}).`,
+    metrics: {
+      sqliteVersion,
+      vecVersion,
+      dataDirExists,
+      libraryDbReadable: libraryRes.readable,
+      notesDbReadable: notesRes.readable,
+      ragDbReadable: ragRes.readable,
+    },
+  };
+}
+
+/**
+ * Layered live self-test for Agent Integration Settings (`mcp_run_health_probe`).
+ * Returns 3 distinct probe rows with timing & actionable details:
+ * 1. `env`: `pq doctor env --json` / Node runtime check
+ * 2. `mcpHandshake`: real MCP stdio `initialize` + `tools/list`
+ * 3. `storage`: SQLite & `sqlite-vec` reachability against `dataDir`
+ *
+ * @param {{
+ *   isPackaged?: boolean;
+ *   execPath?: string;
+ *   resourcesPath?: string;
+ *   appPath?: string;
+ *   dataDir?: string;
+ *   env?: Record<string, string | undefined>;
+ *   platform?: NodeJS.Platform;
+ *   installedEntry?: string;
+ *   timeoutMs?: number;
+ * }} [options]
+ */
+async function runMcpHealthProbe(options = {}) {
+  const startedAt = Date.now();
+  const isPackaged = Boolean(options.isPackaged);
+  const resourcesPath = options.resourcesPath ?? process.resourcesPath ?? '';
+  const appPath = options.appPath || path.resolve(__dirname, '../..');
+  const execPath = options.execPath ?? process.execPath;
+  const dataDir = options.dataDir || '';
+  const env = options.env || process.env;
+  const platform = options.platform || process.platform;
+  const timeoutMs = Math.min(30_000, Math.max(500, Number(options.timeoutMs) || 5000));
+
+  let installedEntry = options.installedEntry || '';
+  if (!installedEntry && shouldPrepareMcpRuntime({ env, isPackaged, dataDir })) {
+    try {
+      const prepared = prepareMcpRuntimeDirectory({
+        resourcesPath,
+        targetDir: path.join(dataDir, 'mcp-runtime'),
+      });
+      if (prepared.prepared) installedEntry = prepared.entry;
+    } catch {
+      // Fall back to standard layout resolution.
+    }
+  }
+
+  const clientConfig = buildMcpClientConfig({
+    isPackaged,
+    execPath,
+    resourcesPath,
+    appPath,
+    dataDir,
+    env,
+    platform,
+    installedEntry,
+  });
+
+  const [envProbe, mcpHandshakeProbe] = await Promise.all([
+    probeCliAndNodeEnv({
+      isPackaged,
+      execPath,
+      resourcesPath,
+      appPath,
+      dataDir,
+      env,
+      platform,
+      timeoutMs,
+      clientCommand: clientConfig.command,
+    }),
+    probeMcpStdioHandshake({
+      isPackaged,
+      execPath,
+      entry: clientConfig.entry,
+      dataDir,
+      env,
+      timeoutMs,
+      clientCommand: clientConfig.command,
+    }),
+  ]);
+  const storageProbe = probeStorageAndSqliteVec({ dataDir, timeoutMs });
+
+  const rows = [envProbe, mcpHandshakeProbe, storageProbe];
+  const totalDurationMs = Math.max(0, Date.now() - startedAt);
+  return {
+    ok: rows.every((row) => row.ok),
+    checkedAt: new Date().toISOString(),
+    totalDurationMs,
+    probes: {
+      env: envProbe,
+      mcpHandshake: mcpHandshakeProbe,
+      storage: storageProbe,
+    },
+    rows,
+  };
 }
 
 /**
@@ -1037,7 +1756,10 @@ function updateCliPathRegistration(options) {
  * @param {{
  *   app?: { isPackaged?: boolean, getAppPath?: () => string, getVersion?: () => string },
  *   appPaths?: { dataDir?: string },
- *   appSettings?: { getPublic?: () => { settings?: { mcpAllowParallelWrite?: boolean } }, getPublicSettings?: () => { settings?: { mcpAllowParallelWrite?: boolean } } },
+ *   appSettings?: {
+ *     getPublic?: () => { settings?: { mcpAllowParallelWrite?: boolean, mcpCustomSkillDirs?: string[] } },
+ *     getPublicSettings?: () => { settings?: { mcpAllowParallelWrite?: boolean, mcpCustomSkillDirs?: string[] } },
+ *   },
  *   probeSystemNode?: () => Promise<SystemNodeProbeResult>,
  * }} context
  */
@@ -1148,6 +1870,7 @@ function createMcpClientConfigCommands({ app, appPaths, appSettings, probeSystem
           env: process.env,
           platform: process.platform,
           repoRoot: isPackaged ? '' : appPath,
+          includeUnconfigured: true,
           expectedVersion: currentVersion,
           expectedToolCount: expectedToolNames.length,
           expectedToolNames,
@@ -1155,6 +1878,7 @@ function createMcpClientConfigCommands({ app, appPaths, appSettings, probeSystem
           expectedEntry: baseConfig.entry,
           expectedCommand: baseConfig.command,
           expectedParallelWrite: mcpAllowParallelWrite,
+          expectedEnvFreeLauncherPath: baseConfig.envFreeLauncher?.launcherPath || '',
         });
       } catch {
         detectedClients = [];
@@ -1168,6 +1892,7 @@ function createMcpClientConfigCommands({ app, appPaths, appSettings, probeSystem
       });
       const skillsStatus = inspectSkillsSyncStatus({
         sourceDir: skillsSourceDir,
+        extraTargetDirs: publicSettings?.settings?.mcpCustomSkillDirs,
         env: process.env,
         repoRoot: isPackaged ? '' : appPath,
         version: currentVersion,
@@ -1193,12 +1918,14 @@ module.exports = {
   clearSystemNodeProbeCache,
   createMcpClientConfigCommands,
   nodeSatisfiesSqlite,
+  previewMcpClientSync,
   probeSystemNodeCachedAsync,
   probeSystemNodePath,
   probeSystemNodePathAsync,
   prepareMcpRuntimeDirectory,
   resolveInstalledCommand,
   resolveMcpRuntimeMount,
+  runMcpHealthProbe,
   shouldPrepareMcpRuntime,
   syncBundledSkills,
   syncMcpClientConfigs,

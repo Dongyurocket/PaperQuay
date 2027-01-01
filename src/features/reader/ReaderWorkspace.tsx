@@ -288,6 +288,7 @@ interface ReaderWorkspaceProps {
 }
 
 const NOOP_PDF_BLOCK_HOVER = () => undefined;
+const PDF_COMPARE_SYNC_PENDING_TIMEOUT_MS = 2500;
 
 export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: boolean; exitControl?: ReactNode }) {
   const l = useLocaleText();
@@ -393,9 +394,6 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
   const handleLeftPageCountChange = useCallback((count: number) => {
     onPdfPageCountChange?.(count, leftPdfSource, leftPdfData);
   }, [leftPdfData, leftPdfSource, onPdfPageCountChange]);
-  const handleLeftDocumentErrorChange = useCallback((error: string) => {
-    onPdfDocumentErrorChange?.(error, leftPdfSource);
-  }, [leftPdfSource, onPdfDocumentErrorChange]);
   useEffect(() => {
     if (originalUnavailable) {
       onPdfPageCountChange?.(0, null, null);
@@ -466,26 +464,80 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     [onTextSelect],
   );
 
-  // PDF 对照模式：左右两栏按页码（1-based）双向同步。
-  // 规则：只有页码发生变化才向对方发送同步信号，且目标页与对端当前页相同则跳过，天然避免回环。
+  // PDF 对照模式：左右两栏按页码（1-based）及页内比例双向同步。
+  // 规则：只有页码发生变化才向对方发送同步信号，且目标页与对端当前页相同则跳过，天然避免回环；
+  // 同步令牌自带超时释放与错误清理，避免一侧几何未就绪或加载失败时长期锁死同步。
   const [pdfCompareSyncEnabled, setPdfCompareSyncEnabled] = useState(!currentDocument.activeAttachmentId);
-  const [leftPageSyncSignal, setLeftPageSyncSignal] = useState<{ context: string; page: number; token: number } | null>(null);
-  const [rightPageSyncSignal, setRightPageSyncSignal] = useState<{ context: string; page: number; token: number } | null>(null);
+  const [leftPageSyncSignal, setLeftPageSyncSignal] = useState<{ context: string; page: number; pageOffsetRatio?: number; token: number } | null>(null);
+  const [rightPageSyncSignal, setRightPageSyncSignal] = useState<{ context: string; page: number; pageOffsetRatio?: number; token: number } | null>(null);
   const lastLeftPageRef = useRef<number | null>(null);
   const lastRightPageRef = useRef<number | null>(null);
+  const lastLeftPageOffsetRatioRef = useRef<number | undefined>(pdfScrollPosition?.pageOffsetRatio);
+  const lastRightPageOffsetRatioRef = useRef<number | undefined>(undefined);
   const pendingRightPageSyncTokenRef = useRef<number | null>(null);
   const pendingLeftPageSyncTokenRef = useRef<number | null>(null);
+  const pendingRightPageSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingLeftPageSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pageSyncTokenRef = useRef(0);
   const pdfCompareContextRef = useRef('');
   const pdfCompareWorkspaceRef = useRef('');
   const pdfScrollPageRef = useRef(pdfScrollPosition?.page);
   pdfScrollPageRef.current = pdfScrollPosition?.page;
+  const pdfScrollPageOffsetRatioRef = useRef(pdfScrollPosition?.pageOffsetRatio);
+  pdfScrollPageOffsetRatioRef.current = pdfScrollPosition?.pageOffsetRatio;
   const pdfCompareContextKey = [
     currentDocument.workspaceId,
     leftPageSyncContext,
     translatedPdfPath,
   ].join('\u0000');
   const rightPageSyncContext = translatedPdfPath ? `local:${translatedPdfPath}` : '';
+
+  const clearPendingRightSync = useCallback(() => {
+    if (pendingRightPageSyncTimerRef.current !== null) {
+      globalThis.clearTimeout(pendingRightPageSyncTimerRef.current);
+      pendingRightPageSyncTimerRef.current = null;
+    }
+    pendingRightPageSyncTokenRef.current = null;
+  }, []);
+
+  const clearPendingLeftSync = useCallback(() => {
+    if (pendingLeftPageSyncTimerRef.current !== null) {
+      globalThis.clearTimeout(pendingLeftPageSyncTimerRef.current);
+      pendingLeftPageSyncTimerRef.current = null;
+    }
+    pendingLeftPageSyncTokenRef.current = null;
+  }, []);
+
+  const armPendingRightSync = useCallback((token: number) => {
+    if (pendingRightPageSyncTimerRef.current !== null) {
+      globalThis.clearTimeout(pendingRightPageSyncTimerRef.current);
+    }
+    pendingRightPageSyncTokenRef.current = token;
+    pendingRightPageSyncTimerRef.current = globalThis.setTimeout(() => {
+      pendingRightPageSyncTimerRef.current = null;
+      if (pendingRightPageSyncTokenRef.current === token) {
+        pendingRightPageSyncTokenRef.current = null;
+      }
+    }, PDF_COMPARE_SYNC_PENDING_TIMEOUT_MS);
+  }, []);
+
+  const armPendingLeftSync = useCallback((token: number) => {
+    if (pendingLeftPageSyncTimerRef.current !== null) {
+      globalThis.clearTimeout(pendingLeftPageSyncTimerRef.current);
+    }
+    pendingLeftPageSyncTokenRef.current = token;
+    pendingLeftPageSyncTimerRef.current = globalThis.setTimeout(() => {
+      pendingLeftPageSyncTimerRef.current = null;
+      if (pendingLeftPageSyncTokenRef.current === token) {
+        pendingLeftPageSyncTokenRef.current = null;
+      }
+    }, PDF_COMPARE_SYNC_PENDING_TIMEOUT_MS);
+  }, []);
+
+  useEffect(() => () => {
+    clearPendingRightSync();
+    clearPendingLeftSync();
+  }, [clearPendingLeftSync, clearPendingRightSync]);
 
   useEffect(() => {
     const workspaceChanged = pdfCompareWorkspaceRef.current !== currentDocument.workspaceId;
@@ -494,26 +546,50 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     const initialPage = workspaceChanged
       ? pdfScrollPageRef.current ?? 1
       : lastLeftPageRef.current ?? pdfScrollPageRef.current ?? 1;
+    const initialPageOffsetRatio = workspaceChanged
+      ? pdfScrollPageOffsetRatioRef.current
+      : lastLeftPageOffsetRatioRef.current ?? pdfScrollPageOffsetRatioRef.current;
     lastLeftPageRef.current = initialPage;
+    lastLeftPageOffsetRatioRef.current = initialPageOffsetRatio;
     lastRightPageRef.current = null;
+    lastRightPageOffsetRatioRef.current = undefined;
 
     setLeftPageSyncSignal(null);
     setRightPageSyncSignal(null);
-    pendingLeftPageSyncTokenRef.current = null;
+    clearPendingLeftSync();
 
     if (pdfCompareMode && pdfCompareSyncEnabled && leftPageSyncContext && rightPageSyncContext) {
       pageSyncTokenRef.current += 1;
-      pendingRightPageSyncTokenRef.current = pageSyncTokenRef.current;
-      setRightPageSyncSignal({ context: rightPageSyncContext, page: initialPage, token: pageSyncTokenRef.current });
+      const token = pageSyncTokenRef.current;
+      armPendingRightSync(token);
+      setRightPageSyncSignal({
+        context: rightPageSyncContext,
+        page: initialPage,
+        ...(initialPageOffsetRatio !== undefined ? { pageOffsetRatio: initialPageOffsetRatio } : {}),
+        token,
+      });
     } else {
-      pendingRightPageSyncTokenRef.current = null;
+      clearPendingRightSync();
     }
-  }, [currentDocument.workspaceId, pdfCompareMode, pdfCompareContextKey, pdfCompareSyncEnabled, leftPageSyncContext, rightPageSyncContext]);
+  }, [
+    armPendingRightSync,
+    clearPendingLeftSync,
+    clearPendingRightSync,
+    currentDocument.workspaceId,
+    pdfCompareMode,
+    pdfCompareContextKey,
+    pdfCompareSyncEnabled,
+    leftPageSyncContext,
+    rightPageSyncContext,
+  ]);
 
   const handleLeftPdfPageChange = useCallback(
-    (page: number) => {
+    (page: number, pageOffsetRatio?: number) => {
       const pageChanged = page !== lastLeftPageRef.current;
       lastLeftPageRef.current = page;
+      if (pageOffsetRatio !== undefined) {
+        lastLeftPageOffsetRatioRef.current = pageOffsetRatio;
+      }
 
       if (!pdfCompareMode || !pdfCompareSyncEnabled || !pageChanged || !rightPageSyncContext || pendingLeftPageSyncTokenRef.current !== null) {
         return;
@@ -524,17 +600,49 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
       }
 
       pageSyncTokenRef.current += 1;
-      pendingRightPageSyncTokenRef.current = pageSyncTokenRef.current;
-      setRightPageSyncSignal({ context: rightPageSyncContext, page, token: pageSyncTokenRef.current });
+      const token = pageSyncTokenRef.current;
+      const ratio = pageOffsetRatio ?? lastLeftPageOffsetRatioRef.current;
+      armPendingRightSync(token);
+      setRightPageSyncSignal({
+        context: rightPageSyncContext,
+        page,
+        ...(ratio !== undefined ? { pageOffsetRatio: ratio } : {}),
+        token,
+      });
     },
-    [pdfCompareMode, pdfCompareSyncEnabled, rightPageSyncContext],
+    [armPendingRightSync, pdfCompareMode, pdfCompareSyncEnabled, rightPageSyncContext],
   );
 
   const handleLeftPdfScrollPositionChange = useCallback(
     (position: PdfScrollPosition) => {
+      lastLeftPageOffsetRatioRef.current = position.pageOffsetRatio;
       onPdfScrollPositionChange(position);
     },
     [onPdfScrollPositionChange],
+  );
+
+  const handleTranslatedPdfScrollPositionChange = useCallback(
+    (position: PdfScrollPosition) => {
+      lastRightPageOffsetRatioRef.current = position.pageOffsetRatio;
+      onPdfScrollPositionChange(position);
+    },
+    [onPdfScrollPositionChange],
+  );
+
+  const handleLeftDocumentErrorChange = useCallback((error: string) => {
+    if (error.trim()) {
+      clearPendingLeftSync();
+    }
+    onPdfDocumentErrorChange?.(error, leftPdfSource);
+  }, [clearPendingLeftSync, leftPdfSource, onPdfDocumentErrorChange]);
+
+  const handleTranslatedPdfDocumentErrorChange = useCallback(
+    (error: string) => {
+      if (error.trim()) {
+        clearPendingRightSync();
+      }
+    },
+    [clearPendingRightSync],
   );
 
   const handleTranslatedPdfPageSyncApplied = useCallback((page: number, token: number) => {
@@ -542,18 +650,21 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
       return;
     }
 
-    pendingRightPageSyncTokenRef.current = null;
+    clearPendingRightSync();
     lastRightPageRef.current = page;
-  }, []);
+  }, [clearPendingRightSync]);
 
   const handleLeftPdfPageSyncApplied = useCallback((page: number, token: number) => {
     if (pendingLeftPageSyncTokenRef.current !== token) return;
-    pendingLeftPageSyncTokenRef.current = null;
+    clearPendingLeftSync();
     lastLeftPageRef.current = page;
-  }, []);
+  }, [clearPendingLeftSync]);
 
   const handleTranslatedPdfPageChange = useCallback(
-    (page: number) => {
+    (page: number, pageOffsetRatio?: number) => {
+      if (pageOffsetRatio !== undefined) {
+        lastRightPageOffsetRatioRef.current = pageOffsetRatio;
+      }
       if (
         !pdfCompareMode ||
         !pdfCompareSyncEnabled ||
@@ -574,10 +685,17 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
       }
 
       pageSyncTokenRef.current += 1;
-      pendingLeftPageSyncTokenRef.current = pageSyncTokenRef.current;
-      setLeftPageSyncSignal({ context: leftPageSyncContext, page, token: pageSyncTokenRef.current });
+      const token = pageSyncTokenRef.current;
+      const ratio = pageOffsetRatio ?? lastRightPageOffsetRatioRef.current;
+      armPendingLeftSync(token);
+      setLeftPageSyncSignal({
+        context: leftPageSyncContext,
+        page,
+        ...(ratio !== undefined ? { pageOffsetRatio: ratio } : {}),
+        token,
+      });
     },
-    [leftPageSyncContext, pdfCompareMode, pdfCompareSyncEnabled],
+    [armPendingLeftSync, leftPageSyncContext, pdfCompareMode, pdfCompareSyncEnabled],
   );
 
   return (
@@ -624,6 +742,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               hideToolbar={!immersiveVisibility.showPaneToolbars}
               blocks={blocks}
               blockById={effectiveBlockById}
+              hiddenBlockIds={props.blockReparse?.hiddenBlockIds}
+              getBlockOverrideMarkdown={props.blockReparse?.getOverrideMarkdown}
               mineruOutlineIndex={mineruOutlineIndex}
               activeBlockId={activeBlockId}
               hoveredBlockId={tabId ? null : (hoveredBlockId ?? null)}
@@ -679,7 +799,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                     attachmentId={translatedAttachmentId}
                     workspaceKey={currentDocument.workspaceId}
                     scrollPosition={props.pdfScrollPositions?.[rightPageSyncContext]}
-                    onScrollPositionChange={onPdfScrollPositionChange}
+                    onScrollPositionChange={handleTranslatedPdfScrollPositionChange}
+                    onDocumentErrorChange={handleTranslatedPdfDocumentErrorChange}
                     translatedPdfPath={translatedPdfPath}
                     fileName={selectedVariant?.title}
                     variantLabel={selectedVariant?.label}

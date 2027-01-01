@@ -10,6 +10,7 @@ const { invalidateAttachmentAvailability } = require('./libraryAttachmentAvailab
 const { cleanString } = require('./utils.cjs');
 
 const LOCK_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const RENAME_RETRY_DELAYS_MS = [40, 100, 250, 500];
 const DEFAULT_LIBRARY_ID = 'native-library';
 
 /** @type {WeakSet<object>} */
@@ -140,9 +141,33 @@ function isSubPath(root, candidate) {
   return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
-/** @param {((from: string, to: string) => Promise<unknown>) | undefined} renameFn */
-function resolveRenameFn(renameFn) {
-  return typeof renameFn === 'function' ? renameFn : fsp.rename;
+/**
+ * Wrap a rename implementation with bounded backoff retry on transient Windows/AV lock errors
+ * (`EBUSY`/`EPERM`/`EACCES`).
+ * @param {((from: string, to: string) => Promise<unknown>) | undefined} renameFn
+ * @param {number[]} [retryDelaysMs]
+ */
+function resolveRenameFn(renameFn, retryDelaysMs) {
+  const hasCustomRename = typeof renameFn === 'function';
+  const baseRename = hasCustomRename ? renameFn : fsp.rename;
+  const delays = Array.isArray(retryDelaysMs)
+    ? retryDelaysMs
+    : (hasCustomRename ? [] : RENAME_RETRY_DELAYS_MS);
+  return async function renameWithLockRetry(from, to) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await baseRename(from, to);
+      } catch (error) {
+        if (!isLockError(error) || attempt >= delays.length) {
+          throw error;
+        }
+        const delayMs = delays[attempt];
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+    }
+  };
 }
 
 /** @param {string} filePath */
@@ -392,6 +417,7 @@ async function precheckPdfRenameItem({ item, store, settings, appPaths, pathPoli
  *   scope?: Record<string, any> | null;
  *   overrideConfig?: Record<string, any> | null;
  *   renameFn?: (from: string, to: string) => Promise<unknown>;
+ *   retryDelaysMs?: number[];
  * }} options
  */
 async function applyPdfAssetNamePlan(options) {
@@ -405,10 +431,11 @@ async function applyPdfAssetNamePlan(options) {
     scope = null,
     overrideConfig = null,
     renameFn,
+    retryDelaysMs,
   } = options || {};
   if (!store || typeof store.load !== 'function') throw new Error('Library store is required');
   return withPdfAssetRenameLock(store, appPaths, async () => {
-  const runRename = resolveRenameFn(renameFn);
+  const runRename = resolveRenameFn(renameFn, retryDelaysMs);
   const activeIds = new Set(
     typeof activeRetainPdfPaperIds === 'function'
       ? (activeRetainPdfPaperIds() ?? [])

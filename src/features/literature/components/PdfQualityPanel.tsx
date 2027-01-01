@@ -10,8 +10,21 @@ import { recordPdfReview } from '../pdfQualityReview';
 import { indexStatusLabel } from '../attachmentChange';
 import AttachmentImpact from './AttachmentImpact';
 import {
-  fingerprint, openCheckpoint, pageFingerprint, paperVersion,
-  type BatchOutcomeEntry, type BatchOutcomeStatus, type InspectionPlan, type QualityPlan, type SearchPlan,
+  MAX_PERSISTED_OUTCOMES,
+  applyOutcomeSummaryUpdate,
+  createEmptyOutcomeSummary,
+  fingerprint,
+  openCheckpoint,
+  pageFingerprint,
+  paperVersion,
+  trimRecentOutcomes,
+  type BatchOutcomeEntry,
+  type BatchOutcomeStatus,
+  type BatchOutcomeSummary,
+  type InspectionPlan,
+  type InspectionSummary,
+  type QualityPlan,
+  type SearchPlan,
 } from './PdfQualityCheckpoint';
 import {
   commitLibraryAttachmentChange, getLibraryPaper, listAllLibraryPapers, previewLibraryAttachmentChange,
@@ -25,6 +38,7 @@ import type { AttachmentChangeCommitRequest, AttachmentChangePreview, Literature
 
 const row = 'flex flex-wrap items-center gap-2';
 const ALL_EXTERNAL_SOURCES: readonly ExternalPdfSourceId[] = ['doi', 'crossref', 'core'];
+export const PDF_QUALITY_BATCH_CONCURRENCY = 3;
 
 function versionLabel(version: string, l: (zh: string, en: string) => string) {
   const labels: Record<string, string> = {
@@ -35,10 +49,14 @@ function versionLabel(version: string, l: (zh: string, en: string) => string) {
   return labels[normalizePdfVersion(version)] ?? l('其他版本', 'Other version');
 }
 
-function outcomeStatusForIdentity(item: PdfIdentity): BatchOutcomeStatus {
-  if (item.status === 'consistent') return 'success';
-  if (item.status === 'insufficient') return 'failed';
+function outcomeStatusForInspectionStatus(status: PdfIdentity['status']): BatchOutcomeStatus {
+  if (status === 'consistent') return 'success';
+  if (status === 'insufficient') return 'failed';
   return 'conflict';
+}
+
+function outcomeStatusForIdentity(item: PdfIdentity): BatchOutcomeStatus {
+  return outcomeStatusForInspectionStatus(item.status);
 }
 
 function Evidence({ item }: { item: PdfIdentity }) {
@@ -144,6 +162,9 @@ function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Pr
   const [progress, setProgress] = useState('');
   const [error, setError] = useState('');
   const [ledger, setLedger] = useState<Record<string, BatchOutcomeEntry>>(() => saved?.outcomes ?? {});
+  const [outcomeSummary, setOutcomeSummary] = useState<BatchOutcomeSummary | null>(() => (
+    saved?.kind === 'inspection' && saved.outcomeSummary ? { ...saved.outcomeSummary } : null
+  ));
   const [outcomes, setOutcomes] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState<'idle' | 'running' | 'paused' | 'cancelled'>('idle');
@@ -156,12 +177,12 @@ function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Pr
   const locked = busy || phase === 'running';
   function persist(plan: QualityPlan | null) {
     setStorageIssue(!checkpoint.save(plan));
-    setSaved(plan);
+    setSaved(plan ? { ...plan } : null);
   }
 
   function recordOutcome(paperId: string, status: BatchOutcomeStatus, code: string | null, detail?: string) {
     const entry: BatchOutcomeEntry = { paperId, status, code, updatedAt: Date.now() };
-    setLedger(previous => ({ ...previous, [paperId]: entry }));
+    setLedger(previous => trimRecentOutcomes({ ...previous, [paperId]: entry }, MAX_PERSISTED_OUTCOMES) ?? {});
     if (detail !== undefined) {
       setOutcomes(previous => ({ ...previous, [paperId]: detail }));
     }
@@ -173,6 +194,7 @@ function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Pr
     task.current = null;
     persist(null);
     setLedger({});
+    setOutcomeSummary(null);
     setOutcomes({});
     setPhase('idle');
     setProgress('');
@@ -260,58 +282,183 @@ function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Pr
   }
 
   function check(papers: LiteraturePaper[], plan: InspectionPlan = {
-    kind: 'inspection', deep, papers: papers.map(paperVersion), completed: [], outcomes: {},
+    kind: 'inspection',
+    deep,
+    papers: papers.map(paperVersion),
+    completed: [],
+    completedPaperIds: [],
+    outcomes: {},
+    outcomeSummary: createEmptyOutcomeSummary(),
   }) {
-    const activeOutcomes: Record<string, BatchOutcomeEntry> = { ...(plan.outcomes ?? {}) };
-    plan.outcomes = activeOutcomes;
+    let activeOutcomes: Record<string, BatchOutcomeEntry> = trimRecentOutcomes(plan.outcomes, MAX_PERSISTED_OUTCOMES) ?? {};
+    plan.outcomes = Object.keys(activeOutcomes).length > 0 ? activeOutcomes : undefined;
     setSelection(null);
     setCandidates([]);
     setWarnings([]);
     setExternalCandidates([]);
     setExternalErrors([]);
     setExternalQueried(false);
-    let cursor = plan.completed.length;
-    setProgress(cursor + ' / ' + papers.length);
+    const indexByPaperId = new Map(papers.map((item, idx) => [item.id, idx]));
+    const completedSummaryByPaperId = new Map<string, InspectionSummary>();
+    const completedByPaperId = new Map<string, PdfIdentity>();
+    const completedIdsSet = new Set<string>();
+    const previousStatusByPaperId = new Map<string, BatchOutcomeStatus>();
+    plan.completed.forEach((summary, index) => {
+      const targetId = summary.paperId ?? papers[index]?.id;
+      if (!targetId || !indexByPaperId.has(targetId) || completedByPaperId.has(targetId)) {
+        return;
+      }
+      const targetPaper = papers[indexByPaperId.get(targetId)!];
+      completedIdsSet.add(targetId);
+      previousStatusByPaperId.set(targetId, outcomeStatusForInspectionStatus(summary.status));
+      completedSummaryByPaperId.set(targetId, { ...summary, paperId: targetId });
+      completedByPaperId.set(targetId, {
+        status: summary.status,
+        reason: summary.reason ?? null,
+        pageCount: summary.pageCount,
+        paperId: targetId,
+        attachmentId: null,
+        fileName: primaryPdf(targetPaper)?.fileName ?? '',
+        evidence: [],
+        title: null,
+        doi: null,
+        contentHash: null,
+      });
+    });
+    for (const id of plan.completedPaperIds ?? []) {
+      if (indexByPaperId.has(id)) {
+        completedIdsSet.add(id);
+      }
+    }
+    for (const [id, entry] of Object.entries(activeOutcomes)) {
+      if (indexByPaperId.has(id)) {
+        previousStatusByPaperId.set(id, entry.status);
+      }
+    }
+
+    let runningOutcomeSummary: BatchOutcomeSummary = plan.outcomeSummary
+      ? { ...plan.outcomeSummary }
+      : createEmptyOutcomeSummary();
+    if (!plan.outcomeSummary) {
+      for (const status of previousStatusByPaperId.values()) {
+        runningOutcomeSummary = applyOutcomeSummaryUpdate(runningOutcomeSummary, undefined, status);
+      }
+    }
+    plan.outcomeSummary = { ...runningOutcomeSummary };
+
+    const buildOrderedItems = (): PdfIdentity[] => {
+      const ordered: PdfIdentity[] = [];
+      for (const item of papers) {
+        const identity = completedByPaperId.get(item.id);
+        if (identity) ordered.push(identity);
+      }
+      return ordered;
+    };
+
+    const syncPlanCompleted = (): number => {
+      const orderedSummaries: InspectionSummary[] = [];
+      const orderedIds: string[] = [];
+      for (const item of papers) {
+        const summary = completedSummaryByPaperId.get(item.id);
+        if (summary) {
+          orderedSummaries.push(summary);
+          orderedIds.push(item.id);
+        } else if (completedIdsSet.has(item.id)) {
+          orderedIds.push(item.id);
+        }
+      }
+      plan.completed = orderedSummaries;
+      plan.completedPaperIds = orderedIds;
+      return orderedIds.length;
+    };
+
+    const initialCompletedCount = syncPlanCompleted();
+    setProgress(initialCompletedCount + ' / ' + papers.length);
     setDeep(plan.deep);
     setSelected(new Set(papers.map(item => item.id)));
-    setLedger(activeOutcomes);
-    if (cursor === 0) persist(plan);
-    setItems(plan.completed.map((summary, index) => ({
-      ...summary, paperId: papers[index].id, attachmentId: null, fileName: primaryPdf(papers[index])?.fileName ?? '',
-      evidence: [], title: null, doi: null, contentHash: null,
-    })));
+    setLedger({ ...activeOutcomes });
+    setOutcomeSummary({ ...runningOutcomeSummary });
+    if (initialCompletedCount === 0) persist(plan);
+    setItems(buildOrderedItems());
+
     const job: Task = { paused: false, async run(active) {
-      while (cursor < papers.length && !job.paused) {
-        const current = papers[cursor];
-        await verifyPlan(current);
-        if (!active()) return;
-        const result = await inspectPdfIdentity({ paperIds: [current.id], depth: plan.deep ? 'deep' : 'quick' });
-        if (!active()) return;
-        const item = result.items[0];
-        if (item?.paperId !== current.id) throw Error(l('检查结果与文献不符', 'Unexpected paper in inspection result'));
-        plan.completed.push({ status: item.status, reason: item.reason ?? null, pageCount: item.pageCount });
-        const status = outcomeStatusForIdentity(item);
-        const entry: BatchOutcomeEntry = {
-          paperId: current.id,
-          status,
-          code: item.reason ?? item.status,
-          updatedAt: Date.now(),
-        };
-        activeOutcomes[current.id] = entry;
-        plan.outcomes = activeOutcomes;
-        setLedger({ ...activeOutcomes });
-        setItems(previous => [...previous, item]);
-        recordPdfReview(current, item);
-        onInspected?.(item);
-        if (bulkPapers && item.pageCount && item.pageCount !== primaryPdf(current)?.pageCount) {
-          const refreshed = await getLibraryPaper(current.id);
-          if (!active()) return;
-          if (refreshed) emitNativePaperUpdated(refreshed);
+      const pending = papers.filter((item) => !completedIdsSet.has(item.id));
+      if (pending.length === 0) {
+        persist(null);
+        job.paused = false;
+        return;
+      }
+
+      let nextIndex = 0;
+      let firstError: unknown = null;
+      const workerCount = Math.min(PDF_QUALITY_BATCH_CONCURRENCY, pending.length);
+
+      const runWorker = async () => {
+        while (!job.paused && active() && firstError === null) {
+          const current = pending[nextIndex];
+          if (!current) break;
+          nextIndex += 1;
+
+          try {
+            await verifyPlan(current);
+            if (!active()) return;
+            const result = await inspectPdfIdentity({ paperIds: [current.id], depth: plan.deep ? 'deep' : 'quick' });
+            if (!active()) return;
+            const item = result.items[0];
+            if (item?.paperId !== current.id) throw Error(l('检查结果与文献不符', 'Unexpected paper in inspection result'));
+
+            completedIdsSet.add(current.id);
+            completedSummaryByPaperId.set(current.id, {
+              paperId: current.id,
+              status: item.status,
+              reason: item.reason ?? null,
+              pageCount: item.pageCount,
+            });
+            completedByPaperId.set(current.id, item);
+
+            const status = outcomeStatusForIdentity(item);
+            const previousStatus = previousStatusByPaperId.get(current.id);
+            runningOutcomeSummary = applyOutcomeSummaryUpdate(runningOutcomeSummary, previousStatus, status);
+            previousStatusByPaperId.set(current.id, status);
+
+            const entry: BatchOutcomeEntry = {
+              paperId: current.id,
+              status,
+              code: item.reason ?? item.status,
+              updatedAt: Date.now(),
+            };
+            activeOutcomes[current.id] = entry;
+            const trimmedOutcomes = trimRecentOutcomes(activeOutcomes, MAX_PERSISTED_OUTCOMES);
+            activeOutcomes = trimmedOutcomes ? { ...trimmedOutcomes } : {};
+            plan.outcomes = trimmedOutcomes;
+            plan.outcomeSummary = { ...runningOutcomeSummary };
+            setLedger({ ...activeOutcomes });
+            setOutcomeSummary({ ...runningOutcomeSummary });
+            setItems(buildOrderedItems());
+            recordPdfReview(current, item);
+            onInspected?.(item);
+            if (bulkPapers && item.pageCount && item.pageCount !== primaryPdf(current)?.pageCount) {
+              const refreshed = await getLibraryPaper(current.id);
+              if (!active()) return;
+              if (refreshed) emitNativePaperUpdated(refreshed);
+            }
+            const completedCount = syncPlanCompleted();
+            setProgress(completedCount + ' / ' + papers.length);
+            persist(completedCount === papers.length ? null : plan);
+            if (completedCount === papers.length) job.paused = false;
+          } catch (err) {
+            if (firstError === null) {
+              firstError = err;
+            }
+            return;
+          }
         }
-        cursor++;
-        setProgress(cursor + ' / ' + papers.length);
-        persist(cursor === papers.length ? null : plan);
-        if (cursor === papers.length) job.paused = false;
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      if (!active()) return;
+      if (firstError !== null) {
+        throw firstError;
       }
     } };
     void resume(job);
@@ -321,6 +468,9 @@ function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Pr
     const run = ++generation.current;
     if (plan.outcomes) {
       setLedger({ ...plan.outcomes });
+    }
+    if (plan.kind === 'inspection') {
+      setOutcomeSummary(plan.outcomeSummary ? { ...plan.outcomeSummary } : null);
     }
     if (plan.kind === 'search') {
       const current = await verifyPlan(plan.paper);
@@ -525,6 +675,7 @@ function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Pr
     </div>;
   }
 
+  const paperById = new Map(library.map(p => [p.id, p]));
   const ledgerEntries = Object.values(ledger);
   const unledgeredOutcomes = Object.entries(outcomes).filter(([id]) => !ledger[id]);
 
@@ -533,7 +684,7 @@ function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Pr
     {saved && phase !== 'running' && <div className={row}>
       {phase === 'idle' && <>
         <span>{saved.kind === 'inspection'
-          ? l('上次检查', 'Previous check') + ' · ' + saved.completed.length + ' / ' + saved.papers.length
+          ? l('上次检查', 'Previous check') + ' · ' + Math.max(saved.completedPaperIds?.length ?? 0, saved.completed.length) + ' / ' + saved.papers.length
           : l('上次搜索，请重新选择原目录', 'Previous search. Reselect the original folder') + ' · ' + saved.cursor + ' / ' + saved.total}</span>
         <Button size="sm" type="button" disabled={busy} onClick={() => void perform(() => restore(saved))}>{l('继续上次任务', 'Resume saved task')}</Button>
       </>}
@@ -571,7 +722,7 @@ function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Pr
     {error && <p role="alert" className="text-[var(--pq-danger)]">{error}</p>}
     {!bulkPapers && sources(paper)}
     <div className="max-h-64 space-y-3 overflow-auto">{items.map(item => {
-      const current = library.find(p => p.id === item.paperId) ?? paper;
+      const current = paperById.get(item.paperId) ?? paper;
       return <article key={item.paperId}>
         <p>{current.title} · {item.fileName}</p>
         <Evidence item={item} />
@@ -651,13 +802,22 @@ function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Pr
         </Button>
       </div>
     </div>}
+    {bulkPapers && outcomeSummary && outcomeSummary.total > ledgerEntries.length && (
+      <p role="status">
+        {l('累计统计', 'Total summary')} · {outcomeSummary.total}
+        {outcomeSummary.success > 0 ? ` · ${ledgerStatusLabels.success} ${outcomeSummary.success}` : ''}
+        {outcomeSummary.conflict > 0 ? ` · ${ledgerStatusLabels.conflict} ${outcomeSummary.conflict}` : ''}
+        {outcomeSummary.skipped > 0 ? ` · ${ledgerStatusLabels.skipped} ${outcomeSummary.skipped}` : ''}
+        {outcomeSummary.failed > 0 ? ` · ${ledgerStatusLabels.failed} ${outcomeSummary.failed}` : ''}
+      </p>
+    )}
     {bulkPapers && ledgerEntries.map(entry => {
-      const title = library.find(p => p.id === entry.paperId)?.title ?? (entry.paperId === paper.id ? paper.title : entry.paperId);
+      const title = paperById.get(entry.paperId)?.title ?? (entry.paperId === paper.id ? paper.title : entry.paperId);
       const detail = outcomes[entry.paperId];
       return <p role="status" key={entry.paperId}>
         {title} · {ledgerStatusLabels[entry.status]}{detail ? ` · ${detail}` : ''}
       </p>;
     })}
-    {(bulkPapers ? unledgeredOutcomes : Object.entries(outcomes)).map(([id, message]) => <p role="status" key={id}>{library.find(p => p.id === id)?.title ?? paper.title} · {message}</p>)}
+    {(bulkPapers ? unledgeredOutcomes : Object.entries(outcomes)).map(([id, message]) => <p role="status" key={id}>{paperById.get(id)?.title ?? paper.title} · {message}</p>)}
   </section>;
 }

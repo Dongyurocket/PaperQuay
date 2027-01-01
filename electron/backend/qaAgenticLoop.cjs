@@ -50,6 +50,8 @@ const ADAPTIVE_REQUEST_OPTION_KEYS = Object.freeze([
   'rewrittenQuery',
   'selectedNodeIds',
   'selectedSectionPathPrefix',
+  'lockedSectionTitle',
+  'lockedSectionContent',
   'lockedSectionPrefix',
 ]);
 
@@ -485,6 +487,13 @@ async function runAdaptiveQaLoop({ options = {}, context = {}, streamEvent = () 
       if (text) roundNotes.push({ round, text: text.slice(0, 400) });
     } else if (pending) {
       flush(true);
+    } else if (!text) {
+      const fallbackText = typeof utils.pickChatText === 'function' ? utils.pickChatText(data) : '';
+      if (fallbackText) {
+        text = fallbackText;
+        sent += fallbackText;
+        emit({ kind: 'delta', text: fallbackText });
+      }
     }
     return { text, calls, data };
   }
@@ -519,7 +528,15 @@ async function runAdaptiveQaLoop({ options = {}, context = {}, streamEvent = () 
       });
     }
 
-    if (registry.listCitations().length) emit({ kind: 'citations_snapshot', citations: registry.listCitations() });
+    const initialCitations = registry.listCitations();
+    const initialNoteCitations = registry.listNoteCitations?.() ?? [];
+    if (initialCitations.length || initialNoteCitations.length) {
+      emit({
+        kind: 'citations_snapshot',
+        citations: initialCitations,
+        ...(initialNoteCitations.length ? { noteCitations: initialNoteCitations } : {}),
+      });
+    }
     let fallback = isToolCallingUnsupported(options, now());
     while (true) {
       round++;

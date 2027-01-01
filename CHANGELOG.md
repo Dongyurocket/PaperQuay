@@ -4,6 +4,28 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.16.0] - 2027-01-02
+
+本版本完成全栈深度审计整改、学术视觉重塑（牛津典藏蓝双主题 + 全新「典藏泊岸」品牌图标）、设置中心「Agent 集成」重构、逐块 AI 视觉重析并发与预算升级，以及 Phase 5 架构去债（4 个超大前端文件零破坏拆解、105 工具单一事实源目录与打包死链清理）。
+
+### 学术视觉重塑、设置中心「Agent 集成」与交互体验升级
+
+- **学术严谨风配色（Oxford Archival Navy · 牛津典藏蓝）与全新品牌图标**：全局双主题切换为方案 A（浅色冷宣纸 `#f8f9fb` + 牛津蓝 `#1e3a6e` + 典藏赭告警色 `#854d0e`；深色冷石板底色 + `#8ec2ff` 主色），5 组语义色相最小间隔 `>= 30.2°`，阅读正文满足 WCAG AAA，其余语义/辅助文本满足 WCAG AA；同步升级 `HtmlAnswerFrame`、图谱与批注色板及 `docs/ui-design-system.md`。新建矢量源 `public/icon.svg` 与 `scripts/build-icons.cjs`（`npm run icons:build`），生成 512×512 `public/icon.png` 与 7 帧 16–256px `public/icon.ico`。
+- **设置中心「Agent 集成」重构**：保留内部路由键 `'mcp'`，界面重组为顶部健康总览条（新增分层实时自检 `mcp_run_health_probe`：环境/Node、MCP 握手、SQLite/sqlite-vec 可达性）+ 4 张 `SettingsGroup` 卡片（写入安全与启动策略、外部 MCP 客户端批量同步与 diff 预览、pq CLI 与 PATH 治理、内置与自定义 Skills 目录）。已安装未接入客户端默认不勾选且空选零写入；预览与正式写入共享代次锁与内容指纹校验；`env-free` 模式严格收缩托管键至 `ELECTRON_RUN_AS_NODE` 与 `PAPERQUAY_MCP_ALLOW_PARALLEL`，完整解析 Codex TOML 点号/引号/子表 env 并保留 `PAPERQUAY_MCP_WRITE=off`、`enabled` 等用户策略字段；支持持久化 `mcpCustomSkillDirs` 手动增删自定义 Skills 目录。
+- **非最大化 / 窄窗工具栏防挤压与容器查询修复**：为 `LiteratureToolbar` 等窄图标 `<Button>` 补齐基础 `px-0` 与 SVG `shrink-0`，并将 `px-3 py-2` 内移至 `[container-type:inline-size]` 内层消除断点晚触发 24px 缺陷，在真实隔离 Electron CDP 下通过 24 组（2 语言 × 2 状态 × 6 断点 `479/480/639/640/799/800 px`）硬断言几何验收。
+- **逐块 AI 视觉重析并发与预算升级**：放开批次档位（`20 / 50 / 100 / 200 / 全部`）与并发上限（`1..16`，默认 `3`），接入独立 1500 ms 定时落盘器、结构化 429/`Retry-After` AIMD 退避（含耗尽重试最终 429 共享冷却）、严格 24 MiB 页裁剪预算调度（同步在途预留、页内分块、未标定首块上限与独立取消防死锁）；设置页同步暴露 `ragEmbeddingConcurrency`、提升 `overviewConcurrency` 上限至 `6`，PDF 质量巡检升级为 3-worker 有序并发池与支持 >500 篇的三层断点续传。
+
+### 数据安全、恢复状态机、RAG/Vault 加固与引用闭环
+
+- **备份恢复与 SQLite 快照替换加固**：`electron/main.cjs` 调整为 `applyStartupRestore` 先于 `writeDesktopRunMarker` 执行并导出幂等 `backend.closeDatabasesSync()` 闭环强退关库；`backupImport.cjs` / `backupRestoreMarker.cjs` 实现 `pending.json` 损坏/不可读/悬空符号链接/`ENOTDIR`/Windows 非目录父路径严格 fail-closed、`import`/`rollback` 双向重入身份强校验、空原库中断识别、四象限回滚判重、`prepareRollback` 异源 marker 保护以及发布后目录 `sync()` 失败的原子撤回/保现场恢复；抽离 `electron/backend/sqliteSnapshotReplace.cjs` 收口三处 SQLite 快照替换。
+- **Obsidian Vault Stage 2/3 并发与安全保护**：Stage 2/3 严格仅将 `ENOENT` 视作缺失，防护 Windows 大小写重命名自删，写前与 `remove` 内 `lstat` 后复验内容哈希与 `noteId`，拒绝删除符号链接/非文件与外部并发替换的新内容并保留 manifest。
+- **引用来源一致性、RAG 屏障与传输层修复**：笔记/批注持久化附件来源身份（`sourceRevision` / `contentHash` / 附件 ID），闭合 `[N1]`/`[ANN1]` 7 链路引用解析，消除 `Number(null) === 0` 伪造 `P1` 锚点并优先拦截 `contentHash` 冲突；`ragWorkerHost.cjs` 修复写屏障超时先强杀写 Worker 再放行读 Worker 及关读线程期间 `close()` 竞态；`sseStreamParser.cjs` 兼容 `event: ping`/`heartbeat` + `data: [KEEPALIVE]` 组合心跳帧；修复 `TaskCenter` 层级、多弹窗滚动锁引用计数、PDF/块视图/翻译缓存/RetainPDF 并发与取消边界。
+
+### Phase 5 架构去债与 Bundle 瘦身
+
+- **4 个超大前端文件零破坏拆解**：门面合计由 HEAD 基线 8,220 行（拆解前工作树 8,347 行）降至 3,620 行（`useReaderDocument.ts` 644 行、`Reader.tsx` 884 行、`LiteratureLibraryView.tsx` 1,205 行、`useLibraryCatalog.ts` 887 行），零循环依赖、零导出破坏。
+- **105 工具单一事实源（SSOT）与 Bundle 死链切断**：新建纯静态 `electron/core/operations/*` 与 `schemaValidator.cjs`，瘦身 `mcpTools.cjs`（2,805→732 行）与 `buildUnifiedCatalog.cjs`（1,338→381 行），15 个 domain 统一绑定且 15,050 次参数对照零漂移；抽出 `backupRestoreMarker.cjs` 与 `textUtils.cjs` 切断 `server.cjs`/`cli.cjs` 的 `backupImport.cjs` 死链与 `ragWorker.cjs` 的 `adm-zip` 死链，`knowledgeMcpService.cjs` 改为按 domain 惰性加载。
+
 ## [0.15.1] - 2027-01-01
 
 本版本聚焦超长书籍/教材（如千页以上专著、~20,000 个 MinerU 结构块）解析后的阅读性能与内存治理，分三阶段全面消除主线程同步扫描风暴、交互热路径掉帧、图片/PDF 缓存泄漏与后台写放大争抢。

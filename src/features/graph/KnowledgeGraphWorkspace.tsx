@@ -308,6 +308,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   const refreshTimerRef = useRef<number | null>(null);
   const dirtyWhileHiddenRef = useRef(false);
   const lastFetchedSignatureRef = useRef<string | null>(null);
+  const pendingFocusNodeIdRef = useRef<string | null>(null);
+  const [focusRequestToken, setFocusRequestToken] = useState(0);
   const openNoteTab = useTabsStore((state) => state.openNoteTab);
 
   const [snapshotState, setSnapshotState] = useState<{
@@ -600,7 +602,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       && (edge.source === selectedNode.id || edge.target === selectedNode.id));
   }, [selectedNode, snapshot]);
 
-  const selectedNodeConnections = useMemo(() => {
+  const allSelectedNodeConnections = useMemo(() => {
     if (!selectedNode || !displaySnapshot) return [];
     return displaySnapshot.edges
       .filter((edge) => edge.source === selectedNode.id || edge.target === selectedNode.id)
@@ -611,8 +613,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           : [];
         return { edge, other, sharedTags };
       })
-      .sort((left, right) => (Number(right.edge.weight) || 0) - (Number(left.edge.weight) || 0))
-      .slice(0, 32);
+      .sort((left, right) => (Number(right.edge.weight) || 0) - (Number(left.edge.weight) || 0));
   }, [displaySnapshot, nodeById, selectedNode]);
 
   const activePerspective = GRAPH_PERSPECTIVES.find((item) => item.id === perspective) ?? GRAPH_PERSPECTIVES[0];
@@ -721,8 +722,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       return undefined;
     }
     dirtyWhileHiddenRef.current = false;
-    lastFetchedSignatureRef.current = fetchSignature;
     let cancelled = false;
+    let finished = false;
 
     async function loadGraph() {
       setLoading(true);
@@ -759,6 +760,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
               },
         );
         if (cancelled) return;
+        lastFetchedSignatureRef.current = fetchSignature;
         setSnapshotState({ requestKey: loadRequestKey, snapshot: graph });
         setSelectedNode((current) =>
           current && graph.nodes.some((node) => node.id === current.id)
@@ -775,6 +777,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           setError(loadError instanceof Error ? loadError.message : String(loadError));
         }
       } finally {
+        finished = true;
         if (!cancelled) setLoading(false);
         perfMeasure('graph snapshot', 'graph:snapshot');
       }
@@ -783,6 +786,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     void loadGraph();
     return () => {
       cancelled = true;
+      if (!finished) {
+        lastFetchedSignatureRef.current = null;
+        setLoading(false);
+      }
     };
   }, [
     workspaceActive,
@@ -964,12 +971,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   }, [selectedEdge, selectedNode, cyEpoch, displaySnapshot, graphScopeKey, layoutMode]);
 
   const selectGraphNode = useCallback((node: KnowledgeGraphNode) => {
+    pendingFocusNodeIdRef.current = null;
     setSelectedNode(node);
     setSelectedEdge(null);
     setContextMenu(null);
   }, []);
 
   const selectGraphEdge = useCallback((edge: KnowledgeGraphEdge) => {
+    pendingFocusNodeIdRef.current = null;
     setSelectedEdge(edge);
     setSelectedNode(null);
     setContextMenu(null);
@@ -1436,6 +1445,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     onNodeTap: selectGraphNode,
     onEdgeTap: selectGraphEdge,
     onBackgroundTap: () => {
+      pendingFocusNodeIdRef.current = null;
       hoveredElementIdRef.current = null;
       setSelectedNode(null);
       setSelectedEdge(null);
@@ -1491,6 +1501,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     },
     onEscape: () => {
       if (!workspaceActiveRef.current) return;
+      pendingFocusNodeIdRef.current = null;
       hoveredElementIdRef.current = null;
       hoverChannel.publish(null);
       setSelectedNode(null);
@@ -1644,6 +1655,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         || (detail.noteId ? `note:${detail.noteId}` : '');
       if (!nodeId) return;
       const isNote = nodeId.startsWith('note:');
+      pendingFocusNodeIdRef.current = nodeId;
+      setFocusRequestToken((value) => value + 1);
+      setCollapseIsolatedPapers(false);
       setSearch('');
       setDebouncedSearch('');
       setFacets({ ...DEFAULT_GRAPH_FACETS });
@@ -1666,6 +1680,19 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     window.addEventListener(OPEN_GRAPH_FOCUS_EVENT, handle);
     return () => window.removeEventListener(OPEN_GRAPH_FOCUS_EVENT, handle);
   }, []);
+
+  // 聚焦请求的目标快照到达并展开孤立节点后，自动在右侧检查器选中目标节点。
+  useEffect(() => {
+    const pendingId = pendingFocusNodeIdRef.current;
+    if (!pendingId || !displaySnapshot || !snapshotState || snapshotState.requestKey !== loadRequestKey) return;
+    if (layoutMode === 'local' && localNodeId !== pendingId) return;
+    const target = displaySnapshot.nodes.find((node) => node.id === pendingId) ?? null;
+    pendingFocusNodeIdRef.current = null;
+    if (target) {
+      setSelectedNode(target);
+      setSelectedEdge(null);
+    }
+  }, [displaySnapshot, focusRequestToken, layoutMode, loadRequestKey, localNodeId, snapshotState]);
 
   const searchMatchCount = searchMatchIds.size;
   useEffect(() => {
@@ -2090,7 +2117,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           node={selectedNode}
           edge={selectedEdge}
           nodeById={nodeById}
-          connections={selectedNodeConnections}
+          connections={allSelectedNodeConnections}
+          totalConnectionsCount={allSelectedNodeConnections.length}
           customEdges={selectedCustomEdges}
           edgeEdit={edgeEdit}
           graphQuality={snapshot?.metadata?.graphQuality ?? null}

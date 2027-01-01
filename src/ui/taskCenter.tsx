@@ -112,7 +112,7 @@ export function TaskCenter() {
   const failedCount = tasks.length - runningCount;
 
   return (
-    <div className="pointer-events-none fixed bottom-4 left-16 z-[190] w-[min(360px,calc(100vw-80px))]">
+    <div className="pointer-events-none fixed bottom-4 left-16 z-[90] w-[min(360px,calc(100vw-80px))]">
       <div className="pointer-events-auto overflow-hidden rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface)] shadow-[var(--pq-shadow-float)]">
         <button
           type="button"

@@ -327,6 +327,18 @@ async function enqueueTranslationCacheWrite<T>(
   }
 }
 
+/** 等待当前文稿+目标语言已经排队的写盘/按块删缓存/全清操作落定（仅供队列外的读取路径使用）。 */
+export async function awaitPendingTranslationCacheWrites(
+  item: WorkspaceItem,
+  targetLanguage: string,
+): Promise<void> {
+  const key = translationCacheSessionKey(item, targetLanguage);
+  const pending = translationCacheWriteChains.get(key);
+  if (pending) {
+    await pending.catch(() => undefined);
+  }
+}
+
 export interface TranslationCacheReadResult {
   path: string;
   sourceLanguage: string;
@@ -539,6 +551,8 @@ interface TranslationCacheWriteOptions {
   translations: TranslationMap;
   /** 本次写入的译文对应的块级源文本指纹；旧调用方可省略。 */
   sourceHashes?: TranslationSourceHashes | null;
+  /** 本次写入需要从旧磁盘缓存中显式剔除的 blockId（不被旧缓存合并复活）。 */
+  pruneBlockIds?: Iterable<string> | null;
   identity?: TranslationCacheIdentity | null;
   writeText?: (path: string, content: string) => Promise<void>;
   readText?: (path: string) => Promise<string | null>;
@@ -569,6 +583,7 @@ async function saveTranslationFiles({
   targetLanguage,
   translations,
   sourceHashes,
+  pruneBlockIds,
   identity,
   writeText = defaultWriteText,
   readText = defaultReadText,
@@ -629,14 +644,24 @@ async function saveTranslationFiles({
     }
     const mergedTranslations: TranslationMap = {
       ...existingTranslations,
-      ...incomingTranslations,
     };
-    // 旧版缓存没有指纹，只有本次新写入的块带指纹；合并时按块覆盖，
-    // 并剪掉已经没有译文的块，避免缓存文件无限增长。本次重写的块即使
-    // 没有携带指纹，也必须丢掉旧指纹，否则新译文会被旧指纹判成过期。
     const mergedSourceHashes: TranslationSourceHashes = {
       ...existingSourceHashes,
     };
+
+    if (pruneBlockIds) {
+      for (const rawBlockId of pruneBlockIds) {
+        const blockId = rawBlockId.trim();
+        if (!blockId) continue;
+        delete mergedTranslations[blockId];
+        delete mergedSourceHashes[blockId];
+      }
+    }
+
+    Object.assign(mergedTranslations, incomingTranslations);
+    // 旧版缓存没有指纹，只有本次新写入的块带指纹；合并时按块覆盖，
+    // 并剪掉已经没有译文的块，避免缓存文件无限增长。本次重写的块即使
+    // 没有携带指纹，也必须丢掉旧指纹，否则新译文会被旧指纹判成过期。
 
     for (const blockId of Object.keys(incomingTranslations)) {
       delete mergedSourceHashes[blockId];
@@ -1018,5 +1043,215 @@ async function deleteTranslationFiles({
     }
   }
 
+  return result;
+}
+
+export interface TranslationCachePruneBlocksResult {
+  updatedPaths: string[];
+  deletedPaths: string[];
+  failed: TranslationCacheDeleteFailure[];
+}
+
+export interface TranslationCachePruneBlocksOptions {
+  item: WorkspaceItem;
+  mineruCacheDir: string;
+  targetLanguage: string;
+  blockIds: Iterable<string>;
+  identity?: TranslationCacheIdentity | null;
+  readText?: (path: string) => Promise<string | null>;
+  writeText?: (path: string, content: string) => Promise<void>;
+  deleteText?: (path: string) => Promise<boolean>;
+  listFiles?: (directory: string) => Promise<string[]>;
+  resolveFallbackRoot?: () => Promise<string>;
+  resolveIdentity?: () => Promise<TranslationCacheIdentity | null>;
+}
+
+function normalizeBlockIdSet(blockIds: Iterable<string>): Set<string> {
+  const result = new Set<string>();
+  for (const rawBlockId of blockIds) {
+    const blockId = typeof rawBlockId === 'string' ? rawBlockId.trim() : '';
+    if (blockId) {
+      result.add(blockId);
+    }
+  }
+  return result;
+}
+
+/**
+ * 显式按 blockId 清理磁盘译文缓存（复用文档修订、目标语言、写入队列与 generation 守卫）。
+ *
+ * 因为 `writeTranslationCache` 写盘会合并旧磁盘缓存，单纯从内存 state 移除块无法
+ * 将失效译文从磁盘清除；解析修订还原或重开校验发现过期块时，必须通过本接口
+ * 同步清理主/备缓存、旧版语言缓存以及内存基线快照。
+ */
+export function deleteCachedDocumentTranslationBlocks(
+  options: TranslationCachePruneBlocksOptions,
+): Promise<TranslationCachePruneBlocksResult> {
+  const blockIdSet = normalizeBlockIdSet(options.blockIds);
+  if (blockIdSet.size === 0) {
+    return Promise.resolve({ updatedPaths: [], deletedPaths: [], failed: [] });
+  }
+
+  const key = translationCacheSessionKey(options.item, options.targetLanguage);
+  const generation = translationCacheEpochs.get(key) ?? 0;
+
+  return enqueueTranslationCacheWrite(key, async () => {
+    if ((translationCacheEpochs.get(key) ?? 0) !== generation) {
+      return { updatedPaths: [], deletedPaths: [], failed: [] };
+    }
+    return pruneTranslationBlockFiles(options, blockIdSet, key, generation);
+  });
+}
+
+async function pruneTranslationBlockFiles(
+  {
+    item,
+    mineruCacheDir,
+    targetLanguage,
+    identity,
+    readText = defaultReadText,
+    writeText = defaultWriteText,
+    deleteText = defaultDeleteText,
+    listFiles = defaultListTranslationCacheFiles,
+    resolveFallbackRoot = resolveDefaultTranslationCacheRoot,
+    resolveIdentity = resolveDefaultTranslationCacheIdentity,
+  }: TranslationCachePruneBlocksOptions,
+  blockIdSet: ReadonlySet<string>,
+  sessionKey: string,
+  generation: number,
+): Promise<TranslationCachePruneBlocksResult> {
+  const result: TranslationCachePruneBlocksResult = {
+    updatedPaths: [],
+    deletedPaths: [],
+    failed: [],
+  };
+  const primaryRoot = normalizeCacheRoot(mineruCacheDir);
+
+  if (!primaryRoot) {
+    return result;
+  }
+
+  const resolvedIdentity = identity === undefined ? await resolveIdentity() : identity;
+  const primaryPath = buildMineruTranslationCachePath(
+    primaryRoot,
+    item,
+    targetLanguage,
+    resolvedIdentity,
+  );
+  const fallbackRoot = await resolveFallbackTranslationCacheRoot(
+    primaryRoot,
+    resolveFallbackRoot,
+  );
+  const preferredFallbackRoot = normalizeCacheRoot(
+    translationCacheFallbackRoots.get(primaryPath) ?? '',
+  );
+  const roots = Array.from(
+    new Set([primaryRoot, fallbackRoot, preferredFallbackRoot].filter(Boolean)),
+  );
+  const candidatePaths = new Set<string>();
+
+  for (const root of roots) {
+    for (const candidatePath of buildMineruTranslationCachePathCandidates(
+      root,
+      item,
+      targetLanguage,
+      resolvedIdentity,
+    )) {
+      candidatePaths.add(candidatePath);
+    }
+
+    for (const cachePaths of buildMineruCachePathCandidates(root, item)) {
+      try {
+        for (const listedPath of await listFiles(cachePaths.translationsDir)) {
+          if (isMineruTranslationCacheFileName(getFileNameFromPath(listedPath), targetLanguage)) {
+            candidatePaths.add(listedPath);
+          }
+        }
+      } catch {
+        // 目录不存在或读取失败时退回候选路径列表。
+      }
+    }
+  }
+
+  // 无论磁盘文件是否命中，先清掉内存基线快照，避免后续写入把被删块重新合并回磁盘。
+  deleteCachedBaseline(readText, primaryPath);
+  invalidateTranslationCacheBaselines();
+
+  for (const candidatePath of candidatePaths) {
+    if ((translationCacheEpochs.get(sessionKey) ?? 0) !== generation) {
+      break;
+    }
+
+    try {
+      await enqueueTranslationCacheWrite(candidatePath, async () => {
+        if ((translationCacheEpochs.get(sessionKey) ?? 0) !== generation) {
+          return;
+        }
+
+        const raw = await readText(candidatePath);
+        if (!raw) {
+          return;
+        }
+
+        let parsed: Partial<TranslationCacheEnvelope>;
+        try {
+          parsed = JSON.parse(raw) as Partial<TranslationCacheEnvelope>;
+        } catch {
+          return;
+        }
+
+        const translations = normalizeTranslationMap(parsed?.translations);
+        const sourceHashes = readSourceHashes(parsed?.sourceHashes);
+        let removedAny = false;
+
+        for (const blockId of blockIdSet) {
+          if (blockId in translations) {
+            delete translations[blockId];
+            removedAny = true;
+          }
+          if (blockId in sourceHashes) {
+            delete sourceHashes[blockId];
+            removedAny = true;
+          }
+        }
+
+        if (!removedAny) {
+          return;
+        }
+
+        const remainingCount = Object.keys(translations).length;
+        if (remainingCount === 0) {
+          try {
+            const deleted = await deleteText(candidatePath);
+            if (deleted) {
+              result.deletedPaths.push(candidatePath);
+              return;
+            }
+          } catch {
+            // 删除不可用或失败时回退写入空译文包，防止旧块再次被读出。
+          }
+        }
+
+        const payload: TranslationCacheEnvelope = {
+          version: 2,
+          sourceLanguage: parsed?.sourceLanguage ?? '',
+          targetLanguage: parsed?.targetLanguage ?? targetLanguage,
+          translatedAt: parsed?.translatedAt || new Date().toISOString(),
+          translations,
+          sourceHashes: pruneSourceHashes(sourceHashes, translations),
+        };
+        await writeText(candidatePath, JSON.stringify(payload));
+        result.updatedPaths.push(candidatePath);
+      });
+    } catch (error) {
+      result.failed.push({
+        path: candidatePath,
+        message: translationCacheErrorMessage(error),
+      });
+    }
+  }
+
+  deleteCachedBaseline(readText, primaryPath);
+  invalidateTranslationCacheBaselines();
   return result;
 }

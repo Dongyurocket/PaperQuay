@@ -314,10 +314,10 @@ export function buildReaderPreferencesSections(
     {
       key: 'mcp',
       group: systemGroup,
-      title: l('MCP 服务', 'MCP Service'),
+      title: l('Agent 集成', 'Agent Integration'),
       description: l(
-        '安装版知识库服务路径与外部 Agent 配置',
-        'Installed knowledge service path and external agent config',
+        '外部 AI 客户端（MCP）、pq 命令行与内置科研 Skills',
+        'External AI clients (MCP), pq CLI, and bundled research skills',
       ),
       icon: <Wrench className="h-4 w-4" strokeWidth={1.8} />,
     },

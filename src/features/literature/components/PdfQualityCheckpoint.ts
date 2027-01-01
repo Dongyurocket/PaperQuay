@@ -2,7 +2,11 @@ import type { LiteraturePaper } from '../../../types/library';
 import type { PdfCandidate, PdfIdentity, PdfQualitySource } from '../../../services/pdfQuality';
 
 type Version = Pick<LiteraturePaper, 'id' | 'updatedAt' | 'primaryAttachmentId' | 'sourceRevision'>;
-type Summary = Pick<PdfIdentity, 'status' | 'reason' | 'pageCount'>;
+export type InspectionSummary = Pick<PdfIdentity, 'status' | 'reason' | 'pageCount'> & {
+  paperId?: string;
+};
+
+export const MAX_PERSISTED_OUTCOMES = 500;
 
 export type BatchOutcomeStatus = 'success' | 'conflict' | 'skipped' | 'failed';
 export interface BatchOutcomeEntry {
@@ -12,12 +16,22 @@ export interface BatchOutcomeEntry {
   updatedAt: number;
 }
 
+export interface BatchOutcomeSummary {
+  success: number;
+  conflict: number;
+  skipped: number;
+  failed: number;
+  total: number;
+}
+
 export interface InspectionPlan {
   kind: 'inspection';
   deep: boolean;
   papers: Version[];
-  completed: Summary[];
+  completed: InspectionSummary[];
+  completedPaperIds?: string[];
   outcomes?: Record<string, BatchOutcomeEntry>;
+  outcomeSummary?: BatchOutcomeSummary;
 }
 export interface SearchPlan {
   kind: 'search';
@@ -47,32 +61,76 @@ function validVersion(value: Version) {
     && (value.sourceRevision === undefined || count(value.sourceRevision));
 }
 
-function validSummary(value: Summary) {
-  return value && ['consistent', 'translation', 'mismatch', 'page-anomaly', 'duplicate', 'insufficient'].includes(value.status)
+function validSummary(value: InspectionSummary) {
+  return value
+    && (value.paperId === undefined || safeId(value.paperId))
+    && ['consistent', 'translation', 'mismatch', 'page-anomaly', 'duplicate', 'insufficient'].includes(value.status)
     && (value.reason == null || ['missing', 'unknown-paper', 'denied', 'unreadable', 'no-text', 'too-large', 'ambiguous', 'changed', 'collection'].includes(value.reason))
     && (value.pageCount === null || count(value.pageCount));
 }
 
-function validOutcomes(value: Record<string, BatchOutcomeEntry> | undefined) {
-  if (value === undefined) return true;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const entries = Object.entries(value);
-  if (entries.length > 500) return false;
-  return entries.every(([key, entry]) =>
-    safeId(key)
-    && entry
-    && typeof entry === 'object'
-    && entry.paperId === key
-    && ['success', 'conflict', 'skipped', 'failed'].includes(entry.status)
-    && safeCode(entry.code)
-    && count(entry.updatedAt),
-  );
+export function createEmptyOutcomeSummary(): BatchOutcomeSummary {
+  return { success: 0, conflict: 0, skipped: 0, failed: 0, total: 0 };
 }
 
-function snapshotOutcomes(outcomes: Record<string, BatchOutcomeEntry> | undefined): Record<string, BatchOutcomeEntry> | undefined {
+export function summarizeOutcomes(outcomes: Record<string, BatchOutcomeEntry> | undefined): BatchOutcomeSummary {
+  const summary = createEmptyOutcomeSummary();
+  if (!outcomes) return summary;
+  for (const entry of Object.values(outcomes)) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.status === 'success' || entry.status === 'conflict' || entry.status === 'skipped' || entry.status === 'failed') {
+      summary[entry.status] += 1;
+      summary.total += 1;
+    }
+  }
+  return summary;
+}
+
+export function applyOutcomeSummaryUpdate(
+  summary: BatchOutcomeSummary,
+  previousStatus: BatchOutcomeStatus | undefined,
+  nextStatus: BatchOutcomeStatus,
+): BatchOutcomeSummary {
+  const next: BatchOutcomeSummary = {
+    success: summary.success,
+    conflict: summary.conflict,
+    skipped: summary.skipped,
+    failed: summary.failed,
+    total: summary.total,
+  };
+  if (previousStatus && next[previousStatus] > 0) {
+    next[previousStatus] -= 1;
+  }
+  next[nextStatus] += 1;
+  next.total = next.success + next.conflict + next.skipped + next.failed;
+  return next;
+}
+
+export function trimRecentOutcomes(
+  outcomes: Record<string, BatchOutcomeEntry> | undefined,
+  limit = MAX_PERSISTED_OUTCOMES,
+): Record<string, BatchOutcomeEntry> | undefined {
   if (!outcomes) return undefined;
+  const entries = Object.entries(outcomes);
+  if (entries.length === 0) return undefined;
+  const maxEntries = Number.isSafeInteger(limit) && limit >= 0 ? limit : MAX_PERSISTED_OUTCOMES;
+  if (maxEntries === 0) return undefined;
+  const selected = entries.length <= maxEntries
+    ? entries
+    : entries
+      .map(([key, entry], index) => ({ key, entry, index }))
+      .sort((a, b) => {
+        const timeDiff = b.entry.updatedAt - a.entry.updatedAt;
+        if (timeDiff !== 0) return timeDiff;
+        if (a.entry.paperId !== b.entry.paperId) {
+          return a.entry.paperId < b.entry.paperId ? 1 : -1;
+        }
+        return a.index - b.index;
+      })
+      .slice(0, maxEntries)
+      .map(({ key, entry }) => [key, entry] as [string, BatchOutcomeEntry]);
   const copy: Record<string, BatchOutcomeEntry> = {};
-  for (const [key, entry] of Object.entries(outcomes)) {
+  for (const [key, entry] of selected) {
     copy[key] = {
       paperId: entry.paperId,
       status: entry.status,
@@ -83,12 +141,114 @@ function snapshotOutcomes(outcomes: Record<string, BatchOutcomeEntry> | undefine
   return Object.keys(copy).length > 0 ? copy : undefined;
 }
 
-function validPlan(plan: QualityPlan) {
-  if (!plan || !validOutcomes(plan.outcomes)) return false;
+function validOutcomeEntry(key: string, entry: BatchOutcomeEntry) {
+  return safeId(key)
+    && Boolean(entry)
+    && typeof entry === 'object'
+    && entry.paperId === key
+    && ['success', 'conflict', 'skipped', 'failed'].includes(entry.status)
+    && safeCode(entry.code)
+    && count(entry.updatedAt);
+}
+
+function validOutcomes(value: Record<string, BatchOutcomeEntry> | undefined, maxEntries = MAX_PERSISTED_OUTCOMES) {
+  if (value === undefined) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length > maxEntries) return false;
+  return entries.every(([key, entry]) => validOutcomeEntry(key, entry));
+}
+
+function validOutcomeSummary(value: BatchOutcomeSummary | undefined) {
+  if (value === undefined) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return count(value.success)
+    && count(value.conflict)
+    && count(value.skipped)
+    && count(value.failed)
+    && count(value.total)
+    && value.total === value.success + value.conflict + value.skipped + value.failed;
+}
+
+function snapshotOutcomeSummary(summary: BatchOutcomeSummary | undefined): BatchOutcomeSummary | undefined {
+  if (!summary) return undefined;
+  return {
+    success: summary.success,
+    conflict: summary.conflict,
+    skipped: summary.skipped,
+    failed: summary.failed,
+    total: summary.total,
+  };
+}
+
+function validPlan(plan: QualityPlan, options?: { allowUntrimmedOutcomes?: boolean }) {
+  const maxOutcomes = options?.allowUntrimmedOutcomes ? Number.POSITIVE_INFINITY : MAX_PERSISTED_OUTCOMES;
+  if (!plan || !validOutcomes(plan.outcomes, maxOutcomes)) return false;
   if (plan.kind === 'inspection') {
-    return typeof plan.deep === 'boolean' && Array.isArray(plan.papers) && plan.papers.every(validVersion)
-      && new Set(plan.papers.map(p => p.id)).size === plan.papers.length
-      && Array.isArray(plan.completed) && plan.completed.length < plan.papers.length && plan.completed.every(validSummary);
+    if (
+      typeof plan.deep !== 'boolean'
+      || !Array.isArray(plan.papers)
+      || plan.papers.length === 0
+      || !plan.papers.every(validVersion)
+      || !validOutcomeSummary(plan.outcomeSummary)
+    ) {
+      return false;
+    }
+    const paperIds = new Set(plan.papers.map(p => p.id));
+    if (paperIds.size !== plan.papers.length) return false;
+    if (!Array.isArray(plan.completed) || plan.completed.length > plan.papers.length || !plan.completed.every(validSummary)) {
+      return false;
+    }
+    const summaryIds = new Set<string>();
+    for (let index = 0; index < plan.completed.length; index += 1) {
+      const item = plan.completed[index];
+      const resolvedId = item.paperId ?? plan.papers[index]?.id;
+      if (!resolvedId || !paperIds.has(resolvedId) || summaryIds.has(resolvedId)) return false;
+      summaryIds.add(resolvedId);
+    }
+    let completedIdSet: Set<string> | null = null;
+    if (plan.completedPaperIds !== undefined) {
+      if (!Array.isArray(plan.completedPaperIds) || plan.completedPaperIds.length > plan.papers.length) {
+        return false;
+      }
+      completedIdSet = new Set<string>();
+      for (const id of plan.completedPaperIds) {
+        if (!safeId(id) || !paperIds.has(id) || completedIdSet.has(id)) return false;
+        completedIdSet.add(id);
+      }
+      if (plan.completed.length > completedIdSet.size) return false;
+      for (const id of summaryIds) {
+        if (!completedIdSet.has(id)) return false;
+      }
+    }
+    if (plan.outcomes) {
+      for (const key of Object.keys(plan.outcomes)) {
+        if (!paperIds.has(key)) return false;
+      }
+    }
+    if (plan.outcomeSummary) {
+      const completedSet = completedIdSet ?? summaryIds;
+      const completedCount = completedSet.size;
+      if (plan.outcomeSummary.total !== completedCount) {
+        return false;
+      }
+      if (plan.outcomes) {
+        for (const key of Object.keys(plan.outcomes)) {
+          if (!completedSet.has(key)) return false;
+        }
+        const recent = summarizeOutcomes(plan.outcomes);
+        if (
+          plan.outcomeSummary.total < recent.total
+          || plan.outcomeSummary.success < recent.success
+          || plan.outcomeSummary.conflict < recent.conflict
+          || plan.outcomeSummary.skipped < recent.skipped
+          || plan.outcomeSummary.failed < recent.failed
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
   return plan.kind === 'search' && validVersion(plan.paper) && ['local', 'zotero'].includes(plan.source)
     && digest(plan.directoryHash)
@@ -99,14 +259,22 @@ function validPlan(plan: QualityPlan) {
 }
 
 function snapshot(plan: QualityPlan): QualityPlan {
-  const outcomes = snapshotOutcomes(plan.outcomes);
+  const outcomes = trimRecentOutcomes(plan.outcomes, MAX_PERSISTED_OUTCOMES);
   if (plan.kind === 'inspection') {
+    const outcomeSummary = snapshotOutcomeSummary(plan.outcomeSummary);
     return {
       kind: plan.kind,
       deep: plan.deep,
       papers: plan.papers.map(paperVersion),
-      completed: plan.completed.map(({ status, reason, pageCount }) => ({ status, reason, pageCount })),
+      completed: plan.completed.map(({ paperId, status, reason, pageCount }) => ({
+        ...(paperId ? { paperId } : {}),
+        status,
+        reason,
+        pageCount,
+      })),
+      ...(plan.completedPaperIds?.length ? { completedPaperIds: [...plan.completedPaperIds] } : {}),
       ...(outcomes ? { outcomes } : {}),
+      ...(outcomeSummary ? { outcomeSummary } : {}),
     };
   }
   const { kind, paper, source, directoryHash, directoryFingerprint, pages, total, cursor } = plan;
@@ -181,11 +349,18 @@ export function openCheckpoint(owner: string, scope?: 'single' | 'bulk', papers?
     initial,
     save(plan: QualityPlan | null) {
       try {
-        if (!safeId(owner) || (plan && !validPlan(plan)) || window.localStorage.getItem(key) !== raw) return false;
-        const next = plan && JSON.stringify({ version: 1, owner: recordOwner, plan: snapshot(plan) });
-        if (next) window.localStorage.setItem(key, next);
-        else window.localStorage.removeItem(key);
-        raw = next;
+        if (!safeId(owner) || window.localStorage.getItem(key) !== raw) return false;
+        if (plan) {
+          if (!validPlan(plan, { allowUntrimmedOutcomes: true })) return false;
+          const prepared = snapshot(plan);
+          if (!validPlan(prepared)) return false;
+          const next = JSON.stringify({ version: 1, owner: recordOwner, plan: prepared });
+          window.localStorage.setItem(key, next);
+          raw = next;
+          return true;
+        }
+        window.localStorage.removeItem(key);
+        raw = null;
         return true;
       } catch {
         return false;

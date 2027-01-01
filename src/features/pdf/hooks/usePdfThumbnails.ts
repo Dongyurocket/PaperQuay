@@ -76,6 +76,7 @@ interface UsePdfThumbnailsOptions {
   pageCount: number;
   pdfDocumentRef: MutableRef<PdfJsLoose>;
   thumbnailSidebarRef: MutableRef<HTMLElement | null>;
+  visible?: boolean;
 }
 
 function loadStoredSidebarTab(): PdfSidebarTab {
@@ -95,11 +96,13 @@ export function usePdfThumbnails({
   pageCount,
   pdfDocumentRef,
   thumbnailSidebarRef,
+  visible,
 }: UsePdfThumbnailsOptions) {
   const [thumbnailsCollapsed, setThumbnailsCollapsed] = useState(() =>
     loadStoredBoolean(PDF_THUMBNAILS_COLLAPSED_STORAGE_KEY, true),
   );
   const [sidebarTab, setSidebarTab] = useState<PdfSidebarTab>(() => loadStoredSidebarTab());
+  const thumbnailsVisible = (visible ?? true) && !thumbnailsCollapsed && sidebarTab === 'thumbnails';
   const [pageThumbnails, setPageThumbnails] = useState<Record<number, string>>({});
   const [thumbnailFocusPage, setThumbnailFocusPage] = useState(1);
   const [visibleRange, setVisibleRange] = useState<PdfThumbnailVisibleRange | null>(null);
@@ -166,7 +169,7 @@ export function usePdfThumbnails({
   }, [pageThumbnails]);
 
   useEffect(() => {
-    if (thumbnailsCollapsed) {
+    if (!thumbnailsVisible) {
       return undefined;
     }
 
@@ -177,7 +180,7 @@ export function usePdfThumbnails({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [currentPage, thumbnailsCollapsed]);
+  }, [currentPage, thumbnailsVisible]);
 
   const resetPageThumbnails = useCallback(() => {
     pageThumbnailsRef.current = {};
@@ -200,7 +203,7 @@ export function usePdfThumbnails({
       return;
     }
 
-    if (thumbnailsCollapsed) {
+    if (!thumbnailsVisible) {
       return;
     }
 
@@ -333,7 +336,7 @@ export function usePdfThumbnails({
       }
       activePage = null;
     };
-  }, [active, documentInit, pageCount, pdfDocumentRef, thumbnailFocusPage, thumbnailsCollapsed, visibleRange]);
+  }, [active, documentInit, pageCount, pdfDocumentRef, thumbnailFocusPage, thumbnailsVisible, visibleRange]);
 
   return {
     handleThumbnailWheelCapture,

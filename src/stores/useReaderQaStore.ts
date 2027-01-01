@@ -9,6 +9,7 @@ import type {
   QaRetrievalMode,
   QaRetrievalStep,
   QaRetrievalTrace,
+  SelectedQaChapterScope,
 } from '../types/reader.ts';
 
 type StateSetter<T> = (value: T | ((current: T) => T)) => void;
@@ -43,6 +44,7 @@ export interface ReaderQaTabState {
   retrievalMaxRounds: number;
   retrievalSteps: QaRetrievalStep[];
   retrievalCitations: DocumentChatCitation[];
+  selectedChapters: SelectedQaChapterScope[];
 }
 
 export interface ReaderQaTabActions {
@@ -67,6 +69,10 @@ export interface ReaderQaTabActions {
   setRetrievalMaxRounds: StateSetter<number>;
   setRetrievalSteps: StateSetter<QaRetrievalStep[]>;
   setRetrievalCitations: StateSetter<DocumentChatCitation[]>;
+  setSelectedChapters: StateSetter<SelectedQaChapterScope[]>;
+  addSelectedChapter: (chapter: SelectedQaChapterScope) => void;
+  removeSelectedChapter: (nodeId: string) => void;
+  clearSelectedChapters: () => void;
 }
 
 export type ReaderQaTab = ReaderQaTabState & ReaderQaTabActions;
@@ -94,6 +100,7 @@ function createDefaultTabState(): ReaderQaTabState {
     retrievalMaxRounds: 0,
     retrievalSteps: [],
     retrievalCitations: [],
+    selectedChapters: [],
   };
 }
 
@@ -172,6 +179,29 @@ export function createReaderQaTabActions(tabId: string): ReaderQaTabActions {
     setRetrievalMaxRounds: (value) => setField(tabId, 'retrievalMaxRounds', value),
     setRetrievalSteps: (value) => setField(tabId, 'retrievalSteps', value),
     setRetrievalCitations: (value) => setField(tabId, 'retrievalCitations', value),
+    setSelectedChapters: (value) => setField(tabId, 'selectedChapters', value),
+    addSelectedChapter: (chapter) =>
+      setField(tabId, 'selectedChapters', (current) => {
+        const nodeId = chapter?.nodeId?.trim();
+        if (!nodeId) return current;
+        const normalized: SelectedQaChapterScope = { ...chapter, nodeId };
+        const existingIndex = current.findIndex((item) => item.nodeId === nodeId);
+        if (existingIndex >= 0) {
+          const next = [...current];
+          next[existingIndex] = { ...next[existingIndex], ...normalized };
+          return next;
+        }
+        return [...current, normalized];
+      }),
+    removeSelectedChapter: (nodeId) =>
+      setField(tabId, 'selectedChapters', (current) => {
+        const target = nodeId.trim();
+        if (!target) return current;
+        const next = current.filter((item) => item.nodeId !== target);
+        return next.length === current.length ? current : next;
+      }),
+    clearSelectedChapters: () =>
+      setField(tabId, 'selectedChapters', (current) => (current.length === 0 ? current : [])),
   };
 }
 

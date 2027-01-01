@@ -33,10 +33,14 @@ export function usePdfSelection({
 }: UsePdfSelectionOptions) {
   const [hasLiveTextSelection, setHasLiveTextSelection] = useState(false);
   const selectionStartedInsideRef = useRef(false);
+  const isPointerSelectingRef = useRef(false);
   const selectionCommitTimerRef = useRef<number | null>(null);
   const selectionCommitAttemptRef = useRef(0);
   const pendingBlockSelectTimerRef = useRef<number | null>(null);
   const lastSelectionRef = useRef<{ text: string; emittedAt: number } | null>(null);
+  const onTextSelectRef = useRef(onTextSelect);
+  onTextSelectRef.current = onTextSelect;
+  const hasOnTextSelect = Boolean(onTextSelect);
 
   const clearSelectionCommitTimer = useCallback(() => {
     if (selectionCommitTimerRef.current !== null) {
@@ -55,7 +59,8 @@ export function usePdfSelection({
   }, []);
 
   const emitSelectedText = useCallback(() => {
-    if (!activeRef.current || !onTextSelect || editorToolRef.current !== 'none') {
+    const callback = onTextSelectRef.current;
+    if (!activeRef.current || !callback || editorToolRef.current !== 'none') {
       return false;
     }
 
@@ -80,13 +85,13 @@ export function usePdfSelection({
       text: selection.text,
       emittedAt: now,
     };
-    onTextSelect(selection);
+    callback(selection);
     return true;
-  }, [activeRef, containerRef, editorToolRef, onTextSelect]);
+  }, [activeRef, containerRef, editorToolRef]);
 
   const scheduleSelectionCommit = useCallback(
     (delay = PDF_SELECTION_COMMIT_RETRY_DELAYS[0], attempt = 0) => {
-      if (!active || !onTextSelect || editorToolRef.current !== 'none') {
+      if (!active || !onTextSelectRef.current || editorToolRef.current !== 'none') {
         return;
       }
 
@@ -121,7 +126,7 @@ export function usePdfSelection({
         selectionCommitAttemptRef.current = 0;
       }, delay);
     },
-    [active, activeRef, editorToolRef, emitSelectedText, onTextSelect],
+    [active, activeRef, editorToolRef, emitSelectedText],
   );
 
   useEffect(
@@ -133,7 +138,7 @@ export function usePdfSelection({
   );
 
   useEffect(() => {
-    if (!active || !onTextSelect) {
+    if (!active || !hasOnTextSelect) {
       return undefined;
     }
 
@@ -145,22 +150,34 @@ export function usePdfSelection({
     };
 
     const handleSelectionStart = (event: MouseEvent | PointerEvent) => {
-      selectionStartedInsideRef.current = isEventInsideContainer(event);
-
-      if (selectionStartedInsideRef.current) {
-        clearPendingBlockSelect();
+      if (typeof event.button === 'number' && event.button !== 0) {
+        return;
       }
-    };
-
-    const handleMouseSelectionCommit = (event: MouseEvent) => {
-      if (editorToolRef.current !== 'none') {
+      if (event.type === 'mousedown' && isPointerSelectingRef.current) {
         return;
       }
 
+      const selectionInside = isEventInsideContainer(event);
+      selectionStartedInsideRef.current = selectionInside;
+
+      if (selectionInside) {
+        isPointerSelectingRef.current = true;
+        clearPendingBlockSelect();
+        clearSelectionCommitTimer();
+      }
+    };
+
+    const handlePointerSelectionCommit = (event: MouseEvent | PointerEvent) => {
+      const wasSelecting = isPointerSelectingRef.current;
       const shouldReadSelection =
-        selectionStartedInsideRef.current || isEventInsideContainer(event);
+        selectionStartedInsideRef.current || wasSelecting || isEventInsideContainer(event);
 
       selectionStartedInsideRef.current = false;
+      isPointerSelectingRef.current = false;
+
+      if (editorToolRef.current !== 'none') {
+        return;
+      }
 
       if (!shouldReadSelection) {
         return;
@@ -168,6 +185,15 @@ export function usePdfSelection({
 
       clearPendingBlockSelect();
       scheduleSelectionCommit();
+    };
+
+    const handleSelectionInterrupt = () => {
+      if (!isPointerSelectingRef.current && !selectionStartedInsideRef.current) {
+        return;
+      }
+
+      selectionStartedInsideRef.current = false;
+      isPointerSelectingRef.current = false;
     };
 
     const handleKeyboardSelectionCommit = (event: KeyboardEvent) => {
@@ -196,6 +222,10 @@ export function usePdfSelection({
 
       if (activeSelectionInside) {
         clearPendingBlockSelect();
+        if (isPointerSelectingRef.current) {
+          // 鼠标/指针拖拽划词过程中暂缓自动提交，等 pointerup/mouseup 松手后再触发。
+          return;
+        }
         scheduleSelectionCommit(180);
         return;
       }
@@ -209,19 +239,27 @@ export function usePdfSelection({
 
     document.addEventListener('pointerdown', handleSelectionStart);
     document.addEventListener('mousedown', handleSelectionStart);
-    document.addEventListener('mouseup', handleMouseSelectionCommit);
+    document.addEventListener('pointerup', handlePointerSelectionCommit);
+    document.addEventListener('mouseup', handlePointerSelectionCommit);
+    document.addEventListener('pointercancel', handleSelectionInterrupt);
     document.addEventListener('keyup', handleKeyboardSelectionCommit);
     document.addEventListener('selectionchange', handleSelectionChange);
+    window.addEventListener('blur', handleSelectionInterrupt);
 
     return () => {
+      selectionStartedInsideRef.current = false;
+      isPointerSelectingRef.current = false;
       setBooleanStateIfChanged(setHasLiveTextSelection, false);
       document.removeEventListener('pointerdown', handleSelectionStart);
       document.removeEventListener('mousedown', handleSelectionStart);
-      document.removeEventListener('mouseup', handleMouseSelectionCommit);
+      document.removeEventListener('pointerup', handlePointerSelectionCommit);
+      document.removeEventListener('mouseup', handlePointerSelectionCommit);
+      document.removeEventListener('pointercancel', handleSelectionInterrupt);
       document.removeEventListener('keyup', handleKeyboardSelectionCommit);
       document.removeEventListener('selectionchange', handleSelectionChange);
+      window.removeEventListener('blur', handleSelectionInterrupt);
     };
-  }, [active, clearPendingBlockSelect, containerRef, editorToolRef, onTextSelect, scheduleSelectionCommit]);
+  }, [active, clearPendingBlockSelect, clearSelectionCommitTimer, containerRef, editorToolRef, hasOnTextSelect, scheduleSelectionCommit]);
 
   return {
     clearPendingBlockSelect,

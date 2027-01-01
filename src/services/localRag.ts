@@ -309,7 +309,7 @@ const RERANK_MODE_PRIORITY: Record<RagRerankMode, number> = {
   disabled: 1,
 };
 
-function extractRangeFilterParams(
+export function extractRangeFilterParams(
   rangeFilter?: RagRetrievalRangeFilter | null,
 ): RagRetrievalRangeFilter {
   if (!rangeFilter) return {};
@@ -319,6 +319,15 @@ function extractRangeFilterParams(
   }
   if (typeof rangeFilter.pageEnd === 'number' && Number.isFinite(rangeFilter.pageEnd) && rangeFilter.pageEnd >= 0) {
     params.pageEnd = Math.floor(rangeFilter.pageEnd);
+  }
+  if (typeof rangeFilter.nodeId === 'string' && rangeFilter.nodeId.trim()) {
+    params.nodeId = rangeFilter.nodeId.trim();
+  }
+  if (Array.isArray(rangeFilter.nodeIds)) {
+    const cleaned = rangeFilter.nodeIds
+      .map((id) => (typeof id === 'string' ? id.trim() : ''))
+      .filter(Boolean);
+    if (cleaned.length > 0) params.nodeIds = [...new Set(cleaned)];
   }
   if (Array.isArray(rangeFilter.sectionIds)) {
     const cleaned = rangeFilter.sectionIds.map((id) => id.trim()).filter(Boolean);
@@ -1364,6 +1373,10 @@ export async function probeLocalRagReadySources(input: {
   settings: Pick<ReaderSettings, 'localRagEnabled' | 'ragSourceMode'>;
   embedding: RagEmbeddingOptions;
   signal?: AbortSignal;
+  /** Lightweight hint indicating MinerU structured blocks are now present locally. */
+  hasMineruBlocks?: boolean;
+  /** Optional status reader override for deterministic unit testing. */
+  getStatus?: typeof ragGetDocumentIndexStatus;
 }): Promise<ReadyLocalRagSourceProbe> {
   if (
     !input.settings.localRagEnabled
@@ -1379,6 +1392,7 @@ export async function probeLocalRagReadySources(input: {
   const taskKey = ragIndexTaskKey(documentKey, { sourceRevision });
   const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
   const sourceMode = input.settings.ragSourceMode as string;
+  const readStatus = input.getStatus ?? ragGetDocumentIndexStatus;
   const candidateTypes: Array<'mineru-markdown' | 'pdf-text'> =
     sourceMode === 'mineru-markdown'
       ? ['mineru-markdown']
@@ -1388,7 +1402,7 @@ export async function probeLocalRagReadySources(input: {
 
   const statuses = await Promise.all(
     candidateTypes.map((sourceType) =>
-      raceWithAbortSignal(ragGetDocumentIndexStatus(taskKey, sourceType), input.signal).catch(() => null),
+      raceWithAbortSignal(readStatus(taskKey, sourceType), input.signal).catch(() => null),
     ),
   );
 
@@ -1397,6 +1411,14 @@ export async function probeLocalRagReadySources(input: {
     const sourceType = candidateTypes[index];
     const status = statuses[index];
     if (!status || status.embeddingModelKey !== embeddingModelKey) {
+      continue;
+    }
+    if (
+      sourceType === 'mineru-markdown'
+      && status.extractorVersion !== undefined
+      && status.extractorVersion !== MINERU_RAG_EXTRACTOR_VERSION
+    ) {
+      // Stale extractor version on MinerU index: fall back to full path for stamping or staged rebuild.
       continue;
     }
     if (status.status === 'ready') {
@@ -1414,6 +1436,10 @@ export async function probeLocalRagReadySources(input: {
     const mineru = usable.find((entry) => entry.sourceType === 'mineru-markdown');
     if (mineru) {
       return { ready: true, sources: [mineru] };
+    }
+    if (input.hasMineruBlocks === true) {
+      // MinerU blocks exist locally; do not settle for pdf-text when mineru-markdown is missing or stale.
+      return { ready: false, sources: [] };
     }
     return { ready: usable.length > 0, sources: usable };
   }
@@ -1451,6 +1477,8 @@ export async function resolveLocalRag(input: {
    * 完全跳过 `full.md` 加载、流式 PDF 文本提取与 20,000 块同步分块。
    */
   skipFullTextWhenReady?: boolean;
+  /** 轻量标记本地已存在 MinerU 结构块，避免 mineru-preferred 模式下误停留在旧 pdf-text 索引。 */
+  hasMineruBlocks?: boolean;
   /** 当前阅读页（0-based）优先提示，用于 Phase 2 优先向量化当前章节。 */
   priorityPageIndex?: number | null;
   /** 当前阅读章节 ID 优先提示。 */
@@ -1523,6 +1551,7 @@ export async function resolveLocalRag(input: {
       settings: input.settings,
       embedding: input.embedding,
       signal: input.signal,
+      hasMineruBlocks: input.hasMineruBlocks ?? input.mineruBlocks.length > 0,
     });
     if (probe.ready && probe.sources.length > 0) {
       const statusSummary = summarizeRagIndexStatuses(probe.sources.map((entry) => entry.status));
@@ -2339,7 +2368,7 @@ export async function resolveScopedLocalRag(input: {
     let sharedQueryEmbeddingPromise: Promise<number[]> | null = null;
     const resolveSharedQueryEmbedding = (queryText: string) => {
       if (!sharedQueryEmbeddingPromise) {
-        sharedQueryEmbeddingPromise = embedRagText(queryText, input.embedding);
+        sharedQueryEmbeddingPromise = embedRagText(queryText, input.embedding, { signal: input.signal });
       }
       return sharedQueryEmbeddingPromise;
     };

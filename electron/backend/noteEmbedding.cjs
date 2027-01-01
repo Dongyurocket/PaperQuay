@@ -1,5 +1,5 @@
 const fs = require('node:fs');
-const { embedTexts } = require('./utils.cjs');
+const { embedTexts } = require('./openAiTransport.cjs');
 const { chunkNote, noteSignature } = require('./noteSearch.cjs');
 const { resolveReaderConfigSecrets } = require('./secretStorage.cjs');
 const {

@@ -18,13 +18,9 @@ import Reader from '../features/reader/Reader';
 import TabBar from '../components/tabs/TabBar';
 import { perfMark, perfMeasure } from '../utils/perfTrace';
 import {
-  emitNoteChanged,
   emitOpenPreferences,
   emitOpenStandalonePdf,
-  JUMP_TO_NOTE_ANCHOR_EVENT,
-  OPEN_GLOBAL_QA_SESSION_EVENT,
   OPEN_GRAPH_FOCUS_EVENT,
-  OPEN_LIBRARY_PAPER_EVENT,
   UI_LANGUAGE_CHANGED_EVENT,
 } from './appEvents';
 import { PAPERQUAY_ICON_URL } from './appIcon';
@@ -32,18 +28,14 @@ import { AppLocaleProvider, applyDocumentLanguage, useLocaleText } from '../i18n
 import { getCurrentWindow } from '../platform/electron/window';
 import { useThemeStore } from '../stores/useThemeStore';
 import { HOME_TAB_ID, useTabsStore } from '../stores/useTabsStore';
-import { useNotesStore } from '../stores/useNotesStore';
 import { Toaster, toast } from '../ui/toast';
 import { TaskCenter } from '../ui/taskCenter';
 import { ConfirmHost } from '../ui/confirmHost';
 import { CommandPalette } from '../ui/commandPalette';
 import { registerCommands, useGlobalShortcuts } from '../ui/commands';
 import { useWorkspaceRestore, type AppWorkspaceKey } from './useWorkspaceRestore';
-import { startExternalWriteBridge } from '../services/externalWrite';
-import {
-  EXTERNAL_NOTE_WRITE_SOURCE_ID,
-  useExternalNoteSyncBridge,
-} from '../features/notes/useExternalNoteSyncBridge';
+import { EXTERNAL_NOTES_WRITE_EVENT, startExternalWriteBridge } from '../services/externalWrite';
+import { useExternalNoteSyncBridge } from '../features/notes/useExternalNoteSyncBridge';
 import { cleanupRetiredAgentLocalState } from '../services/retiredAgentCleanup';
 import { ensureQaSessionsMigratedToSqlite } from '../services/qaSessions';
 import { getAppSettingsSnapshot } from './settings/appSettingsCache';
@@ -182,6 +174,8 @@ function loadUiLanguage(): UiLanguage {
  */
 function AppVaultAutoSyncHost() {
   const l = useLocaleText();
+  const lRef = useRef(l);
+  lRef.current = l;
   const appSettings = useAppSettingsSnapshot();
   const legacySettings = useMemo(() => (appSettings ? null : loadSettings()), [appSettings]);
   const enabled = appSettings
@@ -216,30 +210,32 @@ function AppVaultAutoSyncHost() {
         lastRunAtRef.current = Date.now();
         const stats = await syncNotesVaultNow({ background: true });
         if (!cancelled && stats?.conflicts) {
-          toast.error(buildVaultSyncMessage(stats, l));
+          toast.error(buildVaultSyncMessage(stats, lRef.current));
           window.dispatchEvent(
             new CustomEvent<NotesVaultSyncStats>(VAULT_AUTO_SYNC_CONFLICTS_EVENT, { detail: stats }),
           );
         }
         if (!cancelled && stats?.removalConfirmationRequired) {
-          toast(buildVaultSyncDeferredMessage(stats, stats.pendingRemovals ?? 0, l));
+          toast(buildVaultSyncDeferredMessage(stats, stats.pendingRemovals ?? 0, lRef.current));
         }
         pausedForUnauthorizedKey = null;
         if (!cancelled) {
-          const notesStore = useNotesStore.getState();
-          await notesStore.loadNotes();
-          await notesStore.refreshTags();
-          emitNoteChanged({
-            action: 'updated',
-            noteId: 'folder:vault-auto-sync',
-            sourceId: EXTERNAL_NOTE_WRITE_SOURCE_ID,
-          });
+          window.dispatchEvent(
+            new CustomEvent(EXTERNAL_NOTES_WRITE_EVENT, {
+              detail: {
+                scope: 'notes',
+                revision: 0,
+                previousRevision: 0,
+                at: Date.now(),
+              },
+            }),
+          );
         }
       } catch (error) {
         if (noteErrorCode(error) === 'NOTE_VAULT_UNAUTHORIZED' && currentVaultKey) {
           pausedForUnauthorizedKey = currentVaultKey;
         }
-        if (!cancelled) toast.error(noteErrorMessage(error, l));
+        if (!cancelled) toast.error(noteErrorMessage(error, lRef.current));
       }
     };
 
@@ -249,7 +245,7 @@ function AppVaultAutoSyncHost() {
       if (timer !== undefined) window.clearInterval(timer);
       void cancelNotesVaultAutoSync();
     };
-  }, [enabled, intervalMinutes, l]);
+  }, [enabled, intervalMinutes]);
 
   return null;
 }
@@ -364,28 +360,6 @@ function App() {
   const handleOpenStandalonePdf = useCallback(() => {
     dispatchReaderAction(emitOpenStandalonePdf);
   }, [dispatchReaderAction]);
-
-  useEffect(() => {
-    const handleJumpToReader = () => {
-      window.setTimeout(() => {
-        const { activeTabId: nextActiveTabId, tabs: nextTabs } = useTabsStore.getState();
-        const nextActiveTab = nextTabs.find((tab) => tab.id === nextActiveTabId);
-
-        if (!nextActiveTab || nextActiveTab.type === 'notes' || nextActiveTab.type === 'note' || nextActiveTab.type === 'graph') {
-          setActiveTab(HOME_TAB_ID);
-        }
-      }, 0);
-    };
-
-    window.addEventListener(JUMP_TO_NOTE_ANCHOR_EVENT, handleJumpToReader);
-    window.addEventListener(OPEN_LIBRARY_PAPER_EVENT, handleJumpToReader);
-    window.addEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleJumpToReader);
-    return () => {
-      window.removeEventListener(JUMP_TO_NOTE_ANCHOR_EVENT, handleJumpToReader);
-      window.removeEventListener(OPEN_LIBRARY_PAPER_EVENT, handleJumpToReader);
-      window.removeEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleJumpToReader);
-    };
-  }, [setActiveTab]);
 
   const handleOpenPreferences = useCallback(() => {
     // D4：全应用收敛为单一设置窗口（ReaderPreferencesWindow），通过 Portal 覆盖在任意工作区上方；

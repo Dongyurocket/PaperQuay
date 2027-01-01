@@ -1,5 +1,7 @@
 'use strict';
 
+const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operations/index.cjs');
+
 /**
  * Batch D4 Non-Secret App Settings & Encrypted Backup domain (4 tools):
  * - `get_app_settings` (RO)
@@ -34,7 +36,7 @@ const {
   assertSettingsRevision,
   normalizeSettingsPatch,
 } = require('../../../src/shared/appSettingsContract.cjs');
-const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, } = require('../../core/operationCatalog.cjs');
 const {
   MCP_PUBLIC_SETTINGS_ALLOWLIST,
   assertAllowedSettingsPatch,
@@ -52,13 +54,6 @@ const {
 const { createManifest } = require('../../backend/backupExport.cjs');
 const backupContainer = require('../../backend/backupContainer.cjs');
 const { cleanString, getTableColumns, isVersionRequiredWrite } = require('./shared.cjs');
-
-const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
-  type: 'boolean',
-  description:
-    'Allow a checked parallel write while the PaperQuay desktop app is running (default false). Optional when autonomous parallel write mode is enabled.',
-  default: false,
-};
 
 /** @type {ReadonlySet<string>} */
 const PUBLIC_ALLOWLIST_SET = new Set(MCP_PUBLIC_SETTINGS_ALLOWLIST);
@@ -855,239 +850,20 @@ async function exportBackup(service, options = {}, ctx = {}) {
   }
 }
 
-const GET_APP_SETTINGS_SCHEMA = {
-  type: 'object',
-  properties: {
-    keys: {
-      type: 'array',
-      items: { type: 'string' },
-      description: 'Optional allowlisted setting keys to retrieve. Requesting secret or endpoint keys is rejected with SECRET_FIELD_FORBIDDEN.',
-    },
-  },
-};
+const GET_APP_SETTINGS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'get_app_settings').inputSchema;
 
-const UPDATE_APP_SETTINGS_SCHEMA = {
-  type: 'object',
-  required: ['patch'],
-  properties: {
-    patch: {
-      type: 'object',
-      description:
-        'Non-sensitive allowlisted settings key/value pairs to update. All SECRET_KEYS, credential-bearing endpoint URLs (*BaseUrl/*ApiUrl/*Endpoint), qaModelPresets, and sensitive local paths are rejected with SECRET_FIELD_FORBIDDEN.',
-    },
-    expectedRevision: {
-      type: 'integer',
-      minimum: 0,
-      description: 'Optimistic lock revision read from get_app_settings (rejects stale updates with SETTINGS_CONFLICT).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const UPDATE_APP_SETTINGS_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'update_app_settings').inputSchema;
 
-const ESTIMATE_BACKUP_SCHEMA = {
-  type: 'object',
-  properties: {
-    preset: {
-      type: 'string',
-      enum: ['migration', 'daily', 'custom'],
-      default: 'migration',
-      description: 'Backup scope preset (default "migration").',
-    },
-    includeRag: { type: 'boolean', description: 'Include rag.sqlite vector/FTS database.' },
-    includeMineruText: { type: 'boolean', description: 'Include MinerU JSON/Markdown text caches.' },
-    includeMineruImages: { type: 'boolean', description: 'Include MinerU extracted page/figure images.' },
-    includeDerived: { type: 'boolean', description: 'Include derived caches.' },
-    includeVault: { type: 'boolean', default: true, description: 'Include configured notes vault files.' },
-    includePdfs: { type: 'boolean', default: true, description: 'Include stored PDF attachments.' },
-  },
-};
+const ESTIMATE_BACKUP_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'estimate_backup').inputSchema;
 
-const EXPORT_BACKUP_SCHEMA = {
-  type: 'object',
-  properties: {
-    credentialRef: {
-      type: 'string',
-      description:
-        'Opaque encryption credential reference (e.g. "env:PAPERQUAY_BACKUP_PASSWORD"). Plaintext password arguments are forbidden; missing credentials return SECURE_CREDENTIAL_REQUIRED.',
-    },
-    fileName: {
-      type: 'string',
-      description: 'Optional .pqbackup filename created inside the managed <dataDir>/exports/ directory (never overwrites existing files).',
-    },
-    destinationPath: {
-      type: 'string',
-      description: 'Optional absolute destination path strictly within <dataDir>/exports/ or a preconfigured export directory.',
-    },
-    preset: {
-      type: 'string',
-      enum: ['migration', 'daily', 'custom'],
-      default: 'migration',
-      description: 'Backup scope preset (default "migration").',
-    },
-    includeRag: { type: 'boolean', description: 'Include rag.sqlite snapshot.' },
-    includeMineruText: { type: 'boolean', description: 'Include MinerU text caches.' },
-    includeMineruImages: { type: 'boolean', description: 'Include MinerU image assets.' },
-    includeDerived: { type: 'boolean', description: 'Include derived caches.' },
-    includeVault: { type: 'boolean', default: true, description: 'Include configured notes vault.' },
-    includePdfs: { type: 'boolean', default: true, description: 'Include stored PDF attachments.' },
-    compressionLevel: {
-      type: 'string',
-      enum: ['fast', 'standard', 'none'],
-      default: 'standard',
-      description: 'Archive compression level.',
-    },
-    verifyAfterExport: {
-      type: 'boolean',
-      default: true,
-      description: 'Run encrypted container integrity self-verification after writing (default true).',
-    },
-    allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
-  },
-};
+const EXPORT_BACKUP_SCHEMA = ALL_OPERATION_SPECS.find((s) => s.name === 'export_backup').inputSchema;
 
-const SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS = Object.freeze([
-  defineOperation({
-    operationId: 'settings.get',
-    domain: 'settingsAndBackup',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: GET_APP_SETTINGS_SCHEMA,
-    mcpMeta: {
-      name: 'get_app_settings',
-      description:
-        'Read allowlisted non-sensitive PaperQuay settings, revision, and sanitized 3-boolean secretStatus (configured, supported, migrationRequired) via standalone public projection. Never reads or decrypts secrets.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['settings', 'get'],
-      summary: 'Read non-sensitive PaperQuay application settings and revision',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => getAppSettings(ctx.service, /** @type {Record<string, any>} */ (input || {})),
-  }),
-  defineOperation({
-    operationId: 'settings.set',
-    domain: 'settingsAndBackup',
-    readOnly: false,
-    writeClass: 'B',
-    inputSchema: UPDATE_APP_SETTINGS_SCHEMA,
-    mcpMeta: {
-      name: 'update_app_settings',
-      description:
-        'Patch allowlisted non-sensitive PaperQuay settings with expectedRevision optimistic locking and external settings notification. Strictly rejects all SECRET_KEYS, credential-bearing endpoint URLs, qaModelPresets, and sensitive paths with SECRET_FIELD_FORBIDDEN.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['settings', 'set'],
-      summary: 'Update allowlisted non-sensitive PaperQuay settings',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => updateAppSettings(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'backup.estimate',
-    domain: 'settingsAndBackup',
-    readOnly: true,
-    writeClass: 'read',
-    inputSchema: ESTIMATE_BACKUP_SCHEMA,
-    mcpMeta: {
-      name: 'estimate_backup',
-      description:
-        'Read-only size and entry count estimate for creating a secret-free encrypted PaperQuay backup archive.',
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['backup', 'estimate'],
-      summary: 'Estimate backup entry counts and archive size',
-      supportsJsonl: false,
-    },
-    handler: (ctx, input) => estimateBackup(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-  defineOperation({
-    operationId: 'backup.export',
-    domain: 'settingsAndBackup',
-    readOnly: false,
-    writeClass: 'C',
-    inputSchema: EXPORT_BACKUP_SCHEMA,
-    mcpMeta: {
-      name: 'export_backup',
-      description:
-        'Create a secret-free (excludeSecretsForAgent: true, stripping all secrets and renderer-local-storage.json) encrypted .pqbackup archive in the managed <dataDir>/exports/ directory. Requires a controlled credentialRef (e.g. env:PAPERQUAY_BACKUP_PASSWORD) or CLI --password-stdin; rejects plaintext password args and never downgrades to an unencrypted archive.',
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      profiles: ['full'],
-    },
-    cliMeta: {
-      path: ['backup', 'export'],
-      summary: 'Export a secret-free encrypted .pqbackup archive',
-      supportsJsonl: true,
-    },
-    handler: (ctx, input) => exportBackup(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
-  }),
-]);
-
-const SETTINGS_AND_BACKUP_TOOL_DEFINITIONS = Object.freeze([
-  {
-    name: 'get_app_settings',
-    domain: 'settingsAndBackup',
-    method: 'getAppSettings',
-    writeClass: 'read',
-    annotations: SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS[0].mcpMeta.annotations,
-    description: SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS[0].mcpMeta.description,
-    inputSchema: GET_APP_SETTINGS_SCHEMA,
-  },
-  {
-    name: 'update_app_settings',
-    domain: 'settingsAndBackup',
-    method: 'updateAppSettings',
-    writeClass: 'B',
-    conditional: true,
-    annotations: SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS[1].mcpMeta.annotations,
-    description: SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS[1].mcpMeta.description,
-    inputSchema: UPDATE_APP_SETTINGS_SCHEMA,
-  },
-  {
-    name: 'estimate_backup',
-    domain: 'settingsAndBackup',
-    method: 'estimateBackup',
-    writeClass: 'read',
-    annotations: SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS[2].mcpMeta.annotations,
-    description: SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS[2].mcpMeta.description,
-    inputSchema: ESTIMATE_BACKUP_SCHEMA,
-  },
-  {
-    name: 'export_backup',
-    domain: 'settingsAndBackup',
-    method: 'exportBackup',
-    writeClass: 'C',
-    conditional: true,
-    annotations: SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS[3].mcpMeta.annotations,
-    description: SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS[3].mcpMeta.description,
-    inputSchema: EXPORT_BACKUP_SCHEMA,
-  },
-]);
+const { operationDefinitions: SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS, toolDefinitions: SETTINGS_AND_BACKUP_TOOL_DEFINITIONS } = bindDomainOperations('settingsAndBackup', {
+  "get_app_settings": (ctx, input) => getAppSettings(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+  "update_app_settings": (ctx, input) => updateAppSettings(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "estimate_backup": (ctx, input) => estimateBackup(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+  "export_backup": (ctx, input) => exportBackup(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
+});
 
 module.exports = {
   ESTIMATE_BACKUP_SCHEMA,

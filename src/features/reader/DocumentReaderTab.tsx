@@ -64,7 +64,8 @@ interface DocumentReaderTabProps {
   pinnedEditor?: WorkspaceItem;
   removed: boolean;
   onPinEditor: (tabId: string, view?: WorkspaceItem) => void;
-  attachmentRequest?: { attachmentId?: string };
+  attachmentRequest?: { requestId?: number; attachmentId?: string };
+  onAttachmentRequestHandled?: (requestId: number) => void;
   document: WorkspaceItem;
   isActive: boolean;
   settings: ReaderSettings;
@@ -88,8 +89,25 @@ interface DocumentReaderTabProps {
 
 const NOOP_TOGGLE_LEFT_SIDEBAR = () => undefined;
 
+export function buildReaderSessionKey(view: WorkspaceItem, pinnedEditor?: WorkspaceItem): string {
+  return view.activeAttachmentId
+    ? JSON.stringify([
+        view.workspaceId,
+        view.sourceRevision,
+        view.activeAttachmentId,
+        view.sourcePaused,
+        attachmentSource(pinnedEditor ?? view).contentHash,
+      ])
+    : view.workspaceId;
+}
+
 function DocumentReaderTab(props: DocumentReaderTabProps) {
-  const { view: requested, selectPath } = useReaderAttachment(props.document, props.pendingNoteAnchorJump, props.attachmentRequest);
+  const { view: requested, selectPath } = useReaderAttachment(
+    props.document,
+    props.pendingNoteAnchorJump,
+    props.attachmentRequest,
+    props.onAttachmentRequestHandled,
+  );
   const { view, deferred } = useMemo(
     () => resolveDirtyReaderEditor(props.pinnedEditor, requested, props.removed),
     [props.pinnedEditor, requested, props.removed],
@@ -100,9 +118,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
     if (switching && await release()) selectPath(path, attachmentId);
   }, [release, selectPath, view.activeAttachmentId, view.localPdfPath]);
   const allowWork = canUseOriginal(view);
-  const key = view.activeAttachmentId
-    ? JSON.stringify([view.workspaceId, view.sourceRevision, view.activeAttachmentId, view.sourcePaused, view.localPdfPath, attachmentSource(props.pinnedEditor ?? view).contentHash])
-    : view.workspaceId;
+  const key = buildReaderSessionKey(view, props.pinnedEditor);
   return (
     <div className="h-full min-h-0" ref={root}>
       <ReaderDocumentSession

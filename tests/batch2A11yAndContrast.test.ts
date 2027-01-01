@@ -63,10 +63,12 @@ const { act } = React;
 const { createRoot } = require('react-dom/client');
 
 const LUCIDE_ICONS = [
+  'Activity',
   'AlertTriangle',
   'Archive',
   'Bold',
   'BookOpenText',
+  'Check',
   'CheckCircle2',
   'ChevronDown',
   'ClipboardPaste',
@@ -194,7 +196,11 @@ const settingsBundlePromise = loadVirtualBundle(
       export const getPathAuthorizationStatus = async () => null;
       export const openExternalUrl = async () => {};
       export const pruneMineruCacheOrphans = async () => ({ orphanCount: 0 });
-      export const selectDirectory = async () => null;`,
+      export const selectDirectory = async () => null;
+      export const previewMcpClientSync = async () => ({ ok: true, items: [] });
+      export const runMcpHealthProbe = async () => ({ ok: true, checkedAt: '', totalDurationMs: 0, probes: {}, rows: [] });
+      export const syncMcpClientConfigs = async () => ({ ok: true, updatedCount: 0, skippedCount: 0, failedCount: 0, results: [] });
+      export const syncMcpBundledSkills = async () => ({ ok: true, updatedCount: 0, skippedCount: 0, failedCount: 0, results: [] });`,
     '../../services/notes': `export const getNotesVaultSettings = async () => ({ dir: '', updatedAtMs: 0 });
       export const updateNotesVaultSettings = async (settings) => ({ dir: settings.dir, updatedAtMs: 1 });`,
     '../../services/rag': 'export const testRagEmbeddingEndpoint = async () => ({ ok: true });',

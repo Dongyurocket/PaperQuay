@@ -42,6 +42,8 @@ export interface PdfBlockCropOptions {
   blockType?: string;
   scaleByBlockType?: boolean;
   signal?: AbortSignal;
+  activePageNumber?: number;
+  skipCache?: boolean;
 }
 
 const HIGH_DETAIL_AI_CROP_KEYWORDS = [
@@ -395,6 +397,7 @@ async function withBorrowedPdfPage<T>(
   pageIndex: number,
   task: (page: PdfPageProxy) => Promise<T>,
   signal?: AbortSignal,
+  activePageNumber?: number,
 ): Promise<T | null> {
   if (signal?.aborted) {
     return null;
@@ -422,11 +425,27 @@ async function withBorrowedPdfPage<T>(
     }
 
     if (activePage) {
-      if (signal?.aborted) {
-        return null;
+      const shouldCleanupBorrowedPage =
+        typeof activePageNumber === 'number'
+        && Number.isFinite(activePageNumber)
+        && Math.abs(pageNumber - activePageNumber) > 5;
+      try {
+        if (signal?.aborted) {
+          return null;
+        }
+        // 借用主阅读器文档页：近邻页保留主视图共享状态，远离当前页(>5页)的页在裁剪后清理，避免长书裁剪泄漏解码内存。
+        return await task(activePage);
+      } finally {
+        if (shouldCleanupBorrowedPage) {
+          try {
+            if (typeof activePage.cleanup === 'function') {
+              activePage.cleanup();
+            }
+          } catch {
+            // Ignore PDF.js page cleanup errors during teardown.
+          }
+        }
       }
-      // 借用主阅读器文档页：渲染完成后不销毁主文档，也不对主视图共享页做破坏性 cleanup。
-      return await task(activePage);
     }
   }
 
@@ -595,7 +614,7 @@ export async function getPdfBlockCropDataUrl(
   const sourceKey = getPdfSourceSignature(source) || 'default-pdf';
   const cacheKey = buildCropCacheKey(sourceKey, block, cropOptions);
 
-  const cachedDataUrl = cropDataUrlCache.get(cacheKey);
+  const cachedDataUrl = baseOptions.skipCache ? undefined : cropDataUrlCache.get(cacheKey);
   if (cachedDataUrl !== undefined) {
     return cachedDataUrl;
   }
@@ -617,12 +636,13 @@ export async function getPdfBlockCropDataUrl(
           cropOptions,
           signal,
         );
-        if (dataUrl && !signal?.aborted) {
+        if (dataUrl && !signal?.aborted && !baseOptions.skipCache) {
           cropDataUrlCache.set(cacheKey, dataUrl);
         }
         return signal?.aborted ? null : dataUrl;
       },
       signal,
+      cropOptions.activePageNumber,
     );
   } catch (error) {
     if (signal?.aborted) {
@@ -674,7 +694,7 @@ export async function getPdfPageBlockCropDataUrls(
 
     const cropOptions = resolveBlockCropOptions(block, baseOptions);
     const cacheKey = buildCropCacheKey(sourceKey, block, cropOptions);
-    const cachedDataUrl = cropDataUrlCache.get(cacheKey);
+    const cachedDataUrl = baseOptions.skipCache ? undefined : cropDataUrlCache.get(cacheKey);
     if (cachedDataUrl !== undefined) {
       results.set(block.blockId, cachedDataUrl);
       continue;
@@ -703,7 +723,7 @@ export async function getPdfPageBlockCropDataUrls(
             break;
           }
 
-          const cachedDataUrl = cropDataUrlCache.get(item.cacheKey);
+          const cachedDataUrl = baseOptions.skipCache ? undefined : cropDataUrlCache.get(item.cacheKey);
           if (cachedDataUrl !== undefined) {
             results.set(item.block.blockId, cachedDataUrl);
             continue;
@@ -721,7 +741,7 @@ export async function getPdfPageBlockCropDataUrls(
               break;
             }
             if (dataUrl) {
-              cropDataUrlCache.set(item.cacheKey, dataUrl);
+              if (!baseOptions.skipCache) cropDataUrlCache.set(item.cacheKey, dataUrl);
               results.set(item.block.blockId, dataUrl);
             }
           } catch (blockError) {
@@ -736,6 +756,7 @@ export async function getPdfPageBlockCropDataUrls(
         }
       },
       signal,
+      baseOptions.activePageNumber,
     );
   } catch (error) {
     if (!signal?.aborted) {

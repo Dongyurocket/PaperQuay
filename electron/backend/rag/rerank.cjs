@@ -20,9 +20,9 @@ const {
 } = require('../../../src/shared/appSettingsContract.cjs');
 const { openAiChat, toWellFormedText } = require('../openAiTransport.cjs');
 const { parseJsonObjectTolerant } = require('../prompts/jsonHelpers.cjs');
-const { cleanString, pickChatText } = require('../utils.cjs');
+const { cleanString, pickChatText } = require('../textUtils.cjs');
 
-const DEFAULT_RERANK_TIMEOUT_MS = 15_000;
+const DEFAULT_RERANK_TIMEOUT_MS = 14_000;
 const MIN_RERANK_TIMEOUT_MS = 50;
 const MAX_RERANK_TIMEOUT_MS = 120_000;
 const DEFAULT_LLM_RERANK_PREVIEW_MAX_CHARS = 220;
@@ -1054,26 +1054,41 @@ async function rerankCandidates(params) {
     if (allEntries.length === 1) {
       return buildRrfFallbackResult(allEntries, effectiveTopN, 'single-candidate', startedAt);
     }
+    if (params?.signal?.aborted) {
+      return buildRrfFallbackResult(allEntries, effectiveTopN, 'rerank-aborted', startedAt);
+    }
+
+    const rawTimeoutMs = params?.timeoutMs ?? rerankConfig.timeoutMs ?? DEFAULT_RERANK_TIMEOUT_MS;
+    const totalBudgetMs = Math.max(
+      MIN_RERANK_TIMEOUT_MS,
+      Math.min(MAX_RERANK_TIMEOUT_MS, Math.trunc(Number(rawTimeoutMs) || DEFAULT_RERANK_TIMEOUT_MS)),
+    );
+    const deadlineAt = startedAt + totalBudgetMs;
 
     /** @type {string | null} */
     let apiFailureReason = null;
 
     if (hasConfiguredHttpRerankApi(rerankConfig)) {
-      try {
-        return await rerankWithHttpApi({
-          query,
-          candidates: safeCandidates,
-          topN: effectiveTopN,
-          provider: rerankConfig.provider,
-          baseUrl: rerankConfig.baseUrl,
-          apiKey: rerankConfig.apiKey,
-          model: rerankConfig.model,
-          timeoutMs: params?.timeoutMs ?? rerankConfig.timeoutMs ?? DEFAULT_RERANK_TIMEOUT_MS,
-          signal: params?.signal,
-          fetchImpl: params?.fetchImpl,
-        });
-      } catch (error) {
-        apiFailureReason = error instanceof Error ? error.message : String(error);
+      const remainingBeforeHttp = deadlineAt - Date.now();
+      if (remainingBeforeHttp < MIN_RERANK_TIMEOUT_MS) {
+        apiFailureReason = `RERANK_TIMEOUT: Rerank budget (${totalBudgetMs}ms) exhausted before HTTP call.`;
+      } else {
+        try {
+          return await rerankWithHttpApi({
+            query,
+            candidates: safeCandidates,
+            topN: effectiveTopN,
+            provider: rerankConfig.provider,
+            baseUrl: rerankConfig.baseUrl,
+            apiKey: rerankConfig.apiKey,
+            model: rerankConfig.model,
+            timeoutMs: remainingBeforeHttp,
+            signal: params?.signal,
+            fetchImpl: params?.fetchImpl,
+          });
+        } catch (error) {
+          apiFailureReason = error instanceof Error ? error.message : String(error);
+        }
       }
     } else {
       apiFailureReason = 'rerank-api-not-configured';
@@ -1089,12 +1104,30 @@ async function rerankCandidates(params) {
     );
 
     if (llmFallbackAvailable) {
+      if (params?.signal?.aborted) {
+        const abortReason = apiFailureReason && /RERANK_ABORTED/i.test(apiFailureReason)
+          ? apiFailureReason
+          : (apiFailureReason ? `${apiFailureReason}; rerank-aborted` : 'rerank-aborted');
+        return buildRrfFallbackResult(allEntries, effectiveTopN, abortReason, startedAt);
+      }
+
+      const remainingBeforeLlm = deadlineAt - Date.now();
+      if (remainingBeforeLlm < MIN_RERANK_TIMEOUT_MS) {
+        const budgetReason = `llm-rerank-budget-exhausted (${totalBudgetMs}ms unified deadline)`;
+        return buildRrfFallbackResult(
+          allEntries,
+          effectiveTopN,
+          apiFailureReason ? `${apiFailureReason}; ${budgetReason}` : budgetReason,
+          startedAt,
+        );
+      }
+
       const llmResult = await rerankWithLlmListwise({
         query,
         candidates: safeCandidates,
         topN: effectiveTopN,
         llmConfig: params?.llmFallbackConfig ?? null,
-        timeoutMs: params?.timeoutMs ?? rerankConfig.timeoutMs ?? DEFAULT_RERANK_TIMEOUT_MS,
+        timeoutMs: remainingBeforeLlm,
         signal: params?.signal,
         chatRequestImpl: params?.chatRequestImpl,
       });

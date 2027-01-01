@@ -1,14 +1,13 @@
-const fsp = require('node:fs/promises');
-const path = require('node:path');
-const { toError } = require('./utils.cjs');
+const { toError } = require('./textUtils.cjs');
 const { buildFtsMatchQuery } = require('../../src/shared/ragQueryUtils.cjs');
 const { rrfFuse } = require('../shared/ragSearch.cjs');
 const schema = require('./rag/schema.cjs');
 const indexing = require('./rag/indexing.cjs');
 const retrieval = require('./rag/retrieval.cjs');
-const { canonicalPaperId } = require('../../src/shared/paperIdentity.cjs');
+const { canonicalPaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 const { createSourceBarrier, blockedSince } = require('./rag/sourceBarrier.cjs');
 const runs = require('./rag/runs.cjs');
+const { replaceRagDatabaseWithSnapshot } = require('./rag/snapshotReplace.cjs');
 
 function createRagStore(appPaths, options = {}) {
   if (!appPaths?.ragDatabasePath) {
@@ -29,12 +28,36 @@ function createRagStore(appPaths, options = {}) {
     return request?.sourceType !== 'note' && snapshot.blocked.has(canonicalPaperId(request?.documentKey));
   }
 
-  async function rerank(request, config) {
+  function prepareRerankRetrieval(request) {
     const before = barrier.snapshot(request);
-    const response = await retrieval.retrieveDocumentChunksWithRerank(db, barrier.scoped(request, before), ftsAvailable, config);
+    const prepared = retrieval.prepareRerankRetrievalCandidates(db, barrier.scoped(request, before), ftsAvailable);
+    return {
+      prepared,
+      barrierSnapshot: { blocked: [...before.blocked], revisions: [...before.revisions.entries()] },
+    };
+  }
+
+  function finalizeRerankRetrieval({ prepared, rerankOutcome, request, barrierSnapshot }) {
+    const before = {
+      blocked: new Set(Array.isArray(barrierSnapshot?.blocked) ? barrierSnapshot.blocked : []),
+      revisions: new Map(Array.isArray(barrierSnapshot?.revisions) ? barrierSnapshot.revisions : []),
+    };
     const blocked = blockedSince(before, barrier.snapshot(request));
+    const effectiveExcluded = new Set(Array.isArray(prepared?.excludedDocumentKeys) ? prepared.excludedDocumentKeys : []);
+    for (const id of blocked) {
+      for (const key of paperIdCandidates(id)) effectiveExcluded.add(key);
+    }
+    const finalPrepared = { ...(prepared && typeof prepared === 'object' ? prepared : {}), excludedDocumentKeys: [...effectiveExcluded] };
+    const response = retrieval.finalizeRerankRetrievalResults(db, finalPrepared, rerankOutcome, request);
     const visible = (row) => row.sourceType === 'note' || !blocked.has(canonicalPaperId(row.documentKey));
     return Array.isArray(response) ? response.filter(visible) : { ...response, results: response.results.filter(visible) };
+  }
+
+  async function rerank(request, config) {
+    const step1 = prepareRerankRetrieval(request);
+    if (step1.prepared.empty) return step1.prepared.emptyResponse;
+    const rerankOutcome = await retrieval.executeRerankCandidatesAsync(step1.prepared, request, config);
+    return finalizeRerankRetrieval({ prepared: step1.prepared, rerankOutcome, request, barrierSnapshot: step1.barrierSnapshot });
   }
 
   let ftsAvailable = readOnly
@@ -84,7 +107,7 @@ function createRagStore(appPaths, options = {}) {
     scheduleVectorBackfill();
   }
 
-  return {
+  const storeApi = {
     appendAgentRunEvent(request) {
       return runs.appendAgentRunEvent(db, request);
     },
@@ -313,37 +336,54 @@ function createRagStore(appPaths, options = {}) {
     snapshotTo(targetPath) {
       return schema.snapshotTo(db, targetPath);
     },
-    async replaceWithSnapshot(snapshotPath) {
-      const replacementPath = `${appPaths.ragDatabasePath}.restore-${Date.now()}.tmp`;
-      await fsp.mkdir(path.dirname(appPaths.ragDatabasePath), { recursive: true });
-      await fsp.copyFile(snapshotPath, replacementPath);
-
-      schema.cancelBackgroundFtsRebuild(db);
-      if (db.isOpen) db.close();
-
-      try {
-        await fsp.rm(appPaths.ragDatabasePath, { force: true });
-        await fsp.rm(`${appPaths.ragDatabasePath}-wal`, { force: true });
-        await fsp.rm(`${appPaths.ragDatabasePath}-shm`, { force: true });
-        await fsp.rename(replacementPath, appPaths.ragDatabasePath);
-      } finally {
-        await fsp.rm(replacementPath, { force: true }).catch(() => {});
-        db = schema.openDatabase(appPaths.ragDatabasePath, {
-          deferVectorBackfill: options.deferVectorBackfill === true,
-        }, { backfillDocumentVectors });
-        ftsAvailable = schema.initializeFtsSchema(db, {
-          disabled: options.disableFts === true,
-          autoSchedule: options.deferFtsRebuild !== true,
-        });
-        if (options.skipOrphanStagingCleanup !== true) {
-          indexing.cleanupOrphanStaging(db);
-        }
-        if (!schema.readStoreMeta(db, schema.VECTOR_BACKFILL_META_KEY) && options.deferVectorBackfill !== true) {
-          scheduleVectorBackfill();
-        }
-      }
+    async replaceWithSnapshot(snapshotPath, replaceOptions = {}) {
+      await replaceRagDatabaseWithSnapshot({
+        dbPath: appPaths.ragDatabasePath,
+        snapshotPath,
+        getDb: () => db,
+        setDb: (opened, nextFtsAvailable) => {
+          db = opened;
+          ftsAvailable = nextFtsAvailable;
+        },
+        reopenRagDb: () => {
+          const opened = schema.openDatabase(appPaths.ragDatabasePath, {
+            deferVectorBackfill: options.deferVectorBackfill === true,
+          }, { backfillDocumentVectors });
+          const nextFtsAvailable = schema.initializeFtsSchema(opened, {
+            disabled: options.disableFts === true,
+            autoSchedule: options.deferFtsRebuild !== true,
+          });
+          if (options.skipOrphanStagingCleanup !== true) {
+            indexing.cleanupOrphanStaging(opened);
+          }
+          return { opened, nextFtsAvailable };
+        },
+        cancelBackgroundFtsRebuild: schema.cancelBackgroundFtsRebuild,
+        snapshotTo: schema.snapshotTo,
+        onReopened: (opened) => {
+          if (!schema.readStoreMeta(opened, schema.VECTOR_BACKFILL_META_KEY) && options.deferVectorBackfill !== true) {
+            scheduleVectorBackfill();
+          }
+        },
+        replaceOptions,
+      });
     },
   };
+
+  // Internal 3-step decoupled rerank primitives for ragWorker.cjs / ragWorkerHost.cjs.
+  // Kept non-enumerable so public ragStore method keys stay 1:1 with createUnavailableRagStore().
+  Object.defineProperties(storeApi, {
+    prepareRerankRetrieval: {
+      value: prepareRerankRetrieval,
+      enumerable: false,
+    },
+    finalizeRerankRetrieval: {
+      value: finalizeRerankRetrieval,
+      enumerable: false,
+    },
+  });
+
+  return storeApi;
 }
 
 module.exports = { buildFtsMatchQuery, createRagStore, rrfFuse };

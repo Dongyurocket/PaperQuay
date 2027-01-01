@@ -43,6 +43,7 @@ import { normalizeNotePaperTarget } from './notePaperTarget';
 import { useTabsStore, type NoteTab } from '../../stores/useTabsStore';
 import type { LiteraturePaper } from '../../types/library';
 import type { Note, NoteAnchor, NoteFolder } from '../../types/notes';
+import * as notesService from '../../services/notes';
 import {
   cancelNotesVaultAutoSync,
   createNoteFolder,
@@ -113,6 +114,21 @@ const NOTE_DRAG_MIME = 'application/x-paperquay-note-id';
 const NOTES_WORKSPACE_EDITOR_SOURCE_ID = 'paperquay:notes-workspace-editor';
 const EXTERNAL_NOTE_WRITE_SOURCE_ID = 'external-write';
 const EXTERNAL_LIBRARY_WRITE = externalWrite.EXTERNAL_LIBRARY_WRITE_EVENT ?? 'paperquay:external-library-write';
+// 通过顶层 useExternalNoteSyncBridge 统一执行快照 diff、S10 脏草稿保护与阅读器侧栏同步。
+const VAULT_SYNC_BRIDGE_EVENT = 'paperquay:external-notes-write';
+
+function dispatchVaultSyncBridgeEvent() {
+  window.dispatchEvent(
+    new CustomEvent(VAULT_SYNC_BRIDGE_EVENT, {
+      detail: {
+        scope: 'notes',
+        revision: 0,
+        previousRevision: 0,
+        at: Date.now(),
+      },
+    }),
+  );
+}
 
 function hasNoteDragMime(dataTransfer: DataTransfer | null | undefined): boolean {
   const types = dataTransfer?.types;
@@ -1232,22 +1248,20 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
         const confirmed = await confirmAction(buildVaultRemovalConfirm(pendingRemovals, l));
         if (!confirmed) {
           setVaultMessage(buildVaultSyncDeferredMessage(stats, pendingRemovals, l));
-          void loadNotes();
-          void refreshFolders();
+          dispatchVaultSyncBridgeEvent();
           return;
         }
         stats = await syncNotesVaultNow({ confirmRemoval: true });
       }
       if (stats.conflicts) setConflicts(stats);
       setVaultMessage(buildVaultSyncMessage(stats, l));
-      void loadNotes();
-      void refreshFolders();
+      dispatchVaultSyncBridgeEvent();
     } catch (error) {
       setVaultMessage(noteErrorMessage(error, l));
     } finally {
       setVaultSyncing(false);
     }
-  }, [l, loadNotes, refreshFolders, vaultSyncing]);
+  }, [l, vaultSyncing]);
 
   const toggleFolder = useCallback((folderId: string) => {
     setExpandedFolderIds((current) => {
@@ -1307,7 +1321,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
             setExpandedFolderIds((current) => new Set(current).add(draft.parentId as string));
           }
         })
-        .catch(() => undefined);
+        .catch((error) => toast.error(noteErrorMessage(error, l)));
     } else {
       void renameNoteFolder(draft.folderId, name)
         .then((folder) => {
@@ -1315,9 +1329,9 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
             current.map((item) => (item.id === folder.id ? folder : item)),
           );
         })
-        .catch(() => undefined);
+        .catch((error) => toast.error(noteErrorMessage(error, l)));
     }
-  }, [folderEditDraft, setTag]);
+  }, [folderEditDraft, l, setTag]);
 
   const deleteFolder = useCallback(async (folder: NoteFolder) => {
     const removedIds = new Set([folder.id, ...getFolderDescendantIds(folder.id, folders)]);
@@ -1346,7 +1360,10 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
 
     // 后端级联删除文件夹并把其中的笔记归入未分类；失败时回滚为重新拉取。
     void deleteNoteFolder(folder.id)
-      .catch(() => refreshFolders())
+      .catch((error) => {
+        toast.error(noteErrorMessage(error, l));
+        return refreshFolders();
+      })
       .finally(() => {
         if (previousActiveNoteId) setActiveNoteId(previousActiveNoteId);
         void loadNotes();
@@ -1420,18 +1437,88 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     };
   }, [refreshPapers, workspaceActive]);
 
+  const filterKey = `${search}\0${tag ?? ''}\0${pageKind ?? ''}`;
+  const lastFilterKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
     void loadNotes();
     void refreshTags();
   }, [loadNotes, refreshTags]);
 
   useEffect(() => {
+    if (lastFilterKeyRef.current === null) {
+      lastFilterKeyRef.current = filterKey;
+      return undefined;
+    }
+    if (lastFilterKeyRef.current === filterKey) {
+      return undefined;
+    }
+    lastFilterKeyRef.current = filterKey;
     const timer = window.setTimeout(() => {
       void loadNotes();
     }, 220);
 
     return () => window.clearTimeout(timer);
-  }, [loadNotes, pageKind, search, tag]);
+  }, [filterKey, loadNotes]);
+
+  const filterActive = Boolean(search.trim() || tag || pageKind);
+  const [unfilteredNoteCatalog, setUnfilteredNoteCatalog] = useState<Array<{ id: string; title: string }>>([]);
+  const catalogSeededRef = useRef(false);
+
+  useEffect(() => {
+    if (filterActive) return;
+    catalogSeededRef.current = true;
+    setUnfilteredNoteCatalog(notes.map((item) => ({ id: item.id, title: item.title })));
+  }, [filterActive, notes]);
+
+  useEffect(() => {
+    if (!filterActive || catalogSeededRef.current) return undefined;
+    if (typeof notesService.listAllNotes !== 'function') return undefined;
+    let cancelled = false;
+    void notesService.listAllNotes({})
+      .then((allNotes) => {
+        if (cancelled) return;
+        catalogSeededRef.current = true;
+        setUnfilteredNoteCatalog(allNotes.map((item) => ({ id: item.id, title: item.title })));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [filterActive]);
+
+  const editorNotes = useMemo<Note[]>(() => {
+    if (!filterActive || unfilteredNoteCatalog.length === 0) return notes;
+    const existingIds = new Set(notes.map((item) => item.id));
+    const extras: Note[] = [];
+    for (const entry of unfilteredNoteCatalog) {
+      if (existingIds.has(entry.id)) continue;
+      extras.push({
+        id: entry.id,
+        paperId: 'global-notes',
+        type: 'standalone',
+        pageKind: null,
+        title: entry.title,
+        content: '',
+        contentJson: { type: 'doc', content: [] },
+        contentHtml: '',
+        contentText: '',
+        aiChatMessageIds: [],
+        anchors: [],
+        tags: [],
+        color: '#fef3c7',
+        createdAt: 0,
+        updatedAt: 0,
+        linkedNoteIds: [],
+        linkedPaperIds: [],
+        folderId: null,
+        wordCount: 0,
+        isPinned: false,
+        isFavorite: false,
+      });
+    }
+    return extras.length > 0 ? [...notes, ...extras] : notes;
+  }, [filterActive, notes, unfilteredNoteCatalog]);
 
   useEffect(() => {
     const handleNoteChanged = (event: Event) => {
@@ -1449,9 +1536,21 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
         return;
       }
 
-      if (detail.action === 'updated') {
+      if (detail.action === 'updated' || detail.action === 'created') {
         if (isNoteEventRecord(detail.note)) {
-          updateNoteTabTitle(detail.note.id, noteDisplayTitle(detail.note.title, l));
+          const changedNote = detail.note;
+          if (detail.action === 'updated') {
+            updateNoteTabTitle(changedNote.id, noteDisplayTitle(changedNote.title, l));
+          }
+          setUnfilteredNoteCatalog((current) => {
+            const exists = current.some((entry) => entry.id === changedNote.id);
+            if (!exists) return [...current, { id: changedNote.id, title: changedNote.title }];
+            return current.map((entry) => (
+              entry.id === changedNote.id && entry.title !== changedNote.title
+                ? { id: changedNote.id, title: changedNote.title }
+                : entry
+            ));
+          });
         }
         // 「外部更新」标记由当前编辑器在比较版本/签名后通过
         // onExternalUpdateChange 设置；这里不再把所有同 id 标签一并标脏。
@@ -1459,6 +1558,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
 
       if (detail.action === 'deleted') {
         setTrashGeneration((value) => value + 1);
+        setUnfilteredNoteCatalog((current) => current.filter((entry) => entry.id !== detail.noteId));
         handleDeletedNote(detail.noteId);
       }
 
@@ -1494,10 +1594,12 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
       tags: tag ? [tag] : [],
       pageKind,
       folderId,
-    }).then((note) => {
-      setPinnedActiveNote(note);
-      openNoteTab(note.id, noteDisplayTitle(note.title, l));
-    });
+    })
+      .then((note) => {
+        setPinnedActiveNote(note);
+        openNoteTab(note.id, noteDisplayTitle(note.title, l));
+      })
+      .catch((error) => toast.error(noteErrorMessage(error, l)));
   }, [activeFolderId, createWorkspaceNote, l, openNoteTab, pageKind, tag]);
 
   const handleCreateNoteInCurrentFolder = useCallback(() => {
@@ -1508,8 +1610,9 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     const note = notes.find((item) => item.id === noteId);
     if (!note || (note.folderId ?? null) === folderId) return;
 
-    void updateWorkspaceNote(noteId, { folderId });
-  }, [notes, updateWorkspaceNote]);
+    void updateWorkspaceNote(noteId, { folderId })
+      .catch((error) => toast.error(noteErrorMessage(error, l)));
+  }, [l, notes, updateWorkspaceNote]);
 
   const handleNoteDragStart = useCallback((event: DragEvent<HTMLElement>, note: Note) => {
     setDraggingNoteId(note.id);
@@ -1654,7 +1757,11 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
       danger: true,
     });
     if (!confirmed) return;
-    await deleteWorkspaceNote(note.id);
+    try {
+      await deleteWorkspaceNote(note.id);
+    } catch (error) {
+      toast.error(noteErrorMessage(error, l));
+    }
   }, [deleteWorkspaceNote, l]);
 
   const handleSelectOutlineHeading = useCallback((heading: { index: number; level: number; text: string }) => {
@@ -1671,7 +1778,6 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     () => new Map(folders.map((folder) => [folder.id, getFolderPath(folder, folders)])),
     [folders],
   );
-  const filterActive = Boolean(search.trim() || tag || pageKind);
 
   const contextMenuEntries = useMemo<NotesContextMenuEntry[]>(() => {
     if (!contextMenu) return [];
@@ -1686,7 +1792,8 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
           disabled: !note.folderId,
           icon: <Folder className="h-4 w-4" strokeWidth={1.8} />,
           onSelect: () => {
-            void updateWorkspaceNote(note.id, { folderId: null });
+            void updateWorkspaceNote(note.id, { folderId: null })
+              .catch((error) => toast.error(noteErrorMessage(error, l)));
           },
         },
         ...folders.map((folder): NotesContextMenuEntry => ({
@@ -1695,7 +1802,8 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
           disabled: note.folderId === folder.id,
           icon: <Folder className="h-4 w-4" strokeWidth={1.8} />,
           onSelect: () => {
-            void updateWorkspaceNote(note.id, { folderId: folder.id });
+            void updateWorkspaceNote(note.id, { folderId: folder.id })
+              .catch((error) => toast.error(noteErrorMessage(error, l)));
           },
         })),
       ];
@@ -1729,7 +1837,8 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
           label: note.isPinned ? l('取消置顶', 'Unpin note') : l('置顶笔记', 'Pin note'),
           icon: <Pin className="h-4 w-4" fill={note.isPinned ? 'currentColor' : 'none'} strokeWidth={1.8} />,
           onSelect: () => {
-            void updateWorkspaceNote(note.id, { isPinned: !note.isPinned });
+            void updateWorkspaceNote(note.id, { isPinned: !note.isPinned })
+              .catch((error) => toast.error(noteErrorMessage(error, l)));
           },
         },
         {
@@ -1737,7 +1846,8 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
           label: note.isFavorite ? l('取消收藏', 'Remove favorite') : l('收藏笔记', 'Favorite note'),
           icon: <Star className="h-4 w-4" fill={note.isFavorite ? 'currentColor' : 'none'} strokeWidth={1.8} />,
           onSelect: () => {
-            void updateWorkspaceNote(note.id, { isFavorite: !note.isFavorite });
+            void updateWorkspaceNote(note.id, { isFavorite: !note.isFavorite })
+              .catch((error) => toast.error(noteErrorMessage(error, l)));
           },
         },
         { type: 'separator', id: 'note-danger-separator' },
@@ -1747,7 +1857,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
           tone: 'danger',
           icon: <Trash2 className="h-4 w-4" strokeWidth={1.8} />,
           onSelect: () => {
-            void confirmAndDeleteNote(note);
+            void confirmAndDeleteNote(note).catch((error) => toast.error(noteErrorMessage(error, l)));
           },
         },
       ];
@@ -2277,15 +2387,22 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
           </button>
         ) : null}
 
-        {mainView === 'editor' ? (
-          activeNote ? (
+        <div
+          className={cn(
+            'min-h-0 flex-1 flex-col overflow-hidden',
+            mainView === 'editor' ? 'flex' : 'hidden',
+          )}
+          hidden={mainView !== 'editor'}
+        >
+          {activeNote ? (
             <NoteEditor
               key={activeNote.id}
               note={activeNote}
               workspaceActive={workspaceActive}
+              active={mainView === 'editor'}
               saving={saving}
-              notes={notes}
-              filtered={Boolean(search.trim() || tag || pageKind)}
+              notes={editorNotes}
+              filtered={filterActive}
               onExternalUpdateApply={(item) => {
                 setPinnedActiveNote(item);
                 updateNoteTabTitle(item.id, noteDisplayTitle(item.title, l));
@@ -2313,8 +2430,8 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
             />
           ) : (
             <NotesEmptyState variant="editor" />
-          )
-        ) : null}
+          )}
+        </div>
       </div>
 
       {rightPanelOpen && (narrow ? (

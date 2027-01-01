@@ -31,6 +31,16 @@ import {
   SettingsInput,
   SettingsSelect,
 } from '../../app/settings/settingsPrimitives';
+import {
+  DEFAULT_RAG_EMBEDDING_CONCURRENCY,
+  MAX_RAG_EMBEDDING_CONCURRENCY,
+  MIN_RAG_EMBEDDING_CONCURRENCY,
+  OVERVIEW_CONCURRENCY_DEFAULT,
+  OVERVIEW_CONCURRENCY_MAX,
+  OVERVIEW_CONCURRENCY_MIN,
+  normalizeOverviewConcurrency,
+  normalizeRagEmbeddingConcurrency,
+} from '../../shared/appSettingsContract.cjs';
 import type {
   ReaderPreferencesLocalizer,
   ReaderSettingsChangeHandler,
@@ -706,6 +716,110 @@ export function ReaderPreferencesModelsSection({
             </div>
           );
         })}
+      </SettingsGroup>
+
+      <SettingsGroup
+        title={l('向量化与概览并发', 'Embedding & Overview Concurrency')}
+        description={l(
+          '调整本地向量索引与长文档章节概览的并发请求数；遇到 429 限流时会自动降速退避。',
+          'Tune concurrent request limits for local RAG embedding and long-document chapter overview; HTTP 429 automatically throttles and backs off.',
+        )}
+      >
+        <div className="px-4 py-3.5">
+          <div className="grid gap-3 lg:grid-cols-[minmax(180px,240px)_minmax(0,1fr)] lg:items-center">
+            <div className="min-w-0">
+              <label
+                htmlFor="pq-rag-embedding-concurrency"
+                className="block text-[13px] font-medium text-[var(--pq-text)]"
+              >
+                {l('Embedding 并发数', 'Embedding Concurrency')}
+              </label>
+              <div className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
+                {l(
+                  '本地 RAG 建索引时并行发送的向量请求数（1–6，默认 3），与下方索引批大小协同生效。',
+                  'Parallel embedding requests during local RAG indexing (1–6, default 3), paired with Index Batch Size below.',
+                )}
+              </div>
+            </div>
+            <SettingsSelect
+              id="pq-rag-embedding-concurrency"
+              name="ragEmbeddingConcurrency"
+              aria-label={l('Embedding 并发数', 'Embedding Concurrency')}
+              value={String(
+                normalizeRagEmbeddingConcurrency(
+                  settings.ragEmbeddingConcurrency ?? DEFAULT_RAG_EMBEDDING_CONCURRENCY,
+                ),
+              )}
+              onChange={(event) =>
+                onSettingChange(
+                  'ragEmbeddingConcurrency',
+                  normalizeRagEmbeddingConcurrency(Number(event.target.value)),
+                )
+              }
+            >
+              {Array.from(
+                { length: MAX_RAG_EMBEDDING_CONCURRENCY - MIN_RAG_EMBEDDING_CONCURRENCY + 1 },
+                (_, index) => MIN_RAG_EMBEDDING_CONCURRENCY + index,
+              ).map((count) => (
+                <option key={count} value={count}>
+                  {count === 1
+                    ? l('1（串行）', '1 (Serial)')
+                    : count === DEFAULT_RAG_EMBEDDING_CONCURRENCY
+                      ? l(`${count}（推荐）`, `${count} (Recommended)`)
+                      : String(count)}
+                </option>
+              ))}
+            </SettingsSelect>
+          </div>
+        </div>
+
+        <div className="px-4 py-3.5">
+          <div className="grid gap-3 lg:grid-cols-[minmax(180px,240px)_minmax(0,1fr)] lg:items-center">
+            <div className="min-w-0">
+              <label
+                htmlFor="pq-overview-concurrency"
+                className="block text-[13px] font-medium text-[var(--pq-text)]"
+              >
+                {l('长文档概览并发数', 'Document Overview Concurrency')}
+              </label>
+              <div className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
+                {l(
+                  '生成长文档章节摘要时的最大并发节点数（1–6，默认 3）。',
+                  'Maximum concurrent section summary calls when generating a long-document overview (1–6, default 3).',
+                )}
+              </div>
+            </div>
+            <SettingsSelect
+              id="pq-overview-concurrency"
+              name="overviewConcurrency"
+              aria-label={l('长文档概览并发数', 'Document Overview Concurrency')}
+              value={String(
+                normalizeOverviewConcurrency(
+                  settings.overviewConcurrency ?? OVERVIEW_CONCURRENCY_DEFAULT,
+                ),
+              )}
+              onChange={(event) =>
+                onSettingChange(
+                  'overviewConcurrency',
+                  normalizeOverviewConcurrency(Number(event.target.value)),
+                )
+              }
+            >
+              {Array.from(
+                { length: OVERVIEW_CONCURRENCY_MAX - OVERVIEW_CONCURRENCY_MIN + 1 },
+                (_, index) => OVERVIEW_CONCURRENCY_MIN + index,
+              ).map((count) => (
+                <option key={count} value={count}>
+                  {count === 1
+                    ? l('1（串行）', '1 (Serial)')
+                    : count === OVERVIEW_CONCURRENCY_DEFAULT
+                      ? l(`${count}（推荐）`, `${count} (Recommended)`)
+                      : String(count)}
+                </option>
+              ))}
+            </SettingsSelect>
+          </div>
+        </div>
       </SettingsGroup>
     </>
   );

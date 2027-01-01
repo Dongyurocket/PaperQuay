@@ -249,6 +249,16 @@ function validateSchemaValue(value, schema, { path = 'value', errorPrefix = 'IPC
   return true;
 }
 
+/** @type {Set<string>} */
+const validatedCommandSchemas = new Set();
+
+function ensureCommandSchemaValidated(command, kind, schema) {
+  const cacheKey = `${command}:${kind}`;
+  if (validatedCommandSchemas.has(cacheKey)) return;
+  assertSupportedSchema(schema, `${command}.${kind}`);
+  validatedCommandSchemas.add(cacheKey);
+}
+
 /**
  * 校验 args；未登记命令返回 true（白名单仍由 ipcAllowlist 负责）。
  * 失败抛 `IPC_INVALID_ARGS: <command>: <path>: <reason>`。
@@ -257,7 +267,7 @@ function validateIpcArgs(command, args) {
   const entry = commandSchema(command);
   if (!entry) return true;
 
-  assertSupportedSchema(entry.args, `${command}.args`);
+  ensureCommandSchemaValidated(command, 'args', entry.args);
   validateValue(args, entry.args, 'args', (message) => {
     throw validationError('IPC_INVALID_ARGS', command, message);
   });
@@ -272,7 +282,7 @@ function validateIpcResult(command, result) {
   const entry = commandSchema(command);
   if (!entry?.result) return true;
 
-  assertSupportedSchema(entry.result, `${command}.result`);
+  ensureCommandSchemaValidated(command, 'result', entry.result);
   validateValue(result, entry.result, 'result', (message) => {
     throw validationError('IPC_INVALID_RESULT', command, message);
   });
@@ -286,4 +296,5 @@ module.exports = {
   validateIpcArgs,
   validateIpcResult,
   validateSchemaValue,
+  validatedCommandSchemas,
 };

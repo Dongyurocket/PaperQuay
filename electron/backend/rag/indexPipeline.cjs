@@ -1389,95 +1389,128 @@ async function indexPapersBatch(options) {
           const pendingChunks = source.chunks.filter((chunk) => pendingIdSet.has(chunk.chunkId));
           let attachedCount = Number(lexicalResult?.indexedChunkCount) || 0;
 
-          if (pendingChunks.length > 0 && embeddingConfig) {
-            const providerProfile = resolveEmbeddingProviderProfile({
-              baseUrl: embeddingConfig.baseUrl,
-              model: embeddingConfig.model,
-              batchSizeOverride: inspected.internal.embeddingBatchSize,
-              concurrencyOverride: inspected.internal.embeddingConcurrency,
-            });
-            const batches = packEmbeddingBatches(pendingChunks, {
-              maxItems: providerProfile.batchSize,
-              maxTokensPerBatch: providerProfile.maxTokensPerBatch,
-              getText: (chunk) => chunk.text,
-            });
-            const aimdController = createEmbeddingAimdController({
-              initialConcurrency: providerProfile.concurrency,
-              maxConcurrency: providerProfile.maxConcurrency,
-            });
+          try {
+            if (pendingChunks.length > 0 && embeddingConfig) {
+              const providerProfile = resolveEmbeddingProviderProfile({
+                baseUrl: embeddingConfig.baseUrl,
+                model: embeddingConfig.model,
+                batchSizeOverride: inspected.internal.embeddingBatchSize,
+                concurrencyOverride: inspected.internal.embeddingConcurrency,
+              });
+              const batches = packEmbeddingBatches(pendingChunks, {
+                maxItems: providerProfile.batchSize,
+                maxTokensPerBatch: providerProfile.maxTokensPerBatch,
+                getText: (chunk) => chunk.text,
+              });
+              const aimdController = createEmbeddingAimdController({
+                initialConcurrency: providerProfile.concurrency,
+                maxConcurrency: providerProfile.maxConcurrency,
+              });
 
-            await runConcurrentEmbeddingBatches({
-              batches,
-              aimdController,
-              signal,
-              runBatch: async (batch, _batchIndex, ctx) => {
-                if (ctx.signal?.aborted) {
-                  throw createOperationError('ABORTED', 'Embedding cancelled');
-                }
-                const texts = batch.map((chunk) => chunk.text);
-                const vectors = await embedBatchFn(texts, embeddingConfig, { signal: ctx.signal });
-                if (!Array.isArray(vectors) || vectors.length !== batch.length) {
-                  throw createOperationError(
-                    'EMBEDDING_INCOMPLETE',
-                    `Embedding service returned ${Array.isArray(vectors) ? vectors.length : 0} vectors for ${batch.length} chunks`,
-                  );
-                }
-                return batch.map((chunk, i) => ({
-                  chunkId: chunk.chunkId,
-                  embedding: vectors[i],
-                }));
-              },
-              onBatchComplete: async (vectorItems) => {
-                if (signal?.aborted) {
-                  throw createOperationError('ABORTED', 'Embedding cancelled before attach');
-                }
-                renewJobLease(libDb, { leaseKey, ownerId, fencingToken: lease.fencingToken, ttlMs: leaseTtlMs });
-                const attachRes = ragStore.attachChunkVectors({
-                  documentKey: paperId,
-                  title: paperTitle,
-                  sourceType: source.sourceType,
-                  sourceSignature: source.sourceSignature,
-                  embeddingModelKey,
-                  totalChunkCount: source.chunks.length,
-                  extractorVersion: source.extractorVersion,
-                  deferDocumentVectorRebuild: true,
-                  sourceRevision,
-                  ...(primaryAttachmentId ? { primaryAttachmentId } : {}),
-                  ...(inspected.internal.vectorQuantization ? { quantization: inspected.internal.vectorQuantization } : {}),
-                  fencingCheck: makeFencingCheck('attach-vectors'),
-                  chunks: vectorItems,
-                });
-                attachedCount = Number(attachRes?.indexedChunkCount) || (attachedCount + vectorItems.length);
-                emit('progress', {
-                  paperId,
-                  title: paperTitle,
-                  sourceType: source.sourceType,
-                  phase: 'embedding',
-                  indexedChunkCount: attachedCount,
-                  totalChunkCount: source.chunks.length,
-                  completed: idx,
-                  total: sliceIds.length,
-                });
-              },
+              await runConcurrentEmbeddingBatches({
+                batches,
+                aimdController,
+                signal,
+                runBatch: async (batch, _batchIndex, ctx) => {
+                  if (ctx.signal?.aborted) {
+                    throw createOperationError('ABORTED', 'Embedding cancelled');
+                  }
+                  const texts = batch.map((chunk) => chunk.text);
+                  const vectors = await embedBatchFn(texts, embeddingConfig, { signal: ctx.signal });
+                  if (!Array.isArray(vectors) || vectors.length !== batch.length) {
+                    throw createOperationError(
+                      'EMBEDDING_INCOMPLETE',
+                      `Embedding service returned ${Array.isArray(vectors) ? vectors.length : 0} vectors for ${batch.length} chunks`,
+                    );
+                  }
+                  return batch.map((chunk, i) => ({
+                    chunkId: chunk.chunkId,
+                    embedding: vectors[i],
+                  }));
+                },
+                onBatchComplete: async (vectorItems) => {
+                  if (signal?.aborted) {
+                    throw createOperationError('ABORTED', 'Embedding cancelled before attach');
+                  }
+                  renewJobLease(libDb, { leaseKey, ownerId, fencingToken: lease.fencingToken, ttlMs: leaseTtlMs });
+                  const attachRes = ragStore.attachChunkVectors({
+                    documentKey: paperId,
+                    title: paperTitle,
+                    sourceType: source.sourceType,
+                    sourceSignature: source.sourceSignature,
+                    embeddingModelKey,
+                    totalChunkCount: source.chunks.length,
+                    extractorVersion: source.extractorVersion,
+                    deferDocumentVectorRebuild: true,
+                    sourceRevision,
+                    ...(primaryAttachmentId ? { primaryAttachmentId } : {}),
+                    ...(inspected.internal.vectorQuantization ? { quantization: inspected.internal.vectorQuantization } : {}),
+                    fencingCheck: makeFencingCheck('attach-vectors'),
+                    chunks: vectorItems,
+                  });
+                  attachedCount = Number(attachRes?.indexedChunkCount) || (attachedCount + vectorItems.length);
+                  emit('progress', {
+                    paperId,
+                    title: paperTitle,
+                    sourceType: source.sourceType,
+                    phase: 'embedding',
+                    indexedChunkCount: attachedCount,
+                    totalChunkCount: source.chunks.length,
+                    completed: idx,
+                    total: sliceIds.length,
+                  });
+                },
+              });
+            }
+
+            // Finalize vectors & rebuild document-level pooled vector.
+            renewJobLease(libDb, { leaseKey, ownerId, fencingToken: lease.fencingToken, ttlMs: leaseTtlMs });
+            ragStore.finalizeDocumentIndex({
+              documentKey: paperId,
+              title: paperTitle,
+              sourceType: source.sourceType,
+              sourceSignature: source.sourceSignature,
+              embeddingModelKey,
+              totalChunkCount: source.chunks.length,
+              extractorVersion: source.extractorVersion,
+              expectedChunkIds: source.chunks.map((chunk) => chunk.chunkId),
+              ragSourceMode: sourcePreference,
+              sourceRevision,
+              ...(primaryAttachmentId ? { primaryAttachmentId } : {}),
+              fencingCheck: makeFencingCheck('finalize'),
             });
+          } catch (phase2Error) {
+            // B-P2-1: Record terminal 'failed' status + last_error in rag_indexes on non-abort
+            // Phase 2 embedding/finalization failures so the source never stays stuck in 'pending'.
+            if (!isAbortError(phase2Error, signal) && typeof ragStore.reportFailure === 'function') {
+              const sanitizedPhase2 = sanitizeErrorForExternal(phase2Error);
+              const phase2Code = sanitizedPhase2?.code;
+              const isLeaseOrSourceConflict = phase2Code === 'LEASE_LOST'
+                || phase2Code === 'FENCING_TOKEN_MISMATCH'
+                || phase2Code === 'FENCING_LOST'
+                || phase2Code === 'STALE_SOURCE'
+                || phase2Code === 'PAPER_NOT_FOUND';
+              if (!isLeaseOrSourceConflict) {
+                try {
+                  await Promise.resolve(ragStore.reportFailure({
+                    documentKey: paperId,
+                    title: paperTitle,
+                    sourceType: source.sourceType,
+                    sourceSignature: source.sourceSignature,
+                    embeddingModelKey,
+                    totalChunkCount: source.chunks.length,
+                    extractorVersion: source.extractorVersion,
+                    errorMessage: sanitizedPhase2.message,
+                    sourceRevision,
+                    ...(primaryAttachmentId ? { primaryAttachmentId } : {}),
+                  }));
+                } catch {
+                  // Best-effort status recording; never mask the underlying Phase 2 error.
+                }
+              }
+            }
+            throw phase2Error;
           }
-
-          // Finalize vectors & rebuild document-level pooled vector.
-          renewJobLease(libDb, { leaseKey, ownerId, fencingToken: lease.fencingToken, ttlMs: leaseTtlMs });
-          ragStore.finalizeDocumentIndex({
-            documentKey: paperId,
-            title: paperTitle,
-            sourceType: source.sourceType,
-            sourceSignature: source.sourceSignature,
-            embeddingModelKey,
-            totalChunkCount: source.chunks.length,
-            extractorVersion: source.extractorVersion,
-            expectedChunkIds: source.chunks.map((chunk) => chunk.chunkId),
-            ragSourceMode: sourcePreference,
-            sourceRevision,
-            ...(primaryAttachmentId ? { primaryAttachmentId } : {}),
-            fencingCheck: makeFencingCheck('finalize'),
-          });
           paperVectorizedCount += source.chunks.length;
         }
 

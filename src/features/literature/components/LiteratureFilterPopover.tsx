@@ -47,17 +47,23 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
       if (!root.current?.contains(event.target as Node) && !anchor.contains(event.target as Node)) onClose();
     };
     const reposition = () => setPositionRevision((value) => value + 1);
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && root.current?.contains(event.target)) {
+        return;
+      }
+      reposition();
+    };
     document.addEventListener('pointerdown', outside);
     document.addEventListener('keydown', escape);
     document.addEventListener('focusin', focusOutside);
     window.addEventListener('resize', reposition);
-    window.addEventListener('scroll', reposition, true);
+    window.addEventListener('scroll', handleScroll, true);
     return () => {
       document.removeEventListener('pointerdown', outside);
       document.removeEventListener('keydown', escape);
       document.removeEventListener('focusin', focusOutside);
       window.removeEventListener('resize', reposition);
-      window.removeEventListener('scroll', reposition, true);
+      window.removeEventListener('scroll', handleScroll, true);
     };
   }, [anchor, onClose]);
   useEffect(() => { setYearFrom(filters.yearFrom?.toString() ?? ''); setYearTo(filters.yearTo?.toString() ?? ''); }, [filters.yearFrom, filters.yearTo]);

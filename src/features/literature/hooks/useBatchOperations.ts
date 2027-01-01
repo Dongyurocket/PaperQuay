@@ -8,7 +8,6 @@ import {
   batchDeleteLibraryPapers,
   batchUpdateLibraryPapers,
   deleteLibraryPaper,
-  listLibraryCategories,
   reorderLibraryPapers,
   setLibraryRagMembership,
   updateTranslatedPdfLanguages,
@@ -122,15 +121,15 @@ export function useBatchOperations({
 }: BatchOperationsOptions): BatchOperationsState {
   const {
     flatCategories,
-    setCategories,
     papers,
     setPapers,
     paperSort,
     refreshAll,
+    refreshCurrentPageAndCategories,
     refreshPapers,
-    reloadAfterPaperUpdate,
     showDemoLockedMessage,
   } = catalog;
+  const refreshAfterRoutineBatch = refreshCurrentPageAndCategories ?? refreshAll;
   const [translatedPdfLanguageBatch, setTranslatedPdfLanguageBatch] =
     useState<TranslatedPdfLanguageBatchState | null>(null);
 
@@ -148,7 +147,7 @@ export function useBatchOperations({
 
     try {
       const result = await setLibraryRagMembership(paperIds, enabled);
-      await refreshAll();
+      await refreshAfterRoutineBatch();
       const failedCount = result.failures.length;
       const successCount = result.papers.length;
       setStatusMessage(
@@ -224,7 +223,7 @@ export function useBatchOperations({
       for (const updatedPaper of result.papers ?? []) {
         emitNativePaperUpdated(updatedPaper);
       }
-      await refreshAll();
+      await refreshAfterRoutineBatch();
       setStatusMessage(
         favorite
           ? l(`已收藏 ${paperIds.length} 篇文献。`, `Favorited ${paperIds.length} papers.`)
@@ -257,7 +256,7 @@ export function useBatchOperations({
       for (const updatedPaper of result.papers ?? []) {
         emitNativePaperUpdated(updatedPaper);
       }
-      await refreshAll();
+      await refreshAfterRoutineBatch();
       setStatusMessage(
         tier
           ? l(`已将 ${paperIds.length} 篇文献设为 ${tier} 档。`, `Set ${paperIds.length} papers to tier ${tier}.`)
@@ -296,9 +295,7 @@ export function useBatchOperations({
       for (const updatedPaper of result.papers ?? []) {
         emitNativePaperUpdated(updatedPaper);
       }
-      const nextCategories = await listLibraryCategories();
-      setCategories(nextCategories);
-      await refreshAll();
+      await refreshAfterRoutineBatch();
       setStatusMessage(
         l(
           `已将 ${paperIds.length} 篇文献添加到「${targetCategory.name}」。`,
@@ -326,7 +323,7 @@ export function useBatchOperations({
       for (const updated of result.papers) emitNativePaperUpdated(updated);
       clearMultiSelection();
       setConfirmDialog(null);
-      await refreshAll();
+      await refreshAfterRoutineBatch();
       setStatusMessage(l(`已从「${category.name}」移出 ${result.updated} 篇文献。`, `Removed ${result.updated} papers from "${category.name}".`));
     } catch (error) {
       setError(error instanceof Error ? error.message : l('移出分类失败', 'Failed to remove papers from this category'));
@@ -482,7 +479,9 @@ export function useBatchOperations({
       setTranslatedPdfLanguageBatch(null);
       setStatusMessage(l(`已更新 ${result.changedCount} 个译版语言`, `Updated ${result.changedCount} translated PDF languages`));
       try {
-        for (const paper of result.papers) await reloadAfterPaperUpdate(paper);
+        if (result.papers.length > 0) {
+          await refreshAfterRoutineBatch();
+        }
       } finally {
         if (result.changedCount > 0) void onPdfNamingSync?.(
           [...new Set(result.papers.map((paper) => paper.id))], 'translatedLanguage',
