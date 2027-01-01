@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { UPDATABLE_PAPER_FIELDS } = require('../../backend/paperMetadataFields.cjs');
-const { defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
 const {
   cleanString,
   isVersionRequiredWrite,
@@ -110,10 +110,20 @@ function setPapersRagEnabled(service, {
  * 前置校验所有条目后进入单事务原子提交，任一 PAPER_CONFLICT 或未知文献整批回滚。
  * @param {any} service
  * @param {Record<string, any>} [options]
+ * @param {{ signal?: AbortSignal; onProgress?: Function; transport?: string }} [ctx]
  */
 function batchUpdatePapers(service, {
   items = [],
-} = {}) {
+} = {}, ctx = {}) {
+  const signal = ctx?.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', payload));
+    } catch {}
+  };
+
   if (!Array.isArray(items) || items.length === 0) {
     throw new Error('items must be a non-empty array');
   }
@@ -128,6 +138,9 @@ function batchUpdatePapers(service, {
   const prepared = [];
 
   for (let index = 0; index < items.length; index += 1) {
+    if (signal?.aborted) {
+      throw createOperationError('ABORTED', 'Batch paper update was aborted', { exitCode: 130 });
+    }
     const item = items[index];
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       throw new Error(`items[${index}] must be an object`);
@@ -190,6 +203,16 @@ function batchUpdatePapers(service, {
     });
   }
 
+  if (signal?.aborted) {
+    throw createOperationError('ABORTED', 'Batch paper update was aborted', { exitCode: 130 });
+  }
+  emitProgress({
+    completed: 0,
+    total: prepared.length,
+    stage: 'validate',
+    status: 'completed',
+  });
+
   const { applyPaperMetadataPatch } = loadLibraryDomain();
   const guard = service.writeGuard;
   const store = service.getLibraryStore();
@@ -218,6 +241,16 @@ function batchUpdatePapers(service, {
     ragEnabled: paper.ragEnabled !== false,
     updatedAt: paper.updatedAt,
   }));
+
+  for (let i = 0; i < updated.length; i += 1) {
+    emitProgress({
+      completed: i + 1,
+      total: updated.length,
+      currentId: updated[i].id,
+      stage: 'update',
+      status: 'succeeded',
+    });
+  }
 
   const excludedPaperIds = prepared
     .filter((entry) => entry.ragEnabled === false)

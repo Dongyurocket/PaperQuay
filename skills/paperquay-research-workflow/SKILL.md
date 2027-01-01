@@ -1,16 +1,19 @@
 ---
 name: paperquay-research-workflow
-description: PaperQuay 多阶段科研工作流路由：单篇深读与论文卡、长文档概览生成与导出、文献对比矩阵维护、多篇 MECE 文献综合、批判审计、研究想法压力测试、书目交叉核验、Evidence Packet 交接，以及课题组与学术谱系建图。单条检索、笔记维护、文库管理与 Zotero 同步分别使用对应 Skill。
+description: PaperQuay 多阶段科研工作流路由（支持 pq CLI 优先与 MCP 双轨）：单篇深读与论文卡、长文档概览生成与导出、文献对比矩阵维护、多篇 MECE 文献综合、批判审计、研究想法压力测试、书目交叉核验、Evidence Packet 交接，以及课题组与学术谱系建图。CLI 总纲见 paperquay-cli，单条检索、笔记维护、文库管理与 Zotero 同步分别使用对应 Skill。
 ---
 
 # PaperQuay 科研工作流路由
 
-按当前任务阶段**直接读取下表对应的单个方法包**，只加载所需参考；路由对应的工具清单与 MCP Prompt 同时由 `manifest.yaml` 约束。缺少所需工具时直接披露能力缺口，不伪造结果。
+按当前任务阶段**直接读取下表对应的单个方法包**，只加载所需参考；路由对应的工具清单、`cliCommands` 与 MCP Prompt 同时由 `manifest.yaml` 约束。缺少所需工具时直接披露能力缺口，不伪造结果。
 
-## 调用入口优先级（`pq` CLI vs MCP）
+## 调用入口优先级（`pq` CLI 优先 vs MCP）
 
-- **有终端时优先使用 `pq` CLI 执行批量工作流**（如 `pq overview estimate/generate/export-note --json`、`pq matrix list/manage --json`、`pq paper briefs --json`、`pq rag search --json`）：零 MCP Schema 开销、支持 `--jsonl` 流式进度与 `SIGINT` 优雅取消，适合多篇文献综合与长文档批处理。
-- **无终端或需要 `read_paper_figure` 回传图片块及调用 MCP Prompts 时**使用已连接的 `paperquay` MCP。
+- **有终端时优先使用 `pq` CLI 执行批量工作流**（总控规范见 `paperquay-cli`）：
+  - 长文档导览：`pq overview estimate <paperId> --json`、`pq overview generate <paperId> --jsonl`（或 `--async`）、`pq overview export-note <paperId> --json`
+  - 综合与矩阵：`pq paper briefs <paperId> --json`、`pq rag search "<query>" --json`、`pq matrix list --json`、`pq matrix create --title "<title>" --paper-ids <paperId> --json`
+  - 连续深读可在 `pq repl --json` 或 `pq session use paper <paperId> --json` 下复用热服务与 `@paper` 指针；桌面端运行中按授权附 `--allow-parallel`。
+- **无终端或需要 `read_paper_figure` 回传图片块及调用 MCP Prompts 时**回退已连接的 `paperquay` MCP。
 
 ## 阶段路由表
 
@@ -26,8 +29,8 @@ description: PaperQuay 多阶段科研工作流路由：单篇深读与论文卡
 
 ## 长文档概览与对比矩阵工作流
 
-- **长文档两层导览生成与导出**：先只读调用 `get_document_overview` 检查已有缓存；若未生成，先调只读 `estimate_document_overview` 预估 Token 与 LLM 调用次数，确认后再调写入 `generate_document_overview`（支持 `async: true` 后台运行，配合 `get_index_job_status` / `cancel_index_job` 跟踪或中止，重跑不重复计费）；完成后可调写入 `export_overview_to_note` 导出为带 `paperquay://anchor/<id>` 与 `noteAnchorBlock` 的内部笔记（不改写 Obsidian Vault）。
-- **文献对比矩阵维护**：先只读调用 `list_comparison_matrices` 查阅已有矩阵与列定义，再调用写入 `manage_comparison_matrix` 创建矩阵、更新单元格、删除矩阵或导出 Markdown / CSV / LaTeX 表格（修改/删除携 `expectedUpdatedAt`）。
+- **长文档两层导览生成与导出**：先只读执行 `pq overview get <paperId> --json`（`get_document_overview`）检查已有缓存；若未生成，先执行只读 `pq overview estimate <paperId> --json`（`estimate_document_overview`）预估 Token 与 LLM 调用次数，确认后再执行写入 `pq overview generate <paperId> --jsonl`（`generate_document_overview`，支持 `--async` 后台运行，配合 `pq job status <jobId> --json` / `pq job cancel <jobId> --json` 跟踪或中止，重跑不重复计费）；完成后执行写入 `pq overview export-note <paperId> --json`（`export_overview_to_note`）导出为带 `paperquay://anchor/<id>` 与 `noteAnchorBlock` 的内部笔记（不改写 Obsidian Vault）。
+- **文献对比矩阵维护**：先只读执行 `pq matrix list --json`（`list_comparison_matrices`）查阅已有矩阵与列定义，再执行写入 `pq matrix create --title "<title>" --paper-ids <paperId> --json` 或 `pq matrix export --matrix-id <matrixId> --json -- --format markdown`（`manage_comparison_matrix`，支持创建、更新单元格、删除或导出 Markdown/CSV/LaTeX 表格，修改/删除携 `expectedUpdatedAt`）。
 
 ## 通用边界
 

@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.14.3。更新日期：2026-12-30。
+> 适用版本：v0.15.0。更新日期：2026-12-30。
 
 PaperQuay 基于**单核心 Operation Catalog**（`electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`）同时提供两套全量外部接口：
 
@@ -182,29 +182,56 @@ Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可检�
 
 ## 单核心 `pq` CLI 使用说明
 
-`pq` CLI（源码入口 `bin/paperquay-cli.cjs`，安装包内置产物 `resources/paperquay-mcp/cli.cjs`）与 MCP 服务端由同一个传输无关的 **Operation Catalog**（`electron/core/buildUnifiedCatalog.cjs`）驱动，提供全部 **105 条统一命令**（21 个命令组）。**在拥有终端执行能力的 Agent（如 Claude Code、Codex、Antigravity）中推荐优先调用 `pq`**，仅在无终端、需回传图片块（`read_paper_figure`）或使用 MCP Resources/Prompts 时回退 MCP。
+`pq` CLI（源码入口 `bin/paperquay-cli.cjs`，安装包内置产物 `resources/paperquay-mcp/cli.cjs`，桌面安装后配套 `pq.cmd` + POSIX `pq` 双垫片）与 MCP 服务端由同一个传输无关的 **Operation Catalog**（`electron/core/buildUnifiedCatalog.cjs`）驱动，提供全部 **105 条统一命令**（21 个命令组）及静态自检、有状态会话、热进程 REPL 与环境排障能力。**在拥有终端执行能力的 Agent（如 Claude Code、Codex、Antigravity）中推荐优先调用 `pq`**（总控规范见 [`skills/paperquay-cli/SKILL.md`](../skills/paperquay-cli/SKILL.md)），仅在无终端、需回传图片块（`read_paper_figure`）或使用 MCP Resources/Prompts 时回退 MCP。
 
 ### 基本用法与全局选项
 
 ```bash
-# 查看能力与命令目录
-node bin/paperquay-cli.cjs capabilities --json
-node bin/paperquay-cli.cjs list-commands --read-only --json
+# 静态自检与发现（零配置/零密钥读取；无参 pq 输出帮助，不卡死在交互输入流）
+pq --help
+pq list-commands --read-only --json
+pq list-commands --search "index" --json
+pq describe paper search --json
+pq capabilities --json
 
-# 常用只读与批量操作示例（安装版可用 bundled cli.cjs + ELECTRON_RUN_AS_NODE=1）
-node bin/paperquay-cli.cjs paper search "transformer" --include-processing-status --json
-node bin/paperquay-cli.cjs index status --json
-node bin/paperquay-cli.cjs index run --all --index-mode auto --allow-parallel --jsonl
-node bin/paperquay-cli.cjs mineru parse --category-id <id> --auto-index auto --jsonl
-node bin/paperquay-cli.cjs overview estimate <paperId> --json
-node bin/paperquay-cli.cjs storage audit --json
-node bin/paperquay-cli.cjs doctor runtime --json
+# 高频只读、省 Token 投影与管道编排（源码开发可用 node bin/paperquay-cli.cjs ...）
+pq paper search "transformer" --fields id,title,year --include-processing-status --json
+pq paper search --rag-index-status none --ids-only | pq index run --stdin-ids --jsonl
+pq index status --json
+pq index run --all --index-mode auto --allow-parallel --jsonl
+pq mineru parse --category-id <id> --auto-index auto --jsonl
+pq mineru figure <paperId> --out <filePath> --json
+pq overview estimate <paperId> --json
+pq storage audit --json
+
+# 持久化跨进程后台作业（--async 落盘 SQLite 并以 detached 子进程运行）
+pq index run --all --index-mode lexical --async --json
+pq job status <jobId> --json
+pq job logs <jobId> --tail 50 --json
+pq job cancel <jobId> --json
+
+# 有状态会话、热进程 REPL 与 Preview 续接
+pq session use paper <paperId> --json
+pq paper brief @paper --json
+pq repl --json
+pq attachment preview --paper-id <paperId> --action attach-translation --source-path <pdfPath> --json
+pq attachment attach-translated --from-preview last --json
+
+# 运行诊断、Windows PATH 遮蔽检测与双垫片一键修复
+pq doctor --json
+pq doctor env --json
+pq setup path --status --json
+pq setup shim --fix --json
 
 # 无密钥加密备份（严禁明文 --password 参数；支持 --password-stdin 或交互终端隐藏输入）
-echo "$PAPERQUAY_BACKUP_PASSWORD" | node bin/paperquay-cli.cjs backup export --preset daily --password-stdin --json
+echo "$PAPERQUAY_BACKUP_PASSWORD" | pq backup export --preset daily --password-stdin --json
 ```
 
-- **全局选项**：`--data-dir <dir>`、`--input-json <json|@file>`（支持复杂对象或批处理文件输入）、`--allow-parallel`（启用自主并行写授权，替代纯 MCP 参数 `allowWhileAppRunning`）、`--password-stdin`（仅 `backup export`）、`--json`（stdout 输出单条无 BOM UTF-8 JSON 信封，诊断一律走 stderr）、`--jsonl`（流式输出 `started`/`progress`/`result`/`error` NDJSON 事件）。
+- **全局选项与环境变量**：
+  - 数据与输入：`--data-dir <dir>`、`--input-json <json|@file|->`（支持 stdin / 文件载荷）、`--stdin-ids`（按行注入 ID 列表）、`--from-preview <last|id>`（续接最近预览令牌与 `requestId`）、`--session <name>` / `PQ_SESSION`（多 Agent 会话隔离）；
+  - 输出与瘦身：`--json`（stdout 输出单条无 BOM UTF-8 JSON 信封，诊断一律走 stderr）、`--jsonl`（流式输出 `started`/`progress`/`result`/`error` NDJSON 事件）、`--raw`（解包 `data`）、`--format <auto|table|compact|json|jsonl|raw>`（或全局 `PQ_DEFAULT_FORMAT=json|compact|table|raw`）、`--fields <f1,f2,...>`、`--ids-only` / `-Q, --quiet`、`--max-output-bytes <n>`；
+  - 安全与并行写：`--allow-parallel`（启用自主并行写授权，替代纯 MCP 参数 `allowWhileAppRunning`）、`--password-stdin`（仅 `backup export`）、`--fail-fast`（非 TTY `pq repl` 管道遇错即停）。
+- **媒体与错误自愈**：`pq mineru figure` 默认剥离 Base64 返回 `assetPath` 并支持 `--out <filePath>` 导出图像（仅显式 `--include-base64` 返回内联 Base64）；错误信封附带 `retryable`、`hint`、`suggestedCommand` 与 Levenshtein 拼写 `suggestions`。
 - **确定性退出码**：`0=OK`、`1=ERROR`、`2=INVALID_ARGS`（含拒绝明文 `--password` 或纯 MCP 参数 `--allow-while-app-running`）、`3=CONFLICT_OR_LOCK`、`4=AUTH_OR_SECRET`、`130=INTERRUPTED`（收到 `SIGINT`/`SIGTERM` 时安全中止在途请求、等待短事务落盘、清理临时暂存、释放跨进程租约后退出）。
 
 ## 写入安全护栏
@@ -308,8 +335,9 @@ get_paper_details({ "paperId": "p1" })
 
 ## 仓库 Skills 与桌面端一键同步
 
-仓库 `skills/` 提供与 MCP / `pq` CLI 同步维护的作业规范（并随安装包打包至 `resources/paperquay-skills`）：
+仓库 `skills/` 提供与 MCP / `pq` CLI 同步维护的 6 份官方作业规范（1 份总控 CLI Skill + 5 份 CLI-First 双轨领域 Skill，并随安装包打包至 `resources/paperquay-skills`）：
 
+- [`paperquay-cli`](../skills/paperquay-cli/SKILL.md)：`pq` CLI 总控入口、21 命令组速查、`pq describe` 静态发现、省 Token 管道、`pq session` / `pq repl` / `--from-preview` / `--async` 作业、退出码与 Windows PATH 遮蔽/双垫片排障
 - [`paperquay-knowledge-search`](../skills/paperquay-knowledge-search/SKILL.md)：只读证据、图表、长文档导览、对比矩阵、PDF 书签、附件排查、索引与运行诊断及 5 项 Resources 检索（含 `references/evidence-and-locator.md`）
 - [`paperquay-library-manage`](../skills/paperquay-library-manage/SKILL.md)：文库写入、批量建索引与 MinerU 解析、质量分档与 RAG 净度治理、存储回收、查重合并、非密钥公开设置、无密钥加密备份、译版与多版本附件管理（含 `references/tiering-and-rag-hygiene.md`、`references/indexing-and-parsing.md`、`references/governance-and-matrix.md`）
 - [`paperquay-notes`](../skills/paperquay-notes/SKILL.md)：笔记、文件夹、回收站/修订/反链/笔记索引、`noteStore` 批注与书签、QA 会话维护与定期蒸馏保鲜（含 `references/notes-charter-summary.md`、`references/qa-distill-and-overview-refresh.md`）
@@ -318,7 +346,7 @@ get_paper_details({ "paperId": "p1" })
 
 **桌面端一键同步（写前留 `.bak`）**：在 PaperQuay 桌面端「设置 → MCP 服务」中，可自动巡检已配置的外部 MCP 客户端（Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma）的路径/版本/并行写环境变量漂移以及本机 Skills 目标目录同步状态。点击**「一键更新选中客户端配置（写前留 `.bak`）」**或**「一键同步内置 Skills（写前留 `.bak`）」**时，仅在用户主动触发后逐目标原子写入，写前为原文件/目录生成唯一 `.bak` 备份且单目标失败不污损其他客户端；应用绝不静默改写外部客户端配置。
 
-`skills/` 是唯一事实源。命令行同步可运行 `npm run skills:sync`（`scripts/sync-skills.cjs` 递归同步 `SKILL.md`、`manifest.yaml` 与 `references/` 子目录并按整目录 SHA-256 校验，遇软链自动写向真实目录；也可用 `--target=<DIR>` 精确指定），运行 `npm run mcp:doctor` 校验版本、工具数、文档计数、数据目录、Skills 同步状态以及外部客户端 MCP 配置。仓库还通过 `tests/paperquaySkills.test.ts` 与 `tests/skillsContract.test.mjs` 强制校验：所有 Skill 及 `references/*.md`、`manifest.yaml` 中引用的工具、参数、读写分类、Resource URI 与 Prompt 均已注册且与 `TOOL_ANNOTATIONS` 一致，不泄露仓库相对路径（`docs/*.md`），入口 `SKILL.md` 保持在行数上限内（`<= 120` 行），且递归同步能检测子文件单字节漂移。需要批量更新 Proma 工作区 `description` 时可运行 `node scripts/sync-mcp-config.cjs --proma-all`。
+`skills/` 是唯一事实源。命令行同步可运行 `npm run skills:sync`（`scripts/sync-skills.cjs` 递归同步 `SKILL.md`、`manifest.yaml` 与 `references/` 子目录并按整目录 SHA-256 校验，遇软链自动写向真实目录；可用 `--target=<DIR>` 精确指定或加 `--init` 向空标准目录初始化种子 skills），运行 `npm run mcp:doctor` 校验版本、工具数、文档计数、数据目录、Skills 同步状态以及外部客户端 MCP 配置。仓库还通过 `tests/paperquaySkills.test.ts` 与 `tests/skillsContract.test.mjs` 强制校验：所有 Skill 及 `references/*.md`、`manifest.yaml` 中引用的工具、参数、读写分类、Resource URI、Prompt、`cliCommands` 以及全部 `pq` 命令示例均已注册且与 `TOOL_ANNOTATIONS` 和 `OperationCatalog` 严格一致，不泄露仓库相对路径（`docs/*.md`），入口 `SKILL.md` 保持在行数上限内（`<= 120` 行），且递归同步能检测子文件单字节漂移。需要批量更新 Proma 工作区 `description` 时可运行 `node scripts/sync-mcp-config.cjs --proma-all`。
 
 Skills 只规定操作顺序和安全边界，参数以 `tools/list` 和本文为准。
 

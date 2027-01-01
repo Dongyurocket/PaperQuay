@@ -315,7 +315,7 @@ const INSPECT_RUNTIME_DIAGNOSTICS_SCHEMA = {
 
 const DIAGNOSTICS_OPERATION_DEFINITIONS = Object.freeze([
   defineOperation({
-    operationId: 'diagnostics.inspect_runtime',
+    operationId: 'doctor.runtime',
     domain: 'diagnostics',
     readOnly: true,
     writeClass: 'read',

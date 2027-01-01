@@ -19,6 +19,8 @@ DATA_DIR="${PAPERQUAY_DATA_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/PaperQuay/data
 CLI_ENTRY=""
 if [ -f "$SCRIPT_DIR/resources/paperquay-mcp/cli.cjs" ]; then
   CLI_ENTRY="$SCRIPT_DIR/resources/paperquay-mcp/cli.cjs"
+elif [ -f "$SCRIPT_DIR/../Resources/paperquay-mcp/cli.cjs" ]; then
+  CLI_ENTRY="$SCRIPT_DIR/../Resources/paperquay-mcp/cli.cjs"
 elif [ -f "$SCRIPT_DIR/cli.cjs" ]; then
   CLI_ENTRY="$SCRIPT_DIR/cli.cjs"
 elif [ -f "$DATA_DIR/mcp-runtime/cli.cjs" ]; then
@@ -36,6 +38,7 @@ APP_BIN=""
 for candidate in \
   "$SCRIPT_DIR/paperquay" \
   "$SCRIPT_DIR/PaperQuay" \
+  "$SCRIPT_DIR/../../MacOS/PaperQuay" \
   "$SCRIPT_DIR/../../paperquay" \
   "$SCRIPT_DIR/../../PaperQuay" \
   "${APPIMAGE:-}"

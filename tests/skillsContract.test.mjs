@@ -15,7 +15,13 @@ const {
   RESOURCE_TEMPLATES,
   PROMPTS,
 } = require('../electron/mcp/mcpTools.cjs');
-const { compareSkills, copySkill } = require('../scripts/sync-skills.cjs');
+const { buildUnifiedCatalog } = require('../electron/core/buildUnifiedCatalog.cjs');
+const {
+  extractGlobalOptions,
+  parseOperationArgs,
+  resolveOperationRoute,
+} = require('../electron/cli/cliAdapter.cjs');
+const { compareSkills, copySkill, detectSkillTargets, parseArgs: parseSyncArgs } = require('../scripts/sync-skills.cjs');
 const root = path.resolve('skills');
 const toolMap = new Map(TOOLS.map((tool) => [tool.name, tool]));
 const promptNames = new Set(PROMPTS.map((prompt) => prompt.name));
@@ -371,14 +377,413 @@ test('skill read/write tool classifications match TOOL_ANNOTATIONS.readOnlyHint'
   assert.ok(checkedWriteTools > 0, 'Expected at least one write tool classification to be verified across skills');
 });
 
-test('research workflow manifest routes resolve to registered references, tools, and prompts', () => {
+test('research workflow manifest routes resolve to registered references, tools, cliCommands, and prompts', () => {
   const dir = path.join(root, 'paperquay-research-workflow');
   const manifest = yaml.load(fs.readFileSync(path.join(dir, 'manifest.yaml'), 'utf8'));
+  const catalog = buildUnifiedCatalog();
   assert.ok(manifest && manifest.routes && typeof manifest.routes === 'object');
   for (const [name, route] of Object.entries(manifest.routes)) {
     assert.ok(fs.existsSync(path.join(dir, route.reference)), `${name}: missing ${route.reference}`);
     for (const tool of route.tools) assert.ok(toolMap.has(tool), `${name}: unknown tool ${tool}`);
     assert.ok(promptNames.has(route.prompt), `${name}: unknown prompt ${route.prompt}`);
+    assert.ok(
+      Array.isArray(route.cliCommands) && route.cliCommands.length > 0,
+      `${name}: manifest route must declare non-empty cliCommands array`,
+    );
+    const resolvedToolsFromCli = [];
+    for (const cliCommand of route.cliCommands) {
+      assert.equal(typeof cliCommand, 'string', `${name}: cliCommand must be a string`);
+      const parts = cliCommand.trim().split(/\s+/);
+      assert.equal(parts.length, 2, `${name}: cliCommand "${cliCommand}" must be "<group> <action>"`);
+      const matched = catalog.getByCliPath(parts) || resolveOperationRoute(catalog, parts[0], parts[1])?.operation;
+      assert.ok(matched, `${name}: cliCommand "${cliCommand}" not found in buildUnifiedCatalog()`);
+      resolvedToolsFromCli.push(matched.mcpMeta.name);
+    }
+    assert.deepEqual(
+      [...new Set(resolvedToolsFromCli)].sort(),
+      [...new Set(route.tools)].sort(),
+      `${name}: manifest cliCommands must align 1:1 with route tools`,
+    );
+  }
+});
+
+/**
+ * Split a single shell command line into argv tokens respecting quotes.
+ * @param {string} command
+ * @returns {string[]}
+ */
+function tokenizeShellCommand(command) {
+  /** @type {string[]} */
+  const tokens = [];
+  let current = '';
+  let quote = '';
+  let hasToken = false;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+        current += command[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = '';
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+/**
+ * Split a shell line on unquoted pipes (`|`) so pipeline segments are each checked.
+ * @param {string} line
+ * @returns {string[]}
+ */
+function splitShellPipeline(line) {
+  /** @type {string[]} */
+  const segments = [];
+  let current = '';
+  let quote = '';
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < line.length) {
+        current += ch + line[i + 1];
+        i += 1;
+      } else {
+        if (ch === quote) quote = '';
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '|') {
+      if (current.trim()) segments.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+/**
+ * Extract every `pq <...>` command snippet from markdown files in `skills/`.
+ * @param {string} filePath
+ * @returns {Array<{ lineNo: number; raw: string }>}
+ */
+function extractPqCommandsFromMarkdown(filePath) {
+  const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+  /** @type {Array<{ lineNo: number; raw: string }>} */
+  const commands = [];
+  let inFence = false;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    const lineNo = idx + 1;
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      for (const segment of splitShellPipeline(trimmed)) {
+        if (/^pq\s+/.test(segment)) {
+          commands.push({ lineNo, raw: segment });
+        }
+      }
+      continue;
+    }
+    for (const match of line.matchAll(/`([^`]+)`/g)) {
+      const snippet = match[1].trim();
+      if (!/^pq\s+/.test(snippet)) continue;
+      for (const segment of splitShellPipeline(snippet)) {
+        if (/^pq\s+/.test(segment)) {
+          commands.push({ lineNo, raw: segment });
+        }
+      }
+    }
+  }
+  return commands;
+}
+
+/**
+ * Substitute doc placeholders (`<paperId>`, `@file`, `@paper`, etc.) with concrete parser-safe values.
+ * @param {string[]} rawTokens
+ * @param {{ jsonFile: string; mdFile: string }} fixtures
+ * @returns {string[]}
+ */
+function materializeCommandTokens(rawTokens, fixtures) {
+  return rawTokens.map((token) => {
+    const sessionAliasMap = {
+      '@paper': 'paper_session_1',
+      '@note': 'note_session_1',
+      '@cat': 'cat_session_1',
+      '@category': 'cat_session_1',
+      '@matrix': 'matrix_session_1',
+    };
+    const lower = token.toLowerCase();
+    if (Object.hasOwn(sessionAliasMap, lower)) {
+      return sessionAliasMap[/** @type {keyof typeof sessionAliasMap} */ (lower)];
+    }
+    if (/^@[^/\\]+\.json$/i.test(token)) return `@${fixtures.jsonFile}`;
+    if (/^@[^/\\]+\.(?:md|txt)$/i.test(token)) return `@${fixtures.mdFile}`;
+    if (/^--[a-z0-9-]+=@[^/\\]+\.json$/i.test(token)) {
+      return `${token.slice(0, token.indexOf('=') + 1)}@${fixtures.jsonFile}`;
+    }
+    if (/^--[a-z0-9-]+=@[^/\\]+\.(?:md|txt)$/i.test(token)) {
+      return `${token.slice(0, token.indexOf('=') + 1)}@${fixtures.mdFile}`;
+    }
+    return token.replace(/<([^>]+)>/g, (_, name) => {
+      const key = String(name).trim();
+      if (/path|file/i.test(key)) return path.join(path.dirname(fixtures.jsonFile), `${key}.pdf`);
+      if (/num|count|limit|tail|page/i.test(key)) return '1';
+      return `sample_${key.replace(/[^a-zA-Z0-9_-]+/g, '_')}`;
+    });
+  });
+}
+
+test('every pq CLI command in skills/ parses cleanly against Operation Catalog and satisfies required params', () => {
+  const catalog = buildUnifiedCatalog();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pq-skill-cli-contract-'));
+  const jsonFile = path.join(tempDir, 'payload.json');
+  const mdFile = path.join(tempDir, 'card.md');
+  fs.writeFileSync(jsonFile, JSON.stringify({ sample: true }), 'utf8');
+  fs.writeFileSync(mdFile, '# Sample Note\n', 'utf8');
+
+  const files = fs.readdirSync(root).filter((name) => name.startsWith('paperquay-'))
+    .flatMap((name) => textFiles(path.join(root, name)))
+    .filter((file) => file.endsWith('.md'));
+
+  let checkedCommands = 0;
+  try {
+    for (const file of files) {
+      const extracted = extractPqCommandsFromMarkdown(file);
+      for (const { lineNo, raw } of extracted) {
+        const loc = `${path.relative(process.cwd(), file)}:${lineNo} (${raw})`;
+        const rawTokens = tokenizeShellCommand(raw);
+        assert.equal(rawTokens[0], 'pq', `${loc}: expected pq command`);
+        const argv = materializeCommandTokens(rawTokens.slice(1), { jsonFile, mdFile });
+
+        const { globalOpts, rest } = extractGlobalOptions(argv);
+        checkedCommands += 1;
+
+        if (globalOpts.help || globalOpts.version || (rest.length === 1 && rest[0] === 'version')) {
+          continue;
+        }
+        assert.ok(rest.length > 0, `${loc}: command has no subcommand (global flags only)`);
+
+        const head = rest[0];
+
+        if (head === 'help') {
+          const helpTargets = rest.slice(1).filter((t) => !t.startsWith('-'));
+          if (helpTargets.length >= 2) {
+            assert.ok(resolveOperationRoute(catalog, helpTargets[0], helpTargets[1]), `${loc}: unknown help route`);
+          }
+          continue;
+        }
+
+        if (head === 'describe' || head === 'schema') {
+          const targets = rest.slice(1).filter((t) => !t.startsWith('-'));
+          assert.ok(targets.length >= 2, `${loc}: describe requires <group> <action>`);
+          assert.ok(resolveOperationRoute(catalog, targets[0], targets[1]), `${loc}: unknown describe route`);
+          continue;
+        }
+
+        if (head === 'list-commands') {
+          for (let i = 1; i < rest.length; i += 1) {
+            const t = rest[i];
+            if (t === '--group' || t === '--search') {
+              assert.ok(i + 1 < rest.length, `${loc}: ${t} requires value`);
+              i += 1;
+            } else if (
+              t.startsWith('--group=')
+              || t.startsWith('--search=')
+              || t === '--with-schema'
+              || t === '--read-only'
+              || t === '--write-only'
+            ) {
+              continue;
+            } else {
+              assert.fail(`${loc}: unknown flag for list-commands: ${t}`);
+            }
+          }
+          continue;
+        }
+
+        if (head === 'capabilities') {
+          for (let i = 1; i < rest.length; i += 1) {
+            const t = rest[i];
+            if (t === '--profile') {
+              assert.ok(rest[i + 1] === 'full' || rest[i + 1] === 'core', `${loc}: invalid --profile`);
+              i += 1;
+            } else if (t === '--profile=full' || t === '--profile=core') {
+              continue;
+            } else {
+              assert.fail(`${loc}: unknown flag for capabilities: ${t}`);
+            }
+          }
+          continue;
+        }
+
+        if (head === 'doctor' && (rest.length === 1 || rest[1] === 'env')) {
+          assert.ok(rest.length <= 2, `${loc}: unexpected extra arguments for pq doctor`);
+          continue;
+        }
+
+        if (head === 'setup') {
+          const sub = rest[1];
+          assert.ok(sub === 'path' || sub === 'shim', `${loc}: setup subcommand must be path or shim`);
+          for (let i = 2; i < rest.length; i += 1) {
+            const t = rest[i];
+            if (t === '--dir') {
+              assert.ok(i + 1 < rest.length, `${loc}: --dir requires value`);
+              i += 1;
+            } else if (
+              t.startsWith('--dir=')
+              || t === '--status'
+              || t === '--add'
+              || t === '--remove'
+              || t === '--fix'
+              || t === '--force'
+            ) {
+              continue;
+            } else {
+              assert.fail(`${loc}: unknown flag for pq setup ${sub}: ${t}`);
+            }
+          }
+          continue;
+        }
+
+        if (head === 'session') {
+          const sub = rest[1] || 'status';
+          assert.ok(['status', 'use', 'clear', 'history'].includes(sub), `${loc}: unknown session action "${sub}"`);
+          if (sub === 'use') {
+            assert.ok(['paper', 'note', 'category', 'matrix'].includes(rest[2]), `${loc}: invalid session use kind`);
+            assert.ok(Boolean(rest[3]), `${loc}: session use requires <id>`);
+          }
+          continue;
+        }
+
+        if (head === 'repl') {
+          assert.equal(rest.length, 1, `${loc}: unexpected positional args for pq repl: ${rest.slice(1).join(' ')}`);
+          continue;
+        }
+
+        if (head === 'job' && rest[1] === 'logs') {
+          let jobId = '';
+          for (let i = 2; i < rest.length; i += 1) {
+            const t = rest[i];
+            if (t === '--tail' || t === '-n') {
+              assert.ok(/^\d+$/.test(String(rest[i + 1] || '')), `${loc}: --tail requires integer`);
+              i += 1;
+            } else if (t.startsWith('--tail=')) {
+              assert.ok(/^\d+$/.test(t.slice('--tail='.length)), `${loc}: --tail requires integer`);
+            } else if (t === '--job-id') {
+              jobId = rest[i + 1] || '';
+              i += 1;
+            } else if (t.startsWith('--job-id=')) {
+              jobId = t.slice('--job-id='.length);
+            } else if (!t.startsWith('-') && !jobId) {
+              jobId = t;
+            } else {
+              assert.fail(`${loc}: unknown arg for pq job logs: ${t}`);
+            }
+          }
+          assert.ok(Boolean(jobId), `${loc}: pq job logs requires <jobId>`);
+          continue;
+        }
+
+        assert.ok(rest.length >= 2 && !rest[1].startsWith('-'), `${loc}: missing <action> for group "${head}"`);
+        const route = resolveOperationRoute(catalog, head, rest[1]);
+        assert.ok(route, `${loc}: unknown CLI route "pq ${head} ${rest[1]}"`);
+
+        const op = route.operation;
+        let opTokens = rest.slice(2);
+        if (op.operationId === 'mineru.figure' || op.mcpMeta.name === 'read_paper_figure') {
+          const filtered = [];
+          for (let i = 0; i < opTokens.length; i += 1) {
+            const t = opTokens[i];
+            if (t === '--out' || t === '-o') {
+              assert.ok(i + 1 < opTokens.length, `${loc}: ${t} requires file path`);
+              i += 1;
+            } else if (t.startsWith('--out=') || t === '--include-base64' || t.startsWith('--include-base64=')) {
+              continue;
+            } else {
+              filtered.push(t);
+            }
+          }
+          opTokens = filtered;
+        }
+
+        /** @type {Record<string, unknown>} */
+        const presetInput = { ...route.presetInput };
+        const props = op.inputSchema?.properties && typeof op.inputSchema.properties === 'object'
+          ? op.inputSchema.properties
+          : {};
+        if (globalOpts.fromPreview) {
+          const previewFields = {
+            paperId: 'sample_paperId',
+            paperIds: ['sample_paperId'],
+            sourcePath: path.join(tempDir, 'sample.pdf'),
+            attachmentId: 'att_sample',
+            previewVersion: '1735000000000.digest',
+            planHash: 'hash_sample',
+            expectedUpdatedAt: 1735000000000,
+            requestId: 'cli-preview-req',
+          };
+          for (const [k, v] of Object.entries(previewFields)) {
+            if (Object.hasOwn(props, k) && presetInput[k] === undefined) {
+              presetInput[k] = v;
+            }
+          }
+        }
+
+        const payload = parseOperationArgs(op, opTokens, {
+          inputJson: globalOpts.inputJson,
+          presetInput,
+          stdinText: globalOpts.stdinIds ? 'sample_paper_1\nsample_paper_2\n' : null,
+          stdinIds: globalOpts.stdinIds,
+        });
+
+        if (!globalOpts.inputJson) {
+          const requiredFields = Array.isArray(op.inputSchema?.required) ? op.inputSchema.required : [];
+          for (const reqField of requiredFields) {
+            assert.notEqual(
+              payload[reqField],
+              undefined,
+              `${loc}: missing required parameter "${reqField}" for "pq ${op.cliMeta.path.join(' ')}"`,
+            );
+          }
+        }
+      }
+    }
+    assert.ok(checkedCommands >= 50, `Expected at least 50 pq CLI commands verified across skills/, got ${checkedCommands}`);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
 
@@ -456,5 +861,41 @@ test('direct sync-skills CLI with --target syncs by default unless --check is pa
     assert.equal(check.status, 0, check.stderr);
   } finally {
     fs.rmSync(target, { recursive: true, force: true });
+  }
+});
+
+test('sync-skills --init seeds empty standard targets and creates missing --target directory', () => {
+  assert.equal(parseSyncArgs(['--init']).init, true);
+  assert.equal(parseSyncArgs([]).init, false);
+
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pq-skill-init-'));
+  const prevEnv = process.env.PAPERQUAY_SKILLS_DIR;
+  try {
+    delete process.env.PAPERQUAY_SKILLS_DIR;
+    const fakeHome = path.join(temp, 'home');
+    const fakeRepo = path.join(temp, 'workspace', 'repo');
+    const emptyCodex = path.join(fakeHome, '.codex', 'skills');
+    fs.mkdirSync(fakeRepo, { recursive: true });
+    fs.mkdirSync(emptyCodex, { recursive: true });
+
+    const defaultDetected = detectSkillTargets({ homeDir: fakeHome, repoRoot: fakeRepo, includeEmpty: false });
+    assert.equal(defaultDetected.includes(emptyCodex), false);
+
+    const initDetected = detectSkillTargets({ homeDir: fakeHome, repoRoot: fakeRepo, includeEmpty: true });
+    assert.equal(initDetected.includes(emptyCodex), true);
+
+    const freshTarget = path.join(temp, 'brand-new-skills-dir');
+    assert.equal(fs.existsSync(freshTarget), false);
+    const res = spawnSync(process.execPath, ['scripts/sync-skills.cjs', '--init', '--target', freshTarget], {
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Synced 6 PaperQuay skills/);
+    assert.equal(fs.existsSync(path.join(freshTarget, 'paperquay-cli', 'SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(freshTarget, 'paperquay-knowledge-search', 'SKILL.md')), true);
+  } finally {
+    if (prevEnv === undefined) delete process.env.PAPERQUAY_SKILLS_DIR;
+    else process.env.PAPERQUAY_SKILLS_DIR = prevEnv;
+    fs.rmSync(temp, { recursive: true, force: true });
   }
 });

@@ -12,8 +12,8 @@
 
 const fs = require('node:fs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
-const { sanitizeErrorForExternal } = require('../../shared/mcpSecretGuard.cjs');
+const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
+const { sanitizeErrorForExternal, stripSensitiveMineruFields } = require('../../shared/mcpSecretGuard.cjs');
 const {
   acquireJobLease,
   createProcessOwnerId,
@@ -430,6 +430,7 @@ async function estimateDocumentOverviewTool(service, options = {}) {
  *   ownerId: string;
  *   externalWriteSource: string;
  *   signal?: AbortSignal;
+ *   onProgress?: (progress: Record<string, any>) => void;
  * }} params
  */
 async function executeSinglePaperOverviewGeneration({
@@ -442,6 +443,7 @@ async function executeSinglePaperOverviewGeneration({
   ownerId,
   externalWriteSource,
   signal,
+  onProgress,
 }) {
   if (signal?.aborted) {
     return { paperId, status: 'cancelled', reason: 'CANCELLED' };
@@ -531,6 +533,7 @@ async function executeSinglePaperOverviewGeneration({
       concurrency: options.concurrency,
       forceRegenerate: options.forceRegenerate === true,
       signal,
+      ...(typeof onProgress === 'function' ? { onProgress } : {}),
       excludedDocumentKeys: excludedIds,
       excludeRoles: Array.isArray(options.excludeRoles) ? options.excludeRoles : undefined,
       chatRequestImpl: service.overviewChatRequestImpl ?? service.chatRequestImpl,
@@ -658,17 +661,51 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
   }
 
   const signal = ctx?.signal ?? options.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', stripSensitiveMineruFields(payload)));
+    } catch {}
+  };
+
   if (paperIds.length === 1 && !Array.isArray(options.paperIds)) {
+    const singleId = paperIds[0];
+    emitProgress({
+      completed: 0,
+      total: 1,
+      currentId: singleId,
+      stage: 'overview-generate',
+      status: 'running',
+    });
     const single = await executeSinglePaperOverviewGeneration({
       service,
       libraryStore,
-      paperId: paperIds[0],
+      paperId: singleId,
       llmConfig,
       modelKey,
       options,
       ownerId,
       externalWriteSource,
       signal,
+      onProgress: (ev) => {
+        emitProgress({
+          completed: Number(ev?.completed) || 0,
+          total: Number(ev?.total) || 1,
+          currentId: singleId,
+          stage: ev?.phase ? `overview-${ev.phase}` : 'overview-generate',
+          status: 'running',
+          ...(ev?.currentNodeTitle ? { currentNodeTitle: ev.currentNodeTitle } : {}),
+        });
+      },
+    });
+    emitProgress({
+      completed: 1,
+      total: 1,
+      currentId: singleId,
+      stage: 'overview-generate',
+      status: single.status,
+      ...(single.errorCode ? { errorCode: single.errorCode } : {}),
     });
     if (single.status === 'failed' && single.errorCode) {
       throw createOperationError(single.errorCode, single.errorMessage || single.errorCode);
@@ -687,16 +724,34 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
   let cancelled = 0;
   let haltedByRestore = false;
 
-  for (const paperId of paperIds) {
+  for (let i = 0; i < paperIds.length; i += 1) {
+    const paperId = paperIds[i];
     if (haltedByRestore || signal?.aborted) {
       cancelled += 1;
+      const reason = haltedByRestore ? 'BACKUP_RESTORE_PENDING' : 'CANCELLED';
       results.push({
         paperId,
         status: 'cancelled',
-        reason: haltedByRestore ? 'BACKUP_RESTORE_PENDING' : 'CANCELLED',
+        reason,
+      });
+      emitProgress({
+        completed: i + 1,
+        total: paperIds.length,
+        currentId: paperId,
+        stage: 'overview-generate',
+        status: 'cancelled',
+        reason,
       });
       continue;
     }
+
+    emitProgress({
+      completed: i,
+      total: paperIds.length,
+      currentId: paperId,
+      stage: 'overview-generate',
+      status: 'running',
+    });
 
     const itemRes = await executeSinglePaperOverviewGeneration({
       service,
@@ -708,6 +763,17 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
       ownerId,
       externalWriteSource,
       signal,
+      onProgress: (ev) => {
+        emitProgress({
+          completed: i,
+          total: paperIds.length,
+          currentId: paperId,
+          stage: ev?.phase ? `overview-${ev.phase}` : 'overview-generate',
+          status: 'running',
+          nodeCompleted: Number(ev?.completed) || 0,
+          nodeTotal: Number(ev?.total) || 0,
+        });
+      },
     });
 
     if (itemRes.stopReason === 'BACKUP_RESTORE_PENDING') {
@@ -723,6 +789,14 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
     else failed += 1;
 
     results.push(cleanRes);
+    emitProgress({
+      completed: i + 1,
+      total: paperIds.length,
+      currentId: paperId,
+      stage: 'overview-generate',
+      status: cleanRes.status,
+      ...(cleanRes.errorCode ? { errorCode: cleanRes.errorCode } : {}),
+    });
   }
 
   return {

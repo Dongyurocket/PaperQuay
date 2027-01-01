@@ -15,11 +15,12 @@
  *   corrupts or rolls back other independent targets.
  */
 
+const { execFileSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { verifyInstalledMcpBundle } = require('../mcpBundleManifest.cjs');
+const { auditMcpBundle, verifyInstalledMcpBundle } = require('../mcpBundleManifest.cjs');
 const { safeRealpathSync } = require('./pathUtils.cjs');
 
 const SKILL_META_FILE = 'paperquay-skill.json';
@@ -1148,6 +1149,615 @@ function inspectCliStatus({
   };
 }
 
+const CLI_CMD_SHIM_MARKER = ':: paperquay-managed-shim';
+const CLI_POSIX_SHIM_MARKER = '# paperquay-managed-shim';
+
+/**
+ * Read a small UTF-8 prefix of a file if it appears to be text (no NUL bytes).
+ * Avoids loading large native binaries into memory when scanning PATH.
+ * @param {string} filePath
+ * @returns {string | null}
+ */
+function readSmallTextPrefix(filePath) {
+  let fd = null;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > 256 * 1024) return null;
+    const len = Math.min(stat.size, 8192);
+    const buf = Buffer.alloc(len);
+    fd = fs.openSync(filePath, 'r');
+    const bytesRead = fs.readSync(fd, buf, 0, len, 0);
+    const slice = buf.subarray(0, bytesRead);
+    if (slice.includes(0)) return null;
+    return slice.toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+/**
+ * Extract target path referenced by a PaperQuay managed shim, if any.
+ * @param {string | null} text
+ * @returns {string}
+ */
+function extractManagedShimTarget(text) {
+  if (!text) return '';
+  const cmdTarget = text.match(/set\s+"PQ_TARGET=([^"]+)"/i);
+  if (cmdTarget?.[1]) return cmdTarget[1].trim();
+  const cmdCli = text.match(/set\s+"PQ_CLI=([^"]+)"/i);
+  if (cmdCli?.[1]) return cmdCli[1].trim();
+  const posixTarget = text.match(/^PQ_TARGET='([^']+)'/m);
+  if (posixTarget?.[1]) return posixTarget[1].replace(/'\\''/g, "'").trim();
+  const posixCli = text.match(/^PQ_CLI='([^']+)'/m);
+  if (posixCli?.[1]) return posixCli[1].replace(/'\\''/g, "'").trim();
+  return '';
+}
+
+/**
+ * Read raw PATH string from an env map (case-insensitive for Windows `Path` / `PATH`).
+ * @param {Record<string, string | undefined> | undefined} env
+ * @returns {string}
+ */
+function readPathEnvValue(env) {
+  if (!env || typeof env !== 'object') return '';
+  if (typeof env.PATH === 'string') return env.PATH;
+  if (typeof env.Path === 'string') return env.Path;
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === 'path' && typeof value === 'string') {
+      return value;
+    }
+  }
+  return '';
+}
+
+/**
+ * Extract a semver version token (e.g. `0.14.3`) from `--version` stdout.
+ * @param {string | null | undefined} raw
+ * @returns {string | null}
+ */
+function parseSemverToken(raw) {
+  if (typeof raw !== 'string') return null;
+  const match = raw.match(/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
+  return match ? match[1] : null;
+}
+
+/**
+ * @typedef {{
+ *   path: string;
+ *   dir: string;
+ *   name: string;
+ *   ext: string;
+ *   pathIndex: number;
+ *   isExtensionless: boolean;
+ *   isManagedShim: boolean;
+ *   isPaperQuay: boolean;
+ *   hasSiblingCmd: boolean;
+ *   shimTarget: string;
+ *   kind: 'paperquay-install' | 'managed-shim' | 'paperquay-wrapper' | 'extensionless-posix-shim' | 'third-party';
+ * }} CliPathCandidate
+ */
+
+/**
+ * @typedef {{
+ *   code: 'SHADOWED_BY_EXTENSIONLESS_POSIX_SHIM' | 'SHADOWED_BY_OTHER_PQ';
+ *   path: string;
+ *   dir: string;
+ *   name: string;
+ *   ext: string;
+ *   isManagedShim: boolean;
+ *   isPaperQuay: boolean;
+ *   reason: string;
+ *   suggestion: string;
+ * }} CliPathShadower
+ */
+
+/**
+ * @typedef {{
+ *   code: 'SHADOWED_BY_EXTENSIONLESS_POSIX_SHIM' | 'SHADOWED_BY_OTHER_PQ' | 'NOT_ON_PATH' | 'BUNDLE_STALE' | 'VERSION_DRIFT';
+ *   severity: 'error' | 'warning';
+ *   message: string;
+ *   path?: string;
+ *   dir?: string;
+ *   suggestion?: string;
+ * }} CliEnvironmentIssue
+ */
+
+/**
+ * Full CLI environment & PATH shadowing diagnostic extending `inspectCliStatus`.
+ * Scans all PATH directories for `pq`, `pq.cmd`, `pq.bat`, `pq.ps1`, and `pq.exe`,
+ * detecting:
+ * - `SHADOWED_BY_EXTENSIONLESS_POSIX_SHIM` (e.g., `~/.local/bin/pq` without `pq.cmd` shadowing later `Programs\PaperQuay\pq.cmd` in pwsh 7)
+ * - `SHADOWED_BY_OTHER_PQ`
+ * - `NOT_ON_PATH`
+ * - `BUNDLE_STALE`
+ * - `VERSION_DRIFT`
+ *
+ * Keeps all fields from `inspectCliStatus` for full backwards compatibility.
+ *
+ * @param {{
+ *   isPackaged?: boolean;
+ *   resourcesPath?: string;
+ *   appPath?: string;
+ *   repoRoot?: string;
+ *   execPath?: string;
+ *   dataDir?: string;
+ *   bundleDir?: string;
+ *   env?: Record<string, string | undefined>;
+ *   platform?: NodeJS.Platform;
+ *   expectedVersion?: string;
+ *   probeVersion?: boolean | ((commandPath: string) => string | null);
+ * }} [options]
+ */
+function inspectCliEnvironment(options = {}) {
+  const isPackaged = Boolean(options.isPackaged);
+  const resourcesPath = options.resourcesPath || '';
+  const appPath = options.appPath || options.repoRoot || '';
+  const repoRoot = options.repoRoot || (isPackaged ? '' : appPath);
+  const execPath = options.execPath || '';
+  const dataDir = options.dataDir || '';
+  const env = options.env || process.env;
+  const platform = options.platform || process.platform;
+
+  const baseStatus = inspectCliStatus({
+    isPackaged,
+    resourcesPath,
+    appPath,
+    execPath,
+    dataDir,
+    env,
+    platform,
+  });
+
+  let expectedVersion = typeof options.expectedVersion === 'string' ? options.expectedVersion.trim() : '';
+  if (!expectedVersion && appPath) {
+    const pkg = readJsonSafe(path.join(appPath, 'package.json'));
+    if (typeof pkg?.version === 'string') {
+      expectedVersion = pkg.version.trim();
+    }
+  }
+
+  const bundleDir = options.bundleDir
+    ? path.resolve(options.bundleDir)
+    : (isPackaged
+      ? (resourcesPath ? path.join(resourcesPath, 'paperquay-mcp') : '')
+      : (repoRoot ? path.join(repoRoot, 'packaging', 'mcp') : ''));
+
+  const appInstallDir = execPath ? path.dirname(path.resolve(execPath)) : '';
+  const wrapperDir = baseStatus.wrapperPath ? path.dirname(path.resolve(baseStatus.wrapperPath)) : '';
+  const runtimeDir = dataDir ? path.join(path.resolve(dataDir), 'mcp-runtime') : '';
+  const repoWrappersDir = repoRoot ? path.join(path.resolve(repoRoot), 'packaging', 'wrappers') : '';
+  const repoBinDir = repoRoot ? path.join(path.resolve(repoRoot), 'bin') : '';
+
+  const ownedDirSet = new Set(
+    [appInstallDir, wrapperDir, bundleDir, runtimeDir, repoWrappersDir, repoBinDir]
+      .filter(Boolean)
+      .map((dir) => normalizeComparablePath(dir, platform)),
+  );
+
+  const pathDelimiter = platform === 'win32' ? ';' : ':';
+  const rawPath = readPathEnvValue(env);
+  const rawPathEntries = rawPath.split(pathDelimiter).map((item) => item.trim()).filter(Boolean);
+  /** @type {string[]} */
+  const pathEntries = [];
+  const seenDirs = new Set();
+  for (const dir of rawPathEntries) {
+    const key = normalizeComparablePath(dir, platform);
+    if (seenDirs.has(key)) continue;
+    seenDirs.add(key);
+    pathEntries.push(dir);
+  }
+
+  const scanNames = platform === 'win32'
+    ? ['pq', 'pq.exe', 'pq.bat', 'pq.cmd', 'pq.ps1']
+    : ['pq'];
+
+  /** @type {CliPathCandidate[]} */
+  const candidates = [];
+  const dirsWithRunnableWin = new Set();
+
+  for (let pathIndex = 0; pathIndex < pathEntries.length; pathIndex += 1) {
+    const dir = pathEntries[pathIndex];
+    if (!isExistingDir(dir)) continue;
+
+    /** @type {string[]} */
+    const foundNamesInDir = [];
+    for (const fileName of scanNames) {
+      const candidatePath = path.join(dir, fileName);
+      if (isExistingFile(candidatePath)) {
+        foundNamesInDir.push(fileName);
+      }
+    }
+    if (foundNamesInDir.length === 0) continue;
+
+    const dirKey = normalizeComparablePath(dir, platform);
+    const hasSiblingCmd = foundNamesInDir.some((name) => {
+      const lower = name.toLowerCase();
+      return lower === 'pq.cmd' || lower === 'pq.bat' || lower === 'pq.exe';
+    });
+    if (platform === 'win32' && foundNamesInDir.some((name) => name.toLowerCase() !== 'pq')) {
+      dirsWithRunnableWin.add(dirKey);
+    }
+
+    for (const fileName of foundNamesInDir) {
+      const candidatePath = path.join(dir, fileName);
+      const ext = path.extname(fileName).toLowerCase();
+      const isExtensionless = ext === '';
+      const prefix = ext === '.exe' ? null : readSmallTextPrefix(candidatePath);
+      const isManagedShim = Boolean(
+        prefix && (prefix.includes(CLI_CMD_SHIM_MARKER) || prefix.includes(CLI_POSIX_SHIM_MARKER)),
+      );
+      const referencesPaperQuay = Boolean(
+        prefix && /paperquay-mcp|paperquay-cli\.cjs|PaperQuay\.exe|PAPERQUAY_DATA_DIR|paperquay-managed-shim/i.test(prefix),
+      );
+      const inOwnedDir = ownedDirSet.has(dirKey);
+      const isPaperQuay = isManagedShim || inOwnedDir || referencesPaperQuay;
+      const shimTarget = isManagedShim ? extractManagedShimTarget(prefix) : '';
+
+      /** @type {CliPathCandidate['kind']} */
+      let kind = 'third-party';
+      if (isManagedShim) {
+        kind = 'managed-shim';
+      } else if (inOwnedDir) {
+        kind = 'paperquay-install';
+      } else if (referencesPaperQuay) {
+        kind = 'paperquay-wrapper';
+      } else if (platform === 'win32' && isExtensionless) {
+        kind = 'extensionless-posix-shim';
+      }
+
+      candidates.push({
+        path: candidatePath,
+        dir,
+        name: fileName,
+        ext,
+        pathIndex,
+        isExtensionless,
+        isManagedShim,
+        isPaperQuay,
+        hasSiblingCmd,
+        shimTarget,
+        kind,
+      });
+    }
+  }
+
+  /** @type {CliPathShadower[]} */
+  const shadowers = [];
+  /** @type {CliEnvironmentIssue[]} */
+  const issues = [];
+  /** @type {string[]} */
+  const repairableShimDirs = [];
+  const pushRepairDir = (dir) => {
+    if (!dir) return;
+    const key = normalizeComparablePath(dir, platform);
+    if (!repairableShimDirs.some((existing) => normalizeComparablePath(existing, platform) === key)) {
+      repairableShimDirs.push(dir);
+    }
+  };
+
+  /** @type {CliPathCandidate | null} */
+  let primaryCandidate = null;
+
+  if (platform === 'win32') {
+    const runnableOrder = ['.exe', '.bat', '.cmd', '.ps1'];
+    const runnableCandidates = candidates.filter((item) => runnableOrder.includes(item.ext));
+    primaryCandidate = runnableCandidates[0] || null;
+
+    // Detect extensionless POSIX `pq` shims (e.g. ~/.local/bin/pq) without a paired pq.cmd
+    // that precede PaperQuay's pq.cmd (or exist with no runnable Windows pq at all).
+    for (const candidate of candidates) {
+      if (!candidate.isExtensionless) continue;
+      const dirKey = normalizeComparablePath(candidate.dir, platform);
+      if (dirsWithRunnableWin.has(dirKey)) continue;
+      if (primaryCandidate && candidate.pathIndex > primaryCandidate.pathIndex) continue;
+
+      const reason = primaryCandidate
+        ? `Extensionless POSIX shim "${candidate.path}" precedes "${primaryCandidate.path}" without a paired pq.cmd in "${candidate.dir}", which shadows pq in PowerShell / pwsh 7.`
+        : `Extensionless POSIX shim "${candidate.path}" has no paired pq.cmd in "${candidate.dir}", so Windows shells cannot execute pq reliably.`;
+      const suggestion = `Install paired pq.cmd + pq shims in "${candidate.dir}" (run "pq setup shim --fix" or use PaperQuay Settings).`;
+
+      shadowers.push({
+        code: 'SHADOWED_BY_EXTENSIONLESS_POSIX_SHIM',
+        path: candidate.path,
+        dir: candidate.dir,
+        name: candidate.name,
+        ext: candidate.ext,
+        isManagedShim: candidate.isManagedShim,
+        isPaperQuay: candidate.isPaperQuay,
+        reason,
+        suggestion,
+      });
+      issues.push({
+        code: 'SHADOWED_BY_EXTENSIONLESS_POSIX_SHIM',
+        severity: 'error',
+        message: reason,
+        path: candidate.path,
+        dir: candidate.dir,
+        suggestion,
+      });
+      if (candidate.isManagedShim || candidate.isPaperQuay) {
+        pushRepairDir(candidate.dir);
+      }
+    }
+
+    if (primaryCandidate) {
+      if (!primaryCandidate.isPaperQuay) {
+        const reason = `"${primaryCandidate.path}" shadows PaperQuay CLI on PATH (non-PaperQuay binary takes precedence).`;
+        const suggestion = 'Reorder your HKCU PATH so PaperQuay comes earlier or remove/rename the conflicting pq binary.';
+        shadowers.push({
+          code: 'SHADOWED_BY_OTHER_PQ',
+          path: primaryCandidate.path,
+          dir: primaryCandidate.dir,
+          name: primaryCandidate.name,
+          ext: primaryCandidate.ext,
+          isManagedShim: false,
+          isPaperQuay: false,
+          reason,
+          suggestion,
+        });
+        issues.push({
+          code: 'SHADOWED_BY_OTHER_PQ',
+          severity: 'error',
+          message: reason,
+          path: primaryCandidate.path,
+          dir: primaryCandidate.dir,
+          suggestion,
+        });
+      } else if (primaryCandidate.isManagedShim && primaryCandidate.shimTarget && !isExistingFile(primaryCandidate.shimTarget)) {
+        const reason = `Managed shim "${primaryCandidate.path}" points to missing target "${primaryCandidate.shimTarget}".`;
+        const suggestion = `Repair the paired shims in "${primaryCandidate.dir}" via "pq setup shim --fix" or PaperQuay Settings.`;
+        shadowers.push({
+          code: 'SHADOWED_BY_OTHER_PQ',
+          path: primaryCandidate.path,
+          dir: primaryCandidate.dir,
+          name: primaryCandidate.name,
+          ext: primaryCandidate.ext,
+          isManagedShim: true,
+          isPaperQuay: true,
+          reason,
+          suggestion,
+        });
+        issues.push({
+          code: 'SHADOWED_BY_OTHER_PQ',
+          severity: 'warning',
+          message: reason,
+          path: primaryCandidate.path,
+          dir: primaryCandidate.dir,
+          suggestion,
+        });
+        pushRepairDir(primaryCandidate.dir);
+      } else if (
+        isPackaged
+        && baseStatus.wrapperExists
+        && !primaryCandidate.isManagedShim
+        && normalizeComparablePath(primaryCandidate.path, platform) !== normalizeComparablePath(baseStatus.wrapperPath, platform)
+      ) {
+        const reason = `"${primaryCandidate.path}" precedes the current PaperQuay CLI wrapper "${baseStatus.wrapperPath}".`;
+        const suggestion = 'Remove the older PaperQuay path entry or repair shims so the current installation is resolved first.';
+        shadowers.push({
+          code: 'SHADOWED_BY_OTHER_PQ',
+          path: primaryCandidate.path,
+          dir: primaryCandidate.dir,
+          name: primaryCandidate.name,
+          ext: primaryCandidate.ext,
+          isManagedShim: false,
+          isPaperQuay: true,
+          reason,
+          suggestion,
+        });
+        issues.push({
+          code: 'SHADOWED_BY_OTHER_PQ',
+          severity: 'warning',
+          message: reason,
+          path: primaryCandidate.path,
+          dir: primaryCandidate.dir,
+          suggestion,
+        });
+      }
+    } else if (shadowers.length === 0) {
+      issues.push({
+        code: 'NOT_ON_PATH',
+        severity: 'warning',
+        message: 'pq CLI was not found on PATH.',
+        suggestion: 'Add PaperQuay to your HKCU user PATH via PaperQuay Settings or "pq setup path --add".',
+      });
+    }
+  } else {
+    primaryCandidate = candidates[0] || null;
+    if (!primaryCandidate) {
+      issues.push({
+        code: 'NOT_ON_PATH',
+        severity: 'warning',
+        message: 'pq CLI was not found on PATH.',
+        suggestion: 'Install a shim in ~/.local/bin via "pq setup shim --dir ~/.local/bin" or add the wrapper directory to PATH.',
+      });
+    } else if (!primaryCandidate.isPaperQuay) {
+      const reason = `"${primaryCandidate.path}" shadows PaperQuay CLI on PATH (non-PaperQuay binary takes precedence).`;
+      const suggestion = 'Reorder PATH or place a PaperQuay shim ahead of the conflicting binary.';
+      shadowers.push({
+        code: 'SHADOWED_BY_OTHER_PQ',
+        path: primaryCandidate.path,
+        dir: primaryCandidate.dir,
+        name: primaryCandidate.name,
+        ext: primaryCandidate.ext,
+        isManagedShim: false,
+        isPaperQuay: false,
+        reason,
+        suggestion,
+      });
+      issues.push({
+        code: 'SHADOWED_BY_OTHER_PQ',
+        severity: 'error',
+        message: reason,
+        path: primaryCandidate.path,
+        dir: primaryCandidate.dir,
+        suggestion,
+      });
+    } else if (primaryCandidate.isManagedShim && primaryCandidate.shimTarget && !isExistingFile(primaryCandidate.shimTarget)) {
+      const reason = `Managed shim "${primaryCandidate.path}" points to missing target "${primaryCandidate.shimTarget}".`;
+      const suggestion = `Repair the shim in "${primaryCandidate.dir}" via "pq setup shim --fix".`;
+      shadowers.push({
+        code: 'SHADOWED_BY_OTHER_PQ',
+        path: primaryCandidate.path,
+        dir: primaryCandidate.dir,
+        name: primaryCandidate.name,
+        ext: primaryCandidate.ext,
+        isManagedShim: true,
+        isPaperQuay: true,
+        reason,
+        suggestion,
+      });
+      issues.push({
+        code: 'SHADOWED_BY_OTHER_PQ',
+        severity: 'warning',
+        message: reason,
+        path: primaryCandidate.path,
+        dir: primaryCandidate.dir,
+        suggestion,
+      });
+      pushRepairDir(primaryCandidate.dir);
+    } else if (
+      isPackaged
+      && baseStatus.wrapperExists
+      && !primaryCandidate.isManagedShim
+      && normalizeComparablePath(primaryCandidate.path, platform) !== normalizeComparablePath(baseStatus.wrapperPath, platform)
+      && safeRealpath(primaryCandidate.path) !== safeRealpath(baseStatus.wrapperPath)
+    ) {
+      const reason = `"${primaryCandidate.path}" precedes the current PaperQuay CLI wrapper "${baseStatus.wrapperPath}".`;
+      const suggestion = 'Update the symlink or shim to point to the current PaperQuay installation.';
+      shadowers.push({
+        code: 'SHADOWED_BY_OTHER_PQ',
+        path: primaryCandidate.path,
+        dir: primaryCandidate.dir,
+        name: primaryCandidate.name,
+        ext: primaryCandidate.ext,
+        isManagedShim: false,
+        isPaperQuay: true,
+        reason,
+        suggestion,
+      });
+      issues.push({
+        code: 'SHADOWED_BY_OTHER_PQ',
+        severity: 'warning',
+        message: reason,
+        path: primaryCandidate.path,
+        dir: primaryCandidate.dir,
+        suggestion,
+      });
+    }
+  }
+
+  // Bundle freshness / integrity check
+  /** @type {string[]} */
+  const bundleProblems = [];
+  if (bundleDir && isExistingDir(bundleDir)) {
+    if (!isPackaged && repoRoot && isExistingFile(path.join(repoRoot, 'package.json'))) {
+      bundleProblems.push(...auditMcpBundle({ root: repoRoot, outDir: bundleDir }));
+    } else {
+      bundleProblems.push(...verifyInstalledMcpBundle({ bundleDir }));
+      if (!isExistingFile(path.join(bundleDir, 'cli.cjs'))) {
+        bundleProblems.push(`missing cli.cjs in ${bundleDir}`);
+      }
+    }
+  } else if (isPackaged && bundleDir) {
+    bundleProblems.push(`bundled CLI/MCP directory missing: ${bundleDir}`);
+  }
+
+  if (bundleProblems.length > 0) {
+    issues.push({
+      code: 'BUNDLE_STALE',
+      severity: isPackaged ? 'error' : 'warning',
+      message: `Bundled CLI/MCP runtime is stale or incomplete: ${bundleProblems.join('; ')}`,
+      path: bundleDir,
+      suggestion: isPackaged ? 'Reinstall PaperQuay to restore the bundled CLI runtime.' : 'Run "npm run mcp:bundle" to refresh packaging/mcp.',
+    });
+  }
+
+  // Version drift check (manifest static check + optional subprocess probe)
+  /** @type {string | null} */
+  let detectedVersion = null;
+  if (bundleDir && isExistingFile(path.join(bundleDir, 'bundle-manifest.json'))) {
+    const manifest = readJsonSafe(path.join(bundleDir, 'bundle-manifest.json'));
+    if (typeof manifest?.version === 'string' && manifest.version.trim()) {
+      detectedVersion = manifest.version.trim();
+    }
+  }
+
+  const resolvedPathCommand = primaryCandidate ? primaryCandidate.path : baseStatus.resolvedPathCommand;
+  const onPath = Boolean(primaryCandidate);
+
+  if (resolvedPathCommand && options.probeVersion) {
+    let rawVersionOutput = null;
+    if (typeof options.probeVersion === 'function') {
+      try {
+        rawVersionOutput = options.probeVersion(resolvedPathCommand);
+      } catch {
+        rawVersionOutput = null;
+      }
+    } else if (options.probeVersion === true && primaryCandidate?.isPaperQuay) {
+      try {
+        if (platform === 'win32' && /\.(cmd|bat)$/i.test(resolvedPathCommand)) {
+          rawVersionOutput = execFileSync('cmd.exe', ['/d', '/c', resolvedPathCommand, '--version'], {
+            encoding: 'utf8',
+            timeout: 2500,
+            windowsHide: true,
+          });
+        } else {
+          rawVersionOutput = execFileSync(resolvedPathCommand, ['--version'], {
+            encoding: 'utf8',
+            timeout: 2500,
+            windowsHide: true,
+          });
+        }
+      } catch {
+        rawVersionOutput = null;
+      }
+    }
+    const parsedProbe = parseSemverToken(rawVersionOutput);
+    if (parsedProbe) {
+      detectedVersion = parsedProbe;
+    }
+  }
+
+  if (expectedVersion && detectedVersion && detectedVersion !== expectedVersion) {
+    issues.push({
+      code: 'VERSION_DRIFT',
+      severity: 'warning',
+      message: `Resolved pq CLI version v${detectedVersion} differs from current PaperQuay v${expectedVersion}.`,
+      path: resolvedPathCommand || bundleDir,
+      suggestion: isPackaged
+        ? 'Update PATH or repair bridge shims to point to the current PaperQuay installation.'
+        : 'Run "npm run mcp:bundle" and verify PATH points to the current build.',
+    });
+  }
+
+  const issueCodes = [...new Set(issues.map((item) => item.code))];
+  const healthy = baseStatus.installed && issues.length === 0;
+
+  return {
+    ...baseStatus,
+    onPath,
+    resolvedPathCommand,
+    platform,
+    expectedVersion: expectedVersion || null,
+    detectedVersion,
+    bundleDir,
+    bundleHealthy: bundleProblems.length === 0,
+    bundleProblems,
+    pathEntries,
+    candidates,
+    shadowers,
+    issues,
+    issueCodes,
+    healthy,
+    repairableShimDirs,
+  };
+}
+
 /**
  * List `paperquay-*` skill directories containing `SKILL.md`.
  * @param {string} rootDir
@@ -2228,6 +2838,7 @@ module.exports = {
   formatBackupStamp,
   hasUnquotedChar,
   hashSkillDirectory,
+  inspectCliEnvironment,
   inspectCliStatus,
   inspectMcpBundleManifest,
   inspectSkillsSyncStatus,

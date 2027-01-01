@@ -15,7 +15,7 @@
 
 const fs = require('node:fs');
 const { paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
 const { sanitizeErrorForExternal } = require('../../shared/mcpSecretGuard.cjs');
 const { DatabaseSync, withTransaction } = require('../../backend/nodeSqlite.cjs');
 const { recordExternalWrite } = require('../../backend/externalWriteMarker.cjs');
@@ -462,10 +462,22 @@ function forceRebuildNotesFts(notesDatabasePath) {
  *
  * @param {any} service
  * @param {Record<string, any>} [options]
- * @param {{ transport?: string; signal?: AbortSignal }} [ctx]
+ * @param {{ transport?: string; signal?: AbortSignal; onProgress?: Function }} [ctx]
  */
 async function rebuildNotesIndex(service, options = {}, ctx = {}) {
   const guard = service.writeGuard ?? service.assertWritable(options.allowWhileAppRunning === true, { writeClass: 'A' });
+  const signal = ctx?.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', payload));
+    } catch {}
+  };
+
+  if (signal?.aborted) {
+    throw createOperationError('ABORTED', 'Note index rebuild was aborted', { exitCode: 130 });
+  }
 
   const requestedMode = cleanString(options.mode).toLowerCase() || 'auto';
   if (!VALID_REBUILD_MODES.includes(requestedMode)) {
@@ -521,11 +533,30 @@ async function rebuildNotesIndex(service, options = {}, ctx = {}) {
     noteStore.close();
   }
 
-  const ftsResult = forceRebuildNotesFts(service.appPaths.notesDatabasePath);
+  if (signal?.aborted) {
+    throw createOperationError('ABORTED', 'Note index rebuild was aborted', { exitCode: 130 });
+  }
 
   const targetNotes = filterNoteIds
     ? liveNotes.filter((note) => filterNoteIds.includes(note.id))
     : liveNotes;
+
+  emitProgress({
+    completed: 0,
+    total: targetNotes.length,
+    stage: 'fts',
+    status: 'running',
+  });
+
+  const ftsResult = forceRebuildNotesFts(service.appPaths.notesDatabasePath);
+
+  emitProgress({
+    completed: requestedMode === 'fts' || !embeddingConfig ? targetNotes.length : 0,
+    total: targetNotes.length,
+    stage: 'fts',
+    status: 'completed',
+    ftsIndexedCount: ftsResult.indexedCount,
+  });
 
   /** @type {'fts' | 'hybrid'} */
   let resolvedMode = 'fts';
@@ -555,8 +586,9 @@ async function rebuildNotesIndex(service, options = {}, ctx = {}) {
       : undefined;
 
     try {
-      for (const note of targetNotes) {
-        if (ctx?.signal?.aborted) {
+      for (let i = 0; i < targetNotes.length; i += 1) {
+        const note = targetNotes[i];
+        if (signal?.aborted) {
           throw createOperationError('ABORTED', 'Note index rebuild was aborted', { exitCode: 130 });
         }
         try {
@@ -567,8 +599,30 @@ async function rebuildNotesIndex(service, options = {}, ctx = {}) {
           );
           if (outcome.indexed) {
             vectorResult.indexedCount += 1;
+            emitProgress({
+              completed: i + 1,
+              total: targetNotes.length,
+              currentId: note.id,
+              stage: 'vector',
+              status: 'indexed',
+            });
           } else if (outcome.unchanged) {
             vectorResult.unchangedCount += 1;
+            emitProgress({
+              completed: i + 1,
+              total: targetNotes.length,
+              currentId: note.id,
+              stage: 'vector',
+              status: 'unchanged',
+            });
+          } else {
+            emitProgress({
+              completed: i + 1,
+              total: targetNotes.length,
+              currentId: note.id,
+              stage: 'vector',
+              status: 'skipped',
+            });
           }
         } catch (error) {
           const sanitized = sanitizeErrorForExternal(error);
@@ -577,6 +631,14 @@ async function rebuildNotesIndex(service, options = {}, ctx = {}) {
             noteId: note.id,
             code: sanitized.code,
             message: sanitized.message,
+          });
+          emitProgress({
+            completed: i + 1,
+            total: targetNotes.length,
+            currentId: note.id,
+            stage: 'vector',
+            status: 'failed',
+            errorCode: sanitized.code,
           });
         }
       }
@@ -601,10 +663,21 @@ async function rebuildNotesIndex(service, options = {}, ctx = {}) {
             ragRo.close();
           }
         }
-        for (const orphanId of orphanIds) {
+        for (let idx = 0; idx < orphanIds.length; idx += 1) {
+          if (signal?.aborted) {
+            throw createOperationError('ABORTED', 'Note index rebuild was aborted', { exitCode: 130 });
+          }
+          const orphanId = orphanIds[idx];
           try {
             await ragStore.removeNoteIndex({ id: orphanId });
             vectorResult.removedOrphanCount += 1;
+            emitProgress({
+              completed: idx + 1,
+              total: orphanIds.length,
+              currentId: orphanId,
+              stage: 'cleanup',
+              status: 'removed',
+            });
           } catch {}
         }
       }
@@ -1195,12 +1268,12 @@ const NOTES_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
     cliMeta: {
       path: ['note', 'rebuild-index'],
       summary: 'Rebuild notes FTS5 index and optional vector embeddings',
-      supportsJsonl: false,
+      supportsJsonl: true,
     },
     handler: (ctx, input) => rebuildNotesIndex(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
   }),
   defineOperation({
-    operationId: 'note.list_trash',
+    operationId: 'note.trash',
     domain: 'notesGovernance',
     readOnly: true,
     writeClass: 'read',
@@ -1250,7 +1323,7 @@ const NOTES_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
     handler: (ctx, input) => restoreNote(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
   }),
   defineOperation({
-    operationId: 'note.list_revisions',
+    operationId: 'note.revisions',
     domain: 'notesGovernance',
     readOnly: true,
     writeClass: 'read',
@@ -1275,7 +1348,7 @@ const NOTES_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
     handler: (ctx, input) => listNoteRevisions(ctx.service, /** @type {Record<string, any>} */ (input || {})),
   }),
   defineOperation({
-    operationId: 'note.get_backlinks',
+    operationId: 'note.backlinks',
     domain: 'notesGovernance',
     readOnly: true,
     writeClass: 'read',

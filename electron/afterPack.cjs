@@ -158,30 +158,36 @@ async function assertMcpBundle(context) {
     if (!problems.includes(finding)) problems.push(finding);
   }
 
-  // Optional cli.cjs verification: validate whenever cli.cjs or manifest.cliSha256 is present,
-  // without blocking builds before Wave 2-D introduces cli.cjs.
+  // Mandatory cli.cjs verification: cli.cjs and its manifest cliSha256 must always be packaged and valid.
   const cliPath = path.join(mcpDir, 'cli.cjs');
   const cliExists = fsSync.existsSync(cliPath);
-  const manifestExpectsCli = Boolean(manifest?.cliEntry || manifest?.cliSha256);
-  if (cliExists || manifestExpectsCli) {
-    if (!cliExists) {
-      problems.push(`manifest declares cli.cjs but file is missing: ${cliPath}`);
+  if (!cliExists) {
+    problems.push(`required bundled CLI entry cli.cjs is missing: ${cliPath}`);
+  } else {
+    const cliBuffer = await fs.readFile(cliPath);
+    if (cliBuffer.length === 0) {
+      problems.push(`bundled cli.cjs is empty: ${cliPath}`);
+    }
+    if (manifest?.cliEntry !== 'cli.cjs') {
+      problems.push('bundle-manifest.json must declare cliEntry="cli.cjs"');
+    }
+    if (typeof manifest?.cliSha256 !== 'string' || !manifest.cliSha256) {
+      problems.push('bundle-manifest.json is missing required cliSha256 for cli.cjs');
     } else {
-      const cliBuffer = await fs.readFile(cliPath);
-      if (cliBuffer.length === 0) {
-        problems.push(`bundled cli.cjs is empty: ${cliPath}`);
+      const actualSha = crypto.createHash('sha256').update(cliBuffer).digest('hex');
+      if (actualSha !== manifest.cliSha256) {
+        problems.push('cli.cjs does not match bundle-manifest.json cliSha256');
       }
-      if (typeof manifest?.cliSha256 === 'string' && manifest.cliSha256) {
-        const actualSha = crypto.createHash('sha256').update(cliBuffer).digest('hex');
-        if (actualSha !== manifest.cliSha256) {
-          problems.push('cli.cjs does not match bundle-manifest.json cliSha256');
-        }
-      }
-      const cliText = cliBuffer.toString('utf8');
-      for (const marker of ['node_modules/electron/index.js', 'Downloading Electron binary']) {
-        if (cliText.includes(marker)) {
-          problems.push(`cli.cjs embeds forbidden electron wrapper marker "${marker}"`);
-        }
+    }
+    const cliText = cliBuffer.toString('utf8');
+    for (const marker of [
+      'node_modules/electron/index.js',
+      'Downloading Electron binary',
+      'node_modules/pdfjs-dist/legacy/build/pdf.mjs',
+      'node_modules/pdfjs-dist/build/pdf.mjs',
+    ]) {
+      if (cliText.includes(marker)) {
+        problems.push(`cli.cjs embeds forbidden bundle marker "${marker}"`);
       }
     }
   }
@@ -192,9 +198,11 @@ async function assertMcpBundle(context) {
   if (['win32', 'darwin', 'linux'].includes(context.electronPlatformName)) {
     const launcher = context.electronPlatformName === 'win32' ? 'paperquay-mcp.cmd' : 'paperquay-mcp.sh';
     await assertFile(path.join(mcpDir, launcher), `PaperQuay MCP ${context.electronPlatformName} launcher`);
+    const cliWrapper = context.electronPlatformName === 'win32' ? 'pq.cmd' : 'pq';
+    await assertFile(path.join(mcpDir, cliWrapper), `PaperQuay CLI ${context.electronPlatformName} wrapper`);
   }
   console.log(
-    `[afterPack] verified MCP bundle manifest (server.cjs, ragWorker.cjs${cliExists ? ', cli.cjs' : ''}, version=${manifest?.version || '?'}, tools=${manifest?.toolCount ?? '?'})`,
+    `[afterPack] verified MCP bundle manifest (server.cjs, ragWorker.cjs, cli.cjs, version=${manifest?.version || '?'}, tools=${manifest?.toolCount ?? '?'})`,
   );
 }
 

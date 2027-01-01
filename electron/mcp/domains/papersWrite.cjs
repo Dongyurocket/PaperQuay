@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
+const { createOperationError, createProgressEvent } = require('../../core/operationCatalog.cjs');
 const { UPDATABLE_PAPER_FIELDS } = require('../../backend/paperMetadataFields.cjs');
 const { id, now, safeFileName, fileNameFromPath, hashBytes, isPdf } = require('../../backend/utils.cjs');
 const {
@@ -46,6 +47,7 @@ function loadRagStore() {
  * 与 library_import_pdfs 对齐：查重 → 复制/移动/引用 → 建记录。
  * @param {any} service
  * @param {Record<string, any>} [options]
+ * @param {{ signal?: AbortSignal; onProgress?: Function; transport?: string }} [ctx]
  */
 function importPdfs(service, {
   paths = [],
@@ -54,7 +56,7 @@ function importPdfs(service, {
   categoryName = '',
   importMode = '',
   ragEnabled,
-} = {}) {
+} = {}, ctx = {}) {
   const sourcePaths = (Array.isArray(paths) ? paths : []).map(cleanString).filter(Boolean);
   if (sourcePaths.length === 0) {
     throw new Error('paths must be a non-empty array of local PDF file paths');
@@ -136,7 +138,21 @@ function importPdfs(service, {
   /** @type {Array<Record<string, any>>} */
   const errors = [];
 
-  for (const sourcePath of sourcePaths) {
+  const signal = ctx?.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', payload));
+    } catch {}
+  };
+
+  for (let i = 0; i < sourcePaths.length; i += 1) {
+    if (signal?.aborted) {
+      if (imported.length > 0) service.recordMutation();
+      throw createOperationError('ABORTED', 'PDF import was aborted', { exitCode: 130 });
+    }
+    const sourcePath = sourcePaths[i];
     /** @type {string | null} */
     let storedPath = null;
     let movedFromSource = false;
@@ -165,6 +181,14 @@ function importPdfs(service, {
           existingPaperId: duplicate.paper.id,
           title: duplicate.paper.title,
           reason: '文献已在文库中存在（内容哈希/DOI/标题匹配）',
+        });
+        emitProgress({
+          completed: i + 1,
+          total: sourcePaths.length,
+          currentId: duplicate.paper.id,
+          stage: 'import-pdf',
+          status: 'duplicate',
+          fileName: fileNameFromPath(sourcePath),
         });
         continue;
       }
@@ -222,11 +246,13 @@ function importPdfs(service, {
         paper.ragEnabled = initialRagEnabled;
       }
       papers.push(paper);
+      let hadPartialMoveFailure = false;
       if (effectiveMode === 'move' && storedPath !== sourcePath) {
         try {
           fs.unlinkSync(sourcePath);
           movedFromSource = true;
         } catch (error) {
+          hadPartialMoveFailure = true;
           errors.push({
             sourcePath,
             error: `Imported but could not remove the source file: ${error instanceof Error ? error.message : String(error)}`,
@@ -244,6 +270,14 @@ function importPdfs(service, {
         ragEnabled: initialRagEnabled,
         updatedAt: paper.updatedAt,
       });
+      emitProgress({
+        completed: i + 1,
+        total: sourcePaths.length,
+        currentId: paperId,
+        stage: 'import-pdf',
+        status: hadPartialMoveFailure ? 'partial' : 'imported',
+        fileName: originalFileName,
+      });
     } catch (error) {
       if (storedPath && storedPath !== sourcePath && !movedFromSource) {
         try {
@@ -253,6 +287,13 @@ function importPdfs(service, {
       errors.push({
         sourcePath,
         error: error instanceof Error ? error.message : String(error),
+      });
+      emitProgress({
+        completed: i + 1,
+        total: sourcePaths.length,
+        currentId: fileNameFromPath(sourcePath),
+        stage: 'import-pdf',
+        status: 'failed',
       });
     }
   }

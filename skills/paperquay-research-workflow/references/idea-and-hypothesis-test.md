@@ -1,12 +1,12 @@
 # 想法与假设压力测试
 
-对应 MCP Prompt：`paperquay_idea_stress_test`。
+对应 MCP Prompt：`paperquay_idea_stress_test`。有终端时优先用 `pq` CLI 执行反例检索与批量上下文拉取。
 
 ## 步骤
 
 1. **致命缺陷短路**：先检查是否存在不可观测定义、伦理/可行性阻断或识别设计无法区分核心主张；命中时直接陈述阻断条件与所需前提，不堆叠优化建议。
 2. **命题分层**：把强推论改写为可反驳命题并列出竞争性替代解释；严格分开观察、研究问题、假设、机制、估计量、预测、替代解释、阴性对照与证据，禁止把机制叙述当观测事实或把预测当结果。
-3. **本地库反例检索**：用 `search_knowledge_base`、`get_papers_brief` 与 `get_paper_graph_neighbors` 查找相似研究、反例与测量先例，记录检索范围、索引盲区与未覆盖关键词。本地查重不能证明全球首创；外部检索能力仅在实际可用并调用后才报告。
+3. **本地库反例检索**：用 `pq rag search "<query>" --limit 10 --json`（`search_knowledge_base`）、`pq paper briefs <paperId> --json`（`get_papers_brief`）与 `pq graph neighbors <paperId> --json`（`get_paper_graph_neighbors`）查找相似研究、反例与测量先例，记录检索范围、索引盲区与未覆盖关键词。本地查重不能证明全球首创；外部检索能力仅在实际可用并调用后才报告。
 
 ## 完成判据
 

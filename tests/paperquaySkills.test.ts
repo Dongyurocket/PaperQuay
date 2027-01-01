@@ -22,6 +22,7 @@ const expectedReadOnlyCount = TOOLS.filter(
 const expectedWriteCount = TOOLS.length - expectedReadOnlyCount;
 
 const SKILL_TOOLS: Record<string, string[]> = {
+  'paperquay-cli': [],
   'paperquay-knowledge-search': [
     'get_library_overview',
     'search_papers',

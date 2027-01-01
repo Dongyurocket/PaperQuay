@@ -56,6 +56,41 @@ const attachTranslation = { action: 'attach-translation', required: ['sourcePath
 const removeTranslation = { ...operations.remove_original_pdf, kind: 'translated-pdf' };
 const actions = new Map([...Object.values(operations), attachTranslation].map(op => [op.action, op]));
 
+/**
+ * CLI-friendly action aliases mapped to canonical `preview_attachment_change` action names.
+ * MCP `inputSchema` enum remains canonical so MCP clients are unaffected.
+ *
+ * @type {Readonly<Record<string, string>>}
+ */
+const ATTACHMENT_ACTION_ALIASES = Object.freeze({
+  'attach-translated': 'attach-translation',
+  'replace-translated': 'replace-translation',
+  'update-translated': 'update-translation',
+  'remove-translated': 'remove',
+  'remove-original': 'remove',
+  'remove-version': 'remove',
+  'remove-supplementary': 'remove',
+  'swap-roles': 'swap',
+  'demote-original': 'demote',
+});
+
+/**
+ * Normalize an attachment preview action alias to its canonical action string.
+ * Returns the canonical string when aliased, otherwise returns the original value.
+ *
+ * @param {unknown} action
+ * @returns {unknown}
+ */
+function normalizeAttachmentPreviewAction(action) {
+  if (typeof action !== 'string') return action;
+  const trimmed = action.trim();
+  if (!trimmed) return action;
+  const lower = trimmed.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(ATTACHMENT_ACTION_ALIASES, lower)
+    ? ATTACHMENT_ACTION_ALIASES[lower]
+    : action;
+}
+
 /** @param {string} name */
 function methodName(name) {
   return name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
@@ -242,6 +277,7 @@ async function commit(service, op, args) {
 }
 
 module.exports = {
+  ATTACHMENT_ACTION_ALIASES, normalizeAttachmentPreviewAction,
   definitions, validate, usesPreview, previewAttachmentChange, inspectPdfIdentity, contextFor, confirmation,
   commit, attachTranslation, removeTranslation,
   ...Object.fromEntries(Object.entries(operations).map(([name, op]) => [

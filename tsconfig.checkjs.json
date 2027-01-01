@@ -218,7 +218,13 @@
     "electron/mcp/domains/libraryGovernance.cjs",
     "electron/mcp/domains/attachmentExtras.cjs",
     "electron/core/buildUnifiedCatalog.cjs",
+    "electron/core/errorHints.cjs",
+    "electron/cli/asyncWorker.cjs",
+    "electron/cli/describe.cjs",
     "electron/cli/formatters.cjs",
+    "electron/cli/repl.cjs",
+    "electron/cli/sessionStore.cjs",
+    "electron/cli/setupShim.cjs",
     "electron/cli/cliAdapter.cjs",
     "bin/paperquay-cli.cjs"
   ]

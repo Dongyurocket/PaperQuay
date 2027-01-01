@@ -1,7 +1,7 @@
 {
   "name": "paperquay",
   "private": true,
-  "version": "0.14.3",
+  "version": "0.15.0",
   "description": "AI-assisted desktop literature reader and library manager.",
   "author": {
     "name": "PaperQuay Developers",
@@ -15,6 +15,7 @@
     "dev": "node scripts/bundle-preload.cjs && node electron/dev.cjs",
     "electron:dev": "node scripts/bundle-preload.cjs && node electron/dev.cjs",
     "mcp": "node bin/paperquay-mcp.cjs",
+    "pq": "node bin/paperquay-cli.cjs",
     "mcp:bundle": "node scripts/bundle-mcp.cjs",
     "mcp:doctor": "node scripts/mcp-doctor.cjs",
     "mcp:sync-config": "node scripts/sync-mcp-config.cjs",
@@ -34,7 +35,8 @@
     "lint": "eslint . --max-warnings 0"
   },
   "bin": {
-    "paperquay-mcp": "./bin/paperquay-mcp.cjs"
+    "paperquay-mcp": "./bin/paperquay-mcp.cjs",
+    "pq": "./bin/paperquay-cli.cjs"
   },
   "engines": {
     "node": ">=22.18"

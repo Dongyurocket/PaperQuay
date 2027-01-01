@@ -14,7 +14,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
 const {
   acquireJobLease,
   createProcessOwnerId,
@@ -379,8 +379,21 @@ function findDuplicatePapers(service, options = {}) {
  *
  * @param {any} service
  * @param {Record<string, any>} [options]
+ * @param {{ signal?: AbortSignal; onProgress?: Function; transport?: string }} [ctx]
  */
-async function mergeDuplicatePapers(service, options = {}) {
+async function mergeDuplicatePapers(service, options = {}, ctx = {}) {
+  const signal = ctx?.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', payload));
+    } catch {}
+  };
+  if (signal?.aborted) {
+    throw createOperationError('ABORTED', 'Duplicate paper merge was aborted', { exitCode: 130 });
+  }
+
   const targetPaperId = canonicalPaperId(options.targetPaperId);
   if (!targetPaperId) {
     throw createOperationError('INVALID_ARGUMENT', 'targetPaperId is required');
@@ -465,6 +478,13 @@ async function mergeDuplicatePapers(service, options = {}) {
       : Math.max(0, sourceOriginalCount - 1);
 
     if (dryRun) {
+      emitProgress({
+        completed: 1,
+        total: 1,
+        currentId: targetPaperId,
+        stage: 'dry-run',
+        status: 'completed',
+      });
       return {
         dryRun: true,
         planHash: livePlanHash,
@@ -476,6 +496,17 @@ async function mergeDuplicatePapers(service, options = {}) {
         fileVerification,
       };
     }
+
+    if (signal?.aborted) {
+      throw createOperationError('ABORTED', 'Duplicate paper merge was aborted', { exitCode: 130 });
+    }
+    emitProgress({
+      completed: 1,
+      total: 4,
+      currentId: targetPaperId,
+      stage: 'validate',
+      status: 'completed',
+    });
 
     // Ensure unsafe symlink/hardlink files are never passed to physical deletion.
     const effectiveDeleteMergedFiles = deleteMergedFiles && fileVerification.skippedUnsafe.length === 0;
@@ -492,6 +523,14 @@ async function mergeDuplicatePapers(service, options = {}) {
       primaryPaperId: targetPaperId,
       duplicatePaperIds: sourcePaperIds,
       deleteMergedFiles: effectiveDeleteMergedFiles,
+    });
+    emitProgress({
+      completed: 2,
+      total: 4,
+      currentId: targetPaperId,
+      stage: 'merge',
+      status: 'completed',
+      mergedCount: mergeResult.mergedCount,
     });
 
     // Enforce single primary original PDF invariant after merge (handles 0-on-target + >=2 across sources).
@@ -526,6 +565,13 @@ async function mergeDuplicatePapers(service, options = {}) {
 
     const finalPaper = store.getPaper(targetPaperId);
     const versionPdfCount = (finalPaper?.attachments ?? []).filter((/** @type {any} */ a) => a.kind === 'version-pdf').length;
+    emitProgress({
+      completed: 3,
+      total: 4,
+      currentId: targetPaperId,
+      stage: 'consolidate',
+      status: 'completed',
+    });
 
     // Best-effort cleanup of merged duplicate papers from rag.sqlite so they don't linger as orphans.
     let ragCleanedCount = 0;
@@ -537,6 +583,7 @@ async function mergeDuplicatePapers(service, options = {}) {
           deferVectorBackfill: true,
         });
         for (const sid of sourcePaperIds) {
+          if (signal?.aborted) break;
           const removed = ragStore.removeDocumentIndex({ documentKey: sid });
           if (removed?.removed) ragCleanedCount += 1;
         }
@@ -548,6 +595,14 @@ async function mergeDuplicatePapers(service, options = {}) {
         } catch {}
       }
     }
+    emitProgress({
+      completed: 4,
+      total: 4,
+      currentId: targetPaperId,
+      stage: 'cleanup',
+      status: 'completed',
+      ragCleanedCount,
+    });
 
     if (typeof service.markExternalWrite === 'function') {
       service.markExternalWrite('library');
@@ -595,10 +650,22 @@ async function mergeDuplicatePapers(service, options = {}) {
  *
  * @param {any} service
  * @param {Record<string, any>} [options]
+ * @param {{ signal?: AbortSignal; onProgress?: Function; transport?: string }} [ctx]
  */
-async function extractPaperReferences(service, options = {}) {
+async function extractPaperReferences(service, options = {}, ctx = {}) {
   if (!service.writeGuard && typeof service.assertWritable === 'function') {
     service.assertWritable(options.allowWhileAppRunning === true, { writeClass: 'A' });
+  }
+  const signal = ctx?.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', payload));
+    } catch {}
+  };
+  if (signal?.aborted) {
+    throw createOperationError('ABORTED', 'Reference extraction was aborted', { exitCode: 130 });
   }
 
   const singleId = canonicalPaperId(options.paperId);
@@ -653,7 +720,17 @@ async function extractPaperReferences(service, options = {}) {
   let failed = 0;
   let totalSaved = 0;
 
-  for (const paperId of targetIds) {
+  for (let i = 0; i < targetIds.length; i += 1) {
+    if (signal?.aborted) {
+      if (totalSaved > 0 || (force && succeeded > 0)) {
+        if (typeof service.markExternalWrite === 'function') {
+          service.markExternalWrite('library');
+        }
+        service.recordMutation?.();
+      }
+      throw createOperationError('ABORTED', 'Reference extraction was aborted', { exitCode: 130 });
+    }
+    const paperId = targetIds[i];
     const paper = store.getPaper(paperId);
     if (!paper) {
       failed += 1;
@@ -665,6 +742,14 @@ async function extractPaperReferences(service, options = {}) {
         savedCount: 0,
         errorCode: 'PAPER_NOT_FOUND',
         errorMessage: `Paper does not exist: ${paperId}`,
+      });
+      emitProgress({
+        completed: i + 1,
+        total: targetIds.length,
+        currentId: paperId,
+        stage: 'extract-refs',
+        status: 'failed',
+        errorCode: 'PAPER_NOT_FOUND',
       });
       continue;
     }
@@ -698,6 +783,14 @@ async function extractPaperReferences(service, options = {}) {
               reason: 'NO_DOI',
               totalReferences: store.loadReferences(paperId).length,
             });
+            emitProgress({
+              completed: i + 1,
+              total: targetIds.length,
+              currentId: paperId,
+              stage: 'extract-refs',
+              status: 'skipped',
+              reason: 'NO_DOI',
+            });
             continue;
           }
           // source === 'auto' with 0 mineru refs and no DOI
@@ -715,6 +808,14 @@ async function extractPaperReferences(service, options = {}) {
               savedCount: 0,
               reason: 'ALREADY_CACHED',
               totalReferences: cached.length,
+            });
+            emitProgress({
+              completed: i + 1,
+              total: targetIds.length,
+              currentId: paperId,
+              stage: 'extract-refs',
+              status: 'skipped',
+              reason: 'ALREADY_CACHED',
             });
             continue;
           }
@@ -749,6 +850,15 @@ async function extractPaperReferences(service, options = {}) {
         savedCount,
         totalReferences: store.loadReferences(paperId).length,
       });
+      emitProgress({
+        completed: i + 1,
+        total: targetIds.length,
+        currentId: paperId,
+        stage: 'extract-refs',
+        status: 'succeeded',
+        ...(usedSource ? { usedSource } : {}),
+        savedCount,
+      });
     } catch (error) {
       const sanitized = sanitizeErrorForExternal(error);
       failed += 1;
@@ -760,6 +870,14 @@ async function extractPaperReferences(service, options = {}) {
         savedCount: 0,
         errorCode: sanitized.code,
         errorMessage: sanitized.message,
+      });
+      emitProgress({
+        completed: i + 1,
+        total: targetIds.length,
+        currentId: paperId,
+        stage: 'extract-refs',
+        status: 'failed',
+        errorCode: sanitized.code,
       });
     }
   }
@@ -1219,7 +1337,7 @@ const MANAGE_SAVED_VIEWS_SCHEMA = {
 
 const LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
   defineOperation({
-    operationId: 'library.find_duplicates',
+    operationId: 'paper.duplicates',
     domain: 'libraryGovernance',
     readOnly: true,
     writeClass: 'read',
@@ -1244,7 +1362,7 @@ const LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
     handler: (ctx, input) => findDuplicatePapers(ctx.service, /** @type {Record<string, any>} */ (input || {})),
   }),
   defineOperation({
-    operationId: 'library.merge_duplicates',
+    operationId: 'paper.merge',
     domain: 'libraryGovernance',
     readOnly: false,
     writeClass: 'C',
@@ -1264,12 +1382,12 @@ const LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
     cliMeta: {
       path: ['paper', 'merge'],
       summary: 'Merge duplicate papers into a single primary paper record',
-      supportsJsonl: false,
+      supportsJsonl: true,
     },
-    handler: (ctx, input) => mergeDuplicatePapers(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+    handler: (ctx, input) => mergeDuplicatePapers(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
   }),
   defineOperation({
-    operationId: 'library.extract_references',
+    operationId: 'paper.extract_refs',
     domain: 'libraryGovernance',
     readOnly: false,
     writeClass: 'A',
@@ -1289,12 +1407,12 @@ const LIBRARY_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
     cliMeta: {
       path: ['paper', 'extract-refs'],
       summary: 'Extract paper references from MinerU cache and/or Crossref',
-      supportsJsonl: false,
+      supportsJsonl: true,
     },
-    handler: (ctx, input) => extractPaperReferences(ctx.service, /** @type {Record<string, any>} */ (input || {})),
+    handler: (ctx, input) => extractPaperReferences(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
   }),
   defineOperation({
-    operationId: 'library.list_missing_cited',
+    operationId: 'paper.missing_cited',
     domain: 'libraryGovernance',
     readOnly: true,
     writeClass: 'read',

@@ -316,6 +316,27 @@ const COMMAND_SCHEMAS = {
       { required: ['ok', 'updatedCount', 'skippedCount', 'failedCount', 'results'], additionalProperties: true },
     ),
   },
+  mcp_update_cli_path: {
+    args: objectSchema(
+      {
+        action: { type: 'string', enum: ['add', 'remove', 'fix-shims', 'status'] },
+        targetDir: optionalString,
+        force: bool,
+      },
+      { required: ['action'] },
+    ),
+    result: objectSchema(
+      {
+        ok: bool,
+        action: string,
+        changed: bool,
+        message: string,
+        error: optionalString,
+        cliStatus: record,
+      },
+      { required: ['ok', 'action', 'changed', 'message'], additionalProperties: true },
+    ),
+  },
   notes_backlinks: { args: fields({ noteId: string }) },
   notes_folder_create: { args: requestSchema({ name: string }) },
   notes_folder_delete: { args: fields({ id: string }) },

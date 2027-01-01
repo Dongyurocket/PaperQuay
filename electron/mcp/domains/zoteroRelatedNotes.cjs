@@ -91,7 +91,7 @@ const ZOTERO_LIST_RELATED_NOTES_SCHEMA = {
 
 const ZOTERO_OPERATION_DEFINITIONS = Object.freeze([
   defineOperation({
-    operationId: 'zotero.list_related_notes',
+    operationId: 'zotero.notes',
     domain: 'zotero',
     readOnly: true,
     writeClass: 'read',
@@ -111,6 +111,7 @@ const ZOTERO_OPERATION_DEFINITIONS = Object.freeze([
     cliMeta: {
       path: ['zotero', 'notes'],
       summary: 'List local Zotero notes associated with an item key',
+      positionals: [{ name: 'itemKey', description: 'Zotero item key', required: true }],
       supportsJsonl: false,
     },
     handler: (ctx, input) => zoteroListRelatedNotes(ctx.service, /** @type {Record<string, any>} */ (input || {})),

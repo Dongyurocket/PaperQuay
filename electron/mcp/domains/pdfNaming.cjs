@@ -1,6 +1,7 @@
 'use strict';
 
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
+const { createOperationError, createProgressEvent } = require('../../core/operationCatalog.cjs');
 const { loadLibraryFromDb } = require('../../backend/libraryDatabaseStore.cjs');
 const { normalizeLibrary } = require('../../backend/libraryStore.cjs');
 const { buildPdfAssetNamePlan } = require('../../backend/pdfAssetGovernance.cjs');
@@ -82,8 +83,21 @@ function previewPdfFilenameNormalization(service, options = {}) {
  *
  * @param {any} service
  * @param {Record<string, any>} [options]
+ * @param {{ signal?: AbortSignal; onProgress?: Function; transport?: string }} [ctx]
  */
-async function normalizePdfFilenames(service, options = {}) {
+async function normalizePdfFilenames(service, options = {}, ctx = {}) {
+  const signal = ctx?.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', payload));
+    } catch {}
+  };
+  if (signal?.aborted) {
+    throw createOperationError('ABORTED', 'PDF filename normalization was aborted', { exitCode: 130 });
+  }
+
   const {
     planHash = '',
     attachmentIds,
@@ -114,11 +128,25 @@ async function normalizePdfFilenames(service, options = {}) {
         ...(Array.isArray(existingOp.plan?.items) ? existingOp.plan.items : []),
       ].map((item) => cleanString(item?.paperId)).filter(Boolean))];
       for (const targetPaperId of affectedPaperIds) {
+        if (signal?.aborted) {
+          throw createOperationError('ABORTED', 'PDF filename rollback was aborted', { exitCode: 130 });
+        }
         const paper = store.getPaper(targetPaperId);
         if (!paper) continue;
         assertRecordVersion('paper', targetPaperId, versionMap[targetPaperId], paper.updatedAt, true);
       }
     }
+
+    if (signal?.aborted) {
+      throw createOperationError('ABORTED', 'PDF filename rollback was aborted', { exitCode: 130 });
+    }
+    emitProgress({
+      completed: 0,
+      total: 1,
+      currentId: cleanRollbackId,
+      stage: 'rollback',
+      status: 'running',
+    });
 
     const rollbackResult = await rollbackPdfAssetOperation({
       store,
@@ -127,6 +155,28 @@ async function normalizePdfFilenames(service, options = {}) {
     });
     if (rollbackResult.rolledBackCount > 0) {
       service.recordMutation();
+    }
+
+    const rollbackItems = Array.isArray(rollbackResult.items) ? rollbackResult.items : [];
+    if (rollbackItems.length > 0) {
+      for (let i = 0; i < rollbackItems.length; i += 1) {
+        const item = rollbackItems[i];
+        emitProgress({
+          completed: i + 1,
+          total: rollbackItems.length,
+          currentId: cleanString(item?.attachmentId || item?.paperId) || cleanRollbackId,
+          stage: 'rollback',
+          status: cleanString(item?.state) || 'completed',
+        });
+      }
+    } else {
+      emitProgress({
+        completed: 1,
+        total: 1,
+        currentId: cleanRollbackId,
+        stage: 'rollback',
+        status: cleanString(rollbackResult.status) || 'completed',
+      });
     }
 
     return {
@@ -175,11 +225,24 @@ async function normalizePdfFilenames(service, options = {}) {
       ? expectedPaperVersions
       : {};
     for (const targetPaperId of targetedPaperIds) {
+      if (signal?.aborted) {
+        throw createOperationError('ABORTED', 'PDF filename normalization was aborted', { exitCode: 130 });
+      }
       const paper = store.getPaper(targetPaperId);
       if (!paper) throw new Error(`Paper does not exist: ${targetPaperId}`);
       assertRecordVersion('paper', targetPaperId, versionMap[targetPaperId], paper.updatedAt, true);
     }
   }
+
+  if (signal?.aborted) {
+    throw createOperationError('ABORTED', 'PDF filename normalization was aborted', { exitCode: 130 });
+  }
+  emitProgress({
+    completed: 0,
+    total: normalizedAttachmentIds?.length || 1,
+    stage: 'rename',
+    status: 'running',
+  });
 
   const applyResult = await applyPdfAssetNamePlan({
     store,
@@ -192,6 +255,28 @@ async function normalizePdfFilenames(service, options = {}) {
 
   if (applyResult.renamedCount > 0) {
     service.recordMutation();
+  }
+
+  const applyItems = Array.isArray(applyResult.items) ? applyResult.items : [];
+  if (applyItems.length > 0) {
+    for (let i = 0; i < applyItems.length; i += 1) {
+      const item = applyItems[i];
+      emitProgress({
+        completed: i + 1,
+        total: applyItems.length,
+        currentId: cleanString(item?.attachmentId || item?.paperId) || applyResult.operationId,
+        stage: 'rename',
+        status: cleanString(item?.state) || 'completed',
+      });
+    }
+  } else {
+    emitProgress({
+      completed: 1,
+      total: 1,
+      currentId: applyResult.operationId,
+      stage: 'rename',
+      status: cleanString(applyResult.status) || 'completed',
+    });
   }
 
   return {

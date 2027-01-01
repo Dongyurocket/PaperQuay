@@ -13,6 +13,28 @@ type McpSnippetClient = 'proma' | 'claude' | 'codex';
 
 const MCP_SYNC_CLIENT_CONFIGS_IPC = 'mcp_sync_client_configs';
 const MCP_SYNC_BUNDLED_SKILLS_IPC = 'mcp_sync_bundled_skills';
+const MCP_UPDATE_CLI_PATH_IPC = 'mcp_update_cli_path';
+
+export interface CliPathShadower {
+  code: string;
+  path: string;
+  dir: string;
+  name?: string;
+  ext?: string;
+  isManagedShim?: boolean;
+  isPaperQuay?: boolean;
+  reason: string;
+  suggestion?: string;
+}
+
+export interface CliEnvironmentIssue {
+  code: string;
+  severity: 'error' | 'warning';
+  message: string;
+  path?: string;
+  dir?: string;
+  suggestion?: string;
+}
 
 export interface McpCliStatus {
   installed: boolean;
@@ -23,6 +45,23 @@ export interface McpCliStatus {
   onPath: boolean;
   resolvedPathCommand?: string;
   pathCandidate?: string;
+  healthy?: boolean;
+  shadowers?: CliPathShadower[];
+  issues?: CliEnvironmentIssue[];
+  issueCodes?: string[];
+  repairableShimDirs?: string[];
+  userPathRegistered?: boolean;
+  userPathSupported?: boolean;
+  userPathInstallDir?: string;
+}
+
+export interface CliPathUpdateReport {
+  ok: boolean;
+  action: string;
+  changed: boolean;
+  message: string;
+  error: string | null;
+  cliStatus?: McpCliStatus;
 }
 
 export interface DetectedMcpClientInfo {
@@ -168,6 +207,9 @@ export function McpSettingsSection({
   const [syncingSkills, setSyncingSkills] = useState(false);
   const [skillsSyncReport, setSkillsSyncReport] = useState<AtomicSyncReport | null>(null);
   const [skillsSyncError, setSkillsSyncError] = useState('');
+  const [updatingCliPath, setUpdatingCliPath] = useState(false);
+  const [cliPathNotice, setCliPathNotice] = useState('');
+  const [cliPathError, setCliPathError] = useState('');
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
@@ -210,6 +252,18 @@ export function McpSettingsSection({
   const detectedClients = config?.detectedClients ?? [];
   const skillsStatus = config?.skillsStatus;
   const cliStatus = config?.cliStatus;
+  const cliShadowers = cliStatus?.shadowers ?? [];
+  const cliIssues = cliStatus?.issues ?? [];
+  const cliHasErrors = cliShadowers.length > 0 || cliIssues.some((item) => item.severity === 'error');
+  const cliHealth: 'healthy' | 'warning' | 'error' = !cliStatus?.available
+    ? 'warning'
+    : cliHasErrors
+      ? 'error'
+      : cliIssues.length > 0 || cliStatus.healthy === false
+        ? 'warning'
+        : 'healthy';
+  const cliUserPathRegistered = Boolean(cliStatus?.userPathRegistered);
+  const cliUserPathSupported = cliStatus?.userPathSupported !== false;
   const allowParallelWrite = appSettingsSnapshot?.settings.mcpAllowParallelWrite
     ?? config?.mcpAllowParallelWrite
     ?? false;
@@ -300,6 +354,32 @@ export function McpSettingsSection({
     }
   }
 
+  async function handleUpdateCliPath(action: 'add' | 'remove' | 'fix-shims') {
+    if (updatingCliPath) return;
+    setUpdatingCliPath(true);
+    setCliPathError('');
+    setCliPathNotice('');
+    try {
+      const report = await invoke<CliPathUpdateReport>(MCP_UPDATE_CLI_PATH_IPC, { action });
+      if (!report.ok) {
+        setCliPathError(report.error || report.message);
+      } else {
+        setCliPathNotice(
+          action === 'add'
+            ? l('已将 pq CLI 加入当前用户 HKCU PATH，请重新打开终端生效。', 'Added pq CLI to current-user HKCU PATH. Open a new terminal to apply.')
+            : action === 'remove'
+              ? l('已从当前用户 HKCU PATH 移出 pq CLI 路径。', 'Removed pq CLI from current-user HKCU PATH.')
+              : l('已完成桥接双垫片（pq.cmd + pq）与 PATH 修复。', 'Paired bridge shims (pq.cmd + pq) and user PATH updated.'),
+        );
+      }
+      await loadConfig();
+    } catch (updateError: unknown) {
+      setCliPathError(formatSyncError(updateError, l));
+    } finally {
+      setUpdatingCliPath(false);
+    }
+  }
+
   return (
     <SettingsField
       label={l('MCP 服务与 CLI', 'MCP Service & CLI')}
@@ -386,33 +466,112 @@ export function McpSettingsSection({
               {l('pq CLI 状态', 'pq CLI Status')}
             </span>
             <span
-              className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${healthBadgeClass(
-                cliStatus?.available ? 'healthy' : 'warning',
-              )}`}
+              className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${healthBadgeClass(cliHealth)}`}
             >
-              {cliStatus?.available
-                ? l('已就绪', 'Available')
-                : l('未检测到 CLI 包', 'Not installed')}
+              {!cliStatus?.available
+                ? l('未检测到 CLI 包', 'Not installed')
+                : cliHasErrors
+                  ? l('PATH 存在遮蔽冲突', 'PATH conflict')
+                  : cliHealth === 'warning'
+                    ? l('待配置', 'Needs setup')
+                    : l('已就绪', 'Available')}
             </span>
           </div>
-          <div className="mt-2 space-y-1 text-[11px]">
+          <div className="mt-2 space-y-1.5 text-[11px]">
             <div>
               <span className="font-medium text-[var(--pq-text)]">{l('PATH 注册', 'PATH status')}:</span>{' '}
               {cliStatus?.onPath
                 ? l('已在当前 PATH 中可用', 'Available on PATH')
-                : l('未加入 PATH', 'Not on PATH')}
+                : cliUserPathRegistered
+                  ? l('已写入 HKCU PATH（重开终端生效）', 'Registered in HKCU PATH (reopen terminal)')
+                  : l('未加入 PATH', 'Not on PATH')}
             </div>
+            {cliStatus?.resolvedPathCommand ? (
+              <div className="break-all">
+                <span className="font-medium text-[var(--pq-text)]">{l('命中路径', 'Resolved command')}:</span>{' '}
+                <span className="font-mono text-[var(--pq-text-faint)]">{cliStatus.resolvedPathCommand}</span>
+              </div>
+            ) : null}
             {cliStatus?.entry ? (
               <div className="break-all font-mono text-[var(--pq-text-faint)]">
                 {cliStatus.entry}
               </div>
             ) : null}
-            {!cliStatus?.available ? (
+            {cliShadowers.length > 0 || cliIssues.length > 0 ? (
+              <div
+                role="alert"
+                className={`mt-1.5 rounded-[var(--pq-radius-sm)] border px-2.5 py-2 text-[11px] leading-4 ${
+                  cliHasErrors
+                    ? 'border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)]'
+                    : 'border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]'
+                }`}
+              >
+                <div className="font-medium">
+                  {cliShadowers.length > 0
+                    ? l('检测到 PATH 遮蔽或冲突', 'PATH shadowing or conflict detected')
+                    : l('CLI 环境提示', 'CLI environment notice')}
+                </div>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                  {cliShadowers.map((shadower) => (
+                    <li key={`${shadower.code}:${shadower.path}`} className="break-words">
+                      <span className="font-mono">{shadower.path}</span> — {shadower.reason}
+                    </li>
+                  ))}
+                  {cliIssues
+                    .filter((issue) => !cliShadowers.some((s) => s.code === issue.code && s.path === issue.path))
+                    .slice(0, 3)
+                    .map((issue) => (
+                      <li key={`${issue.code}:${issue.message}`} className="break-words">
+                        [{issue.code}] {issue.message}
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            ) : null}
+            {cliStatus?.available ? (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  disabled={updatingCliPath || !cliUserPathSupported}
+                  onClick={() => { void handleUpdateCliPath(cliUserPathRegistered ? 'remove' : 'add'); }}
+                >
+                  {updatingCliPath
+                    ? l('处理中...', 'Updating...')
+                    : cliUserPathRegistered
+                      ? l('移出当前用户 PATH', 'Remove from user PATH')
+                      : l('加入当前用户 PATH', 'Add to user PATH')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant={cliShadowers.length > 0 ? 'primary' : undefined}
+                  disabled={updatingCliPath}
+                  onClick={() => { void handleUpdateCliPath('fix-shims'); }}
+                >
+                  {l('一键修复桥接垫片', 'Fix bridge shims')}
+                </Button>
+              </div>
+            ) : (
               <div className="text-[var(--pq-text-faint)]">
                 {l(
                   '安装包含 cli.cjs 的正式版本后，可直接通过 pq 命令执行批量索引与检索。',
                   'Once a build with cli.cjs is installed, use the pq command for batch indexing and search.',
                 )}
+              </div>
+            )}
+            {cliPathNotice ? (
+              <div
+                role="status"
+                className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] px-2.5 py-1.5 text-[11px] text-[var(--pq-success)]"
+              >
+                {cliPathNotice}
+              </div>
+            ) : null}
+            {cliPathError ? (
+              <div
+                role="alert"
+                className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-2.5 py-1.5 text-[11px] text-[var(--pq-danger)]"
+              >
+                {cliPathError}
               </div>
             ) : null}
           </div>

@@ -13,6 +13,11 @@ const SERVER_NAME = 'paperquay-knowledge-mcp';
 const SERVER_VERSION = require('../../package.json').version;
 const { NOTES_CHARTER } = require('./notesCharter.cjs');
 const { PROMPTS, getPrompt } = require('./prompts.cjs');
+const {
+  editDistance: sharedEditDistance,
+  errorRecoveryHint: sharedErrorRecoveryHint,
+  errorRetryable: sharedErrorRetryable,
+} = require('../core/errorHints.cjs');
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2025-06-18', '2025-03-26', '2024-11-05']);
 
@@ -2138,7 +2143,9 @@ function buildServerInstructions({
 }
 
 function createToolHandlers(service) {
-  return Object.fromEntries(TOOL_DESCRIPTORS.map((tool) => [tool.name, (args) => handleToolCall(service, tool.name, args)]));
+  return Object.fromEntries(
+    TOOL_DESCRIPTORS.map((tool) => [tool.name, (args, ctx = undefined) => handleToolCall(service, tool.name, args, ctx)]),
+  );
 }
 
 function applySchemaDefaults(name, args) {
@@ -2179,21 +2186,7 @@ function detectUnknownArguments(toolName, args) {
 }
 
 function editDistance(left, right) {
-  const a = String(left).toLowerCase();
-  const b = String(right).toLowerCase();
-  const row = Array.from({ length: b.length + 1 }, (_, index) => index);
-  for (let i = 1; i <= a.length; i += 1) {
-    let diagonal = row[0];
-    row[0] = i;
-    for (let j = 1; j <= b.length; j += 1) {
-      const above = row[j];
-      row[j] = a[i - 1] === b[j - 1]
-        ? diagonal
-        : Math.min(diagonal + 1, row[j] + 1, row[j - 1] + 1);
-      diagonal = above;
-    }
-  }
-  return row[b.length];
+  return sharedEditDistance(left, right);
 }
 
 function suggestArgumentKey(key, allowedKeys) {
@@ -2332,13 +2325,13 @@ function validateToolArguments(name, args) {
   return /** @type {Record<string, any>} */ (source);
 }
 
-async function handleToolCall(service, name, args) {
+async function handleToolCall(service, name, args, ctx = undefined) {
   const validatedArgs = validateToolArguments(name, args);
   const descriptor = descriptors.get(name);
   if (!descriptor) {
     throw Object.assign(new Error(`Unknown tool: ${name}`), { code: 'UNKNOWN_TOOL' });
   }
-  return descriptor.handler(service, applySchemaDefaults(name, validatedArgs));
+  return descriptor.handler(service, applySchemaDefaults(name, validatedArgs), ctx);
 }
 
 const RESOURCE_LIST = Object.freeze([
@@ -2440,65 +2433,11 @@ function errorCodeFor(error) {
 }
 
 function errorRecoveryHint(code) {
-  return {
-    INVALID_ARGUMENTS: 'Check tools/list for the declared schema, correct the highlighted fields, and retry.',
-    UNKNOWN_TOOL: 'Call tools/list and use a registered tool name.',
-    NOTE_CONFLICT: 'Re-read the note, refresh expectedUpdatedAt, and retry the intended change.',
-    PAPER_CONFLICT: 'Re-read the paper or preview, refresh expectedUpdatedAt, and retry the intended change.',
-    GRAPH_RELATION_CONFLICT: 'Call list_graph_relations to refresh expectedUpdatedAt or inspect existing edges, then retry.',
-    NODE_NOT_FOUND: 'Verify that every paper:<id> or note:<id> exists using search_papers/search_notes before retrying.',
-    INVALID_ANCHOR_BLOCK: 'Inspect real blockId values with read_paper_content or list_paper_figures_and_tables before attaching anchors.',
-    BACKUP_RESTORE_PENDING: 'Wait for PaperQuay startup recovery to finish, then retry the write.',
-    APP_RUNNING_WRITE_BLOCKED: 'Close PaperQuay and retry, or explicitly allow a checked parallel write with its version token.',
-    MCP_WRITE_DISABLED: 'Unset PAPERQUAY_MCP_WRITE=off or enable MCP writes before retrying.',
-    NOTE_ANCHOR_MISSING: 'Read the note contentJson and preserve every anchor before retrying the content update.',
-    PREVIEW_EXPIRED: 'Run preview_attachment_change again and confirm the new preview.',
-    PREVIEW_CONFLICT: 'Recheck the PDF and options and run preview_attachment_change again.',
-    FILE_CHANGED: 'Verify the PDF identity and request a new preview.',
-    SHARED_FILE_CANNOT_BE_DELETED: 'Detach the attachment with deleteFile false to keep shared bytes.',
-    TRANSLATION_CONFLICT: 'Choose another language or variant, or preview the specific translation replacement.',
-    PATH_NOT_AUTHORIZED: 'Choose the PDF in PaperQuay and retry with an authorized path.',
-    ATTACHMENT_ROLE_CONFLICT: 'Read get_paper_details and preview the current attachment again.',
-    SOURCE_PAUSED: 'Check the primary attachment and resume processing in PaperQuay.',
-    PREVIEW_REQUIRED: 'Call preview_attachment_change with the suggested action, then repeat the same parameters with previewVersion, expectedUpdatedAt and requestId.',
-    MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW: 'Review all original PDF attachments in get_paper_details and resolve the primary PDF before retrying.',
-    REBUILD_NOT_STARTED: 'Check rebuild.reason, then retry when a rebuild runner is available.',
-    FILE_PERMISSION_DENIED: 'Check file permissions and choose a readable, writable PDF location before retrying.',
-    FILE_LOCKED: 'Close applications holding the PDF and retry the preview and commit.',
-    LAYOUT_CONFLICT: 'Review the affected layout and locator details, then preview the change again.',
-    NO_PRIMARY_PDF: 'Select or attach a primary original PDF before requesting rebuild.',
-    STALE_SOURCE: 'Read the latest paper details and preview the change against the current source revision.',
-    VERSION_CONFLICT: 'Read the current paper version and preview the intended change again.',
-    RESOURCE_NOT_FOUND: 'Call resources/list or resources/templates/list and use a valid URI.',
-    SECRET_FIELD_FORBIDDEN: 'Remove secret keys, tokens, or custom endpoint URLs; configure credentials only in PaperQuay Settings.',
-    SECURE_CREDENTIAL_REQUIRED: 'Provide an opaque credentialRef (e.g. env:PAPERQUAY_BACKUP_PASSWORD) or run via pq backup export --password-stdin.',
-    SETTINGS_CONFLICT: 'Re-read get_app_settings to refresh expectedRevision, then retry update_app_settings.',
-    JOB_NOT_FOUND: 'Call get_index_job_status without jobId to inspect active and recent background jobs.',
-    PAPER_JOB_ACTIVE: 'Wait for the active background job on this paper to finish or cancel it via cancel_index_job.',
-    LEASE_HELD: 'Wait for the concurrent PaperQuay job to release its lease, then retry.',
-    MINERU_TOKEN_MISSING: 'Configure the MinerU API token in PaperQuay Settings, then retry.',
-    SECRET_MIGRATION_REQUIRED: 'Open PaperQuay desktop once to migrate legacy enc:v1: secrets to enc:v2:.',
-    SECRET_KEY_UNAVAILABLE: 'Verify PaperQuay-secrets.key is accessible in the data directory or re-save credentials in PaperQuay Settings.',
-    LLM_NOT_CONFIGURED: 'Configure a Summary or QA model preset in PaperQuay Settings, then retry.',
-    TOOL_NOT_IN_PROFILE: 'Switch PAPERQUAY_MCP_PROFILE=full to invoke tools outside the core profile.',
-    TOOL_EXECUTION_ERROR: 'Inspect the message and details, then correct the source data or retry if the failure is transient.',
-  }[code] || 'Inspect the message and details, then retry when the underlying condition is resolved.';
+  return sharedErrorRecoveryHint(code, { transport: 'mcp' });
 }
 
 function errorRetryable(code) {
-  return new Set([
-    'NOTE_CONFLICT',
-    'PAPER_CONFLICT',
-    'GRAPH_RELATION_CONFLICT',
-    'SETTINGS_CONFLICT',
-    'LEASE_HELD',
-    'PAPER_JOB_ACTIVE',
-    'PREVIEW_EXPIRED',
-    'PREVIEW_CONFLICT',
-    'PREVIEW_REQUIRED',
-    'BACKUP_RESTORE_PENDING',
-    'APP_RUNNING_WRITE_BLOCKED',
-  ]).has(code);
+  return sharedErrorRetryable(code);
 }
 
 function createErrorEnvelope(tool, error) {

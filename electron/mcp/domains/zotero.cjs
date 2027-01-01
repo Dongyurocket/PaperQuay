@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { id, now, safeFileName, fileNameFromPath, hashBytes, isPdf } = require('../../backend/utils.cjs');
+const { createOperationError, createProgressEvent } = require('../../core/operationCatalog.cjs');
 const {
   citationKeyFromZoteroExtra,
   cleanString,
@@ -208,6 +209,7 @@ async function zoteroPreviewSync(service, { dataDir = '', itemKeys = [], collect
 /**
  * @param {any} service
  * @param {Record<string, any>} [options]
+ * @param {{ signal?: AbortSignal; onProgress?: Function; transport?: string }} [ctx]
  */
 async function paperquaySyncFromZotero(service, {
   dataDir = '',
@@ -217,7 +219,18 @@ async function paperquaySyncFromZotero(service, {
   createCollectionCategory = true,
   ragEnabled,
   expectedUpdatedAt,
-} = {}) {
+} = {}, ctx = {}) {
+  const signal = ctx?.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', payload));
+    } catch {}
+  };
+  if (signal?.aborted) {
+    throw createOperationError('ABORTED', 'Zotero sync was aborted', { exitCode: 130 });
+  }
   if (ragEnabled !== undefined && typeof ragEnabled !== 'boolean') {
     throw new Error('ragEnabled must be a boolean when provided');
   }
@@ -490,12 +503,23 @@ async function paperquaySyncFromZotero(service, {
     let assignmentsChanged = false;
 
     try {
-      for (const item of candidatesWithMembership) {
+      for (let i = 0; i < candidatesWithMembership.length; i += 1) {
+        if (signal?.aborted) {
+          throw createOperationError('ABORTED', 'Zotero sync was aborted', { exitCode: 130 });
+        }
+        const item = candidatesWithMembership[i];
         if (!item.localPdfPath || !fs.existsSync(item.localPdfPath)) {
           missingPdfs.push({
             itemKey: item.itemKey,
             title: item.title,
             reason: '本地无 PDF 附件',
+          });
+          emitProgress({
+            completed: i + 1,
+            total: candidatesWithMembership.length,
+            currentId: item.itemKey,
+            stage: 'zotero-sync',
+            status: 'missing-pdf',
           });
           continue;
         }
@@ -506,6 +530,13 @@ async function paperquaySyncFromZotero(service, {
           const sourcePath = item.localPdfPath;
           if (!isPdf(sourcePath)) {
             missingPdfs.push({ itemKey: item.itemKey, title: item.title, reason: '附件非 PDF 文件' });
+            emitProgress({
+              completed: i + 1,
+              total: candidatesWithMembership.length,
+              currentId: item.itemKey,
+              stage: 'zotero-sync',
+              status: 'missing-pdf',
+            });
             continue;
           }
 
@@ -534,6 +565,13 @@ async function paperquaySyncFromZotero(service, {
                 existingUpdatedAt: duplicate.paper.updatedAt,
                 categoryAssignmentSkipped: true,
                 reason: '文献已在文库中存在（桌面应用运行中且未提供 expectedUpdatedAt，已跳过分类覆盖）',
+              });
+              emitProgress({
+                completed: i + 1,
+                total: candidatesWithMembership.length,
+                currentId: item.itemKey,
+                stage: 'zotero-sync',
+                status: 'duplicate',
               });
               continue;
             }
@@ -566,6 +604,13 @@ async function paperquaySyncFromZotero(service, {
               existingPaperId: duplicate.paper.id,
               reason: '文献已在文库中存在',
               ...(addedCategoryIds.length > 0 ? { assignedCategoryIds: addedCategoryIds } : {}),
+            });
+            emitProgress({
+              completed: i + 1,
+              total: candidatesWithMembership.length,
+              currentId: item.itemKey,
+              stage: 'zotero-sync',
+              status: 'duplicate',
             });
             continue;
           }
@@ -636,6 +681,14 @@ async function paperquaySyncFromZotero(service, {
             ragEnabled: initialRagEnabled,
             updatedAt: paper.updatedAt,
           });
+          emitProgress({
+            completed: i + 1,
+            total: candidatesWithMembership.length,
+            currentId: paper.id,
+            zoteroItemKey: item.itemKey,
+            stage: 'zotero-sync',
+            status: 'imported',
+          });
         } catch (err) {
           if (storedPath) {
             try {
@@ -649,6 +702,13 @@ async function paperquaySyncFromZotero(service, {
             itemKey: item.itemKey,
             title: item.title,
             error: err instanceof Error ? err.message : String(err),
+          });
+          emitProgress({
+            completed: i + 1,
+            total: candidatesWithMembership.length,
+            currentId: item.itemKey,
+            stage: 'zotero-sync',
+            status: 'failed',
           });
         }
       }

@@ -187,7 +187,10 @@ function buildMcpBundleManifest({ root, outDir, sourceFiles } = {}) {
     sourceWorkerEntry: MCP_BUNDLE_SOURCE_WORKER_ENTRY,
     ...(hasCliBundle ? {
       cliEntry: MCP_BUNDLE_CLI_FILE,
-      ...(hasCliSource ? { sourceCliEntry: MCP_BUNDLE_SOURCE_CLI_ENTRY } : {}),
+      ...(hasCliSource ? {
+        sourceCliEntry: MCP_BUNDLE_SOURCE_CLI_ENTRY,
+        cliEntrySha256: sha256File(path.join(resolvedRoot, MCP_BUNDLE_SOURCE_CLI_ENTRY)),
+      } : {}),
       cliSha256: sha256File(cliBundlePath),
     } : {}),
     entrySha256: sha256File(path.join(resolvedRoot, MCP_BUNDLE_SOURCE_ENTRY)),
@@ -223,11 +226,13 @@ function readMcpBundleManifest({ root, outDir } = {}) {
   return manifest;
 }
 
+// Build marker strings dynamically so bundling this verifier into `cli.cjs`
+// (for `pq doctor env`) does not self-match its own forbidden-marker scan.
 const FORBIDDEN_MCP_BUNDLE_MARKERS = Object.freeze([
-  'node_modules/electron/index.js',
-  'Downloading Electron binary',
-  'node_modules/pdfjs-dist/legacy/build/pdf.mjs',
-  'node_modules/pdfjs-dist/build/pdf.mjs',
+  ['node_modules', 'electron', 'index.js'].join('/'),
+  ['Downloading', 'Electron', 'binary'].join(' '),
+  ['node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs'].join('/'),
+  ['node_modules', 'pdfjs-dist', 'build', 'pdf.mjs'].join('/'),
 ]);
 
 /** @param {string} bundleDir @param {Record<string, unknown>} manifest
@@ -309,6 +314,27 @@ function auditMcpBundle({ root, outDir } = {}) {
     if (manifest.entrySha256 !== sha256File(path.join(resolvedRoot, MCP_BUNDLE_SOURCE_ENTRY))) {
       problems.push('MCP source entry changed after bundling (stale bundle); run "npm run mcp:bundle"');
     }
+    const cliSourcePath = path.join(resolvedRoot, MCP_BUNDLE_SOURCE_CLI_ENTRY);
+    const hasCliSource = fs.existsSync(cliSourcePath);
+    const manifestDeclaresCli = Boolean(manifest.cliEntry || manifest.cliSha256 || manifest.sourceCliEntry || manifest.cliEntrySha256);
+    if (hasCliSource || manifestDeclaresCli) {
+      if (manifest.sourceCliEntry !== MCP_BUNDLE_SOURCE_CLI_ENTRY) {
+        problems.push(`bundle manifest sourceCliEntry must be ${MCP_BUNDLE_SOURCE_CLI_ENTRY}; run "npm run mcp:bundle"`);
+      }
+      if (!manifest.cliEntry && !manifest.cliSha256) {
+        problems.push(`bundle manifest is missing ${MCP_BUNDLE_CLI_FILE} / cliSha256; run "npm run mcp:bundle"`);
+      } else if (typeof manifest.cliSha256 !== 'string' || !manifest.cliSha256) {
+        problems.push('bundle manifest is missing cliSha256; run "npm run mcp:bundle"');
+      }
+      if (hasCliSource) {
+        const currentCliEntrySha = sha256File(cliSourcePath);
+        if (typeof manifest.cliEntrySha256 === 'string' && manifest.cliEntrySha256 && manifest.cliEntrySha256 !== currentCliEntrySha) {
+          problems.push('CLI source entry changed after bundling (stale bundle); run "npm run mcp:bundle"');
+        }
+      } else {
+        problems.push(`missing CLI source entry ${MCP_BUNDLE_SOURCE_CLI_ENTRY}`);
+      }
+    }
     const version = readPackageVersion(resolvedRoot);
     if (manifest.version !== version) {
       problems.push(`bundle version ${String(manifest.version)} does not match package.json ${version}`);
@@ -340,8 +366,13 @@ function auditMcpBundle({ root, outDir } = {}) {
     const missing = inputs.filter((file) => !fs.existsSync(path.join(resolvedRoot, file)));
     if (missing.length > 0) {
       problems.push(`missing sourceFiles: ${missing.join(', ')}; run "npm run mcp:bundle"`);
-    } else if (computeSourceGraphSha256(resolvedRoot, inputs) !== manifest.sourceGraphSha256) {
-      problems.push('MCP source dependency graph changed after bundling (stale bundle); run "npm run mcp:bundle"');
+    } else {
+      if (hasCliSource && !inputs.includes(MCP_BUNDLE_SOURCE_CLI_ENTRY)) {
+        problems.push(`bundle manifest sourceFiles is missing ${MCP_BUNDLE_SOURCE_CLI_ENTRY} (stale bundle); run "npm run mcp:bundle"`);
+      }
+      if (computeSourceGraphSha256(resolvedRoot, inputs) !== manifest.sourceGraphSha256) {
+        problems.push('MCP source dependency graph changed after bundling (stale bundle); run "npm run mcp:bundle"');
+      }
     }
   } catch (error) {
     problems.push(`MCP bundle audit failed (missing bundle-manifest.json, unreadable manifest or source): ${String(error)}`);

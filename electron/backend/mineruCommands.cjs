@@ -18,7 +18,6 @@ const {
   safeFileName,
 } = require('./utils.cjs');
 const { DEFAULT_DOWNLOAD_MAX_BYTES, assertSafeRemoteUrl, downloadUrlToFile } = require('./httpIO.cjs');
-const { getPdfPageCount, planPdfSplits, splitPdfFiles } = require('./pdfSplitter.cjs');
 const {
   INLINE_IPC_JSON_MAX_BYTES,
   applyMineruIpcDeliveryPolicy,
@@ -26,6 +25,17 @@ const {
 } = require('./mineruMerge.cjs');
 const { stripSensitiveMineruFields } = require('../shared/mcpSecretGuard.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
+
+/**
+ * Lazy-load `pdfSplitter.cjs` (which pulls in `pdf-lib`) only when PDF page
+ * counting or cloud auto-splitting is actually invoked, avoiding ~170ms cold
+ * startup overhead for CLI commands that do not parse PDFs.
+ * Keep the require specifier as a static string literal for esbuild bundling.
+ * @returns {typeof import('./pdfSplitter.cjs')}
+ */
+function loadPdfSplitter() {
+  return require('./pdfSplitter.cjs');
+}
 
 /** @type {Map<string, AbortController>} */
 const activeMineruControllers = new Map();
@@ -658,7 +668,7 @@ function planMineruCloudSplits({
     pagesPerPart = Math.min(pagesPerPart, sizeSafePages);
   }
 
-  return planPdfSplits(safePages, pagesPerPart);
+  return loadPdfSplitter().planPdfSplits(safePages, pagesPerPart);
 }
 
 function createHttpStatusError(label, status, bodyText) {
@@ -1596,7 +1606,7 @@ function createMineruCommands(context) {
         // 1. 读取页数与文件体积，仅官方云端判断是否触发 >200 页或 >200 MB 自动拆分
         let totalPageCount = 0;
         try {
-          totalPageCount = await getPdfPageCount(pdfPath);
+          totalPageCount = await loadPdfSplitter().getPdfPageCount(pdfPath);
         } catch (err) {
           console.warn(`[MinerU] Failed to read page count for ${fileName}:`, err);
         }
@@ -1714,7 +1724,7 @@ function createMineruCommands(context) {
 
         if (!allSplitPdfsPresent) {
           try {
-            splitPdfResults = await splitPdfFiles(pdfPath, splitPlans, splitWorkDir);
+            splitPdfResults = await loadPdfSplitter().splitPdfFiles(pdfPath, splitPlans, splitWorkDir);
           } catch (splitErr) {
             if (!existingManifest) {
               await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});

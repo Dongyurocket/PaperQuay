@@ -19,6 +19,7 @@ const {
   createMcpClientConfigCommands,
   syncBundledSkills,
   syncMcpClientConfigs,
+  updateCliPathRegistration,
 } = require('./backend/mcpClientConfig.cjs');
 const {
   calibrateMineruProcessingStatuses,
@@ -622,6 +623,28 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
       appPath,
       version: version || undefined,
       env: process.env,
+    });
+  };
+  commands.mcp_update_cli_path = (args = {}) => {
+    const appPath = typeof app?.getAppPath === 'function'
+      ? app.getAppPath()
+      : path.resolve(__dirname, '..');
+    const version = typeof app?.getVersion === 'function' ? app.getVersion() : '';
+    return updateCliPathRegistration({
+      action: args?.action,
+      targetDir: typeof args?.targetDir === 'string' && args.targetDir.trim()
+        ? args.targetDir.trim()
+        : undefined,
+      force: args?.force === true,
+      isPackaged: Boolean(app?.isPackaged),
+      execPath: process.execPath,
+      resourcesPath: process.resourcesPath,
+      appPath,
+      dataDir: appPaths?.dataDir || '',
+      expectedVersion: version || undefined,
+      env: process.env,
+      platform: process.platform,
+      updateProcessEnv: true,
     });
   };
 

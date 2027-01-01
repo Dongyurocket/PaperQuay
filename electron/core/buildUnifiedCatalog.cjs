@@ -34,6 +34,12 @@ const ragIndexWriteDomain = require('../mcp/domains/ragIndexWrite.cjs');
  */
 const MCP_ONLY_PARAM_NAMES = Object.freeze(['allowWhileAppRunning']);
 
+/**
+ * Array parameters carrying filesystem paths that must never be comma-split
+ * (academic PDF filenames frequently contain commas such as "Smith, 2024.pdf").
+ */
+const PATH_ARRAY_PARAM_NAMES = Object.freeze(['paths', 'filePaths', 'sourcePaths']);
+
 /** @type {ReadonlySet<string>} */
 const MCP_ONLY_PARAM_SET = new Set(MCP_ONLY_PARAM_NAMES);
 
@@ -111,6 +117,7 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     path: ['paper', 'export-citations'],
     writeClass: 'read',
     profiles: ['full'],
+    positionals: [{ name: 'paperIds', description: 'Paper IDs to export', variadic: true }],
   },
   import_pdfs: {
     operationId: 'paper.import',
@@ -118,7 +125,7 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     writeClass: 'A',
     profiles: ['full', 'core'],
     supportsJsonl: true,
-    positionals: [{ name: 'filePaths', description: 'PDF file paths', variadic: true }],
+    positionals: [{ name: 'paths', description: 'PDF file paths', variadic: true }],
   },
   update_paper: {
     operationId: 'paper.update',
@@ -151,12 +158,14 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     path: ['paper', 'preview-delete'],
     writeClass: 'read',
     profiles: ['full'],
+    positionals: [{ name: 'paperIds', description: 'Paper IDs to preview deletion', variadic: true }],
   },
   delete_papers: {
     operationId: 'paper.delete',
     path: ['paper', 'delete'],
     writeClass: 'C',
     profiles: ['full'],
+    positionals: [{ name: 'paperIds', description: 'Paper IDs to delete', variadic: true }],
   },
   find_duplicate_papers: {
     operationId: 'paper.duplicates',
@@ -260,6 +269,10 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     path: ['mineru', 'figure'],
     writeClass: 'read',
     profiles: ['full'],
+    positionals: [
+      { name: 'paperId', description: 'Paper ID', required: true },
+      { name: 'blockId', description: 'Optional MinerU figure/table block ID' },
+    ],
   },
   trigger_mineru_parse: {
     operationId: 'mineru.parse',
@@ -297,6 +310,7 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     writeClass: 'A',
     profiles: ['full'],
     supportsJsonl: true,
+    positionals: [{ name: 'paperId', description: 'Optional single paper ID' }],
   },
   export_overview_to_note: {
     operationId: 'overview.export_note',
@@ -374,6 +388,7 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     path: ['note', 'create-folder'],
     writeClass: 'A',
     profiles: ['full'],
+    positionals: [{ name: 'name', description: 'Folder name', required: true }],
   },
   rename_note_folder: {
     operationId: 'note.rename_folder',
@@ -386,6 +401,7 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     path: ['note', 'delete-folder'],
     writeClass: 'B',
     profiles: ['full'],
+    positionals: [{ name: 'folderId', description: 'Folder ID', required: true }],
   },
   get_notes_index_status: {
     operationId: 'note.index_status',
@@ -434,6 +450,7 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     path: ['annotation', 'list'],
     writeClass: 'read',
     profiles: ['full'],
+    positionals: [{ name: 'paperId', description: 'Optional Paper ID' }],
   },
   manage_annotations: {
     operationId: 'annotation.manage',
@@ -477,6 +494,7 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     path: ['bookmark', 'list'],
     writeClass: 'read',
     profiles: ['full'],
+    positionals: [{ name: 'paperId', description: 'Paper ID', required: true }],
   },
   manage_pdf_bookmarks: {
     operationId: 'bookmark.manage',
@@ -555,6 +573,7 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     path: ['zotero', 'notes'],
     writeClass: 'read',
     profiles: ['full'],
+    positionals: [{ name: 'itemKey', description: 'Zotero item key', required: true }],
   },
 
   // Attachments & PDF Naming
@@ -684,12 +703,14 @@ const CANONICAL_TOOL_MAPPINGS = Object.freeze({
     path: ['attachment', 'history'],
     writeClass: 'read',
     profiles: ['full'],
+    positionals: [{ name: 'paperId', description: 'Paper ID', required: true }],
   },
   find_pdf_candidates: {
     operationId: 'attachment.candidates',
     path: ['attachment', 'candidates'],
     writeClass: 'read',
     profiles: ['full'],
+    positionals: [{ name: 'paperId', description: 'Paper ID', required: true }],
   },
 
   // Storage Governance (Batch D3)
@@ -1174,12 +1195,12 @@ function buildUnifiedCatalog(options = {}) {
         execArgs.allowWhileAppRunning = true;
       }
 
-      if (typeof explicitOp?.handler === 'function') {
-        return explicitOp.handler(ctx, execArgs);
-      }
-
       if (descriptor && typeof descriptor.handler === 'function') {
         return descriptor.handler(service, execArgs, ctx);
+      }
+
+      if (typeof explicitOp?.handler === 'function') {
+        return explicitOp.handler(ctx, execArgs);
       }
 
       if (typeof mcpTools.createToolHandlers === 'function') {
@@ -1308,6 +1329,7 @@ function buildUnifiedCatalog(options = {}) {
 module.exports = {
   CANONICAL_TOOL_MAPPINGS,
   MCP_ONLY_PARAM_NAMES,
+  PATH_ARRAY_PARAM_NAMES,
   buildUnifiedCatalog,
   deriveCliFlagsFromSchema,
   stripMcpOnlySchemaParams,

@@ -32,6 +32,7 @@ const {
 const {
   computeToolNamesHash,
   diffToolNameSets,
+  inspectCliEnvironment,
   inspectMcpBundleManifest,
 } = require(path.join(REPO_ROOT, 'electron/shared/mcpClientDiagnostics.cjs'));
 const { checkNotesFtsHealth } = require(path.join(REPO_ROOT, 'electron/backend/noteSearch.cjs'));
@@ -549,6 +550,82 @@ function checkSourceMcpRuntime(root = REPO_ROOT) {
   return { level: 'PASS', name: 'Source MCP runtime', detail: sourceEntry };
 }
 
+function checkSourceCliRuntime(root = REPO_ROOT) {
+  const cliEntry = path.join(root, 'bin', 'paperquay-cli.cjs');
+  const winWrapper = path.join(root, 'packaging', 'wrappers', 'pq.cmd');
+  const posixWrapper = path.join(root, 'packaging', 'wrappers', 'pq');
+  const problems = [];
+
+  if (!fileExists(cliEntry)) problems.push(`missing ${cliEntry}`);
+  if (!fileExists(winWrapper)) {
+    problems.push(`missing ${winWrapper}`);
+  } else {
+    const winText = fs.readFileSync(winWrapper, 'utf8');
+    if (/\bchcp\b/i.test(winText)) problems.push('packaging/wrappers/pq.cmd must not invoke chcp');
+    if (!/setlocal\s+DisableDelayedExpansion/i.test(winText)) {
+      problems.push('packaging/wrappers/pq.cmd must use setlocal DisableDelayedExpansion');
+    }
+  }
+  if (!fileExists(posixWrapper)) {
+    problems.push(`missing ${posixWrapper}`);
+  } else {
+    const posixText = fs.readFileSync(posixWrapper, 'utf8');
+    if (!posixText.startsWith('#!/bin/sh\n')) {
+      problems.push('packaging/wrappers/pq must start with #!/bin/sh and LF');
+    }
+    if (posixText.includes('\r\n')) {
+      problems.push('packaging/wrappers/pq must use LF line endings');
+    }
+  }
+
+  if (problems.length > 0) {
+    return { level: 'FAIL', name: 'Source CLI runtime & wrappers', detail: problems.join('; ') };
+  }
+  return {
+    level: 'PASS',
+    name: 'Source CLI runtime & wrappers',
+    detail: `${cliEntry} + packaging/wrappers/{pq.cmd,pq}`,
+  };
+}
+
+function checkCliEnvironment({
+  root = REPO_ROOT,
+  bundleDir = '',
+  env = process.env,
+  ci = false,
+  platform = process.platform,
+  expectedVersion = PKG.version,
+} = {}) {
+  const diag = inspectCliEnvironment({
+    isPackaged: false,
+    appPath: root,
+    repoRoot: root,
+    bundleDir: bundleDir ? path.resolve(bundleDir) : path.join(root, 'packaging', 'mcp'),
+    env,
+    platform,
+    expectedVersion,
+    probeVersion: false,
+  });
+
+  const envIssues = diag.issues.filter((issue) => issue.code !== 'BUNDLE_STALE');
+  if (envIssues.length === 0) {
+    return {
+      level: 'PASS',
+      name: 'CLI PATH environment',
+      detail: `${diag.resolvedPathCommand || diag.entry} (no PATH shadowing detected)`,
+    };
+  }
+
+  const summary = envIssues.map((issue) => `[${issue.code}] ${issue.message}`).join('; ');
+  return {
+    level: ci ? 'INFO' : 'WARN',
+    name: 'CLI PATH environment',
+    detail: ci
+      ? `${summary} (non-failing on CI runner)`
+      : `${summary} · Run "pq setup shim --fix" or configure in PaperQuay Settings`,
+  };
+}
+
 function checkDocsToolCount(root = REPO_ROOT, expectedToolCount = TOOLS.length, { strict = false } = {}) {
   const docPath = path.join(root, 'docs', 'MCP_AGENT_INTEGRATION.md');
   const expectedReadOnly = TOOLS.filter((tool) => TOOL_ANNOTATIONS[tool.name]?.readOnlyHint === true).length;
@@ -664,6 +741,9 @@ function checkRepoMcpBundle(root = REPO_ROOT, { bundleDir = '', strict = false }
   if (strict || bundleDir) {
     for (const problem of verifyInstalledMcpBundle({ bundleDir: targetDir })) {
       if (!problems.includes(problem)) problems.push(problem);
+    }
+    if (fileExists(path.join(root, 'bin', 'paperquay-cli.cjs')) && !fileExists(path.join(targetDir, 'cli.cjs'))) {
+      problems.push('missing bundled cli.cjs');
     }
     for (const launcher of ['paperquay-mcp.cmd', 'paperquay-mcp.sh']) {
       if (!fileExists(path.join(targetDir, launcher))) {
@@ -881,11 +961,24 @@ function runDoctor({ ci = false, config = '', bundleDir = '', root = REPO_ROOT, 
   const sourceRuntimeCheck = checkSourceMcpRuntime(resolvedRoot);
   add(checks, sourceRuntimeCheck.level, sourceRuntimeCheck.name, sourceRuntimeCheck.detail);
 
+  const sourceCliCheck = checkSourceCliRuntime(resolvedRoot);
+  add(checks, sourceCliCheck.level, sourceCliCheck.name, sourceCliCheck.detail);
+
   const docsToolCountCheck = checkDocsToolCount(resolvedRoot, TOOLS.length, { strict: ci });
   add(checks, docsToolCountCheck.level, docsToolCountCheck.name, docsToolCountCheck.detail);
 
   const repoBundleCheck = checkRepoMcpBundle(resolvedRoot, { bundleDir, strict: ci });
   if (repoBundleCheck) add(checks, repoBundleCheck.level, repoBundleCheck.name, repoBundleCheck.detail);
+
+  const cliEnvCheck = checkCliEnvironment({
+    root: resolvedRoot,
+    bundleDir,
+    env,
+    ci,
+    platform: process.platform,
+    expectedVersion,
+  });
+  add(checks, cliEnvCheck.level, cliEnvCheck.name, cliEnvCheck.detail);
 
   const pdfJsCheck = checkPdfJsRuntime({ root: resolvedRoot, bundleDir, env, strict: ci });
   add(checks, pdfJsCheck.level, pdfJsCheck.name, pdfJsCheck.detail);
@@ -1012,7 +1105,8 @@ function main() {
       acc[check.level] = (acc[check.level] || 0) + 1;
       return acc;
     }, {});
-    console.log(`\n${counts.PASS || 0} pass, ${counts.WARN || 0} warn, ${counts.FAIL || 0} fail`);
+    const infoSuffix = counts.INFO ? `, ${counts.INFO} info` : '';
+    console.log(`\n${counts.PASS || 0} pass, ${counts.WARN || 0} warn, ${counts.FAIL || 0} fail${infoSuffix}`);
   }
 
   process.exit(report.exitCode);
@@ -1022,6 +1116,7 @@ if (require.main === module) main();
 
 module.exports = {
   checkAppImageMcpRuntime,
+  checkCliEnvironment,
   checkDocsToolCount,
   checkDocsVersionHeader,
   checkLivingDocsVersion,
@@ -1029,6 +1124,7 @@ module.exports = {
   checkPdfJsRuntime,
   checkRepoMcpBundle,
   checkRepoSkills,
+  checkSourceCliRuntime,
   checkSourceMcpRuntime,
   discoverClientConfigs,
   inspectMcpConfigEntry,

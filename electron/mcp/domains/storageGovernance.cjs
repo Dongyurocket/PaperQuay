@@ -24,7 +24,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { isLexicalOnlyEntry } = require('../../../src/shared/ragIndexStatus.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
 const {
   acquireJobLease,
   createProcessOwnerId,
@@ -810,9 +810,21 @@ async function auditStorage(service, options = {}) {
  *
  * @param {any} service
  * @param {Record<string, any>} [options]
- * @param {{ transport?: string }} [ctx]
+ * @param {{ transport?: string; signal?: AbortSignal; onProgress?: Function }} [ctx]
  */
 async function reclaimStorage(service, options = {}, ctx = {}) {
+  const signal = ctx?.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', payload));
+    } catch {}
+  };
+  if (signal?.aborted) {
+    throw createOperationError('ABORTED', 'Storage reclamation was aborted', { exitCode: 130 });
+  }
+
   const dryRun = options.dryRun === true;
   const includeDisabled = options.includeDisabled === true;
   const requestedPlanHash = cleanString(options.planHash);
@@ -897,7 +909,12 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
         ];
         for (const entry of buckets) {
           if (!entry.enabled) continue;
-          for (const item of entry.bucket.items) {
+          const totalItems = entry.bucket.items.length;
+          for (let i = 0; i < totalItems; i += 1) {
+            if (signal?.aborted) {
+              throw createOperationError('ABORTED', 'Storage reclamation dry-run was aborted', { exitCode: 130 });
+            }
+            const item = entry.bucket.items[i];
             const check = await verifyReclaimTargetPath(item.path, canonicalRoot, entry.isDir);
             if (check.ok === false) {
               fileResults.push({
@@ -908,6 +925,14 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
                 bytes: item.size,
                 message: check.message,
               });
+              emitProgress({
+                completed: i + 1,
+                total: totalItems,
+                currentId: path.basename(item.path),
+                stage: `dry-run:${entry.key}`,
+                status: 'skipped',
+                reason: check.reason,
+              });
             } else {
               fileResults.push({
                 path: item.path,
@@ -915,6 +940,13 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
                 status: 'would-delete',
                 reason: null,
                 bytes: item.size,
+              });
+              emitProgress({
+                completed: i + 1,
+                total: totalItems,
+                currentId: path.basename(item.path),
+                stage: `dry-run:${entry.key}`,
+                status: 'would-delete',
               });
             }
           }
@@ -1070,6 +1102,9 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
 
     // 1. Orphan RAG cleanup
     if (actions.orphanRag) {
+      if (signal?.aborted) {
+        throw createOperationError('ABORTED', 'Storage reclamation was aborted', { exitCode: 130 });
+      }
       if (!ragAvailable) {
         actionResults.orphanRag.skipped = true;
         actionResults.orphanRag.reason = 'rag_unavailable';
@@ -1086,11 +1121,26 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
           actionResults.orphanRag.errors.push(sanitizeErrorForExternal(error).message);
         }
       }
+      emitProgress({
+        completed: 1,
+        total: 1,
+        stage: 'orphanRag',
+        status: actionResults.orphanRag.skipped ? 'skipped' : (actionResults.orphanRag.errors.length > 0 ? 'failed' : 'completed'),
+        itemCount: actionResults.orphanRag.itemCount,
+        freedBytes: actionResults.orphanRag.freedBytes,
+      });
     }
 
     // 2. Superseded pdf-text cleanup (respecting rag_enabled=0 unless includeDisabled=true;
     //    lexical-only entries are never treated as ready mineru-markdown or reclaimable vectors)
     if (actions.supersededPdfText) {
+      if (signal?.aborted) {
+        if (mutatedRag || mutatedMineru) {
+          service.markExternalWrite?.('rag');
+          service.recordMutation?.();
+        }
+        throw createOperationError('ABORTED', 'Storage reclamation was aborted', { exitCode: 130 });
+      }
       if (!ragAvailable) {
         actionResults.supersededPdfText.skipped = true;
         actionResults.supersededPdfText.reason = 'rag_unavailable';
@@ -1131,6 +1181,14 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
           actionResults.supersededPdfText.errors.push(sanitizeErrorForExternal(error).message);
         }
       }
+      emitProgress({
+        completed: 1,
+        total: 1,
+        stage: 'supersededPdfText',
+        status: actionResults.supersededPdfText.skipped ? 'skipped' : (actionResults.supersededPdfText.errors.length > 0 ? 'failed' : 'completed'),
+        itemCount: actionResults.supersededPdfText.itemCount,
+        freedBytes: actionResults.supersededPdfText.freedBytes,
+      });
     }
 
     // 3. MinerU cache reclamation with strict per-file lstat/realpath/hardlink/managed-root checks
@@ -1182,7 +1240,16 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
             if (!entry.enabled) continue;
             const out = actionResults[entry.key];
             out.executed = true;
-            for (const item of entry.bucket.items) {
+            const totalItems = entry.bucket.items.length;
+            for (let i = 0; i < totalItems; i += 1) {
+              if (signal?.aborted) {
+                if (mutatedRag || mutatedMineru) {
+                  service.markExternalWrite?.('rag');
+                  service.recordMutation?.();
+                }
+                throw createOperationError('ABORTED', 'Storage reclamation was aborted', { exitCode: 130 });
+              }
+              const item = entry.bucket.items[i];
               const check = await verifyReclaimTargetPath(item.path, canonicalRoot, entry.isDir);
               if (check.ok === false) {
                 fileResults.push({
@@ -1192,6 +1259,14 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
                   reason: check.reason,
                   bytes: item.size,
                   message: check.message,
+                });
+                emitProgress({
+                  completed: i + 1,
+                  total: totalItems,
+                  currentId: path.basename(item.path),
+                  stage: entry.key,
+                  status: 'skipped',
+                  reason: check.reason,
                 });
                 continue;
               }
@@ -1211,6 +1286,13 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
                   reason: null,
                   bytes: item.size,
                 });
+                emitProgress({
+                  completed: i + 1,
+                  total: totalItems,
+                  currentId: path.basename(item.path),
+                  stage: entry.key,
+                  status: 'deleted',
+                });
               } catch (error) {
                 const msg = sanitizeErrorForExternal(error).message;
                 out.errors.push(msg);
@@ -1222,6 +1304,13 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
                   bytes: item.size,
                   message: msg,
                 });
+                emitProgress({
+                  completed: i + 1,
+                  total: totalItems,
+                  currentId: path.basename(item.path),
+                  stage: entry.key,
+                  status: 'failed',
+                });
               }
             }
           }
@@ -1231,6 +1320,13 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
 
     // 4. Optional offline int8 quantization
     if (actions.quantizeInt8) {
+      if (signal?.aborted) {
+        if (mutatedRag || mutatedMineru) {
+          service.markExternalWrite?.('rag');
+          service.recordMutation?.();
+        }
+        throw createOperationError('ABORTED', 'Storage reclamation was aborted', { exitCode: 130 });
+      }
       if (!ragAvailable || typeof ragStore.migrateVectorQuantization !== 'function') {
         actionResults.quantizeInt8.skipped = true;
         actionResults.quantizeInt8.reason = 'rag_unavailable';
@@ -1251,10 +1347,23 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
           actionResults.quantizeInt8.errors.push(sanitizeErrorForExternal(error).message);
         }
       }
+      emitProgress({
+        completed: 1,
+        total: 1,
+        stage: 'quantizeInt8',
+        status: actionResults.quantizeInt8.skipped ? 'skipped' : (actionResults.quantizeInt8.errors.length > 0 ? 'failed' : 'completed'),
+      });
     }
 
     // 5. Optional RAG compaction & VACUUM
     if (actions.compactRag) {
+      if (signal?.aborted) {
+        if (mutatedRag || mutatedMineru) {
+          service.markExternalWrite?.('rag');
+          service.recordMutation?.();
+        }
+        throw createOperationError('ABORTED', 'Storage reclamation was aborted', { exitCode: 130 });
+      }
       if (!ragAvailable || typeof ragStore.compactStorage !== 'function') {
         actionResults.compactRag.skipped = true;
         actionResults.compactRag.reason = 'rag_unavailable';
@@ -1276,6 +1385,12 @@ async function reclaimStorage(service, options = {}, ctx = {}) {
           actionResults.compactRag.errors.push(sanitizeErrorForExternal(error).message);
         }
       }
+      emitProgress({
+        completed: 1,
+        total: 1,
+        stage: 'compactRag',
+        status: actionResults.compactRag.skipped ? 'skipped' : (actionResults.compactRag.errors.length > 0 ? 'failed' : 'completed'),
+      });
     }
 
     try {
@@ -1430,7 +1545,7 @@ const STORAGE_GOVERNANCE_OPERATION_DEFINITIONS = Object.freeze([
     cliMeta: {
       path: ['storage', 'reclaim'],
       summary: 'Preview or execute safe RAG and MinerU cache storage reclamation',
-      supportsJsonl: false,
+      supportsJsonl: true,
     },
     handler: (ctx, input) => reclaimStorage(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
   }),

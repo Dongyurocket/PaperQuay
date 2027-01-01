@@ -23,12 +23,31 @@ const {
   stripMcpOnlySchemaParams,
 } = require('../electron/core/buildUnifiedCatalog.cjs');
 const {
+  formatCompactResult,
+  formatGroupHelp,
+  formatHumanError,
   formatJsonError,
   formatJsonSuccess,
   formatJsonlEvent,
+  formatOperationHelp,
+  formatTableResult,
   sanitizeCliError,
 } = require('../electron/cli/formatters.cjs');
-const { runCli } = require('../electron/cli/cliAdapter.cjs');
+const {
+  describeOperation,
+} = require('../electron/cli/describe.cjs');
+const {
+  parseOperationArgs,
+  resolveOperationRoute,
+  runCli,
+} = require('../electron/cli/cliAdapter.cjs');
+const {
+  recordSessionHistory,
+} = require('../electron/cli/sessionStore.cjs');
+const {
+  inspectCliEnvironment,
+} = require('../electron/shared/mcpClientDiagnostics.cjs');
+const setupShim = require('../electron/cli/setupShim.cjs');
 const mcpTools = require('../electron/mcp/mcpTools.cjs');
 
 const TMP_ROOT = path.resolve('.tmp-work', 'w2-d-test');
@@ -56,7 +75,7 @@ function createMemoryStream() {
 
 after(() => {
   try {
-    fs.rmSync(TMP_ROOT, { recursive: true, force: true });
+    fs.rmSync(TMP_ROOT, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   } catch {
     // Best-effort cleanup
   }
@@ -840,4 +859,809 @@ test('installer.nsh implements opt-in HKCU-only PATH with WM_SETTINGCHANGE and s
     ].join('; ');
     execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-C', psScript], { stdio: 'pipe' });
   }
+});
+
+// ============================================================================
+// Layer 1: Expanded Unit & Parser Contract Tests (Agent-Native pq CLI)
+// ============================================================================
+
+test('Layer 1: zero positional mismatches across all 105 ops and zero operationId/cliPath drift across all domain *_OPERATION_DEFINITIONS', () => {
+  const catalog = buildUnifiedCatalog();
+  assert.equal(catalog.size, 105, `Expected 105 registered operations, got ${catalog.size}`);
+
+  // 1. Every declared positional across all 105 operations must exist in inputSchema.properties.
+  for (const op of catalog.list()) {
+    const props = op.inputSchema?.properties || {};
+    const positionals = Array.isArray(op.cliMeta.positionals) ? op.cliMeta.positionals : [];
+    for (const pos of positionals) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(props, pos.name),
+        true,
+        `Positional "${pos.name}" on "${op.cliMeta.path.join(' ')}" (${op.operationId}) does not exist in inputSchema.properties`,
+      );
+    }
+  }
+
+  // 2. Scan every electron/mcp/domains/*.cjs file for *_OPERATION_DEFINITIONS / OPERATION_DEFINITIONS.
+  const domainsDir = path.resolve('electron', 'mcp', 'domains');
+  const domainFiles = fs.readdirSync(domainsDir).filter((f) => f.endsWith('.cjs')).sort();
+  let domainOpCount = 0;
+  let filesWithDefs = 0;
+
+  for (const fileName of domainFiles) {
+    const mod = require(path.join(domainsDir, fileName));
+    let foundInFile = false;
+    for (const [exportName, exportVal] of Object.entries<any>(mod)) {
+      if (!exportName.endsWith('_OPERATION_DEFINITIONS') && exportName !== 'OPERATION_DEFINITIONS') {
+        continue;
+      }
+      if (!Array.isArray(exportVal)) continue;
+      foundInFile = true;
+      for (const opDef of exportVal) {
+        domainOpCount += 1;
+        const mcpName = String(opDef?.mcpMeta?.name || '');
+        assert.ok(mcpName, `${fileName}.${exportName} has entry missing mcpMeta.name`);
+
+        const canonical = CANONICAL_TOOL_MAPPINGS[mcpName];
+        assert.ok(canonical, `${fileName}: ${mcpName} is missing from CANONICAL_TOOL_MAPPINGS`);
+        assert.equal(
+          opDef.operationId,
+          canonical.operationId,
+          `${fileName}: operationId drift on ${mcpName} (${opDef.operationId} !== ${canonical.operationId})`,
+        );
+        assert.deepEqual(
+          [...(opDef.cliMeta?.path || [])],
+          [...canonical.path],
+          `${fileName}: cliPath drift on ${mcpName}`,
+        );
+
+        const registered = catalog.getByMcpName(mcpName);
+        assert.ok(registered, `${fileName}: ${mcpName} is not registered in unified catalog`);
+        assert.equal(registered.operationId, canonical.operationId, `Catalog operationId drift on ${mcpName}`);
+        assert.deepEqual([...registered.cliMeta.path], [...canonical.path], `Catalog cliPath drift on ${mcpName}`);
+      }
+    }
+    if (foundInFile) filesWithDefs += 1;
+  }
+
+  assert.ok(filesWithDefs >= 15, `Expected at least 15 domain files with *_OPERATION_DEFINITIONS, got ${filesWithDefs}`);
+  assert.ok(domainOpCount >= 35, `Expected at least 35 domain operation definitions, got ${domainOpCount}`);
+});
+
+test('Layer 1: paper import positional binds to paths without comma-splitting, zotero notes positional works, nullable flags coerce to null', () => {
+  const catalog = buildUnifiedCatalog();
+
+  // 1. paper import positional binds to `paths` and preserves commas in academic filenames
+  const importOp = catalog.getByCliPath(['paper', 'import']);
+  assert.ok(importOp, 'paper import operation must exist');
+  const commaPath1 = 'C:\\Papers\\Smith, 2024.pdf';
+  const commaPath2 = 'D:\\Library\\Doe, J., 2025.pdf';
+
+  const parsedPositional = parseOperationArgs(importOp, [commaPath1]);
+  assert.deepEqual(parsedPositional.paths, [commaPath1]);
+  assert.equal(Object.prototype.hasOwnProperty.call(parsedPositional, 'filePaths'), false);
+
+  const parsedVariadic = parseOperationArgs(importOp, [commaPath1, commaPath2]);
+  assert.deepEqual(parsedVariadic.paths, [commaPath1, commaPath2]);
+
+  const parsedFlag = parseOperationArgs(importOp, ['--paths', commaPath1, '--paths', commaPath2]);
+  assert.deepEqual(parsedFlag.paths, [commaPath1, commaPath2]);
+
+  // 2. zotero notes <itemKey> positional binds cleanly
+  const zoteroNotesOp = catalog.getByCliPath(['zotero', 'notes']);
+  assert.ok(zoteroNotesOp, 'zotero notes operation must exist');
+  const parsedZotero = parseOperationArgs(zoteroNotesOp, ['ABCD1234']);
+  assert.equal(parsedZotero.itemKey, 'ABCD1234');
+
+  // 3. Nullable flags (`--language null`, `--clear-language`) coerce to JavaScript null
+  const updateTransOp = catalog.getByCliPath(['attachment', 'update-translated']);
+  assert.ok(updateTransOp, 'attachment update-translated operation must exist');
+  const parsedNullVal = parseOperationArgs(updateTransOp, ['--paper-id', 'p1', '--language', 'null']);
+  assert.equal(parsedNullVal.language, null);
+
+  const parsedClearFlag = parseOperationArgs(updateTransOp, ['--paper-id', 'p1', '--clear-language']);
+  assert.equal(parsedClearFlag.language, null);
+});
+
+test('Layer 1: pq describe (and schema alias) covers all 105 ops statically with zero MCP tool name leaks in --help and describe', async () => {
+  const catalog = buildUnifiedCatalog();
+  const ops = catalog.list();
+  assert.equal(ops.length, 105);
+
+  const mcpNames = ops.map((op: any) => String(op.mcpMeta.name));
+  const escapedNames = mcpNames
+    .slice()
+    .sort((a, b) => b.length - a.length)
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  // Word-boundary match that ignores dot-prefixed operationId suffixes like `rag.index_papers`.
+  const leakRegex = new RegExp(`(?<![.\\w])(${escapedNames.join('|')})(?![.\\w])`);
+
+  // Check group --help for every command group
+  const groups = [...new Set(ops.map((op: any) => String(op.cliMeta.path[0])))].sort();
+  for (const group of groups) {
+    const groupHelp = formatGroupHelp(catalog, group);
+    const match = groupHelp.match(leakRegex);
+    assert.equal(match, null, `Group help for "${group}" leaked MCP tool name: ${match?.[0]}`);
+  }
+
+  let serviceFactoryCalls = 0;
+  const failFactory = () => {
+    serviceFactoryCalls += 1;
+    throw new Error('serviceFactory must never be invoked by static describe/schema');
+  };
+
+  for (const op of ops) {
+    const [group, action] = op.cliMeta.path;
+
+    // 1. Operation --help leak check (excluding the explicit `Operation ID: <domain>.<name>` header)
+    const helpText = formatOperationHelp(op, { catalog });
+    const helpWithoutOpId = helpText
+      .split(/\r?\n/)
+      .filter((line: string) => !line.startsWith('Operation ID:'))
+      .join('\n');
+    const helpLeak = helpWithoutOpId.match(leakRegex);
+    assert.equal(
+      helpLeak,
+      null,
+      `Help text for "pq ${group} ${action}" leaked MCP tool name: ${helpLeak?.[0]}`,
+    );
+
+    // 2. `pq describe <group> <action> --json` static check
+    const stdout = createMemoryStream();
+    const stderr = createMemoryStream();
+    const res = await runCli(['describe', group, action, '--json'], {
+      catalog,
+      serviceFactory: failFactory,
+      stdout,
+      stderr,
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK, `describe failed for ${group} ${action}: ${stderr.toString()}`);
+    assert.equal(stderr.toString(), '');
+    const parsed = JSON.parse(stdout.toString());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.command, 'describe');
+    assert.equal(parsed.data.command, `${group} ${action}`);
+    assert.equal(parsed.data.operationId, op.operationId);
+    assert.ok(Array.isArray(parsed.data.flags));
+    assert.ok(Array.isArray(parsed.data.positionals));
+    assert.ok(Array.isArray(parsed.data.examples) && parsed.data.examples.length >= 1);
+
+    // Check zero MCP tool name leaks in describe output (excluding `operationId` field itself)
+    const { operationId: _ignoredOpId, ...describeCheckable } = parsed.data;
+    const descText = JSON.stringify(describeCheckable);
+    const descLeak = descText.match(leakRegex);
+    assert.equal(
+      descLeak,
+      null,
+      `describe JSON for "pq ${group} ${action}" leaked MCP tool name: ${descLeak?.[0]}`,
+    );
+  }
+
+  // 3. Verify `pq schema` alias works identically and statically
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['schema', 'paper', 'search', '--json'], {
+      catalog,
+      serviceFactory: failFactory,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const parsed = JSON.parse(stdout.toString());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.data.operationId, 'paper.search');
+    assert.equal(describeOperation(catalog.getByCliPath(['paper', 'search'])!, { catalog }).operationId, 'paper.search');
+  }
+
+  assert.equal(serviceFactoryCalls, 0);
+});
+
+test('Layer 1: pq category create --help omits --action; graph relation-create and graph alias-upsert route cleanly', async () => {
+  const catalog = buildUnifiedCatalog();
+
+  // 1. pq category create --help prints Usage: pq category create without --action flag
+  {
+    const stdout = createMemoryStream();
+    const stderr = createMemoryStream();
+    const res = await runCli(['category', 'create', '--help'], {
+      catalog,
+      serviceFactory: () => {
+        throw new Error('must not instantiate service for --help');
+      },
+      stdout,
+      stderr,
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    assert.equal(stderr.toString(), '');
+    const out = stdout.toString();
+    assert.match(out, /^Usage:\s+pq category create\b/m);
+    assert.equal(/^\s+--action\b/m.test(out), false, 'pq category create --help must not expose --action flag');
+  }
+
+  // 2. graph relation-create routes to graph.manage_relation with preset action='create'
+  const relRoute = resolveOperationRoute(catalog, 'graph', 'relation-create');
+  assert.ok(relRoute, 'graph relation-create must resolve');
+  assert.equal(relRoute.operation.operationId, 'graph.manage_relation');
+  assert.deepEqual(relRoute.presetInput, { action: 'create' });
+  assert.deepEqual([...relRoute.resolvedPath], ['graph', 'relation-create']);
+
+  // 3. graph alias-upsert routes to graph.manage_author_alias with preset action='upsert'
+  const aliasRoute = resolveOperationRoute(catalog, 'graph', 'alias-upsert');
+  assert.ok(aliasRoute, 'graph alias-upsert must resolve');
+  assert.equal(aliasRoute.operation.operationId, 'graph.manage_author_alias');
+  assert.deepEqual(aliasRoute.presetInput, { action: 'upsert' });
+  assert.deepEqual([...aliasRoute.resolvedPath], ['graph', 'alias-upsert']);
+
+  // 4. Both graph shorthands render clean --help without --action
+  for (const [grp, act] of [['graph', 'relation-create'], ['graph', 'alias-upsert']]) {
+    const stdout = createMemoryStream();
+    const res = await runCli([grp, act, '--help'], {
+      catalog,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const out = stdout.toString();
+    assert.match(out, new RegExp(`^Usage:\\s+pq ${grp} ${act}\\b`, 'm'));
+    assert.equal(/^\s+--action\b/m.test(out), false);
+  }
+});
+
+test('Layer 1: formats (table/compact/json/jsonl/raw), PQ_DEFAULT_FORMAT, --fields, --ids-only, --raw, --input-json -, --stdin-ids, -l, and --max-output-bytes', async () => {
+  let capturedInput: Record<string, any> = {};
+
+  const searchOp = defineOperation({
+    operationId: 'demo.search',
+    domain: 'demo',
+    readOnly: true,
+    writeClass: 'read',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        limit: { type: 'integer' },
+        paperIds: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    mcpMeta: { name: 'demo_search', description: 'Demo search', annotations: { readOnlyHint: true } },
+    cliMeta: {
+      path: ['demo', 'search'],
+      summary: 'Demo search',
+      positionals: [{ name: 'query', required: false }],
+    },
+    handler: async (_ctx: any, input: any) => {
+      capturedInput = { ...input };
+      return {
+        total: 2,
+        papers: [
+          { id: 'paper-1', title: 'Aeroacoustics Study', year: 2024, abstract: 'A'.repeat(200) },
+          { id: 'paper-2', title: 'Rotor Wake Analysis', year: 2025, abstract: 'B'.repeat(200) },
+        ],
+      };
+    },
+  });
+  const catalog = createOperationCatalog([searchOp]);
+
+  // 1. --format table
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', '--format', 'table'], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const out = stdout.toString();
+    assert.match(out, /ID\s+YEAR\s+RAG\s+TITLE/);
+    assert.match(out, /paper-1/);
+    assert.match(out, /Aeroacoustics Study/);
+    assert.ok(formatTableResult({ papers: [{ id: 'p1', title: 'T' }] }, { command: 'paper search' }).includes('ID'));
+  }
+
+  // 2. --format compact
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', '--format', 'compact'], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const out = stdout.toString();
+    assert.match(out, /papers: 2/);
+    assert.match(out, /- paper-1 \| Aeroacoustics Study/);
+    assert.ok(formatCompactResult({ papers: [{ id: 'p1', title: 'T' }] }).includes('p1'));
+  }
+
+  // 3. --format json
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', '--format', 'json'], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.ok, true);
+    assert.equal(body.data.papers.length, 2);
+  }
+
+  // 4. --format jsonl
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', '--format', 'jsonl'], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const events = stdout.toString().trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(events[0].type, 'started');
+    assert.equal(events[events.length - 1].type, 'result');
+    assert.equal(events[events.length - 1].payload.ok, true);
+  }
+
+  // 5. --format raw and --raw
+  for (const flagArgs of [['--format', 'raw'], ['--raw']]) {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', ...flagArgs], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.ok, undefined, 'raw mode must unwrap { ok, data } envelope');
+    assert.equal(body.total, 2);
+    assert.equal(body.papers.length, 2);
+  }
+
+  // 6. PQ_DEFAULT_FORMAT=json environment variable
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search'], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      env: { ...process.env, PQ_DEFAULT_FORMAT: 'json' },
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.ok, true);
+    assert.equal(body.data.total, 2);
+  }
+
+  // 7. --fields projection
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', '--fields', 'id,title', '--json'], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.deepEqual(body.data.papers, [
+      { id: 'paper-1', title: 'Aeroacoustics Study' },
+      { id: 'paper-2', title: 'Rotor Wake Analysis' },
+    ]);
+  }
+
+  // 8. --ids-only
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', '--ids-only'], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    assert.equal(stdout.toString(), 'paper-1\npaper-2\n');
+  }
+
+  // 9. --input-json - (stdin with UTF-8 BOM)
+  {
+    const stdin = new PassThrough();
+    stdin.end('\uFEFF{"query":"vortex","limit":4}');
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', '--input-json', '-', '--json'], {
+      catalog,
+      service: {},
+      stdin: stdin as any,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    assert.equal(capturedInput.query, 'vortex');
+    assert.equal(capturedInput.limit, 4);
+  }
+
+  // 10. --stdin-ids + `-l` short flag
+  {
+    const stdin = new PassThrough();
+    stdin.end('p-alpha\np-beta\n');
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', '--stdin-ids', '-l', '7', '--json'], {
+      catalog,
+      service: {},
+      stdin: stdin as any,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    assert.deepEqual(capturedInput.paperIds, ['p-alpha', 'p-beta']);
+    assert.equal(capturedInput.limit, 7);
+  }
+
+  // 11. --max-output-bytes payload size guard warning
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'search', '--max-output-bytes', '64', '--json'], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.ok(Array.isArray(body.warnings) && body.warnings.length >= 1);
+    assert.match(body.warnings[0], /exceeds soft limit of 64 bytes/i);
+    assert.match(body.warnings[0], /--fields/);
+  }
+});
+
+test('Layer 1: CLI errors include retryable, hint, suggestedCommand, Levenshtein suggestions, and zero CODE: CODE: double prefix', async () => {
+  const catalog = buildUnifiedCatalog();
+
+  // 1. Retryable error carries retryable=true, hint, suggestedCommand
+  const conflictSanitized = sanitizeCliError(
+    createOperationError('APP_RUNNING_WRITE_BLOCKED', 'APP_RUNNING_WRITE_BLOCKED: Desktop app is running'),
+  );
+  assert.equal(conflictSanitized.retryable, true);
+  assert.ok(conflictSanitized.hint && conflictSanitized.hint.includes('--allow-parallel'));
+  assert.ok(conflictSanitized.suggestedCommand && conflictSanitized.suggestedCommand.includes('--allow-parallel'));
+
+  // 2. Human error output strips duplicate `CODE: CODE:` prefix
+  const humanErr = formatHumanError(
+    Object.assign(new Error('NOTE_ANCHOR_MISSING: NOTE_ANCHOR_MISSING: missing anchor a-1'), {
+      code: 'NOTE_ANCHOR_MISSING',
+      details: { noteId: 'note-1' },
+    }),
+  );
+  assert.equal(humanErr.includes('NOTE_ANCHOR_MISSING: NOTE_ANCHOR_MISSING:'), false);
+  assert.match(humanErr, /^Error \[NOTE_ANCHOR_MISSING\] \(exit 1\): missing anchor a-1/m);
+  assert.match(humanErr, /^Hint:/m);
+  assert.match(humanErr, /^Suggested:\s+pq note get note-1 --json/m);
+
+  // 3. Levenshtein suggestions for unknown group, unknown command, and unknown flag
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['papr', 'search', '--json'], {
+      catalog,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.INVALID_ARGS);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.error.code, 'UNKNOWN_GROUP');
+    assert.equal(body.error.retryable, false);
+    assert.ok(Array.isArray(body.error.suggestions) && body.error.suggestions.includes('paper'));
+  }
+
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['paper', 'serch', '--json'], {
+      catalog,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.INVALID_ARGS);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.error.code, 'UNKNOWN_COMMAND');
+    assert.ok(Array.isArray(body.error.suggestions) && body.error.suggestions.includes('pq paper search'));
+  }
+
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['paper', 'search', '--limt', '5', '--json'], {
+      catalog,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.INVALID_ARGS);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.error.code, 'INVALID_ARGS');
+    assert.ok(Array.isArray(body.error.suggestions) && body.error.suggestions.includes('--limit'));
+  }
+});
+
+test('Layer 1: pq session (status/use/clear/history) atomic persistence, @paper/@note/@cat expansion, and SESSION_CONTEXT_EMPTY', async () => {
+  const dataDir = createTempDir('session-unit');
+  const sessionName = 'agent-alpha';
+
+  let receivedArgs: Record<string, any> = {};
+  const echoOp = defineOperation({
+    operationId: 'demo.inspect',
+    domain: 'demo',
+    readOnly: true,
+    writeClass: 'read',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperId: { type: 'string' },
+        noteId: { type: 'string' },
+        categoryId: { type: 'string' },
+      },
+    },
+    mcpMeta: { name: 'demo_inspect', description: 'Inspect IDs', annotations: { readOnlyHint: true } },
+    cliMeta: {
+      path: ['demo', 'inspect'],
+      summary: 'Inspect entity IDs',
+      positionals: [{ name: 'paperId', required: true }],
+    },
+    handler: async (_ctx: any, input: any) => {
+      receivedArgs = { ...input };
+      return receivedArgs;
+    },
+  });
+  const catalog = createOperationCatalog([echoOp]);
+
+  // 1. Initial empty status
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['session', 'status', '--data-dir', dataDir, '--session', sessionName, '--json'], {
+      catalog,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.data.sessionName, sessionName);
+    assert.equal(body.data.activePaperId, null);
+    assert.equal(body.data.activeNoteId, null);
+  }
+
+  // 2. Using @paper before binding fails with SESSION_CONTEXT_EMPTY (exit 2)
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['demo', 'inspect', '@paper', '--data-dir', dataDir, '--session', sessionName, '--json'], {
+      catalog,
+      service: {},
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.INVALID_ARGS);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.error.code, 'SESSION_CONTEXT_EMPTY');
+    assert.ok(body.error.hint && body.error.hint.includes('pq session use'));
+  }
+
+  // 3. Bind paper, note, category via `pq session use`
+  for (const args of [
+    ['session', 'use', 'paper', 'paper_101', 'Aero Paper', '--data-dir', dataDir, '--session', sessionName, '--json'],
+    ['session', 'use', 'note', 'note_202', 'Reading Card', '--data-dir', dataDir, '--session', sessionName, '--json'],
+    ['session', 'use', 'category', 'cat_303', '--data-dir', dataDir, '--session', sessionName, '--json'],
+  ]) {
+    const stdout = createMemoryStream();
+    const res = await runCli(args, {
+      catalog,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+  }
+
+  // Verify atomic persistence left zero temp files behind
+  const sessionsDir = path.join(dataDir, '.cli-sessions');
+  const sessionFiles = fs.readdirSync(sessionsDir);
+  assert.deepEqual(sessionFiles, [`${sessionName}.json`]);
+
+  // 4. Expand @paper, @note, and --category-id=@cat cleanly
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(
+      ['demo', 'inspect', '@paper', '--note-id', '@note', '--category-id=@cat', '--data-dir', dataDir, '--session', sessionName, '--json'],
+      {
+        catalog,
+        service: {},
+        stdout,
+        stderr: createMemoryStream(),
+        signalTarget: null,
+      },
+    );
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    assert.deepEqual(receivedArgs, {
+      paperId: 'paper_101',
+      noteId: 'note_202',
+      categoryId: 'cat_303',
+    });
+  }
+
+  // 5. History recording & retrieval via `pq session history`
+  recordSessionHistory(dataDir, sessionName, { command: 'paper search "rotor"', ok: true, exitCode: 0 });
+  recordSessionHistory(dataDir, sessionName, { command: 'note get @note', ok: true, exitCode: 0 });
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['session', 'history', '--limit', '1', '--data-dir', dataDir, '--session', sessionName, '--json'], {
+      catalog,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.data.count, 1);
+    assert.equal(body.data.history[0].command, 'note get @note');
+  }
+
+  // 6. Selective `clear paper` keeps note, then `clear all` resets everything
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['session', 'clear', 'paper', '--data-dir', dataDir, '--session', sessionName, '--json'], {
+      catalog,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.data.activePaperId, null);
+    assert.equal(body.data.activeNoteId, 'note_202');
+  }
+
+  {
+    const stdout = createMemoryStream();
+    const res = await runCli(['session', 'clear', 'all', '--data-dir', dataDir, '--session', sessionName, '--json'], {
+      catalog,
+      stdout,
+      stderr: createMemoryStream(),
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.data.activeNoteId, null);
+    assert.equal(body.data.activeCategoryId, null);
+  }
+});
+
+test('Layer 1: doctor env detects PATH shadowing and setupShim.installPairedShims guards third-party files and writes valid paired shims', async () => {
+  const baseDir = createTempDir('doctor-shim-unit');
+  const posixOnlyBin = path.join(baseDir, 'local-bin');
+  const otherBin = path.join(baseDir, 'other-bin');
+  const fakeInstall = path.join(baseDir, 'Programs', 'PaperQuay');
+  const shimTarget = path.join(baseDir, 'shim-target');
+  fs.mkdirSync(posixOnlyBin, { recursive: true });
+  fs.mkdirSync(otherBin, { recursive: true });
+  fs.mkdirSync(fakeInstall, { recursive: true });
+  fs.mkdirSync(shimTarget, { recursive: true });
+
+  // Extensionless POSIX `pq` shim without sibling `pq.cmd`
+  fs.writeFileSync(
+    path.join(posixOnlyBin, 'pq'),
+    '#!/bin/sh\n# paperquay-managed-shim\nexec node "paperquay-cli.cjs" "$@"\n',
+    'utf8',
+  );
+  // Third-party conflicting `pq.cmd`
+  fs.writeFileSync(
+    path.join(otherBin, 'pq.cmd'),
+    '@echo off\r\necho third-party-pq-tool\r\n',
+    'utf8',
+  );
+  // Installed PaperQuay `pq.cmd`
+  fs.copyFileSync(path.resolve('packaging', 'wrappers', 'pq.cmd'), path.join(fakeInstall, 'pq.cmd'));
+
+  // 1. Detect SHADOWED_BY_EXTENSIONLESS_POSIX_SHIM on synthetic Windows PATH
+  const envExtShadow = inspectCliEnvironment({
+    repoRoot: path.resolve('.'),
+    appPath: path.resolve('.'),
+    platform: 'win32',
+    probeVersion: false,
+    env: { PATH: `${posixOnlyBin};${fakeInstall}` },
+  });
+  assert.ok(
+    envExtShadow.issueCodes.includes('SHADOWED_BY_EXTENSIONLESS_POSIX_SHIM'),
+    `Expected SHADOWED_BY_EXTENSIONLESS_POSIX_SHIM, got ${JSON.stringify(envExtShadow.issueCodes)}`,
+  );
+
+  // Also verify via `pq doctor env --json` on Windows
+  if (process.platform === 'win32') {
+    const stdout = createMemoryStream();
+    const res = await runCli(['doctor', 'env', '--json'], {
+      stdout,
+      stderr: createMemoryStream(),
+      env: { ...process.env, PATH: `${posixOnlyBin};${fakeInstall}` },
+      signalTarget: null,
+    });
+    assert.equal(res.exitCode, CLI_EXIT_CODES.OK);
+    const body = JSON.parse(stdout.toString());
+    assert.equal(body.ok, true);
+    assert.ok(body.data.issueCodes.includes('SHADOWED_BY_EXTENSIONLESS_POSIX_SHIM'));
+  }
+
+  // 2. Detect SHADOWED_BY_OTHER_PQ when an unrelated third-party pq.cmd precedes PaperQuay
+  const envOtherShadow = inspectCliEnvironment({
+    repoRoot: path.resolve('.'),
+    appPath: path.resolve('.'),
+    platform: 'win32',
+    probeVersion: false,
+    env: { PATH: `${otherBin};${fakeInstall}` },
+  });
+  assert.ok(
+    envOtherShadow.issueCodes.includes('SHADOWED_BY_OTHER_PQ'),
+    `Expected SHADOWED_BY_OTHER_PQ, got ${JSON.stringify(envOtherShadow.issueCodes)}`,
+  );
+
+  // 3. setupShim.installPairedShims refuses unmanaged third-party file without force: true (and leaves no partial write)
+  const thirdPartyPq = path.join(shimTarget, 'pq');
+  fs.writeFileSync(thirdPartyPq, '#!/bin/sh\necho unrelated-third-party\n', 'utf8');
+  assert.throws(
+    () =>
+      setupShim.installPairedShims({
+        targetDir: shimTarget,
+        wrapperPath: path.join(fakeInstall, 'pq.cmd'),
+        cliEntry: path.resolve('bin', 'paperquay-cli.cjs'),
+        platform: 'win32',
+        force: false,
+      }),
+    (err: any) => err?.code === 'UNMANAGED_BINARY_EXISTS',
+  );
+  assert.equal(
+    fs.existsSync(path.join(shimTarget, 'pq.cmd')),
+    false,
+    'Refusal must abort before writing any partial sibling shim',
+  );
+
+  // 4. With force: true, writes valid paired pq.cmd (no BOM, no chcp, DisableDelayedExpansion) + LF POSIX pq
+  const installRes = setupShim.installPairedShims({
+    targetDir: shimTarget,
+    wrapperPath: path.join(fakeInstall, 'pq.cmd'),
+    cliEntry: path.resolve('bin', 'paperquay-cli.cjs'),
+    platform: 'win32',
+    force: true,
+  });
+  assert.equal(installRes.ok, true);
+  assert.equal(installRes.changed, true);
+
+  const cmdBytes = fs.readFileSync(path.join(shimTarget, 'pq.cmd'));
+  const cmdText = cmdBytes.toString('utf8');
+  assert.equal(cmdBytes[0] === 0xef && cmdBytes[1] === 0xbb && cmdBytes[2] === 0xbf, false, 'pq.cmd must not have BOM');
+  assert.equal(/\bchcp\b/i.test(cmdText), false, 'pq.cmd must NEVER invoke chcp');
+  assert.match(cmdText, /setlocal\s+DisableDelayedExpansion/i);
+  assert.match(cmdText, /:: paperquay-managed-shim/);
+
+  const posixBytes = fs.readFileSync(path.join(shimTarget, 'pq'));
+  const posixText = posixBytes.toString('utf8');
+  assert.equal(posixText.startsWith('#!/bin/sh\n'), true, 'POSIX pq shim must start with #!/bin/sh and LF');
+  assert.equal(posixText.includes('\r\n'), false, 'POSIX pq shim must use LF only');
+  assert.match(posixText, /# paperquay-managed-shim/);
 });

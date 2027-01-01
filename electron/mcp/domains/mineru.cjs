@@ -437,6 +437,8 @@ function readPaperFigure(service, { paperId = '', blockId = '', pageIndex = null
     return {
       ...base,
       imageAvailable: false,
+      assetPath: absolutePath,
+      mimeType: imageMimeType(absolutePath),
       imageBytes: stat.size,
       note: `Image exceeds the ${MAX_FIGURE_IMAGE_BYTES} byte transfer limit; only metadata and caption are returned.`,
     };
@@ -446,12 +448,13 @@ function readPaperFigure(service, { paperId = '', blockId = '', pageIndex = null
   try {
     base64 = fs.readFileSync(absolutePath).toString('base64');
   } catch {
-    return { ...base, imageAvailable: false, note: 'Failed to read the cached MinerU image file.' };
+    return { ...base, imageAvailable: false, assetPath: absolutePath, note: 'Failed to read the cached MinerU image file.' };
   }
 
   return {
     ...base,
     imageAvailable: true,
+    assetPath: absolutePath,
     mimeType: imageMimeType(absolutePath),
     imageBytes: stat.size,
     base64,

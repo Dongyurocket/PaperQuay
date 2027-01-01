@@ -10,6 +10,7 @@
  * 用法：
  *   node scripts/sync-skills.cjs                       # 同步默认目标（--sync 为兼容别名）
  *   node scripts/sync-skills.cjs --all                 # 同步所有自动探测到的本机目标目录
+ *   node scripts/sync-skills.cjs --init                # 包含空的本机标准目标目录（或创建不存在的 --target）并初始化种子 skills
  *   node scripts/sync-skills.cjs --check               # 只检查，不一致时退出码 1
  *   node scripts/sync-skills.cjs --check --strict-version # 遇版本元数据过期/缺失亦返回非 0 退出码
  *   node scripts/sync-skills.cjs --target=DIR          # 指定目标目录（可多次传参）
@@ -40,6 +41,7 @@ function parseArgs(argv) {
     sync: false,
     dryRun: false,
     all: false,
+    init: false,
     targets: [],
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -49,6 +51,7 @@ function parseArgs(argv) {
     else if (arg === '--sync') options.sync = true;
     else if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--all') options.all = true;
+    else if (arg === '--init') options.init = true;
     else if (arg === '--target' && argv[index + 1]) {
       options.targets.push(argv[index + 1]);
       index += 1;
@@ -91,8 +94,9 @@ function hasAnyPaperQuaySkill(dirPath) {
 
 /**
  * 探测本机实际承载 paperquay-* skills 的非软链目录（按真实路径去重）。
+ * 当 `includeEmpty: true`（由 `--init` 启用）时，也会纳入已存在但尚无 paperquay-* 目录的标准目标目录以便初始化。
  */
-function detectSkillTargets({ homeDir = os.homedir(), repoRoot = REPO_ROOT } = {}) {
+function detectSkillTargets({ homeDir = os.homedir(), repoRoot = REPO_ROOT, includeEmpty = false } = {}) {
   const fromEnv = process.env.PAPERQUAY_SKILLS_DIR;
   const candidates = [
     ...(fromEnv ? [path.resolve(fromEnv)] : []),
@@ -118,9 +122,9 @@ function detectSkillTargets({ homeDir = os.homedir(), repoRoot = REPO_ROOT } = {
       }
     })();
 
-    if (!isExplicit && entries.length === 0) continue;
+    if (!isExplicit && !includeEmpty && entries.length === 0) continue;
     // 若该目录下全部 paperquay-* 都是软链（例如 ~/.claude/skills -> ~/.agent-skills-canonical），跳过避免破坏软链
-    if (!isExplicit && entries.every((entry) => entry.isSymbolicLink())) continue;
+    if (!isExplicit && entries.length > 0 && entries.every((entry) => entry.isSymbolicLink())) continue;
 
     const real = safeRealpath(candidate);
     if (seen.has(real)) continue;
@@ -273,10 +277,10 @@ function resolveTargets(args) {
   if (args.targets.length > 0) {
     return [...new Set(args.targets.map((dir) => path.resolve(dir)))];
   }
-  if (process.env.PAPERQUAY_SKILLS_DIR && !args.all) {
+  if (process.env.PAPERQUAY_SKILLS_DIR && !args.all && !args.init) {
     return [path.resolve(process.env.PAPERQUAY_SKILLS_DIR)];
   }
-  return detectSkillTargets();
+  return detectSkillTargets({ includeEmpty: Boolean(args.init) });
 }
 
 // Only additive, uncommitted documentation lines can be pending locally.
@@ -344,6 +348,9 @@ function main() {
   }
 
   for (const targetDir of targetDirs) {
+    if (args.init && !args.dryRun && !fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
+    }
     const diff = compareSkills({ targetDir, version });
     for (const name of diff.sourceNames) {
       copySkill(name, { sourceDir: SOURCE_DIR, targetDir, dryRun: args.dryRun, version });

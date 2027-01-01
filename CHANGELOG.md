@@ -4,6 +4,26 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.15.0] - 2027-01-01
+
+本版本参考 `HKUDS/CLI-Anything` 范式，将 PaperQuay `pq` CLI 全面升级为 **Agent-Native CLI v2**，在严守 D7 单核心双全量与 ADR-0001..0006 安全底线的前提下，一次性清零 P0 契约缺陷，补齐懒加载冷启动、跨进程异步作业、自描述与错误自愈、有状态会话/REPL、Windows PATH 防遮蔽修复与 CLI-First Skills 生态。
+
+### 单核心收口、P0 修复与流式/异步闭环
+
+- **修复高频 P0 契约与媒体输出缺陷**：修正 `pq paper import` 位置参数错绑（`filePaths` -> `paths`）并补齐 `zotero notes <itemKey>`、`mineru figure <paperId> [blockId]` 等 13 项位置参数；禁止对路径数组按逗号 `,` 切割（保真 `Smith, 2024.pdf` 等文件名）；支持可空参数 `null` / `--clear-*`；`pq mineru figure` 默认返回受管 `assetPath` 并剥离原始 Base64（支持 `--out <file>` 导出图片与 `--include-base64`）；收口全部 16 份领域 `*_OPERATION_DEFINITIONS` 零漂移并统一经 `guardWriteOperation` 执行写护栏。
+- **冷启动懒加载瘦身与 12/12 真流式进度**：`electron/backend/mineruCommands.cjs` 改为按需懒加载 `pdfSplitter.cjs`（解除 `pdf-lib` 启动预载），`bin/paperquay-cli.cjs` 增加 `--version` 快速路径与 `PaperQuayKnowledgeService` 懒加载；全部 12 个 `supportsJsonl: true` 领域处理器接通真实 `ctx.onProgress` 与 `ctx.signal`，并修复 `cliAdapter.cjs` JSONL 子事件映射。
+- **跨进程 `--async` 后台作业闭环**：新增 SQLite 持久化作业表 `cli_async_jobs`（严守 ADR-0001 `UPSERT`）与独立 detached 子进程 Worker（`electron/cli/asyncWorker.cjs`），使独立 CLI 下的 `pq index run / mineru parse / overview generate --async` 与 `pq job status / cancel / logs` 真正跨进程可用。
+
+### Agent-Native 自描述、有状态会话与热进程 REPL
+
+- **静态自描述、输出控制与错误自愈**：新增 100% 静态 `pq describe / schema <group> <action> --json`，彻底清洗全 105 命令 `--help` 中 61 处 MCP 工具名泄漏；支持 `--format table|compact|json|jsonl|raw`、`--output-format`、`PQ_DEFAULT_FORMAT`、`--fields`、`--ids-only` / `-Q`、`--raw`、`--input-json -`（stdin）、`@file`、`--stdin-ids`、`--max-output-bytes` 与操作级 `--format` 无缝透传；抽出共享 `electron/core/errorHints.cjs`，为 CLI 错误补充 `retryable`、`hint`、`suggestedCommand` 与 Levenshtein 拼写建议。
+- **有状态 `pq session`、热进程 `pq repl` 与预览令牌续接**：新增原子落盘 `.cli-sessions/<name>.json`（`pq session status|use|clear|history`）与 `@paper` / `@note` / `@cat` / `@matrix` 上下文别名；新增常驻热 Service 的 `pq repl`（支持 TTY 交互皮肤与非 TTY 管道 NDJSON 批处理）；支持 `--from-preview last` 自动续接预览令牌与 `attachment preview --action` 别名兼容。
+
+### Windows PATH 防遮蔽修复、打包门禁与 CLI-First Skills 生态
+
+- **Windows PATH 遮蔽诊断与双垫片一键修复**：`inspectCliEnvironment()` 与 `pq doctor env --json`、`scripts/mcp-doctor.cjs` 全量扫描 PATH 遮蔽（精准识别前置 `~/.local/bin/pq` 无扩展名 POSIX 垫片在 PowerShell/pwsh 7 下遮蔽后置 `pq.cmd` 的故障）；新增 `pq setup path|shim` 与桌面端设置页一键「加入/移出当前用户 PATH」及「一键修复桥接双垫片（成对维护 `pq.cmd` + POSIX `pq`）」；补齐 `package.json` `pq` bin、`packaging/wrappers/pq` macOS 路径与 `afterPack.cjs` 强制 `cli.cjs`/包装器断言。
+- **CLI-First Skills 与 4 层真后端测试门禁**：新增总控 `skills/paperquay-cli/SKILL.md`，升级 5 个领域 Skill + 13 份参考文档 + `manifest.yaml`（`cliCommands`）与 `scripts/sync-skills.cjs --init`；`tests/skillsContract.test.mjs` 新增全量 `pq` 文档命令自动解析合约测试；新增零 Mock 真后端 E2E（`tests/paperquayCliE2E.test.ts`）、打包 `cli.cjs` 跨目录真子进程测试（`tests/paperquayCliBundledSubprocess.test.ts`）与测试矩阵活文档 `docs/verification/cli-test-matrix.md`。
+
 ## [0.14.3] - 2027-01-01
 
 - **支持 `RetainPDF Lite` 独立纯翻译版自动发现与拉起**：在 `electron/backend/retainPdfIntegration.cjs` 的用户数据目录与可执行程序探测中新增 `retain-pdf-lite-desktop` / `RetainPDF Lite` 候选路径，100% 向下兼容老版 `RetainPDF`（Classic `v5.2.x`），优先连接当前正在运行的服务实例。

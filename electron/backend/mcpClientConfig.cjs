@@ -7,13 +7,21 @@ const {
   computeToolNamesHash,
   detectExternalMcpClients,
   detectLocalSkillTargets,
-  inspectCliStatus,
+  inspectCliEnvironment,
   inspectMcpBundleManifest,
   inspectSkillsSyncStatus,
   resolveBundledSkillsSourceDir,
   syncMcpClientConfigsAtomic,
   syncSkillsTargetsAtomic,
 } = require('../shared/mcpClientDiagnostics.cjs');
+const {
+  addInstallDirToUserPath,
+  fixCliEnvironment,
+  getUserPathStatus,
+  normalizeWindowsPathEntry,
+  removeInstallDirFromUserPath,
+  splitPathEntries,
+} = require('../cli/setupShim.cjs');
 
 /** @returns {string} */
 function readAppPackageVersion() {
@@ -727,6 +735,305 @@ function syncBundledSkills(options = {}) {
 }
 
 /**
+ * Keep the current Node/Electron process PATH synchronized after a successful HKCU update
+ * so immediate UI re-inspection reflects the newly added or removed directory without restart.
+ * @param {Record<string, string | undefined>} targetEnv
+ * @param {string} installDir
+ * @param {'add' | 'remove'} mode
+ */
+function syncProcessPathEntry(targetEnv, installDir, mode) {
+  if (!targetEnv || !installDir) return;
+  const pathKey = Object.keys(targetEnv).find((key) => key.toLowerCase() === 'path') || 'Path';
+  const current = String(targetEnv[pathKey] || '');
+  const entries = splitPathEntries(current, ';');
+  const norm = normalizeWindowsPathEntry(installDir);
+  if (mode === 'add') {
+    if (!entries.some((item) => normalizeWindowsPathEntry(item) === norm)) {
+      targetEnv[pathKey] = [...entries, installDir].join(';');
+    }
+  } else {
+    const kept = entries.filter((item) => normalizeWindowsPathEntry(item) !== norm);
+    targetEnv[pathKey] = kept.join(';');
+  }
+}
+
+/**
+ * Inspect enriched CLI environment status (including PATH shadowers, issues, health,
+ * and HKCU user PATH registration state).
+ * @param {{
+ *   isPackaged?: boolean;
+ *   resourcesPath?: string;
+ *   appPath?: string;
+ *   execPath?: string;
+ *   dataDir?: string;
+ *   bundleDir?: string;
+ *   env?: Record<string, string | undefined>;
+ *   platform?: NodeJS.Platform;
+ *   expectedVersion?: string;
+ *   readUserPath?: () => { rawPath: string; recordedCliPathEntry?: string };
+ *   execFileSync?: typeof execFileSync;
+ * }} [options]
+ */
+function buildEnrichedCliStatus(options = {}) {
+  const isPackaged = Boolean(options.isPackaged);
+  const resourcesPath = options.resourcesPath ?? '';
+  const appPath = options.appPath || '';
+  const execPath = options.execPath ?? '';
+  const dataDir = options.dataDir || '';
+  const env = options.env || process.env;
+  const platform = options.platform || process.platform;
+  const cliEnv = inspectCliEnvironment({
+    isPackaged,
+    resourcesPath,
+    appPath,
+    repoRoot: isPackaged ? '' : appPath,
+    execPath,
+    dataDir,
+    bundleDir: options.bundleDir || '',
+    env,
+    platform,
+    expectedVersion: options.expectedVersion || '',
+    probeVersion: false,
+  });
+
+  const installDir = cliEnv.pathCandidate
+    || (cliEnv.wrapperPath ? path.dirname(cliEnv.wrapperPath) : '')
+    || (isPackaged && execPath ? path.dirname(execPath) : (appPath ? path.join(appPath, 'packaging', 'wrappers') : ''));
+
+  let userPathStatus = null;
+  try {
+    userPathStatus = getUserPathStatus({
+      installDir,
+      platform,
+      env,
+      readUserPath: options.readUserPath,
+      execFileSync: options.execFileSync,
+    });
+  } catch {
+    userPathStatus = null;
+  }
+
+  return {
+    ...cliEnv,
+    userPathRegistered: Boolean(userPathStatus?.registered),
+    userPathSupported: Boolean(userPathStatus?.supported),
+    userPathInstallDir: userPathStatus?.installDir || installDir,
+  };
+}
+
+/**
+ * Update current-user (HKCU-only) `pq` CLI PATH registration or repair paired bridge shims.
+ * Exposed to desktop Settings via IPC `mcp_update_cli_path`.
+ *
+ * @param {{
+ *   action: 'add' | 'remove' | 'fix-shims' | 'status';
+ *   targetDir?: string;
+ *   force?: boolean;
+ *   isPackaged?: boolean;
+ *   execPath?: string;
+ *   resourcesPath?: string;
+ *   appPath?: string;
+ *   dataDir?: string;
+ *   bundleDir?: string;
+ *   expectedVersion?: string;
+ *   env?: Record<string, string | undefined>;
+ *   platform?: NodeJS.Platform;
+ *   updateProcessEnv?: boolean;
+ *   readUserPath?: () => { rawPath: string; recordedCliPathEntry?: string };
+ *   writeUserPath?: (nextRawPath: string, recordedEntry: string | null) => void;
+ *   execFileSync?: typeof execFileSync;
+ * }} options
+ */
+function updateCliPathRegistration(options) {
+  const action = options?.action || 'status';
+  const isPackaged = Boolean(options?.isPackaged);
+  const resourcesPath = options?.resourcesPath ?? process.resourcesPath ?? '';
+  const appPath = options?.appPath || path.resolve(__dirname, '../..');
+  const execPath = options?.execPath ?? process.execPath;
+  const dataDir = options?.dataDir || '';
+  const env = options?.env || process.env;
+  const platform = options?.platform || process.platform;
+  const expectedVersion = options?.expectedVersion || readAppPackageVersion();
+  const bundleDir = options?.bundleDir
+    || (isPackaged
+      ? path.join(resourcesPath || '', 'paperquay-mcp')
+      : path.join(appPath, 'packaging', 'mcp'));
+  const updateProcessEnv = options?.updateProcessEnv === true;
+
+  const statusOpts = {
+    isPackaged,
+    resourcesPath,
+    appPath,
+    execPath,
+    dataDir,
+    bundleDir: fs.existsSync(bundleDir) ? bundleDir : '',
+    env,
+    platform,
+    expectedVersion,
+    readUserPath: options?.readUserPath,
+    execFileSync: options?.execFileSync,
+  };
+
+  const beforeStatus = buildEnrichedCliStatus(statusOpts);
+
+  if (action === 'status') {
+    return {
+      ok: true,
+      action,
+      changed: false,
+      message: beforeStatus.healthy ? 'pq CLI environment is healthy.' : 'pq CLI environment has pending items.',
+      error: null,
+      cliStatus: beforeStatus,
+    };
+  }
+
+  if (action === 'add') {
+    const installDir = (typeof options?.targetDir === 'string' && options.targetDir.trim())
+      || beforeStatus.userPathInstallDir
+      || beforeStatus.pathCandidate;
+    try {
+      const res = addInstallDirToUserPath({
+        installDir,
+        platform,
+        readUserPath: options?.readUserPath,
+        writeUserPath: options?.writeUserPath
+          ? (nextRawPath, recorded) => options.writeUserPath?.(nextRawPath, recorded)
+          : undefined,
+        execFileSync: options?.execFileSync,
+      });
+      if (res.ok && updateProcessEnv && platform === 'win32') {
+        syncProcessPathEntry(env, installDir, 'add');
+      }
+      const afterStatus = buildEnrichedCliStatus(statusOpts);
+      return {
+        ok: Boolean(res.ok),
+        action,
+        changed: Boolean(res.changed),
+        message: res.message,
+        error: res.ok ? null : (res.error || res.message),
+        cliStatus: afterStatus,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        action,
+        changed: false,
+        message,
+        error: message,
+        cliStatus: beforeStatus,
+      };
+    }
+  }
+
+  if (action === 'remove') {
+    const installDir = (typeof options?.targetDir === 'string' && options.targetDir.trim())
+      || beforeStatus.userPathInstallDir
+      || beforeStatus.pathCandidate;
+    try {
+      const res = removeInstallDirFromUserPath({
+        installDir,
+        platform,
+        readUserPath: options?.readUserPath,
+        writeUserPath: options?.writeUserPath,
+        execFileSync: options?.execFileSync,
+      });
+      if (res.ok && updateProcessEnv && platform === 'win32') {
+        syncProcessPathEntry(env, installDir, 'remove');
+      }
+      const afterStatus = buildEnrichedCliStatus(statusOpts);
+      return {
+        ok: Boolean(res.ok),
+        action,
+        changed: Boolean(res.changed),
+        message: res.message,
+        error: res.ok ? null : (res.error || res.message),
+        cliStatus: afterStatus,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        action,
+        changed: false,
+        message,
+        error: message,
+        cliStatus: beforeStatus,
+      };
+    }
+  }
+
+  if (action === 'fix-shims') {
+    try {
+      const fixRes = fixCliEnvironment({
+        isPackaged,
+        resourcesPath,
+        appPath,
+        repoRoot: isPackaged ? '' : appPath,
+        execPath,
+        dataDir,
+        bundleDir: fs.existsSync(bundleDir) ? bundleDir : '',
+        env,
+        platform,
+        expectedVersion,
+        targetDir: typeof options?.targetDir === 'string' && options.targetDir.trim()
+          ? options.targetDir.trim()
+          : undefined,
+        force: options?.force === true,
+        readUserPath: options?.readUserPath,
+        writeUserPath: options?.writeUserPath,
+        execFileSync: options?.execFileSync,
+      });
+      if (updateProcessEnv && platform === 'win32') {
+        for (const item of fixRes.actions) {
+          if (item.kind === 'add-user-path' && item.ok === true && typeof item.dir === 'string') {
+            syncProcessPathEntry(env, item.dir, 'add');
+          }
+        }
+      }
+      const afterStatus = buildEnrichedCliStatus(statusOpts);
+      const errorText = fixRes.errors.length > 0
+        ? fixRes.errors.map((item) => item.message).join('; ')
+        : null;
+      const summaryMessage = fixRes.ok
+        ? (fixRes.changed
+          ? 'Paired bridge shims and user PATH have been updated.'
+          : 'CLI shims and user PATH are already up to date.')
+        : (errorText || 'Failed to repair CLI bridge shims.');
+      return {
+        ok: fixRes.ok,
+        action,
+        changed: fixRes.changed,
+        message: summaryMessage,
+        error: errorText,
+        actions: fixRes.actions,
+        errors: fixRes.errors,
+        cliStatus: afterStatus,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        action,
+        changed: false,
+        message,
+        error: message,
+        cliStatus: beforeStatus,
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    action: String(action),
+    changed: false,
+    message: `Unsupported CLI PATH action: ${String(action)}`,
+    error: `Unsupported CLI PATH action: ${String(action)}`,
+    cliStatus: beforeStatus,
+  };
+}
+
+/**
  * @param {{
  *   app?: { isPackaged?: boolean, getAppPath?: () => string, getVersion?: () => string },
  *   appPaths?: { dataDir?: string },
@@ -823,14 +1130,16 @@ function createMcpClientConfigCommands({ app, appPaths, appSettings, probeSystem
         ? [...(bundleInspection?.problems || ['packaged MCP bundle directory is missing']), ...(bundleInspection?.warnings || [])]
         : (bundleInspection ? [...bundleInspection.problems, ...bundleInspection.warnings] : []);
 
-      const cliStatus = inspectCliStatus({
+      const cliStatus = buildEnrichedCliStatus({
         isPackaged,
         resourcesPath: process.resourcesPath,
         appPath,
         execPath: process.execPath,
         dataDir,
+        bundleDir: hasBundleDir ? bundleDir : '',
         env: process.env,
         platform: process.platform,
+        expectedVersion: currentVersion,
       });
 
       let detectedClients = /** @type {import('../shared/mcpClientDiagnostics.cjs').DetectedMcpClient[]} */ ([]);
@@ -893,4 +1202,5 @@ module.exports = {
   shouldPrepareMcpRuntime,
   syncBundledSkills,
   syncMcpClientConfigs,
+  updateCliPathRegistration,
 };

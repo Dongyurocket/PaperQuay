@@ -34,7 +34,7 @@ const {
   assertSettingsRevision,
   normalizeSettingsPatch,
 } = require('../../../src/shared/appSettingsContract.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
 const {
   MCP_PUBLIC_SETTINGS_ALLOWLIST,
   assertAllowedSettingsPatch,
@@ -640,6 +640,13 @@ async function exportBackup(service, options = {}, ctx = {}) {
   }
 
   const signal = ctx?.signal ?? options.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', payload));
+    } catch {}
+  };
   if (signal?.aborted) {
     throw createOperationError('CANCELLED', 'Backup export was cancelled before starting.');
   }
@@ -711,6 +718,14 @@ async function exportBackup(service, options = {}, ctx = {}) {
       },
     };
 
+    emitProgress({
+      stage: 'collect',
+      phase: 'collect',
+      status: 'running',
+      completed: 0,
+      total: 1,
+    });
+
     const collected = await collectBackupSources(backupContext, {
       stagingDir,
       rendererState: {},
@@ -723,6 +738,19 @@ async function exportBackup(service, options = {}, ctx = {}) {
     const safeEntries = enforceAgentSecretFreeBackupEntries(collected.entries);
     const safeSources = { ...collected, entries: safeEntries };
     const manifest = createManifest(backupContext, safeSources);
+
+    emitProgress({
+      stage: 'collect',
+      phase: 'collect',
+      status: 'completed',
+      completed: safeEntries.length,
+      total: safeEntries.length,
+      totalEntries: safeEntries.length,
+    });
+
+    if (signal?.aborted) {
+      throw createOperationError('CANCELLED', 'Backup export was cancelled.');
+    }
 
     const flags = (safeSources.flags.includesRag ? 1 : 0)
       | (safeSources.flags.includesDerived ? 2 : 0)
@@ -738,7 +766,12 @@ async function exportBackup(service, options = {}, ctx = {}) {
       compressionLevel: normalizedOpts.compressionLevel,
       overwrite: false,
       signal,
-      onProgress: ctx?.onProgress,
+      onProgress: typeof ctx?.onProgress === 'function'
+        ? (/** @type {Record<string, unknown>} */ ev) => emitProgress({
+            ...(ev && typeof ev === 'object' ? ev : {}),
+            stage: 'write',
+          })
+        : undefined,
     });
     packageCreated = true;
 
@@ -749,14 +782,38 @@ async function exportBackup(service, options = {}, ctx = {}) {
     }
 
     if (normalizedOpts.verifyAfterExport) {
+      if (signal?.aborted) {
+        throw createOperationError('CANCELLED', 'Backup export was cancelled.');
+      }
+      emitProgress({
+        stage: 'verify',
+        phase: 'verify',
+        status: 'running',
+        completed: 0,
+        total: safeEntries.length,
+      });
       const verified = await writer.verifyBackupPackage({
         packagePath: destinationPath,
         password,
         signal,
+        onProgress: typeof ctx?.onProgress === 'function'
+          ? (/** @type {Record<string, unknown>} */ ev) => emitProgress({
+              ...(ev && typeof ev === 'object' ? ev : {}),
+              stage: 'verify',
+            })
+          : undefined,
       });
       if (verified?.ok === false) {
         throw createOperationError('SELF_VERIFY_FAILED', 'Encrypted backup self-verification failed.');
       }
+      emitProgress({
+        stage: 'verify',
+        phase: 'verify',
+        status: 'completed',
+        completed: safeEntries.length,
+        total: safeEntries.length,
+        verified: true,
+      });
     }
 
     const durationMs = Date.now() - startedAt;
@@ -915,7 +972,7 @@ const SETTINGS_AND_BACKUP_OPERATION_DEFINITIONS = Object.freeze([
     handler: (ctx, input) => getAppSettings(ctx.service, /** @type {Record<string, any>} */ (input || {})),
   }),
   defineOperation({
-    operationId: 'settings.update',
+    operationId: 'settings.set',
     domain: 'settingsAndBackup',
     readOnly: false,
     writeClass: 'B',

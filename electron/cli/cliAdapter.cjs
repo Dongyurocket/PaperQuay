@@ -16,27 +16,41 @@
  *   5) release cross-process leases & close service -> 6) exit code 130.
  */
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const path = require('node:path');
 const {
   CLI_EXIT_CODES,
   createOperationError,
 } = require('../core/operationCatalog.cjs');
 const {
   MCP_ONLY_PARAM_NAMES,
+  PATH_ARRAY_PARAM_NAMES,
   buildUnifiedCatalog,
   toKebabCase,
 } = require('../core/buildUnifiedCatalog.cjs');
+const { suggestClosest } = require('../core/errorHints.cjs');
 const {
+  describeOperation,
+  formatDescribeHuman,
+  getManageShorthandActions,
+} = require('./describe.cjs');
+const {
+  applyPayloadSizeGuard,
+  extractIds,
+  formatCompactResult,
   formatGroupHelp,
   formatHumanCapabilities,
   formatHumanCommandList,
   formatHumanError,
-  formatHumanResult,
   formatJsonError,
   formatJsonSuccess,
   formatJsonlEvent,
   formatOperationHelp,
+  formatRawJson,
   formatRootHelp,
+  formatTableResult,
+  projectFields,
   sanitizeCliError,
   stripUtf8Bom,
 } = require('./formatters.cjs');
@@ -192,19 +206,25 @@ function readHiddenPasswordFromTty(stdin, stderr, promptText = 'Backup encryptio
 }
 
 /**
- * Parse a JSON string or `@file` reference into a plain object.
+ * Parse a JSON string, `@file`, or `-` (stdin) reference into a JavaScript value.
  * @param {string} spec
  * @param {string} [flagName]
+ * @param {{ stdinText?: string | null }} [options]
  * @returns {unknown}
  */
-function parseJsonOrAtFile(spec, flagName = '--input-json') {
+function parseJsonOrAtFile(spec, flagName = '--input-json', options = {}) {
   const raw = String(spec ?? '').trim();
   if (!raw) {
-    throw createOperationError('INVALID_ARGS', `${flagName} requires a JSON value or @file path`);
+    throw createOperationError('INVALID_ARGS', `${flagName} requires a JSON value, @file path, or - (stdin)`);
   }
 
   let text = raw;
-  if (raw.startsWith('@')) {
+  if (raw === '-') {
+    if (typeof options.stdinText !== 'string') {
+      throw createOperationError('INVALID_ARGS', `${flagName} "-" requires stdin input`);
+    }
+    text = stripUtf8Bom(options.stdinText);
+  } else if (raw.startsWith('@')) {
     const filePath = raw.slice(1).trim();
     if (!filePath) {
       throw createOperationError('INVALID_ARGS', `${flagName} @file path cannot be empty`);
@@ -278,29 +298,67 @@ function parseNumberValue(raw, requireInteger, flagName) {
 }
 
 /**
+ * Check whether an operation is the MinerU figure reader command.
+ * @param {import('../core/operationCatalog.cjs').NormalizedOperationDefinition} op
+ * @returns {boolean}
+ */
+function isMineruFigureOperation(op) {
+  const cliKey = op.cliMeta.path.join(' ');
+  return (
+    op.operationId === 'mineru.figure' ||
+    op.mcpMeta.name === 'read_paper_figure' ||
+    cliKey === 'mineru figure'
+  );
+}
+
+/**
+ * Determine whether an array parameter carries filesystem paths that must not be comma-split.
+ * @param {string} paramName
+ * @param {string} flagName
+ * @param {string} rawValue
+ * @returns {boolean}
+ */
+function isPathLikeArrayInput(paramName, flagName, rawValue) {
+  if (PATH_ARRAY_PARAM_NAMES.includes(paramName)) return true;
+  if (PATH_ARRAY_PARAM_NAMES.some((name) => toKebabCase(name) === flagName)) return true;
+  const trimmed = String(rawValue || '').trim();
+  return /[\\/]/.test(trimmed) || /^[A-Za-z]:/.test(trimmed);
+}
+
+/**
  * Coerce a CLI string value into the type expected by a JSON Schema property.
  * @param {string} rawValue
  * @param {Record<string, any>} propSchema
  * @param {string} flagName
+ * @param {string} [paramName]
+ * @param {{ stdinText?: string | null }} [options]
  * @returns {unknown}
  */
-function coerceFlagValue(rawValue, propSchema, flagName) {
+function coerceFlagValue(rawValue, propSchema, flagName, paramName = '', options = {}) {
   const types = Array.isArray(propSchema?.type) ? propSchema.type : [propSchema?.type];
 
+  if (types.includes('null') && String(rawValue).trim().toLowerCase() === 'null') {
+    return null;
+  }
+
   if (types.includes('object') && !types.includes('string')) {
-    return parseJsonOrAtFile(rawValue, `--${flagName}`);
+    return parseJsonOrAtFile(rawValue, `--${flagName}`, options);
   }
   if (types.includes('array')) {
     const trimmed = String(rawValue).trim();
-    if (trimmed.startsWith('[') || trimmed.startsWith('@')) {
-      const parsed = parseJsonOrAtFile(trimmed, `--${flagName}`);
+    if (trimmed === '-' || trimmed.startsWith('[') || trimmed.startsWith('@')) {
+      const parsed = parseJsonOrAtFile(trimmed, `--${flagName}`, options);
       if (!Array.isArray(parsed)) {
         throw createOperationError('INVALID_ARGS', `Flag --${flagName} expects a JSON array`, { flag: flagName });
       }
       return parsed;
     }
     const itemType = propSchema?.items?.type;
-    const parts = trimmed === '' ? [] : trimmed.split(',').map((item) => item.trim()).filter(Boolean);
+    if (trimmed === '') return [];
+    if (itemType !== 'integer' && itemType !== 'number' && itemType !== 'boolean' && isPathLikeArrayInput(paramName, flagName, trimmed)) {
+      return [trimmed];
+    }
+    const parts = trimmed.split(',').map((item) => item.trim()).filter(Boolean);
     if (itemType === 'integer' || itemType === 'number') {
       return parts.map((item) => parseNumberValue(item, itemType === 'integer', flagName));
     }
@@ -321,11 +379,24 @@ function coerceFlagValue(rawValue, propSchema, flagName) {
   if (types.includes('number') && !types.includes('string')) {
     return parseNumberValue(rawValue, false, flagName);
   }
-  if (types.includes('object') && (String(rawValue).trim().startsWith('{') || String(rawValue).trim().startsWith('@'))) {
-    return parseJsonOrAtFile(rawValue, `--${flagName}`);
+  if (types.includes('object') && (String(rawValue).trim() === '-' || String(rawValue).trim().startsWith('{') || String(rawValue).trim().startsWith('@'))) {
+    return parseJsonOrAtFile(rawValue, `--${flagName}`, options);
+  }
+  if (types.includes('string')) {
+    if (rawValue === '-' && typeof options.stdinText === 'string') {
+      return stripUtf8Bom(options.stdinText);
+    }
+    if (rawValue.startsWith('@') && rawValue.length > 1) {
+      const candidatePath = rawValue.slice(1).trim();
+      if (candidatePath && fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+        return stripUtf8Bom(fs.readFileSync(candidatePath, 'utf8'));
+      }
+    }
   }
   return rawValue;
 }
+
+const VALID_CLI_FORMATS = new Set(['auto', 'table', 'compact', 'json', 'jsonl', 'raw']);
 
 /**
  * Scan raw argv to separate global CLI options from command tokens while
@@ -342,6 +413,17 @@ function extractGlobalOptions(argv) {
     passwordStdin: false,
     json: false,
     jsonl: false,
+    raw: false,
+    format: '',
+    /** @type {string[]} */
+    fields: [],
+    idsOnly: false,
+    quiet: false,
+    stdinIds: false,
+    maxOutputBytes: 131072,
+    session: '',
+    fromPreview: '',
+    failFast: false,
     help: false,
     version: false,
   };
@@ -399,6 +481,120 @@ function extractGlobalOptions(argv) {
       globalOpts.jsonl = true;
       continue;
     }
+    if (token === '--raw') {
+      globalOpts.raw = true;
+      continue;
+    }
+    if (token === '--ids-only') {
+      globalOpts.idsOnly = true;
+      continue;
+    }
+    if (token === '-Q' || token === '--quiet') {
+      globalOpts.quiet = true;
+      continue;
+    }
+    if (token === '--stdin-ids') {
+      globalOpts.stdinIds = true;
+      continue;
+    }
+    if (token === '--output-format') {
+      if (i + 1 >= tokens.length) {
+        throw createOperationError('INVALID_ARGS', '--output-format requires a value (auto|table|compact|json|jsonl|raw)');
+      }
+      const fmt = tokens[i + 1].trim().toLowerCase();
+      if (!VALID_CLI_FORMATS.has(fmt)) {
+        throw createOperationError('INVALID_ARGS', `Invalid --output-format "${tokens[i + 1]}". Allowed: auto, table, compact, json, jsonl, raw`);
+      }
+      globalOpts.format = fmt;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--output-format=')) {
+      const fmt = token.slice('--output-format='.length).trim().toLowerCase();
+      if (!VALID_CLI_FORMATS.has(fmt)) {
+        throw createOperationError('INVALID_ARGS', `Invalid --output-format "${fmt}". Allowed: auto, table, compact, json, jsonl, raw`);
+      }
+      globalOpts.format = fmt;
+      continue;
+    }
+    if (token === '--format') {
+      if (i + 1 >= tokens.length) {
+        throw createOperationError('INVALID_ARGS', '--format requires a value (auto|table|compact|json|jsonl|raw)');
+      }
+      const fmt = tokens[i + 1].trim().toLowerCase();
+      if (VALID_CLI_FORMATS.has(fmt)) {
+        globalOpts.format = fmt;
+        i += 1;
+        continue;
+      }
+      // Operation-level `--format` (e.g. `paper export-citations --format bibtex`, `matrix export --format markdown`).
+      rest.push(token, tokens[i + 1]);
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--format=')) {
+      const fmt = token.slice('--format='.length).trim().toLowerCase();
+      if (VALID_CLI_FORMATS.has(fmt)) {
+        globalOpts.format = fmt;
+        continue;
+      }
+      rest.push(token);
+      continue;
+    }
+    if (token === '--fields' || token === '-f') {
+      if (i + 1 >= tokens.length) {
+        throw createOperationError('INVALID_ARGS', `${token} requires a comma-separated list of fields`);
+      }
+      const nextFields = tokens[i + 1].split(',').map((item) => item.trim()).filter(Boolean);
+      globalOpts.fields.push(...nextFields);
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--fields=')) {
+      const nextFields = token.slice('--fields='.length).split(',').map((item) => item.trim()).filter(Boolean);
+      globalOpts.fields.push(...nextFields);
+      continue;
+    }
+    if (token === '--max-output-bytes') {
+      if (i + 1 >= tokens.length) {
+        throw createOperationError('INVALID_ARGS', '--max-output-bytes requires a positive integer');
+      }
+      globalOpts.maxOutputBytes = parseNumberValue(tokens[i + 1], true, 'max-output-bytes');
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--max-output-bytes=')) {
+      globalOpts.maxOutputBytes = parseNumberValue(token.slice('--max-output-bytes='.length), true, 'max-output-bytes');
+      continue;
+    }
+    if (token === '--session') {
+      if (i + 1 >= tokens.length) {
+        throw createOperationError('INVALID_ARGS', '--session requires a session name');
+      }
+      globalOpts.session = tokens[i + 1].trim();
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--session=')) {
+      globalOpts.session = token.slice('--session='.length).trim();
+      continue;
+    }
+    if (token === '--from-preview') {
+      if (i + 1 >= tokens.length) {
+        throw createOperationError('INVALID_ARGS', '--from-preview requires "last" or a preview ID');
+      }
+      globalOpts.fromPreview = tokens[i + 1].trim();
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--from-preview=')) {
+      globalOpts.fromPreview = token.slice('--from-preview='.length).trim();
+      continue;
+    }
+    if (token === '--fail-fast') {
+      globalOpts.failFast = true;
+      continue;
+    }
     if (token === '--allow-parallel') {
       globalOpts.allowParallel = true;
       continue;
@@ -425,7 +621,7 @@ function extractGlobalOptions(argv) {
     }
     if (token === '--input-json') {
       if (i + 1 >= tokens.length) {
-        throw createOperationError('INVALID_ARGS', '--input-json requires a JSON string or @file path');
+        throw createOperationError('INVALID_ARGS', '--input-json requires a JSON string, @file path, or - (stdin)');
       }
       globalOpts.inputJson = tokens[i + 1];
       i += 1;
@@ -442,14 +638,25 @@ function extractGlobalOptions(argv) {
   if (globalOpts.json && globalOpts.jsonl) {
     throw createOperationError('INVALID_ARGS', '--json and --jsonl are mutually exclusive');
   }
+  if (globalOpts.format === 'jsonl' && globalOpts.json) {
+    throw createOperationError('INVALID_ARGS', '--json and --format=jsonl are mutually exclusive');
+  }
+  if (globalOpts.format === 'json' && globalOpts.jsonl) {
+    throw createOperationError('INVALID_ARGS', '--jsonl and --format=json are mutually exclusive');
+  }
+  if (globalOpts.format === 'jsonl') globalOpts.jsonl = true;
+  if (globalOpts.format === 'json') globalOpts.json = true;
+  if (globalOpts.format === 'raw') globalOpts.raw = true;
 
   return { globalOpts, rest };
 }
 
 /**
  * Resolve `<group> <action>` against the Operation Catalog, including ergonomic
- * shorthand `pq <group> <sub-action>` -> `pq <group> manage --action <sub-action>`
- * when no direct command matches and `<group> manage` accepts that enum action.
+ * shorthands:
+ * - `pq <group> <sub-action>` -> `pq <group> manage --action <sub-action>`
+ * - `pq graph relation-<action>` -> `pq graph manage-relation --action <action>`
+ * - `pq graph alias-<action>` -> `pq graph manage-author-alias --action <action>`
  *
  * @param {import('../core/operationCatalog.cjs').OperationCatalog} catalog
  * @param {string} group
@@ -457,27 +664,47 @@ function extractGlobalOptions(argv) {
  * @returns {{
  *   operation: import('../core/operationCatalog.cjs').NormalizedOperationDefinition;
  *   presetInput: Record<string, unknown>;
+ *   resolvedPath: readonly string[];
  * } | null}
  */
 function resolveOperationRoute(catalog, group, action) {
   const direct = catalog.getByCliPath([group, action]);
   if (direct) {
-    return { operation: direct, presetInput: {} };
+    return { operation: direct, presetInput: {}, resolvedPath: [group, action] };
   }
 
-  const manageOp = catalog.getByCliPath([group, 'manage']);
-  if (manageOp) {
-    const props = isPlainObject(manageOp.inputSchema?.properties)
-      ? manageOp.inputSchema.properties
+  /**
+   * @param {import('../core/operationCatalog.cjs').NormalizedOperationDefinition | undefined} targetOp
+   * @param {string} candidateAction
+   */
+  function matchEnumAction(targetOp, candidateAction) {
+    if (!targetOp) return null;
+    const props = isPlainObject(targetOp.inputSchema?.properties)
+      ? targetOp.inputSchema.properties
       : {};
     const actionProp = isPlainObject(props.action) ? props.action : null;
     const allowedActions = Array.isArray(actionProp?.enum) ? actionProp.enum : [];
-    const normalizedAction = action.replace(/-/g, '_');
-    if (allowedActions.includes(action)) {
-      return { operation: manageOp, presetInput: { action } };
+    const normalizedAction = candidateAction.replace(/-/g, '_');
+    if (allowedActions.includes(candidateAction)) {
+      return { operation: targetOp, presetInput: { action: candidateAction }, resolvedPath: [group, action] };
     }
     if (allowedActions.includes(normalizedAction)) {
-      return { operation: manageOp, presetInput: { action: normalizedAction } };
+      return { operation: targetOp, presetInput: { action: normalizedAction }, resolvedPath: [group, action] };
+    }
+    return null;
+  }
+
+  const manageMatch = matchEnumAction(catalog.getByCliPath([group, 'manage']), action);
+  if (manageMatch) return manageMatch;
+
+  if (group === 'graph') {
+    if (action.startsWith('relation-')) {
+      const relMatch = matchEnumAction(catalog.getByCliPath(['graph', 'manage-relation']), action.slice('relation-'.length));
+      if (relMatch) return relMatch;
+    }
+    if (action.startsWith('alias-')) {
+      const aliasMatch = matchEnumAction(catalog.getByCliPath(['graph', 'manage-author-alias']), action.slice('alias-'.length));
+      if (aliasMatch) return aliasMatch;
     }
   }
 
@@ -485,11 +712,62 @@ function resolveOperationRoute(catalog, group, action) {
 }
 
 /**
+ * List all valid actions (direct + shorthands) within a command group for typo suggestions.
+ * @param {import('../core/operationCatalog.cjs').OperationCatalog} catalog
+ * @param {string} group
+ * @returns {string[]}
+ */
+function listGroupActionNames(catalog, group) {
+  /** @type {Set<string>} */
+  const names = new Set();
+  for (const op of catalog.list()) {
+    if (op.cliMeta.path[0] !== group) continue;
+    const action = op.cliMeta.path.slice(1).join(' ');
+    if (action) names.add(action);
+    if (action === 'manage') {
+      for (const sh of getManageShorthandActions(op)) {
+        names.add(sh.shorthand);
+      }
+    }
+    if (group === 'graph' && action === 'manage-relation') {
+      for (const sh of getManageShorthandActions(op)) {
+        names.add(`relation-${sh.shorthand}`);
+      }
+    }
+    if (group === 'graph' && action === 'manage-author-alias') {
+      for (const sh of getManageShorthandActions(op)) {
+        names.add(`alias-${sh.shorthand}`);
+      }
+    }
+  }
+  if (group === 'doctor') names.add('env');
+  if (group === 'job') names.add('logs');
+  return [...names].sort();
+}
+
+/**
+ * Check whether tokens or global options request reading from stdin (`-` or `--stdin-ids`).
+ * @param {readonly string[]} tokens
+ * @param {{ inputJson?: string; stdinIds?: boolean }} globalOpts
+ * @returns {boolean}
+ */
+function needsStdinForArgs(tokens, globalOpts) {
+  if (globalOpts.stdinIds) return true;
+  if (String(globalOpts.inputJson || '').trim() === '-') return true;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '--') break;
+    if (tok === '-' || tok.endsWith('=-')) return true;
+  }
+  return false;
+}
+
+/**
  * Parse operation-specific flags and positionals into an input payload object.
  *
  * @param {import('../core/operationCatalog.cjs').NormalizedOperationDefinition} op
  * @param {readonly string[]} tokens
- * @param {{ inputJson?: string; presetInput?: Record<string, unknown> }} [options]
+ * @param {{ inputJson?: string; presetInput?: Record<string, unknown>; stdinText?: string | null; stdinIds?: boolean }} [options]
  * @returns {Record<string, any>}
  */
 function parseOperationArgs(op, tokens, options = {}) {
@@ -510,7 +788,7 @@ function parseOperationArgs(op, tokens, options = {}) {
   const payload = { ...(options.presetInput || {}) };
 
   if (options.inputJson) {
-    const parsedJson = parseJsonOrAtFile(options.inputJson, '--input-json');
+    const parsedJson = parseJsonOrAtFile(options.inputJson, '--input-json', { stdinText: options.stdinText });
     if (!isPlainObject(parsedJson)) {
       throw createOperationError('INVALID_ARGS', '--input-json must resolve to a JSON object');
     }
@@ -537,10 +815,17 @@ function parseOperationArgs(op, tokens, options = {}) {
   const positionals = [];
 
   for (let i = 0; i < tokens.length; i += 1) {
-    const token = tokens[i];
+    let token = tokens[i];
     if (token === '--') {
       positionals.push(...tokens.slice(i + 1));
       break;
+    }
+
+    // Safe high-frequency short alias: `-l` -> `--limit` when operation declares `limit`.
+    if (token === '-l' && flagLookup.has('limit')) {
+      token = '--limit';
+    } else if (token.startsWith('-l=') && flagLookup.has('limit')) {
+      token = `--limit=${token.slice(3)}`;
     }
 
     if (!token.startsWith('--') || token === '--') {
@@ -552,8 +837,9 @@ function parseOperationArgs(op, tokens, options = {}) {
     const rawName = (eqIdx >= 0 ? token.slice(2, eqIdx) : token.slice(2)).trim();
     const inlineValue = eqIdx >= 0 ? token.slice(eqIdx + 1) : undefined;
 
-    // Support `--no-<flag>` for boolean properties.
+    // Support `--no-<flag>` for boolean properties and `--clear-<flag>` for nullable properties.
     let negated = false;
+    let clearNullable = false;
     let lookupKey = rawName;
     if (rawName.startsWith('no-') && !flagLookup.has(rawName) && !flagLookup.has(rawName.toLowerCase())) {
       const positive = rawName.slice(3);
@@ -561,17 +847,28 @@ function parseOperationArgs(op, tokens, options = {}) {
         negated = true;
         lookupKey = positive;
       }
+    } else if (rawName.startsWith('clear-') && !flagLookup.has(rawName) && !flagLookup.has(rawName.toLowerCase())) {
+      const targetKey = rawName.slice(6);
+      if (flagLookup.has(targetKey) || flagLookup.has(targetKey.toLowerCase())) {
+        clearNullable = true;
+        lookupKey = targetKey;
+      }
     }
 
     const entry = flagLookup.get(lookupKey) || flagLookup.get(lookupKey.toLowerCase());
     if (!entry) {
+      const availableFlags = Object.keys(properties)
+        .filter((k) => !MCP_ONLY_PARAM_NAMES.includes(k))
+        .map((k) => `--${toKebabCase(k)}`);
+      const suggestions = suggestClosest(`--${rawName}`, availableFlags, { maxResults: 3, maxDistance: 3 });
       throw createOperationError(
         'INVALID_ARGS',
         `Unknown flag "--${rawName}" for command "pq ${op.cliMeta.path.join(' ')}"`,
         {
           flag: `--${rawName}`,
           command: op.cliMeta.path.join(' '),
-          availableFlags: Object.keys(properties).map((k) => `--${toKebabCase(k)}`),
+          availableFlags,
+          ...(suggestions.length > 0 ? { suggestions } : {}),
         },
       );
     }
@@ -579,6 +876,18 @@ function parseOperationArgs(op, tokens, options = {}) {
     const { paramName, schema } = entry;
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
     const isPureBoolean = types.includes('boolean') && types.length === 1;
+
+    if (clearNullable) {
+      if (!types.includes('null')) {
+        throw createOperationError(
+          'INVALID_ARGS',
+          `Flag "--${rawName}" cannot clear non-nullable parameter "${paramName}"`,
+          { flag: `--${rawName}` },
+        );
+      }
+      payload[paramName] = null;
+      continue;
+    }
 
     if (negated) {
       if (!isPureBoolean) {
@@ -620,7 +929,7 @@ function parseOperationArgs(op, tokens, options = {}) {
       i += 1;
     }
 
-    const coerced = coerceFlagValue(rawValue, schema, rawName);
+    const coerced = coerceFlagValue(rawValue, schema, rawName, paramName, { stdinText: options.stdinText });
     if (types.includes('array') && Array.isArray(coerced)) {
       const existing = Array.isArray(payload[paramName]) ? payload[paramName] : [];
       payload[paramName] = [...existing, ...coerced];
@@ -647,9 +956,29 @@ function parseOperationArgs(op, tokens, options = {}) {
       const rawVal = positionals[posCursor];
       posCursor += 1;
       if (payload[paramName] === undefined) {
-        payload[paramName] = coerceFlagValue(rawVal, propSchema, paramName);
+        payload[paramName] = coerceFlagValue(rawVal, propSchema, paramName, paramName, { stdinText: options.stdinText });
       }
     }
+  }
+
+  // Inject newline-delimited IDs from stdin when `--stdin-ids` is enabled.
+  if (options.stdinIds && typeof options.stdinText === 'string') {
+    const ids = stripUtf8Bom(options.stdinText)
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const idArrayTarget = ['paperIds', 'noteIds', 'itemKeys', 'attachmentIds', 'paths'].find((key) =>
+      Object.prototype.hasOwnProperty.call(properties, key),
+    );
+    if (!idArrayTarget) {
+      throw createOperationError(
+        'INVALID_ARGS',
+        `Command "pq ${op.cliMeta.path.join(' ')}" does not accept a batch ID array for --stdin-ids`,
+        { command: op.cliMeta.path.join(' ') },
+      );
+    }
+    const existing = Array.isArray(payload[idArrayTarget]) ? payload[idArrayTarget] : [];
+    payload[idArrayTarget] = [...existing, ...ids];
   }
 
   if (posCursor < positionals.length) {
@@ -877,7 +1206,7 @@ function buildCliCapabilitiesPayload(catalog, options = {}) {
  *   catalog?: import('../core/operationCatalog.cjs').OperationCatalog;
  *   serviceFactory?: (opts: { dataDir: string; allowParallelWrite?: boolean }) => any;
  *   service?: any;
- *   stdout?: { write: (chunk: string) => unknown };
+ *   stdout?: { write: (chunk: string) => unknown; isTTY?: boolean };
  *   stderr?: { write: (chunk: string) => unknown };
  *   stdin?: NodeJS.ReadableStream & { isTTY?: boolean; setRawMode?: (mode: boolean) => void };
  *   readHiddenPassword?: (promptText: string) => Promise<string>;
@@ -888,6 +1217,10 @@ function buildCliCapabilitiesPayload(catalog, options = {}) {
  *   gracefulTimeoutMs?: number;
  *   onLifecycleStep?: (step: string) => void;
  *   version?: string;
+ *   entryPath?: string;
+ *   inRepl?: boolean;
+ *   env?: NodeJS.ProcessEnv;
+ *   spawnDetachedAsyncJob?: (...args: any[]) => any;
  * }} [io]
  * @returns {Promise<{ exitCode: number; outputMode: 'human' | 'json' | 'jsonl' | 'help' | 'version' }>}
  */
@@ -895,11 +1228,14 @@ async function runCli(argv, io = {}) {
   const stdout = io.stdout || process.stdout;
   const stderr = io.stderr || process.stderr;
   const stdin = io.stdin || process.stdin;
+  const env = io.env || process.env;
   const version = io.version || readCliVersion();
   const catalog = io.catalog || buildUnifiedCatalog();
 
   /** @type {'human' | 'json' | 'jsonl' | 'help' | 'version'} */
   let outputMode = 'human';
+  /** @type {'auto' | 'table' | 'compact' | 'json' | 'jsonl' | 'raw' | 'ids'} */
+  let effectiveFormat = 'auto';
 
   /**
    * @param {unknown} error
@@ -924,26 +1260,122 @@ async function runCli(argv, io = {}) {
     parsed = extractGlobalOptions(argv);
   } catch (error) {
     // Detect desired structured output mode even when another flag failed.
-    if (Array.isArray(argv) && argv.includes('--jsonl') && !argv.includes('--json')) {
+    if (Array.isArray(argv) && (argv.includes('--jsonl') || argv.includes('--format=jsonl')) && !argv.includes('--json')) {
       outputMode = 'jsonl';
-    } else if (Array.isArray(argv) && argv.includes('--json') && !argv.includes('--jsonl')) {
+      effectiveFormat = 'jsonl';
+    } else if (Array.isArray(argv) && (argv.includes('--json') || argv.includes('--raw') || argv.includes('--format=json') || argv.includes('--format=raw')) && !argv.includes('--jsonl')) {
       outputMode = 'json';
+      effectiveFormat = 'json';
     }
     const exitCode = emitErrorOutput(error);
     return { exitCode, outputMode };
   }
 
   const { globalOpts, rest } = parsed;
-  if (globalOpts.jsonl) outputMode = 'jsonl';
-  else if (globalOpts.json) outputMode = 'json';
+  const envDefaultFmt = String(env?.PQ_DEFAULT_FORMAT || '').trim().toLowerCase();
+  if (globalOpts.jsonl) {
+    outputMode = 'jsonl';
+    effectiveFormat = 'jsonl';
+  } else if (globalOpts.raw) {
+    outputMode = 'json';
+    effectiveFormat = 'raw';
+  } else if (globalOpts.json) {
+    outputMode = 'json';
+    effectiveFormat = 'json';
+  } else if (globalOpts.idsOnly || globalOpts.quiet) {
+    outputMode = 'human';
+    effectiveFormat = 'ids';
+  } else if (globalOpts.format) {
+    effectiveFormat = /** @type {'auto' | 'table' | 'compact' | 'json' | 'jsonl' | 'raw'} */ (globalOpts.format);
+    outputMode = effectiveFormat === 'jsonl' ? 'jsonl' : (effectiveFormat === 'json' || effectiveFormat === 'raw' ? 'json' : 'human');
+  } else if (VALID_CLI_FORMATS.has(envDefaultFmt)) {
+    effectiveFormat = /** @type {'auto' | 'table' | 'compact' | 'json' | 'jsonl' | 'raw'} */ (envDefaultFmt);
+    outputMode = effectiveFormat === 'jsonl' ? 'jsonl' : (effectiveFormat === 'json' || effectiveFormat === 'raw' ? 'json' : 'human');
+  }
+
+  /**
+   * Format and emit a successful command payload respecting `--fields`,
+   * `--ids-only`/`--quiet`, `--format`, `--raw`, `--json`, `--jsonl`, and payload size guard.
+   *
+   * @param {unknown} data
+   * @param {{ operationId?: string; command?: string; customHuman?: (d: any) => string; jsonlAlreadyStarted?: boolean }} [meta]
+   */
+  function emitSuccessOutput(data, meta = {}) {
+    const projected = globalOpts.fields.length > 0 ? projectFields(data, globalOpts.fields) : data;
+    const sizeCheck = applyPayloadSizeGuard(projected, { maxBytes: globalOpts.maxOutputBytes });
+    const warnings = sizeCheck.exceeded && sizeCheck.warning ? [sizeCheck.warning] : [];
+
+    if (effectiveFormat === 'jsonl') {
+      if (!meta.jsonlAlreadyStarted) {
+        stdout.write(
+          formatJsonlEvent('started', {
+            ...(meta.operationId ? { operationId: meta.operationId } : {}),
+            ...(meta.command ? { command: meta.command } : {}),
+          }),
+        );
+      }
+      stdout.write(
+        formatJsonlEvent('result', {
+          ok: true,
+          ...(meta.operationId ? { operationId: meta.operationId } : {}),
+          ...(meta.command ? { command: meta.command } : {}),
+          data: projected,
+          ...(warnings.length > 0 ? { warnings } : {}),
+        }),
+      );
+      return;
+    }
+
+    if (effectiveFormat === 'raw') {
+      if (warnings.length > 0) stderr.write(`Warning: ${warnings.join(' ')}\n`);
+      stdout.write(formatRawJson(projected));
+      return;
+    }
+
+    if (effectiveFormat === 'json') {
+      stdout.write(
+        formatJsonSuccess(projected, {
+          operationId: meta.operationId,
+          command: meta.command,
+          ...(warnings.length > 0 ? { warnings } : {}),
+        }),
+      );
+      return;
+    }
+
+    if (effectiveFormat === 'ids') {
+      stdout.write(extractIds(projected));
+      return;
+    }
+
+    if (warnings.length > 0) {
+      stderr.write(`Warning: ${warnings.join(' ')}\n`);
+    }
+
+    if (effectiveFormat === 'table') {
+      stdout.write(formatTableResult(projected, meta));
+      return;
+    }
+
+    if (effectiveFormat === 'compact') {
+      stdout.write(formatCompactResult(projected, meta));
+      return;
+    }
+
+    // `auto` human mode: use custom human formatter when provided, table on TTY, compact otherwise.
+    if (typeof meta.customHuman === 'function') {
+      stdout.write(meta.customHuman(projected));
+    } else if (stdout && stdout.isTTY) {
+      stdout.write(formatTableResult(projected, meta));
+    } else {
+      stdout.write(formatCompactResult(projected, meta));
+    }
+  }
 
   // 1. `--version` or `pq version`
   if (globalOpts.version || (rest.length === 1 && rest[0] === 'version')) {
-    if (outputMode === 'json') {
-      stdout.write(formatJsonSuccess({ version }, { command: 'version' }));
-    } else if (outputMode === 'jsonl') {
-      stdout.write(formatJsonlEvent('started', { command: 'version' }));
-      stdout.write(formatJsonlEvent('result', { ok: true, command: 'version', data: { version } }));
+    if (outputMode === 'json' || outputMode === 'jsonl') {
+      emitSuccessOutput({ version }, { command: 'version' });
     } else {
       stdout.write(`${version}\n`);
     }
@@ -960,10 +1392,61 @@ async function runCli(argv, io = {}) {
     }
     if (positionalHelpTokens.length === 1) {
       const groupName = positionalHelpTokens[0];
+      if (groupName === 'setup') {
+        stdout.write(
+          [
+            'Usage: pq setup <path|shim> [options]',
+            '',
+            'Commands in "setup":',
+            '  path                   Inspect or update HKCU user PATH registration (--status|--add|--remove [--dir <dir>])',
+            '  shim                   Install or repair paired pq.cmd + POSIX pq bridge shims (--fix [--dir <dir>] [--force])',
+            '',
+          ].join('\n'),
+        );
+        return { exitCode: CLI_EXIT_CODES.OK, outputMode: 'help' };
+      }
+      if (groupName === 'session') {
+        stdout.write(
+          [
+            'Usage: pq session <status|use|clear|history> [options]',
+            '',
+            'Commands in "session":',
+            '  status                 Show current session context pointers (@paper/@note/@cat/@matrix) and lastPreview',
+            '  use <kind> <id>        Bind @paper, @note, @category, or @matrix pointer in the active session',
+            '  clear [target]         Clear paper, note, category, matrix, preview, or all pointers',
+            '  history [--limit N]    Show recent sanitized session command history (max 50)',
+            '',
+          ].join('\n'),
+        );
+        return { exitCode: CLI_EXIT_CODES.OK, outputMode: 'help' };
+      }
+      if (groupName === 'repl') {
+        stdout.write(
+          [
+            'Usage: pq repl [options]',
+            '',
+            'Start an interactive or piped stateful REPL reusing a warm PaperQuayKnowledgeService instance.',
+            '',
+            'Options:',
+            '  --session <name>       Named session isolation (default: default)',
+            '  --data-dir <dir>       Override PaperQuay data directory',
+            '  --allow-parallel       Inherit --allow-parallel for write commands in this session',
+            '  --format <mode>        Default output format (auto|table|compact|json|jsonl|raw)',
+            '  --fail-fast            Stop piped non-TTY batch execution on first non-zero exit code',
+            '',
+          ].join('\n'),
+        );
+        return { exitCode: CLI_EXIT_CODES.OK, outputMode: 'help' };
+      }
       const groupOps = catalog.list().filter((op) => op.cliMeta.path[0] === groupName);
       if (groupOps.length === 0) {
+        const allGroups = [...new Set([...catalog.list().map((op) => op.cliMeta.path[0]), 'setup', 'session', 'repl'])];
+        const suggestions = suggestClosest(groupName, allGroups, { maxResults: 3, maxDistance: 3 });
         const exitCode = emitErrorOutput(
-          createOperationError('UNKNOWN_GROUP', `Unknown command group: ${groupName}`, { group: groupName }),
+          createOperationError('UNKNOWN_GROUP', `Unknown command group: ${groupName}`, {
+            group: groupName,
+            ...(suggestions.length > 0 ? { suggestions } : {}),
+          }),
         );
         return { exitCode, outputMode };
       }
@@ -972,17 +1455,84 @@ async function runCli(argv, io = {}) {
     }
     const route = resolveOperationRoute(catalog, positionalHelpTokens[0], positionalHelpTokens[1]);
     if (!route) {
+      const candidates = listGroupActionNames(catalog, positionalHelpTokens[0]);
+      const suggestions = suggestClosest(positionalHelpTokens[1], candidates, { maxResults: 3, maxDistance: 3 })
+        .map((a) => `pq ${positionalHelpTokens[0]} ${a}`);
       const exitCode = emitErrorOutput(
         createOperationError(
           'UNKNOWN_COMMAND',
           `Unknown command: pq ${positionalHelpTokens[0]} ${positionalHelpTokens[1]}`,
-          { group: positionalHelpTokens[0], action: positionalHelpTokens[1] },
+          {
+            group: positionalHelpTokens[0],
+            action: positionalHelpTokens[1],
+            ...(suggestions.length > 0 ? { suggestions } : {}),
+          },
         ),
       );
       return { exitCode, outputMode };
     }
-    stdout.write(formatOperationHelp(route.operation));
+    stdout.write(
+      formatOperationHelp(route.operation, {
+        catalog,
+        presetInput: route.presetInput,
+        resolvedPath: route.resolvedPath,
+      }),
+    );
     return { exitCode: CLI_EXIT_CODES.OK, outputMode: 'help' };
+  }
+
+  // 2.5 Built-in `pq describe <group> <action>` / `pq schema <group> <action>` (100% static!)
+  if (rest[0] === 'describe' || rest[0] === 'schema') {
+    const targetTokens = rest.slice(1).filter((t) => !t.startsWith('-'));
+    if (targetTokens.length < 2) {
+      const exitCode = emitErrorOutput(
+        createOperationError(
+          'INVALID_ARGS',
+          `Usage: pq ${rest[0]} <group> <action> [--json]`,
+          { command: rest[0] },
+        ),
+        { command: rest[0] },
+      );
+      return { exitCode, outputMode };
+    }
+    const [targetGroup, targetAction] = targetTokens;
+    const knownGroupSet = new Set(catalog.list().map((op) => op.cliMeta.path[0]));
+    if (!knownGroupSet.has(targetGroup)) {
+      const suggestions = suggestClosest(targetGroup, [...knownGroupSet], { maxResults: 3, maxDistance: 3 });
+      const exitCode = emitErrorOutput(
+        createOperationError('UNKNOWN_GROUP', `Unknown command group "${targetGroup}". Run "pq --help" to list groups.`, {
+          group: targetGroup,
+          ...(suggestions.length > 0 ? { suggestions } : {}),
+        }),
+        { command: rest[0] },
+      );
+      return { exitCode, outputMode };
+    }
+    const route = resolveOperationRoute(catalog, targetGroup, targetAction);
+    if (!route) {
+      const suggestions = suggestClosest(targetAction, listGroupActionNames(catalog, targetGroup), { maxResults: 3, maxDistance: 3 })
+        .map((a) => `pq ${targetGroup} ${a}`);
+      const exitCode = emitErrorOutput(
+        createOperationError('UNKNOWN_COMMAND', `Unknown command "pq ${targetGroup} ${targetAction}".`, {
+          group: targetGroup,
+          action: targetAction,
+          ...(suggestions.length > 0 ? { suggestions } : {}),
+        }),
+        { command: rest[0] },
+      );
+      return { exitCode, outputMode };
+    }
+    const description = describeOperation(route.operation, {
+      catalog,
+      presetInput: route.presetInput,
+      resolvedPath: route.resolvedPath,
+    });
+    emitSuccessOutput(description, {
+      command: 'describe',
+      operationId: route.operation.operationId,
+      customHuman: (d) => formatDescribeHuman(d),
+    });
+    return { exitCode: CLI_EXIT_CODES.OK, outputMode };
   }
 
   // 3. Built-in `pq list-commands` (pure Catalog projection, zero secret/config reads)
@@ -991,6 +1541,8 @@ async function runCli(argv, io = {}) {
       let groupFilter = '';
       let readOnlyOnly = false;
       let writeOnly = false;
+      let withSchema = false;
+      let searchFilter = '';
       for (let i = 1; i < rest.length; i += 1) {
         const t = rest[i];
         if (t === '--group' && i + 1 < rest.length) {
@@ -998,6 +1550,13 @@ async function runCli(argv, io = {}) {
           i += 1;
         } else if (t.startsWith('--group=')) {
           groupFilter = t.slice('--group='.length);
+        } else if (t === '--search' && i + 1 < rest.length) {
+          searchFilter = rest[i + 1].trim().toLowerCase();
+          i += 1;
+        } else if (t.startsWith('--search=')) {
+          searchFilter = t.slice('--search='.length).trim().toLowerCase();
+        } else if (t === '--with-schema') {
+          withSchema = true;
         } else if (t === '--read-only') {
           readOnlyOnly = true;
         } else if (t === '--write-only') {
@@ -1015,30 +1574,164 @@ async function runCli(argv, io = {}) {
         .filter((op) => !groupFilter || op.cliMeta.path[0] === groupFilter)
         .filter((op) => !readOnlyOnly || op.readOnly)
         .filter((op) => !writeOnly || !op.readOnly)
-        .map((op) => ({
-          command: op.cliMeta.path.join(' '),
-          operationId: op.operationId,
-          mcpTool: op.mcpMeta.name,
-          domain: op.domain,
-          readOnly: op.readOnly,
-          writeClass: op.writeClass,
-          supportsJsonl: op.cliMeta.supportsJsonl,
-          summary: op.cliMeta.summary,
-        }))
+        .map((op) => {
+          const shorthands = getManageShorthandActions(op);
+          const groupPrefix = op.cliMeta.path[0];
+          const actionSuffix = op.cliMeta.path.slice(1).join(' ');
+          const expandedShorthands = shorthands.map((sh) => {
+            if (groupPrefix === 'graph' && actionSuffix === 'manage-relation') return `${groupPrefix} relation-${sh.shorthand}`;
+            if (groupPrefix === 'graph' && actionSuffix === 'manage-author-alias') return `${groupPrefix} alias-${sh.shorthand}`;
+            return sh.command || `${groupPrefix} ${sh.shorthand}`;
+          });
+          const baseEntry = {
+            command: op.cliMeta.path.join(' '),
+            operationId: op.operationId,
+            mcpTool: op.mcpMeta.name,
+            domain: op.domain,
+            readOnly: op.readOnly,
+            writeClass: op.writeClass,
+            supportsJsonl: op.cliMeta.supportsJsonl,
+            summary: op.cliMeta.summary,
+            ...(expandedShorthands.length > 0 ? { shorthands: expandedShorthands } : {}),
+            ...(withSchema ? { schema: describeOperation(op, { catalog }) } : {}),
+          };
+          return baseEntry;
+        })
+        .filter((entry) => {
+          if (!searchFilter) return true;
+          const haystack = `${entry.command} ${entry.operationId} ${entry.summary} ${(entry.shorthands || []).join(' ')}`.toLowerCase();
+          return haystack.includes(searchFilter);
+        })
         .sort((a, b) => (a.command < b.command ? -1 : a.command > b.command ? 1 : 0));
 
       const data = { count: entries.length, commands: entries };
-      if (outputMode === 'json') {
-        stdout.write(formatJsonSuccess(data, { command: 'list-commands' }));
-      } else if (outputMode === 'jsonl') {
-        stdout.write(formatJsonlEvent('started', { command: 'list-commands' }));
-        stdout.write(formatJsonlEvent('result', { ok: true, command: 'list-commands', data }));
-      } else {
-        stdout.write(formatHumanCommandList(entries));
-      }
+      emitSuccessOutput(data, {
+        command: 'list-commands',
+        customHuman: () => formatHumanCommandList(entries, { catalog }),
+      });
       return { exitCode: CLI_EXIT_CODES.OK, outputMode };
     } catch (error) {
       const exitCode = emitErrorOutput(error, { command: 'list-commands' });
+      return { exitCode, outputMode };
+    }
+  }
+
+  // 3.5 Built-in `pq doctor env` (pure PATH/shim/bundle diagnostics; zero service startup!)
+  if (rest[0] === 'doctor' && rest[1] === 'env') {
+    try {
+      const doctorEnvDiag = require('../shared/mcpClientDiagnostics.cjs');
+      const repoRoot = path.resolve(__dirname, '..', '..');
+      const envDiag = doctorEnvDiag.inspectCliEnvironment({
+        repoRoot,
+        appPath: repoRoot,
+        dataDir: globalOpts.dataDir || undefined,
+        expectedVersion: version,
+        env,
+      });
+      emitSuccessOutput(envDiag, { command: 'doctor env' });
+      return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+    } catch (error) {
+      const exitCode = emitErrorOutput(error, { command: 'doctor env' });
+      return { exitCode, outputMode };
+    }
+  }
+
+  // 3.6 Built-in `pq setup <path|shim>` (HKCU PATH & paired shim management)
+  if (rest[0] === 'setup') {
+    try {
+      const subAction = rest[1] || '';
+      const setupTokens = rest.slice(2);
+      const {
+        addInstallDirToUserPath,
+        fixCliEnvironment,
+        getUserPathStatus,
+        installPairedShims,
+        removeInstallDirFromUserPath,
+      } = require('./setupShim.cjs');
+
+      let targetDir = '';
+      let flagAdd = false;
+      let flagRemove = false;
+      let flagStatus = false;
+      let flagFix = false;
+      let flagForce = false;
+
+      for (let i = 0; i < setupTokens.length; i += 1) {
+        const t = setupTokens[i];
+        if (t === '--dir' && i + 1 < setupTokens.length) {
+          targetDir = setupTokens[i + 1];
+          i += 1;
+        } else if (t.startsWith('--dir=')) {
+          targetDir = t.slice('--dir='.length);
+        } else if (t === '--add') {
+          flagAdd = true;
+        } else if (t === '--remove') {
+          flagRemove = true;
+        } else if (t === '--status') {
+          flagStatus = true;
+        } else if (t === '--fix') {
+          flagFix = true;
+        } else if (t === '--force') {
+          flagForce = true;
+        } else {
+          throw createOperationError('INVALID_ARGS', `Unknown flag for pq setup ${subAction}: ${t}`, { flag: t });
+        }
+      }
+
+      const repoRoot = path.resolve(__dirname, '..', '..');
+      if (subAction === 'path') {
+        if (flagAdd && flagRemove) {
+          throw createOperationError('INVALID_ARGS', '--add and --remove are mutually exclusive');
+        }
+        let result;
+        if (flagAdd) {
+          if (!targetDir) {
+            throw createOperationError('INVALID_ARGS', 'pq setup path --add requires --dir <installDir>');
+          }
+          result = addInstallDirToUserPath({ installDir: path.resolve(targetDir) });
+        } else if (flagRemove) {
+          if (!targetDir) {
+            throw createOperationError('INVALID_ARGS', 'pq setup path --remove requires --dir <installDir>');
+          }
+          result = removeInstallDirFromUserPath({ installDir: path.resolve(targetDir) });
+        } else {
+          result = getUserPathStatus({
+            ...(targetDir ? { installDir: path.resolve(targetDir) } : {}),
+            env,
+          });
+        }
+        void flagStatus;
+        emitSuccessOutput(result, { command: 'setup path' });
+        return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+      }
+
+      if (subAction === 'shim') {
+        let result;
+        if (flagFix || !targetDir) {
+          result = fixCliEnvironment({
+            repoRoot,
+            appPath: repoRoot,
+            dataDir: globalOpts.dataDir || undefined,
+            expectedVersion: version,
+            env,
+            ...(targetDir ? { targetDir: path.resolve(targetDir) } : {}),
+            force: flagForce,
+          });
+        } else {
+          const cliEntry = path.join(repoRoot, 'bin', 'paperquay-cli.cjs');
+          result = installPairedShims({
+            targetDir: path.resolve(targetDir),
+            cliEntry,
+            force: flagForce,
+          });
+        }
+        emitSuccessOutput(result, { command: 'setup shim' });
+        return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+      }
+
+      throw createOperationError('INVALID_ARGS', 'Usage: pq setup <path|shim> [--status|--add|--remove|--fix] [--dir <dir>] [--force]');
+    } catch (error) {
+      const exitCode = emitErrorOutput(error, { command: `setup ${rest[1] || ''}`.trim() });
       return { exitCode, outputMode };
     }
   }
@@ -1062,6 +1755,195 @@ async function runCli(argv, io = {}) {
       ...(globalOpts.allowParallel ? { allowParallelWrite: true } : {}),
     });
     return ownedService;
+  }
+
+  /**
+   * Resolve dataDir for session persistence without needlessly booting SQLite.
+   * @param {any} [svc]
+   * @returns {string}
+   */
+  function resolveSessionDataDir(svc = null) {
+    if (globalOpts.dataDir) return path.resolve(globalOpts.dataDir);
+    if (svc && svc.appPaths && typeof svc.appPaths.dataDir === 'string' && svc.appPaths.dataDir) {
+      return path.resolve(svc.appPaths.dataDir);
+    }
+    if (env && typeof env.PAPERQUAY_DATA_DIR === 'string' && env.PAPERQUAY_DATA_DIR.trim()) {
+      return path.resolve(env.PAPERQUAY_DATA_DIR.trim());
+    }
+    return '';
+  }
+
+  const activeSessionName = globalOpts.session || String(env?.PQ_SESSION || '').trim() || 'default';
+
+  // 3.65 Built-in `pq session <status|use|clear|history>` (atomic `.cli-sessions/<name>.json`)
+  if (rest[0] === 'session') {
+    try {
+      const sessionMod = require('./sessionStore.cjs');
+      const subAction = rest[1] || 'status';
+      let dataDir = resolveSessionDataDir(io.service);
+      if (!dataDir) {
+        const svc = acquireService();
+        dataDir = resolveSessionDataDir(svc);
+      }
+
+      if (subAction === 'status') {
+        const sessionState = sessionMod.loadCliSession(dataDir, activeSessionName);
+        emitSuccessOutput(sessionState, { command: 'session status' });
+        return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+      }
+      if (subAction === 'use') {
+        const kind = rest[2] || '';
+        const id = rest[3] || '';
+        const label = rest[4] || null;
+        if (!kind || !id) {
+          throw createOperationError('INVALID_ARGS', 'Usage: pq session use <paper|note|category|matrix> <id> [label]');
+        }
+        const updated = sessionMod.setSessionPointer(dataDir, activeSessionName, /** @type {any} */ (kind), id, label);
+        emitSuccessOutput(updated, { command: 'session use' });
+        return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+      }
+      if (subAction === 'clear') {
+        const target = rest[2] || 'all';
+        const updated = sessionMod.clearSessionPointers(dataDir, activeSessionName, /** @type {any} */ (target));
+        emitSuccessOutput(updated, { command: 'session clear' });
+        return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+      }
+      if (subAction === 'history') {
+        let limit = 20;
+        const histTokens = rest.slice(2);
+        for (let i = 0; i < histTokens.length; i += 1) {
+          const t = histTokens[i];
+          if ((t === '--limit' || t === '-l') && i + 1 < histTokens.length) {
+            limit = parseNumberValue(histTokens[i + 1], true, 'limit');
+            i += 1;
+          } else if (t.startsWith('--limit=')) {
+            limit = parseNumberValue(t.slice('--limit='.length), true, 'limit');
+          } else {
+            throw createOperationError('INVALID_ARGS', `Unknown flag for pq session history: ${t}`, { flag: t });
+          }
+        }
+        const sessionState = sessionMod.loadCliSession(dataDir, activeSessionName);
+        const items = Array.isArray(sessionState.history) ? sessionState.history.slice(-Math.max(1, limit)) : [];
+        emitSuccessOutput({ sessionName: sessionState.sessionName, count: items.length, history: items }, { command: 'session history' });
+        return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+      }
+
+      throw createOperationError('INVALID_ARGS', 'Usage: pq session <status|use|clear|history>');
+    } catch (error) {
+      const exitCode = emitErrorOutput(error, { command: `session ${rest[1] || ''}`.trim() });
+      return { exitCode, outputMode };
+    } finally {
+      if (ownedService && typeof ownedService.close === 'function') {
+        try {
+          ownedService.close();
+        } catch {}
+        ownedService = null;
+      }
+    }
+  }
+
+  // 3.66 Built-in `pq repl` (warm-process interactive & piped batch REPL)
+  if (rest[0] === 'repl') {
+    try {
+      const replMod = require('./repl.cjs');
+      const replOutcome = await replMod.runRepl({
+        catalog,
+        service: io.service,
+        serviceFactory: io.serviceFactory,
+        dataDir: globalOpts.dataDir,
+        sessionName: activeSessionName,
+        allowParallel: globalOpts.allowParallel,
+        format: effectiveFormat === 'ids' ? 'compact' : effectiveFormat,
+        failFast: globalOpts.failFast,
+        version,
+        entryPath: io.entryPath,
+        stdin,
+        stdout,
+        stderr,
+        env,
+        runCli,
+      });
+      return { exitCode: replOutcome.exitCode, outputMode };
+    } catch (error) {
+      const exitCode = emitErrorOutput(error, { command: 'repl' });
+      return { exitCode, outputMode };
+    }
+  }
+
+  // 3.7 Built-in `pq job logs <jobId> [--tail N]` (D-CLI-1 persisted async job logs)
+  if (rest[0] === 'job' && rest[1] === 'logs') {
+    try {
+      const logTokens = rest.slice(2);
+      let jobId = '';
+      let tail = 50;
+      for (let i = 0; i < logTokens.length; i += 1) {
+        const t = logTokens[i];
+        if ((t === '--tail' || t === '-n') && i + 1 < logTokens.length) {
+          tail = parseNumberValue(logTokens[i + 1], true, 'tail');
+          i += 1;
+        } else if (t.startsWith('--tail=')) {
+          tail = parseNumberValue(t.slice('--tail='.length), true, 'tail');
+        } else if (t === '--job-id' && i + 1 < logTokens.length) {
+          jobId = logTokens[i + 1];
+          i += 1;
+        } else if (t.startsWith('--job-id=')) {
+          jobId = t.slice('--job-id='.length);
+        } else if (!t.startsWith('-') && !jobId) {
+          jobId = t;
+        } else {
+          throw createOperationError('INVALID_ARGS', `Unknown argument for pq job logs: ${t}`, { flag: t });
+        }
+      }
+      if (!jobId) {
+        throw createOperationError('INVALID_ARGS', 'Usage: pq job logs <jobId> [--tail 50]');
+      }
+      const svc = acquireService();
+      const resolvedDataDir = globalOpts.dataDir || svc?.appPaths?.dataDir || '';
+      const { readCliAsyncJobLogs } = require('../mcp/domains/indexJobs.cjs');
+      const logs = readCliAsyncJobLogs(resolvedDataDir, jobId, { tail });
+      emitSuccessOutput(logs, { command: 'job logs' });
+      return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+    } catch (error) {
+      const exitCode = emitErrorOutput(error, { command: 'job logs' });
+      return { exitCode, outputMode };
+    } finally {
+      if (ownedService && typeof ownedService.close === 'function') {
+        try {
+          ownedService.close();
+        } catch {}
+        ownedService = null;
+      }
+    }
+  }
+
+  // 3.8 Built-in `pq doctor` (no subcommand -> aggregate runtime + env)
+  if (rest[0] === 'doctor' && rest.length === 1) {
+    try {
+      const svc = acquireService();
+      const runtimeOp = catalog.getByCliPath(['doctor', 'runtime']);
+      const runtime = runtimeOp ? await catalog.execute(runtimeOp.operationId, { service: svc, transport: 'cli' }, {}) : null;
+      const doctorFullDiag = require('../shared/mcpClientDiagnostics.cjs');
+      const repoRoot = path.resolve(__dirname, '..', '..');
+      const cliEnv = doctorFullDiag.inspectCliEnvironment({
+        repoRoot,
+        appPath: repoRoot,
+        dataDir: globalOpts.dataDir || svc?.appPaths?.dataDir || undefined,
+        expectedVersion: version,
+        env,
+      });
+      emitSuccessOutput({ runtime, env: cliEnv }, { command: 'doctor' });
+      return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+    } catch (error) {
+      const exitCode = emitErrorOutput(error, { command: 'doctor' });
+      return { exitCode, outputMode };
+    } finally {
+      if (ownedService && typeof ownedService.close === 'function') {
+        try {
+          ownedService.close();
+        } catch {}
+        ownedService = null;
+      }
+    }
   }
 
   // 4. Built-in `pq capabilities`
@@ -1096,14 +1978,10 @@ async function runCli(argv, io = {}) {
         version,
       });
 
-      if (outputMode === 'json') {
-        stdout.write(formatJsonSuccess(capabilities, { command: 'capabilities' }));
-      } else if (outputMode === 'jsonl') {
-        stdout.write(formatJsonlEvent('started', { command: 'capabilities' }));
-        stdout.write(formatJsonlEvent('result', { ok: true, command: 'capabilities', data: capabilities }));
-      } else {
-        stdout.write(formatHumanCapabilities(capabilities));
-      }
+      emitSuccessOutput(capabilities, {
+        command: 'capabilities',
+        customHuman: (d) => formatHumanCapabilities(d),
+      });
       return { exitCode: CLI_EXIT_CODES.OK, outputMode };
     } catch (error) {
       const exitCode = emitErrorOutput(error, { command: 'capabilities' });
@@ -1113,6 +1991,7 @@ async function runCli(argv, io = {}) {
         try {
           ownedService.close();
         } catch {}
+        ownedService = null;
       }
     }
   }
@@ -1122,9 +2001,15 @@ async function runCli(argv, io = {}) {
   const action = rest[1];
   const knownGroups = new Set(catalog.list().map((op) => op.cliMeta.path[0]));
   if (!knownGroups.has(group)) {
+    const suggestions = suggestClosest(
+      group,
+      [...knownGroups, 'describe', 'list-commands', 'capabilities', 'setup'],
+      { maxResults: 3, maxDistance: 3 },
+    );
     const exitCode = emitErrorOutput(
       createOperationError('UNKNOWN_GROUP', `Unknown command group "${group}". Run "pq --help" to list groups.`, {
         group,
+        ...(suggestions.length > 0 ? { suggestions } : {}),
       }),
     );
     return { exitCode, outputMode };
@@ -1140,11 +2025,18 @@ async function runCli(argv, io = {}) {
 
   const route = resolveOperationRoute(catalog, group, action);
   if (!route) {
+    const candidates = listGroupActionNames(catalog, group);
+    const suggestions = suggestClosest(action, candidates, { maxResults: 3, maxDistance: 3 })
+      .map((a) => `pq ${group} ${a}`);
     const exitCode = emitErrorOutput(
       createOperationError(
         'UNKNOWN_COMMAND',
         `Unknown command "pq ${group} ${action}". Run "pq ${group} --help" to list actions.`,
-        { group, action },
+        {
+          group,
+          action,
+          ...(suggestions.length > 0 ? { suggestions } : {}),
+        },
       ),
     );
     return { exitCode, outputMode };
@@ -1152,21 +2044,188 @@ async function runCli(argv, io = {}) {
 
   const op = route.operation;
   const commandLabel = op.cliMeta.path.join(' ');
-  const opTokens = rest.slice(2);
+  const rawOpTokens = rest.slice(2);
+
+  // Extract CLI-only figure transport options (`--out <path>`, `--include-base64`)
+  // before schema validation so `read_paper_figure` never rejects them as unknown args.
+  const figureCliOpts = {
+    outPath: '',
+    includeBase64: false,
+  };
+  /** @type {string[]} */
+  let opTokens = rawOpTokens;
+  if (isMineruFigureOperation(op)) {
+    opTokens = [];
+    for (let i = 0; i < rawOpTokens.length; i += 1) {
+      const tok = rawOpTokens[i];
+      if (tok === '--') {
+        opTokens.push(...rawOpTokens.slice(i));
+        break;
+      }
+      if (tok === '--include-base64') {
+        figureCliOpts.includeBase64 = true;
+        continue;
+      }
+      if (tok.startsWith('--include-base64=')) {
+        try {
+          figureCliOpts.includeBase64 = parseBooleanValue(tok.slice('--include-base64='.length), 'include-base64');
+        } catch (error) {
+          const exitCode = emitErrorOutput(error, { operationId: op.operationId, command: commandLabel });
+          return { exitCode, outputMode };
+        }
+        continue;
+      }
+      if (tok === '--out' || tok === '-o') {
+        if (i + 1 >= rawOpTokens.length) {
+          const exitCode = emitErrorOutput(
+            createOperationError('INVALID_ARGS', `${tok} requires an output file path`, { flag: tok }),
+            { operationId: op.operationId, command: commandLabel },
+          );
+          return { exitCode, outputMode };
+        }
+        figureCliOpts.outPath = rawOpTokens[i + 1];
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith('--out=')) {
+        figureCliOpts.outPath = tok.slice('--out='.length);
+        continue;
+      }
+      opTokens.push(tok);
+    }
+  }
+
+  /** @type {string | null} */
+  let stdinText = null;
+  if (needsStdinForArgs(opTokens, globalOpts)) {
+    if (globalOpts.passwordStdin) {
+      const exitCode = emitErrorOutput(
+        createOperationError(
+          'INVALID_ARGS',
+          'Cannot read both --password-stdin and stdin JSON/IDs (-) in the same invocation.',
+          { command: commandLabel },
+        ),
+        { operationId: op.operationId, command: commandLabel },
+      );
+      return { exitCode, outputMode };
+    }
+    try {
+      stdinText = await readStreamUtf8(stdin);
+    } catch (error) {
+      const exitCode = emitErrorOutput(error, { operationId: op.operationId, command: commandLabel });
+      return { exitCode, outputMode };
+    }
+  }
+
+  // Expand `@paper`/`@note`/`@cat`/`@category`/`@matrix` aliases from session store if referenced.
+  const hasSessionAliasToken = opTokens.some((tok) =>
+    /^@(?:paper|note|cat|category|matrix)$/i.test(tok) ||
+    /= @(?:paper|note|cat|category|matrix)$/i.test(tok) ||
+    /=@(?:paper|note|cat|category|matrix)$/i.test(tok),
+  );
+  if (hasSessionAliasToken) {
+    try {
+      const sessionAliasMod = require('./sessionStore.cjs');
+      let aliasDataDir = resolveSessionDataDir(io.service);
+      if (!aliasDataDir) {
+        const svc = acquireService();
+        aliasDataDir = resolveSessionDataDir(svc);
+      }
+      const loadedSession = sessionAliasMod.loadCliSession(aliasDataDir, activeSessionName);
+      opTokens = sessionAliasMod.expandSessionAliasesInTokens(opTokens, loadedSession);
+    } catch (error) {
+      if (ownedService && typeof ownedService.close === 'function') {
+        try {
+          ownedService.close();
+        } catch {}
+        ownedService = null;
+      }
+      const exitCode = emitErrorOutput(error, { operationId: op.operationId, command: commandLabel });
+      return { exitCode, outputMode };
+    }
+  }
+
+  /** @type {Record<string, any>} */
+  let previewPreset = { ...route.presetInput };
+  if (globalOpts.fromPreview) {
+    try {
+      const previewSessionMod = require('./sessionStore.cjs');
+      let previewDataDir = resolveSessionDataDir(io.service);
+      if (!previewDataDir) {
+        const svc = acquireService();
+        previewDataDir = resolveSessionDataDir(svc);
+      }
+      const resolvedPreview = previewSessionMod.resolveSessionPreview(
+        previewDataDir,
+        activeSessionName,
+        globalOpts.fromPreview,
+      );
+      const opProps = isPlainObject(op.inputSchema?.properties) ? op.inputSchema.properties : {};
+      const mergedFromPreview = /** @type {Record<string, any>} */ ({});
+      if (isPlainObject(resolvedPreview.params)) {
+        for (const [k, v] of Object.entries(resolvedPreview.params)) {
+          if (Object.prototype.hasOwnProperty.call(opProps, k) && v !== undefined) {
+            mergedFromPreview[k] = v;
+          }
+        }
+      }
+      if (resolvedPreview.paperId && Object.prototype.hasOwnProperty.call(opProps, 'paperId')) {
+        mergedFromPreview.paperId = resolvedPreview.paperId;
+      }
+      if (Array.isArray(resolvedPreview.paperIds) && Object.prototype.hasOwnProperty.call(opProps, 'paperIds')) {
+        mergedFromPreview.paperIds = resolvedPreview.paperIds;
+      }
+      if (resolvedPreview.previewVersion && Object.prototype.hasOwnProperty.call(opProps, 'previewVersion')) {
+        mergedFromPreview.previewVersion = resolvedPreview.previewVersion;
+      }
+      if (resolvedPreview.planHash && Object.prototype.hasOwnProperty.call(opProps, 'planHash')) {
+        mergedFromPreview.planHash = resolvedPreview.planHash;
+      }
+      if (resolvedPreview.expectedUpdatedAt !== undefined && resolvedPreview.expectedUpdatedAt !== null && Object.prototype.hasOwnProperty.call(opProps, 'expectedUpdatedAt')) {
+        mergedFromPreview.expectedUpdatedAt = resolvedPreview.expectedUpdatedAt;
+      }
+      if (Object.prototype.hasOwnProperty.call(opProps, 'requestId') && !mergedFromPreview.requestId) {
+        mergedFromPreview.requestId = `cli-${crypto.randomUUID()}`;
+      }
+      previewPreset = { ...mergedFromPreview, ...route.presetInput };
+    } catch (error) {
+      if (ownedService && typeof ownedService.close === 'function') {
+        try {
+          ownedService.close();
+        } catch {}
+        ownedService = null;
+      }
+      const exitCode = emitErrorOutput(error, { operationId: op.operationId, command: commandLabel });
+      return { exitCode, outputMode };
+    }
+  }
 
   /** @type {Record<string, any>} */
   let inputPayload;
   try {
     inputPayload = parseOperationArgs(op, opTokens, {
       inputJson: globalOpts.inputJson,
-      presetInput: route.presetInput,
+      presetInput: previewPreset,
+      stdinText,
+      stdinIds: globalOpts.stdinIds,
     });
+    // Normalize ergonomic CLI action aliases on `attachment preview` (e.g. attach-translated -> attach-translation).
+    if (op.operationId === 'attachment.preview' && typeof inputPayload.action === 'string') {
+      const pdfAttMod = require('../mcp/domains/pdfAttachments.cjs');
+      inputPayload.action = pdfAttMod.normalizeAttachmentPreviewAction(inputPayload.action);
+    }
   } catch (error) {
+    if (ownedService && typeof ownedService.close === 'function') {
+      try {
+        ownedService.close();
+      } catch {}
+      ownedService = null;
+    }
     const exitCode = emitErrorOutput(error, { operationId: op.operationId, command: commandLabel });
     return { exitCode, outputMode };
   }
 
-  // 6. Backup export password handling (`--password-stdin` or hidden TTY prompt; NEVER argv)
+  // 6. Backup export pre-checks & password handling (`--password-stdin` or hidden TTY prompt; NEVER argv)
   /** @type {(() => string) | undefined} */
   let passwordProvider;
   if (globalOpts.passwordStdin && !isBackupExportOperation(op)) {
@@ -1183,6 +2242,21 @@ async function runCli(argv, io = {}) {
 
   if (isBackupExportOperation(op)) {
     try {
+      // Validate writability and destination syntax BEFORE consuming stdin or prompting TTY.
+      if (typeof inputPayload.destinationPath === 'string' && inputPayload.destinationPath.trim()) {
+        const dest = inputPayload.destinationPath.trim();
+        if (!path.isAbsolute(dest)) {
+          throw createOperationError('INVALID_DESTINATION', 'destinationPath must be an absolute path inside the allowed export directory.');
+        }
+        if (path.extname(dest).toLowerCase() !== '.pqbackup') {
+          throw createOperationError('INVALID_DESTINATION', 'Backup output file must end with .pqbackup.');
+        }
+      }
+      const precheckService = acquireService();
+      if (precheckService && typeof precheckService.assertWritable === 'function') {
+        precheckService.assertWritable(globalOpts.allowParallel, { writeClass: 'C' });
+      }
+
       const hasCredentialRef = typeof inputPayload.credentialRef === 'string' && inputPayload.credentialRef.trim().length > 0;
       if (globalOpts.passwordStdin) {
         const rawStdin = await readStreamUtf8(stdin);
@@ -1216,6 +2290,51 @@ async function runCli(argv, io = {}) {
         }
       }
     } catch (error) {
+      if (ownedService && typeof ownedService.close === 'function') {
+        try {
+          ownedService.close();
+        } catch {}
+        ownedService = null;
+      }
+      const exitCode = emitErrorOutput(error, { operationId: op.operationId, command: commandLabel });
+      return { exitCode, outputMode };
+    }
+  }
+
+  // 6.5 Detached CLI async job dispatch (D-CLI-1) for one-shot `--async` invocations
+  const { isDetachedAsyncOperation, spawnDetachedCliAsyncJob } = require('./asyncWorker.cjs');
+  if (inputPayload.async === true && isDetachedAsyncOperation(op.operationId) && !io.inRepl && (!io.service || typeof io.spawnDetachedAsyncJob === 'function')) {
+    try {
+      const validatedArgs = op.validator ? op.validator(inputPayload, { transport: 'cli' }) : inputPayload;
+      const precheckService = acquireService();
+      if (precheckService && typeof precheckService.assertWritable === 'function') {
+        precheckService.assertWritable(globalOpts.allowParallel, { writeClass: op.writeClass });
+      }
+      const resolvedDataDir = globalOpts.dataDir || precheckService?.appPaths?.dataDir || '';
+      if (ownedService && typeof ownedService.close === 'function') {
+        try {
+          ownedService.close();
+        } catch {}
+        ownedService = null;
+      }
+      const spawner = typeof io.spawnDetachedAsyncJob === 'function' ? io.spawnDetachedAsyncJob : spawnDetachedCliAsyncJob;
+      const spawned = spawner({
+        dataDir: resolvedDataDir,
+        operationId: op.operationId,
+        args: /** @type {Record<string, any>} */ (validatedArgs),
+        allowParallel: globalOpts.allowParallel,
+        entryPath: io.entryPath || path.resolve(__dirname, '..', '..', 'bin', 'paperquay-cli.cjs'),
+        env,
+      });
+      emitSuccessOutput(spawned, { operationId: op.operationId, command: commandLabel });
+      return { exitCode: CLI_EXIT_CODES.OK, outputMode };
+    } catch (error) {
+      if (ownedService && typeof ownedService.close === 'function') {
+        try {
+          ownedService.close();
+        } catch {}
+        ownedService = null;
+      }
       const exitCode = emitErrorOutput(error, { operationId: op.operationId, command: commandLabel });
       return { exitCode, outputMode };
     }
@@ -1268,10 +2387,33 @@ async function runCli(argv, io = {}) {
       registerLeaseReleaser: cancellation.registerLeaseReleaser,
       onProgress: (event) => {
         if (outputMode !== 'jsonl') return;
-        const payload = event && typeof event === 'object' && 'payload' in event
+        const rawPayload = event && typeof event === 'object' && 'payload' in event
           ? event.payload
           : event;
-        stdout.write(formatJsonlEvent('progress', payload));
+        const innerType = event && typeof event === 'object' && typeof event.type === 'string'
+          ? event.type
+          : 'progress';
+        const baseObj = isPlainObject(rawPayload) ? { ...rawPayload } : { value: rawPayload };
+        if (innerType === 'error') {
+          stdout.write(
+            formatJsonlEvent('progress', {
+              stage: 'item_error',
+              itemStatus: 'failed',
+              ...baseObj,
+            }),
+          );
+          return;
+        }
+        if (innerType === 'started' || innerType === 'result') {
+          stdout.write(
+            formatJsonlEvent('progress', {
+              stage: innerType,
+              ...baseObj,
+            }),
+          );
+          return;
+        }
+        stdout.write(formatJsonlEvent('progress', baseObj));
       },
     };
 
@@ -1320,25 +2462,82 @@ async function runCli(argv, io = {}) {
       );
     });
 
+    let finalResult = result;
+    if (isMineruFigureOperation(op) && isPlainObject(result)) {
+      const projected = { ...result };
+      const rawBase64 = typeof projected.base64 === 'string' ? projected.base64 : '';
+      const sourceAssetPath = typeof projected.assetPath === 'string' ? projected.assetPath : '';
+
+      if (figureCliOpts.outPath) {
+        const trimmedOut = figureCliOpts.outPath.trim();
+        if (!trimmedOut) {
+          throw createOperationError('INVALID_ARGS', '--out requires a non-empty destination file path', { flag: '--out' });
+        }
+        const resolvedOut = path.resolve(trimmedOut);
+        if (sourceAssetPath && fs.existsSync(sourceAssetPath)) {
+          fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+          fs.copyFileSync(sourceAssetPath, resolvedOut);
+          projected.exportedPath = resolvedOut;
+        } else if (rawBase64) {
+          fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+          fs.writeFileSync(resolvedOut, Buffer.from(rawBase64, 'base64'));
+          projected.exportedPath = resolvedOut;
+        } else {
+          throw createOperationError(
+            'FIGURE_IMAGE_UNAVAILABLE',
+            'Cannot export figure image with --out because no image binary is available for this block.',
+            { blockId: projected.blockId || null, paperId: projected.paperId || null },
+          );
+        }
+      }
+
+      if (rawBase64 && !figureCliOpts.includeBase64) {
+        delete projected.base64;
+        projected.base64Omitted = true;
+      }
+      finalResult = projected;
+    }
+
+    // Best-effort persist preview token to session store for `--from-preview last` continuation.
+    const postSessionDataDir = resolveSessionDataDir(activeService);
+    if (postSessionDataDir && isPlainObject(finalResult)) {
+      const isPreviewOp =
+        op.operationId === 'attachment.preview' ||
+        op.operationId === 'paper.preview_delete' ||
+        op.operationId === 'attachment.preview_normalize';
+      if (isPreviewOp && (finalResult.previewVersion || finalResult.planHash)) {
+        try {
+          const postSessionMod = require('./sessionStore.cjs');
+          const kind = op.operationId === 'attachment.preview'
+            ? 'attachment'
+            : (op.operationId === 'paper.preview_delete' ? 'delete' : 'normalize');
+          postSessionMod.recordSessionPreview(postSessionDataDir, activeSessionName, {
+            kind,
+            command: commandLabel,
+            ...(typeof inputPayload.paperId === 'string' ? { paperId: inputPayload.paperId } : {}),
+            ...(Array.isArray(inputPayload.paperIds) ? { paperIds: inputPayload.paperIds } : {}),
+            ...(typeof inputPayload.action === 'string' ? { action: inputPayload.action } : {}),
+            ...(typeof finalResult.previewVersion === 'string' ? { previewVersion: finalResult.previewVersion } : {}),
+            ...(typeof finalResult.planHash === 'string' ? { planHash: finalResult.planHash } : {}),
+            ...(finalResult.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: finalResult.expectedUpdatedAt } : {}),
+            params: inputPayload,
+          });
+        } catch {
+          // Best-effort session preview recording must never fail the command.
+        }
+      }
+    }
+
     await cancellation.finalize({
       service: ownedService,
       emitTerminal: () => {
         if (terminalEmitted) return;
         terminalEmitted = true;
-        if (outputMode === 'jsonl') {
-          stdout.write(
-            formatJsonlEvent('result', {
-              ok: true,
-              operationId: op.operationId,
-              command: commandLabel,
-              data: result,
-            }),
-          );
-        } else if (outputMode === 'json') {
-          stdout.write(formatJsonSuccess(result, { operationId: op.operationId, command: commandLabel }));
-        } else {
-          stdout.write(formatHumanResult(result, { operationId: op.operationId, command: commandLabel }));
-        }
+        emitSuccessOutput(finalResult, {
+          operationId: op.operationId,
+          command: commandLabel,
+          jsonlAlreadyStarted: true,
+        });
       },
     });
 

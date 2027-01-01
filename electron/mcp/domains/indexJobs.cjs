@@ -21,11 +21,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
-const { sanitizeErrorForExternal } = require('../../shared/mcpSecretGuard.cjs');
+const { sanitizeErrorForExternal, stripSensitiveMineruFields } = require('../../shared/mcpSecretGuard.cjs');
+const { isWithinRoot, safeRealpathSync } = require('../../shared/pathUtils.cjs');
+const { openSqliteWithTimeout, withTransaction } = require('../../backend/nodeSqlite.cjs');
 const { boundedInt, cleanString } = require('./shared.cjs');
 
 const MAX_RETAINED_JOBS = 100;
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
+const CLI_JOBS_DB_FILENAME = 'paperquay-jobs.sqlite';
+const CLI_ASYNC_JOB_HEARTBEAT_STALE_MS = 30_000;
+const DEFAULT_CANCEL_GRACE_MS = 3_000;
+const DEFAULT_CANCEL_POLL_MS = 150;
+const ACTIVE_JOB_PHASES = new Set(['queued', 'running', 'cancelling']);
+const TERMINAL_JOB_PHASES = new Set(['completed', 'cancelled', 'failed']);
 
 const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
   type: 'boolean',
@@ -648,33 +656,916 @@ function getActiveJobCount(service) {
 }
 
 /**
+ * Resolve the persistent SQLite job store path `<dataDir>/paperquay-jobs.sqlite`.
+ * @param {string | null | undefined} dataDir
+ * @returns {string}
+ */
+function resolveCliJobsDbPath(dataDir) {
+  const cleaned = cleanString(dataDir);
+  if (!cleaned) return '';
+  return path.join(path.resolve(cleaned), CLI_JOBS_DB_FILENAME);
+}
+
+/**
+ * Resolve the managed JSONL log path `<dataDir>/logs/cli-jobs/<jobId>.jsonl`.
+ * Rejects path traversal or invalid job IDs.
+ *
+ * @param {string | null | undefined} dataDir
+ * @param {string} jobId
+ * @returns {string}
+ */
+function resolveCliJobLogPath(dataDir, jobId) {
+  const cleanedDir = cleanString(dataDir);
+  const cleanedId = cleanString(jobId);
+  if (!cleanedDir) {
+    throw createOperationError('INVALID_ARGUMENT', 'dataDir is required');
+  }
+  if (!cleanedId || !/^[a-zA-Z0-9._-]+$/.test(cleanedId) || cleanedId.includes('..')) {
+    throw createOperationError('INVALID_ARGUMENT', `Invalid jobId: ${String(jobId ?? '')}`, { jobId: cleanedId });
+  }
+  const logsRoot = path.join(path.resolve(cleanedDir), 'logs', 'cli-jobs');
+  const resolved = path.join(logsRoot, `${cleanedId}.jsonl`);
+  if (!isWithinRoot(resolved, logsRoot)) {
+    throw createOperationError('INVALID_ARGUMENT', `Job log path escapes logs directory for ${cleanedId}`, { jobId: cleanedId });
+  }
+  return resolved;
+}
+
+/**
+ * Check whether an OS process ID is currently alive via `process.kill(pid, 0)`.
+ * Treats `EPERM` (exists but owned by another user/elevation) as alive.
+ *
+ * @param {unknown} pid
+ * @returns {boolean}
+ */
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isSafeInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (error) {
+    return /** @type {NodeJS.ErrnoException} */ (error)?.code === 'EPERM';
+  }
+}
+
+/**
+ * Idempotently ensure the persistent `cli_async_jobs` SQLite table exists.
+ * @param {any} db
+ */
+function ensureCliAsyncJobsSchema(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS cli_async_jobs (
+      job_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      operation_id TEXT NOT NULL,
+      pid INTEGER,
+      status TEXT NOT NULL,
+      phase TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      heartbeat_at INTEGER,
+      finished_at INTEGER,
+      total INTEGER NOT NULL DEFAULT 0,
+      completed INTEGER NOT NULL DEFAULT 0,
+      succeeded INTEGER NOT NULL DEFAULT 0,
+      skipped INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      cancelled INTEGER NOT NULL DEFAULT 0,
+      cancel_requested INTEGER NOT NULL DEFAULT 0,
+      log_path TEXT,
+      args_json TEXT,
+      metadata_json TEXT,
+      result_json TEXT,
+      error_json TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_cli_async_jobs_updated_at
+      ON cli_async_jobs (updated_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_cli_async_jobs_phase
+      ON cli_async_jobs (phase);
+  `);
+}
+
+/**
+ * Open `<dataDir>/paperquay-jobs.sqlite` safely.
+ * In `readonly` mode, returns `null` when the file does not yet exist without creating it.
+ * Caller MUST always `.close()` the returned DB in a `finally` block.
+ *
+ * @param {string | null | undefined} dataDir
+ * @param {{ readonly?: boolean }} [options]
+ * @returns {any | null}
+ */
+function openCliJobsDb(dataDir, { readonly = false } = {}) {
+  const dbPath = resolveCliJobsDbPath(dataDir);
+  if (!dbPath) return null;
+  if (readonly) {
+    if (!fs.existsSync(dbPath)) return null;
+    return openSqliteWithTimeout(dbPath, { readOnly: true });
+  }
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = openSqliteWithTimeout(dbPath);
+  try {
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    ensureCliAsyncJobsSchema(db);
+    return db;
+  } catch (error) {
+    try {
+      db.close();
+    } catch {}
+    throw error;
+  }
+}
+
+/**
+ * Safely parse a JSON text column.
+ * @param {unknown} raw
+ * @returns {any}
+ */
+function parseJsonColumn(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sanitize and serialize an arbitrary value for storage in SQLite.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function serializeSanitizedJson(value) {
+  if (value === undefined || value === null) return null;
+  return JSON.stringify(stripSensitiveMineruFields(value));
+}
+
+/**
+ * Map a raw SQLite `cli_async_jobs` row into a normalized snapshot with optional
+ * PID liveness (`process.kill(pid, 0)`) and heartbeat staleness (>30s) detection.
+ *
+ * @param {Record<string, any> | null | undefined} row
+ * @param {{
+ *   checkLiveness?: boolean;
+ *   nowMs?: number;
+ *   staleMs?: number;
+ *   includeArgs?: boolean;
+ * }} [options]
+ * @returns {Record<string, any> | null}
+ */
+function mapCliAsyncJobRow(row, options = {}) {
+  if (!row || typeof row !== 'object') return null;
+
+  const checkLiveness = options.checkLiveness !== false;
+  const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+  const staleMs = Number.isFinite(Number(options.staleMs)) && Number(options.staleMs) > 0
+    ? Number(options.staleMs)
+    : CLI_ASYNC_JOB_HEARTBEAT_STALE_MS;
+
+  const pid = Number.isSafeInteger(Number(row.pid)) && Number(row.pid) > 0 ? Number(row.pid) : null;
+  const rawPhase = cleanString(row.phase) || cleanString(row.status) || 'queued';
+  const createdAt = Number(row.created_at) || 0;
+  const updatedAt = Number(row.updated_at) || createdAt;
+  const heartbeatAt = row.heartbeat_at !== null && row.heartbeat_at !== undefined
+    ? Number(row.heartbeat_at)
+    : null;
+  const finishedAt = row.finished_at !== null && row.finished_at !== undefined
+    ? Number(row.finished_at)
+    : null;
+
+  const total = Math.max(0, Math.floor(Number(row.total) || 0));
+  const completed = Math.max(0, Math.floor(Number(row.completed) || 0));
+  const succeeded = Math.max(0, Math.floor(Number(row.succeeded) || 0));
+  const skipped = Math.max(0, Math.floor(Number(row.skipped) || 0));
+  const failed = Math.max(0, Math.floor(Number(row.failed) || 0));
+  const cancelled = Math.max(0, Math.floor(Number(row.cancelled) || 0));
+  const cancelRequested = Number(row.cancel_requested) === 1;
+
+  const metadata = parseJsonColumn(row.metadata_json);
+  const result = parseJsonColumn(row.result_json);
+  const parsedError = parseJsonColumn(row.error_json);
+
+  let effectivePhase = rawPhase;
+  let effectiveStatus = cleanString(row.status) || rawPhase;
+  let orphaned = false;
+  let heartbeatStale = false;
+  /** @type {boolean | null} */
+  let pidAlive = pid !== null ? isPidAlive(pid) : null;
+  let errorCode = cleanString(parsedError?.code) || null;
+  let errorMessage = cleanString(parsedError?.message) || null;
+
+  if (checkLiveness && ACTIVE_JOB_PHASES.has(rawPhase)) {
+    if (pid !== null && pidAlive === false) {
+      orphaned = true;
+      effectivePhase = 'failed';
+      effectiveStatus = 'orphaned';
+      errorCode = errorCode || 'JOB_ORPHANED';
+      errorMessage = errorMessage
+        || `Background worker process (PID ${pid}) is no longer running. Retry the command to resume or rerun.`;
+    } else if (rawPhase === 'running' || rawPhase === 'cancelling') {
+      const lastPulse = heartbeatAt && heartbeatAt > 0 ? heartbeatAt : updatedAt;
+      if (lastPulse > 0 && nowMs - lastPulse > staleMs) {
+        orphaned = true;
+        heartbeatStale = true;
+        effectivePhase = 'failed';
+        effectiveStatus = 'orphaned';
+        errorCode = errorCode || 'JOB_HEARTBEAT_STALE';
+        errorMessage = errorMessage
+          || `Background worker heartbeat is stale (> ${Math.round(staleMs / 1000)}s without updates). Retry the command to resume or rerun.`;
+      }
+    } else if (rawPhase === 'queued') {
+      const lastPulse = Math.max(createdAt, updatedAt, heartbeatAt || 0);
+      if (lastPulse > 0 && nowMs - lastPulse > staleMs) {
+        orphaned = true;
+        heartbeatStale = true;
+        effectivePhase = 'failed';
+        effectiveStatus = 'orphaned';
+        errorCode = errorCode || 'JOB_START_TIMEOUT';
+        errorMessage = errorMessage
+          || `Queued background worker did not start within ${Math.round(staleMs / 1000)}s. Retry the command to rerun.`;
+      }
+    }
+  }
+
+  const isRunning = effectivePhase === 'running' || effectivePhase === 'cancelling';
+  const runningCount = isRunning ? (total > completed ? 1 : 0) : 0;
+  const queuedCount = effectivePhase === 'queued'
+    ? total
+    : (isRunning ? Math.max(0, total - completed - runningCount) : 0);
+
+  /** @type {Record<string, any>} */
+  const snapshot = {
+    jobId: String(row.job_id),
+    kind: String(row.kind),
+    operationId: String(row.operation_id),
+    pid,
+    pidAlive,
+    persisted: true,
+    phase: effectivePhase,
+    status: effectiveStatus,
+    total,
+    completed,
+    queued: queuedCount,
+    running: runningCount,
+    succeeded,
+    skipped,
+    failed,
+    cancelled,
+    cancelRequested,
+    createdAt,
+    startedAt: createdAt,
+    updatedAt,
+    heartbeatAt,
+    finishedAt,
+    logPath: cleanString(row.log_path) || null,
+    ...(orphaned ? { orphaned: true } : {}),
+    ...(heartbeatStale ? { heartbeatStale: true } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+    ...(parsedError ? { error: parsedError } : {}),
+    ...(result !== null ? { result } : {}),
+    ...(metadata && typeof metadata === 'object' && Object.keys(metadata).length > 0 ? { metadata } : {}),
+  };
+
+  if (options.includeArgs) {
+    snapshot.args = parseJsonColumn(row.args_json) || {};
+  }
+
+  return snapshot;
+}
+
+/**
+ * Upsert a persistent CLI async job row into `<dataDir>/paperquay-jobs.sqlite`.
+ * Strictly uses `INSERT ... ON CONFLICT (job_id) DO UPDATE` (NEVER `INSERT OR REPLACE` per ADR-0001).
+ *
+ * @param {string} dataDir
+ * @param {{
+ *   jobId: string;
+ *   kind: string;
+ *   operationId: string;
+ *   pid?: number | null;
+ *   status?: string;
+ *   phase?: string;
+ *   createdAt?: number;
+ *   updatedAt?: number;
+ *   heartbeatAt?: number | null;
+ *   finishedAt?: number | null;
+ *   total?: number;
+ *   completed?: number;
+ *   succeeded?: number;
+ *   skipped?: number;
+ *   failed?: number;
+ *   cancelled?: number;
+ *   cancelRequested?: boolean;
+ *   logPath?: string | null;
+ *   args?: Record<string, any> | null;
+ *   metadata?: Record<string, any> | null;
+ *   result?: Record<string, any> | null;
+ *   error?: Record<string, any> | null;
+ * }} record
+ */
+function upsertCliAsyncJob(dataDir, record) {
+  const jobId = cleanString(record?.jobId);
+  if (!jobId) {
+    throw createOperationError('INVALID_ARGUMENT', 'jobId is required');
+  }
+  const kind = cleanString(record?.kind) || 'cli-async-job';
+  const operationId = cleanString(record?.operationId) || kind;
+  const phase = cleanString(record?.phase) || cleanString(record?.status) || 'queued';
+  const status = cleanString(record?.status) || phase;
+  const nowMs = Date.now();
+  const createdAt = Number.isFinite(Number(record?.createdAt)) ? Number(record.createdAt) : nowMs;
+  const updatedAt = Number.isFinite(Number(record?.updatedAt)) ? Number(record.updatedAt) : nowMs;
+  const heartbeatAt = record?.heartbeatAt !== undefined && record?.heartbeatAt !== null
+    ? Number(record.heartbeatAt)
+    : null;
+  const finishedAt = record?.finishedAt !== undefined && record?.finishedAt !== null
+    ? Number(record.finishedAt)
+    : null;
+  const pid = Number.isSafeInteger(Number(record?.pid)) && Number(record?.pid) > 0
+    ? Number(record.pid)
+    : null;
+  const total = Math.max(0, Math.floor(Number(record?.total) || 0));
+  const completed = Math.max(0, Math.floor(Number(record?.completed) || 0));
+  const succeeded = Math.max(0, Math.floor(Number(record?.succeeded) || 0));
+  const skipped = Math.max(0, Math.floor(Number(record?.skipped) || 0));
+  const failed = Math.max(0, Math.floor(Number(record?.failed) || 0));
+  const cancelled = Math.max(0, Math.floor(Number(record?.cancelled) || 0));
+  const cancelRequested = record?.cancelRequested === true ? 1 : 0;
+  const logPath = cleanString(record?.logPath) || null;
+  const argsJson = serializeSanitizedJson(record?.args);
+  const metadataJson = serializeSanitizedJson(record?.metadata);
+  const resultJson = serializeSanitizedJson(record?.result);
+  const errorJson = record?.error ? JSON.stringify(sanitizeErrorForExternal(record.error)) : null;
+
+  const db = openCliJobsDb(dataDir, { readonly: false });
+  if (!db) {
+    throw createOperationError('INVALID_ARGUMENT', 'dataDir is required for persistent CLI async jobs');
+  }
+  try {
+    const row = withTransaction(db, () => {
+      db.prepare(`
+        INSERT INTO cli_async_jobs (
+          job_id, kind, operation_id, pid, status, phase,
+          created_at, updated_at, heartbeat_at, finished_at,
+          total, completed, succeeded, skipped, failed, cancelled,
+          cancel_requested, log_path, args_json, metadata_json, result_json, error_json
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?
+        )
+        ON CONFLICT(job_id) DO UPDATE SET
+          kind = excluded.kind,
+          operation_id = excluded.operation_id,
+          pid = COALESCE(excluded.pid, cli_async_jobs.pid),
+          status = excluded.status,
+          phase = excluded.phase,
+          updated_at = excluded.updated_at,
+          heartbeat_at = COALESCE(excluded.heartbeat_at, cli_async_jobs.heartbeat_at),
+          finished_at = COALESCE(excluded.finished_at, cli_async_jobs.finished_at),
+          total = excluded.total,
+          completed = excluded.completed,
+          succeeded = excluded.succeeded,
+          skipped = excluded.skipped,
+          failed = excluded.failed,
+          cancelled = excluded.cancelled,
+          cancel_requested = MAX(cli_async_jobs.cancel_requested, excluded.cancel_requested),
+          log_path = COALESCE(excluded.log_path, cli_async_jobs.log_path),
+          args_json = COALESCE(excluded.args_json, cli_async_jobs.args_json),
+          metadata_json = COALESCE(excluded.metadata_json, cli_async_jobs.metadata_json),
+          result_json = COALESCE(excluded.result_json, cli_async_jobs.result_json),
+          error_json = COALESCE(excluded.error_json, cli_async_jobs.error_json)
+      `).run(
+        jobId, kind, operationId, pid, status, phase,
+        createdAt, updatedAt, heartbeatAt, finishedAt,
+        total, completed, succeeded, skipped, failed, cancelled,
+        cancelRequested, logPath, argsJson, metadataJson, resultJson, errorJson,
+      );
+      return db.prepare('SELECT * FROM cli_async_jobs WHERE job_id = ?').get(jobId);
+    });
+    return mapCliAsyncJobRow(row, { checkLiveness: false });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Partially update an existing persistent CLI async job row in `<dataDir>/paperquay-jobs.sqlite`.
+ *
+ * @param {string} dataDir
+ * @param {string} jobId
+ * @param {Record<string, any>} patch
+ */
+function updateCliAsyncJob(dataDir, jobId, patch = {}) {
+  const id = cleanString(jobId);
+  if (!id) {
+    throw createOperationError('INVALID_ARGUMENT', 'jobId is required');
+  }
+  const db = openCliJobsDb(dataDir, { readonly: false });
+  if (!db) return null;
+  try {
+    const row = withTransaction(db, () => {
+      const existing = db.prepare('SELECT * FROM cli_async_jobs WHERE job_id = ?').get(id);
+      if (!existing) return null;
+
+      /** @type {string[]} */
+      const sets = [];
+      /** @type {any[]} */
+      const params = [];
+
+      /** @param {string} col @param {any} val */
+      const pushSet = (col, val) => {
+        sets.push(`${col} = ?`);
+        params.push(val);
+      };
+
+      if (patch.pid !== undefined) {
+        const num = Number(patch.pid);
+        pushSet('pid', Number.isSafeInteger(num) && num > 0 ? num : null);
+      }
+      if (patch.phase !== undefined) pushSet('phase', cleanString(patch.phase) || existing.phase);
+      if (patch.status !== undefined) pushSet('status', cleanString(patch.status) || existing.status);
+      pushSet('updated_at', Number.isFinite(Number(patch.updatedAt)) ? Number(patch.updatedAt) : Date.now());
+      if (patch.heartbeatAt !== undefined) {
+        pushSet('heartbeat_at', patch.heartbeatAt === null ? null : Number(patch.heartbeatAt));
+      }
+      if (patch.finishedAt !== undefined) {
+        pushSet('finished_at', patch.finishedAt === null ? null : Number(patch.finishedAt));
+      }
+      for (const [prop, col] of [
+        ['total', 'total'],
+        ['completed', 'completed'],
+        ['succeeded', 'succeeded'],
+        ['skipped', 'skipped'],
+        ['failed', 'failed'],
+        ['cancelled', 'cancelled'],
+      ]) {
+        if (patch[prop] !== undefined) {
+          pushSet(col, Math.max(0, Math.floor(Number(patch[prop]) || 0)));
+        }
+      }
+      if (patch.cancelRequested !== undefined) {
+        pushSet('cancel_requested', patch.cancelRequested ? 1 : 0);
+      }
+      if (patch.logPath !== undefined) {
+        pushSet('log_path', cleanString(patch.logPath) || null);
+      }
+      if (patch.metadata !== undefined) {
+        pushSet('metadata_json', serializeSanitizedJson(patch.metadata));
+      }
+      if (patch.result !== undefined) {
+        pushSet('result_json', serializeSanitizedJson(patch.result));
+      }
+      if (patch.error !== undefined) {
+        pushSet('error_json', patch.error ? JSON.stringify(sanitizeErrorForExternal(patch.error)) : null);
+      }
+
+      params.push(id);
+      db.prepare(`UPDATE cli_async_jobs SET ${sets.join(', ')} WHERE job_id = ?`).run(...params);
+      return db.prepare('SELECT * FROM cli_async_jobs WHERE job_id = ?').get(id);
+    });
+    return mapCliAsyncJobRow(row, { checkLiveness: false });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Update heartbeat timestamp (and optionally PID) for a running CLI async worker.
+ *
+ * @param {string} dataDir
+ * @param {string} jobId
+ * @param {{ pid?: number; nowMs?: number }} [options]
+ * @returns {boolean}
+ */
+function touchCliAsyncJobHeartbeat(dataDir, jobId, options = {}) {
+  const id = cleanString(jobId);
+  if (!id) return false;
+  const db = openCliJobsDb(dataDir, { readonly: false });
+  if (!db) return false;
+  try {
+    const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+    const pid = Number.isSafeInteger(Number(options.pid)) && Number(options.pid) > 0
+      ? Number(options.pid)
+      : null;
+    const res = withTransaction(db, () => {
+      if (pid !== null) {
+        return db.prepare(`
+          UPDATE cli_async_jobs
+          SET heartbeat_at = ?, updated_at = ?, pid = COALESCE(pid, ?)
+          WHERE job_id = ?
+        `).run(nowMs, nowMs, pid, id);
+      }
+      return db.prepare(`
+        UPDATE cli_async_jobs
+        SET heartbeat_at = ?, updated_at = ?
+        WHERE job_id = ?
+      `).run(nowMs, nowMs, id);
+    });
+    return Number(res?.changes) > 0;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Check whether `cancel_requested = 1` has been persisted for `jobId` (read-only).
+ *
+ * @param {string} dataDir
+ * @param {string} jobId
+ * @returns {boolean}
+ */
+function isCliAsyncJobCancelRequested(dataDir, jobId) {
+  const id = cleanString(jobId);
+  if (!id) return false;
+  const db = openCliJobsDb(dataDir, { readonly: true });
+  if (!db) return false;
+  try {
+    const row = db.prepare('SELECT cancel_requested FROM cli_async_jobs WHERE job_id = ?').get(id);
+    return Boolean(row && Number(row.cancel_requested) === 1);
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Read a single persistent CLI async job from `<dataDir>/paperquay-jobs.sqlite` (strictly read-only).
+ *
+ * @param {string | null | undefined} dataDir
+ * @param {string} jobId
+ * @param {{ checkLiveness?: boolean; nowMs?: number; staleMs?: number; includeArgs?: boolean }} [options]
+ * @returns {Record<string, any> | null}
+ */
+function getCliAsyncJob(dataDir, jobId, options = {}) {
+  const id = cleanString(jobId);
+  if (!id) return null;
+  const db = openCliJobsDb(dataDir, { readonly: true });
+  if (!db) return null;
+  try {
+    const row = db.prepare('SELECT * FROM cli_async_jobs WHERE job_id = ?').get(id);
+    return mapCliAsyncJobRow(row, options);
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * List persistent CLI async jobs from `<dataDir>/paperquay-jobs.sqlite` (strictly read-only).
+ *
+ * @param {string | null | undefined} dataDir
+ * @param {{
+ *   kind?: string;
+ *   phase?: string;
+ *   limit?: number;
+ *   checkLiveness?: boolean;
+ *   nowMs?: number;
+ *   staleMs?: number;
+ * }} [options]
+ * @returns {Array<Record<string, any>>}
+ */
+function listCliAsyncJobs(dataDir, options = {}) {
+  const db = openCliJobsDb(dataDir, { readonly: true });
+  if (!db) return [];
+  try {
+    const kindFilter = cleanString(options.kind);
+    const phaseFilter = cleanString(options.phase);
+    const limit = boundedInt(options.limit, 20, 1, 100);
+
+    const rows = db.prepare(`
+      SELECT * FROM cli_async_jobs
+      ORDER BY created_at DESC, updated_at DESC
+      LIMIT 200
+    `).all();
+
+    /** @type {Array<Record<string, any>>} */
+    const mapped = [];
+    for (const row of rows) {
+      const item = mapCliAsyncJobRow(row, {
+        checkLiveness: options.checkLiveness,
+        nowMs: options.nowMs,
+        staleMs: options.staleMs,
+      });
+      if (!item) continue;
+      if (kindFilter && item.kind !== kindFilter) continue;
+      if (phaseFilter && item.phase !== phaseFilter) continue;
+      mapped.push(item);
+      if (mapped.length >= limit) break;
+    }
+    return mapped;
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Atomically request cancellation of a persisted CLI async job in SQLite.
+ * If the recorded worker PID is already dead, transitions the job directly to `cancelled`.
+ *
+ * @param {string} dataDir
+ * @param {string} jobId
+ * @returns {{
+ *   ok: true;
+ *   cancelled: boolean;
+ *   alreadyTerminal: boolean;
+ *   persisted: true;
+ *   job: Record<string, any>;
+ * } | null}
+ */
+function cancelCliAsyncJob(dataDir, jobId) {
+  const id = cleanString(jobId);
+  if (!id) {
+    throw createOperationError('INVALID_ARGUMENT', 'jobId is required');
+  }
+  const dbPath = resolveCliJobsDbPath(dataDir);
+  if (!dbPath || !fs.existsSync(dbPath)) return null;
+
+  const db = openCliJobsDb(dataDir, { readonly: false });
+  if (!db) return null;
+  try {
+    const outcome = withTransaction(db, () => {
+      const existing = db.prepare('SELECT * FROM cli_async_jobs WHERE job_id = ?').get(id);
+      if (!existing) return null;
+
+      const currentPhase = cleanString(existing.phase) || 'queued';
+      if (TERMINAL_JOB_PHASES.has(currentPhase)) {
+        return {
+          cancelled: false,
+          alreadyTerminal: true,
+          row: existing,
+        };
+      }
+
+      const nowMs = Date.now();
+      const pid = Number.isSafeInteger(Number(existing.pid)) && Number(existing.pid) > 0
+        ? Number(existing.pid)
+        : null;
+      const alive = pid !== null && isPidAlive(pid);
+      const nextPhase = alive ? 'cancelling' : 'cancelled';
+      const finishedAt = alive ? existing.finished_at : nowMs;
+
+      db.prepare(`
+        UPDATE cli_async_jobs
+        SET cancel_requested = 1,
+            phase = ?,
+            status = ?,
+            updated_at = ?,
+            finished_at = COALESCE(finished_at, ?)
+        WHERE job_id = ?
+      `).run(nextPhase, nextPhase, nowMs, finishedAt, id);
+
+      const updated = db.prepare('SELECT * FROM cli_async_jobs WHERE job_id = ?').get(id);
+      return {
+        cancelled: true,
+        alreadyTerminal: false,
+        row: updated,
+      };
+    });
+
+    if (!outcome) return null;
+    const job = mapCliAsyncJobRow(outcome.row, { checkLiveness: !outcome.alreadyTerminal });
+    return {
+      ok: true,
+      cancelled: outcome.cancelled,
+      alreadyTerminal: outcome.alreadyTerminal,
+      persisted: true,
+      job: /** @type {Record<string, any>} */ (job),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Request cancellation of a persisted CLI async job, wait up to `graceMs` (default 3000ms)
+ * for the detached worker to stop cleanly after seeing `cancel_requested = 1`, and send
+ * a gentle `SIGTERM` only if the worker PID is still alive after the grace window.
+ *
+ * @param {string} dataDir
+ * @param {string} jobId
+ * @param {{ graceMs?: number; pollIntervalMs?: number }} [options]
+ */
+async function cancelCliAsyncJobWithGrace(dataDir, jobId, options = {}) {
+  const result = cancelCliAsyncJob(dataDir, jobId);
+  if (!result) {
+    throw createOperationError('JOB_NOT_FOUND', `Background job not found: ${cleanString(jobId)}`, {
+      jobId: cleanString(jobId),
+    });
+  }
+  if (!result.cancelled) {
+    return result;
+  }
+
+  const pid = Number(result.job?.pid);
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || !isPidAlive(pid)) {
+    return result;
+  }
+
+  const graceMs = Number.isFinite(Number(options.graceMs)) && Number(options.graceMs) >= 0
+    ? Math.floor(Number(options.graceMs))
+    : DEFAULT_CANCEL_GRACE_MS;
+  const pollIntervalMs = Number.isFinite(Number(options.pollIntervalMs)) && Number(options.pollIntervalMs) > 0
+    ? Math.floor(Number(options.pollIntervalMs))
+    : DEFAULT_CANCEL_POLL_MS;
+
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, Math.min(pollIntervalMs, Math.max(10, deadline - Date.now())));
+      timer.unref?.();
+    });
+    const latest = getCliAsyncJob(dataDir, jobId, { checkLiveness: true });
+    if (!latest || TERMINAL_JOB_PHASES.has(latest.phase) || !isPidAlive(pid)) {
+      return {
+        ...result,
+        signalSent: false,
+        job: latest || result.job,
+      };
+    }
+  }
+
+  let signalSent = false;
+  if (isPidAlive(pid)) {
+    try {
+      process.kill(pid, 'SIGTERM');
+      signalSent = true;
+    } catch {}
+  }
+
+  const finalJob = getCliAsyncJob(dataDir, jobId, { checkLiveness: true }) || result.job;
+  return {
+    ...result,
+    signalSent,
+    job: finalJob,
+  };
+}
+
+/**
+ * Read the sanitized JSONL progress log tail for a CLI async job (`pq job logs <jobId> [--tail 50]`).
+ * Strictly read-only and verifies log path containment within `<dataDir>/logs/cli-jobs/`.
+ *
+ * @param {string} dataDir
+ * @param {string} jobId
+ * @param {{ tail?: number }} [options]
+ */
+function readCliAsyncJobLogs(dataDir, jobId, options = {}) {
+  const id = cleanString(jobId);
+  if (!id) {
+    throw createOperationError('INVALID_ARGUMENT', 'jobId is required');
+  }
+  const cleanedDataDir = cleanString(dataDir);
+  if (!cleanedDataDir) {
+    throw createOperationError('INVALID_ARGUMENT', 'dataDir is required');
+  }
+
+  const tail = boundedInt(options?.tail, 50, 1, 1000);
+  const logsRoot = path.join(path.resolve(cleanedDataDir), 'logs', 'cli-jobs');
+  const defaultLogPath = resolveCliJobLogPath(cleanedDataDir, id);
+
+  const job = getCliAsyncJob(cleanedDataDir, id, { checkLiveness: false });
+  let targetLogPath = defaultLogPath;
+  if (job?.logPath && path.isAbsolute(job.logPath) && isWithinRoot(path.resolve(job.logPath), logsRoot)) {
+    targetLogPath = path.resolve(job.logPath);
+  }
+
+  const logExists = fs.existsSync(targetLogPath);
+  if (!job && !logExists) {
+    throw createOperationError('JOB_NOT_FOUND', `Background job not found: ${id}`, { jobId: id });
+  }
+
+  if (!logExists) {
+    return {
+      jobId: id,
+      logPath: targetLogPath,
+      exists: false,
+      totalLines: 0,
+      returnedLines: 0,
+      truncated: false,
+      tail,
+      entries: [],
+      lines: [],
+    };
+  }
+
+  const lstat = fs.lstatSync(targetLogPath);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw createOperationError('UNSAFE_PATH', 'Job log file must be a regular non-symlink file.', { jobId: id });
+  }
+  const realLogsRoot = fs.existsSync(logsRoot) ? safeRealpathSync(logsRoot) : logsRoot;
+  const realLogPath = safeRealpathSync(targetLogPath);
+  if (!isWithinRoot(realLogPath, realLogsRoot)) {
+    throw createOperationError('UNSAFE_PATH', 'Resolved job log file escapes managed logs directory.', { jobId: id });
+  }
+
+  const rawText = fs.readFileSync(realLogPath, 'utf8');
+  const allLines = rawText.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const sliced = allLines.slice(-tail);
+  /** @type {Array<Record<string, any>>} */
+  const entries = [];
+  /** @type {string[]} */
+  const sanitizedLines = [];
+
+  for (const line of sliced) {
+    try {
+      const parsed = stripSensitiveMineruFields(JSON.parse(line));
+      entries.push(parsed && typeof parsed === 'object' ? parsed : { value: parsed });
+      sanitizedLines.push(JSON.stringify(parsed));
+    } catch {
+      const cleanedLine = /** @type {string} */ (stripSensitiveMineruFields(line));
+      entries.push({ raw: cleanedLine });
+      sanitizedLines.push(cleanedLine);
+    }
+  }
+
+  return {
+    jobId: id,
+    logPath: targetLogPath,
+    exists: true,
+    totalLines: allLines.length,
+    returnedLines: entries.length,
+    truncated: allLines.length > entries.length,
+    tail,
+    entries,
+    lines: sanitizedLines,
+  };
+}
+
+/**
  * Tool 1 (RO): `get_index_job_status`
  * Query status & per-paper progress of an async background job (by `jobId`) or list recent jobs.
+ * Merges in-process jobs with persistent cross-process SQLite CLI async jobs.
  *
  * @param {any} service
  * @param {Record<string, any>} [options]
  */
 function getIndexJobStatus(service, options = {}) {
   const manager = getJobManagerForService(service);
+  const dataDir = cleanString(service?.appPaths?.dataDir);
   const jobId = cleanString(options?.jobId);
   if (jobId) {
-    const job = manager.getJob(jobId);
-    if (!job) {
-      throw createOperationError('JOB_NOT_FOUND', `Background job not found: ${jobId}`, { jobId });
+    const inMemory = manager.getJob(jobId);
+    if (inMemory) {
+      return inMemory;
     }
-    return job;
+    if (dataDir) {
+      const persisted = getCliAsyncJob(dataDir, jobId, { checkLiveness: true });
+      if (persisted) {
+        return persisted;
+      }
+    }
+    throw createOperationError('JOB_NOT_FOUND', `Background job not found: ${jobId}`, { jobId });
   }
-  return manager.listJobs({
-    kind: cleanString(options?.kind) || undefined,
-    phase: cleanString(options?.phase) || undefined,
-    limit: options?.limit,
-  });
+
+  const kind = cleanString(options?.kind) || undefined;
+  const phase = cleanString(options?.phase) || undefined;
+  const limit = boundedInt(options?.limit, 20, 1, 100);
+
+  const memList = manager.listJobs({ kind, phase, limit: 100 });
+  const sqlList = dataDir
+    ? listCliAsyncJobs(dataDir, { kind, phase, limit: 100, checkLiveness: true })
+    : [];
+
+  if (sqlList.length === 0) {
+    return {
+      total: memList.total,
+      activeCount: memList.activeCount,
+      jobs: memList.jobs.slice(0, limit),
+    };
+  }
+
+  /** @type {Map<string, Record<string, any>>} */
+  const mergedById = new Map();
+  for (const job of sqlList) {
+    mergedById.set(job.jobId, job);
+  }
+  for (const job of memList.jobs) {
+    mergedById.set(job.jobId, job);
+  }
+
+  const merged = [...mergedById.values()].sort((a, b) => (Number(b.startedAt) || 0) - (Number(a.startedAt) || 0));
+  const activeCount = merged.filter((r) => ACTIVE_JOB_PHASES.has(r.phase)).length;
+
+  return {
+    total: merged.length,
+    activeCount,
+    jobs: merged.slice(0, limit),
+  };
 }
 
 /**
  * Tool 2 (W · Class A): `cancel_index_job`
- * Abort an active background job cleanly via `AbortController`, settling in-flight
- * short transactions and preserving completed per-paper results.
+ * Abort an active background job cleanly via `AbortController` (in-process) or via
+ * SQLite `cancel_requested = 1` (cross-process detached CLI worker), preserving
+ * completed per-paper results and releasing cross-process leases.
  *
  * @param {any} service
  * @param {Record<string, any>} [options]
@@ -687,7 +1578,18 @@ function cancelIndexJob(service, options = {}) {
   if (!jobId) {
     throw createOperationError('INVALID_ARGUMENT', 'jobId is required');
   }
-  return getJobManagerForService(service).cancelJob(jobId);
+  const manager = getJobManagerForService(service);
+  if (manager.getJob(jobId)) {
+    return manager.cancelJob(jobId);
+  }
+  const dataDir = cleanString(service?.appPaths?.dataDir);
+  if (dataDir) {
+    const persistedResult = cancelCliAsyncJob(dataDir, jobId);
+    if (persistedResult) {
+      return persistedResult;
+    }
+  }
+  throw createOperationError('JOB_NOT_FOUND', `Background job not found: ${jobId}`, { jobId });
 }
 
 /**
@@ -759,7 +1661,7 @@ const CANCEL_INDEX_JOB_SCHEMA = {
 
 const INDEX_JOBS_OPERATION_DEFINITIONS = Object.freeze([
   defineOperation({
-    operationId: 'jobs.get_status',
+    operationId: 'job.status',
     domain: 'indexJobs',
     readOnly: true,
     writeClass: 'read',
@@ -784,7 +1686,7 @@ const INDEX_JOBS_OPERATION_DEFINITIONS = Object.freeze([
     handler: (ctx, input) => getIndexJobStatus(ctx.service, /** @type {Record<string, any>} */ (input || {})),
   }),
   defineOperation({
-    operationId: 'jobs.cancel',
+    operationId: 'job.cancel',
     domain: 'indexJobs',
     readOnly: false,
     writeClass: 'A',
@@ -834,17 +1736,32 @@ const INDEX_JOBS_TOOL_DEFINITIONS = Object.freeze([
 
 module.exports = {
   CANCEL_INDEX_JOB_SCHEMA,
+  CLI_ASYNC_JOB_HEARTBEAT_STALE_MS,
+  CLI_JOBS_DB_FILENAME,
   DEFAULT_DRAIN_TIMEOUT_MS,
   GET_INDEX_JOB_STATUS_SCHEMA,
   INDEX_JOBS_OPERATION_DEFINITIONS,
   INDEX_JOBS_TOOL_DEFINITIONS,
+  cancelCliAsyncJob,
+  cancelCliAsyncJobWithGrace,
   cancelIndexJob,
   createJobManager,
   drainBackgroundWork,
+  ensureCliAsyncJobsSchema,
   getActiveJobCount,
+  getCliAsyncJob,
   getIndexJobStatus,
   getJobManagerForService,
   isBackupRestorePending,
+  isCliAsyncJobCancelRequested,
+  isPidAlive,
+  listCliAsyncJobs,
+  readCliAsyncJobLogs,
+  resolveCliJobLogPath,
+  resolveCliJobsDbPath,
   startAsyncJob,
+  touchCliAsyncJobHeartbeat,
+  updateCliAsyncJob,
+  upsertCliAsyncJob,
   waitForIndexJob,
 };

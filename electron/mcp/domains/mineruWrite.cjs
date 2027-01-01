@@ -22,7 +22,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { buildMineruCachePaths } = require('../../../src/shared/mineruCachePaths.cjs');
-const { createOperationError, defineOperation } = require('../../core/operationCatalog.cjs');
+const { createOperationError, createProgressEvent, defineOperation } = require('../../core/operationCatalog.cjs');
 const { safeRealpathSync } = require('../../shared/pathUtils.cjs');
 const {
   sanitizeErrorForExternal,
@@ -826,6 +826,13 @@ async function triggerMineruParse(service, options = {}, ctx = {}) {
   }
 
   const signal = ctx?.signal ?? options.signal;
+  /** @param {Record<string, unknown>} payload */
+  const emitProgress = (payload) => {
+    if (typeof ctx?.onProgress !== 'function') return;
+    try {
+      ctx.onProgress(createProgressEvent('progress', stripSensitiveMineruFields(payload)));
+    } catch {}
+  };
   /** @type {Array<Record<string, any>>} */
   const results = [];
   let succeeded = 0;
@@ -838,13 +845,30 @@ async function triggerMineruParse(service, options = {}, ctx = {}) {
     const paperId = candidatePaperIds[i];
     if (haltedByRestore || signal?.aborted) {
       cancelled += 1;
+      const reason = haltedByRestore ? 'BACKUP_RESTORE_PENDING' : 'CANCELLED';
       results.push({
         paperId,
         status: 'cancelled',
-        reason: haltedByRestore ? 'BACKUP_RESTORE_PENDING' : 'CANCELLED',
+        reason,
+      });
+      emitProgress({
+        completed: i + 1,
+        total: candidatePaperIds.length,
+        currentId: paperId,
+        stage: 'mineru-parse',
+        status: 'cancelled',
+        reason,
       });
       continue;
     }
+
+    emitProgress({
+      completed: i,
+      total: candidatePaperIds.length,
+      currentId: paperId,
+      stage: 'mineru-parse',
+      status: 'running',
+    });
 
     const itemRes = await executeSinglePaperMineruParse({
       service,
@@ -872,6 +896,15 @@ async function triggerMineruParse(service, options = {}, ctx = {}) {
     else failed += 1;
 
     results.push(cleanRes);
+    emitProgress({
+      completed: i + 1,
+      total: candidatePaperIds.length,
+      currentId: paperId,
+      stage: 'mineru-parse',
+      status: cleanRes.status,
+      ...(cleanRes.errorCode ? { errorCode: cleanRes.errorCode } : {}),
+      ...(cleanRes.reason ? { reason: cleanRes.reason } : {}),
+    });
   }
 
   return stripSensitiveMineruFields({
@@ -1049,7 +1082,7 @@ const CALIBRATE_MINERU_STATUS_SCHEMA = {
 
 const MINERU_WRITE_OPERATION_DEFINITIONS = Object.freeze([
   defineOperation({
-    operationId: 'mineru.trigger_parse',
+    operationId: 'mineru.parse',
     domain: 'mineruWrite',
     readOnly: false,
     writeClass: 'A',
@@ -1074,7 +1107,7 @@ const MINERU_WRITE_OPERATION_DEFINITIONS = Object.freeze([
     handler: (ctx, input) => triggerMineruParse(ctx.service, /** @type {Record<string, any>} */ (input || {}), ctx),
   }),
   defineOperation({
-    operationId: 'mineru.calibrate_status',
+    operationId: 'mineru.calibrate',
     domain: 'mineruWrite',
     readOnly: false,
     writeClass: 'A',

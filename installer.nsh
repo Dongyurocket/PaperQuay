@@ -116,7 +116,7 @@
       ${NSD_Uncheck} $pqCliPathCheckbox
     ${endIf}
 
-    ${NSD_CreateLabel} 12u 32u 92% 42u "勾选后可在新打开的终端中直接运行 pq 命令（仅修改当前用户 HKCU\Environment\Path，并广播 WM_SETTINGCHANGE）。卸载 PaperQuay 时仅精确移除本安装器添加的路径片段，绝不覆盖您后来新增的 PATH 条目。"
+    ${NSD_CreateLabel} 12u 32u 92% 54u "勾选后可在新打开的终端中直接运行 pq 命令（仅修改当前用户 HKCU\Environment\Path，并广播 WM_SETTINGCHANGE）。安装后也可随时在桌面端「设置 -> MCP 服务与 CLI」中一键开关 PATH 或修复双垫片，或在终端运行 pq doctor env 排查 PATH 遮蔽。卸载 PaperQuay 时仅精确移除本安装器添加的路径片段，绝不覆盖您后来新增的 PATH 条目。"
     Pop $0
 
     nsDialogs::Show
@@ -171,6 +171,9 @@
       WriteRegStr HKCU "Software\PaperQuay" "CliPathEntry" "$INSTDIR"
       ; 广播 WM_SETTINGCHANGE，通知资源管理器与新终端刷新当前用户环境变量。
       SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
+      DetailPrint "已将 PaperQuay CLI (pq) 路径写入当前用户 PATH。"
+    ${else}
+      DetailPrint "警告：写入当前用户 HKCU PATH 失败（PowerShell 退出码 $R0）。安装完成后可在「设置 -> MCP 服务与 CLI」中一键开启，或运行 pq doctor env 检查环境。"
     ${endIf}
 
     System::Call 'kernel32::SetEnvironmentVariable(t "PAPERQUAY_CLI_PATH_DIR", i 0)'
@@ -196,6 +199,9 @@
       ; 仅从 HKCU\Environment\Path 精确删除自身片段，绝不覆盖用户后来新增的 PATH 条目。
       nsExec::Exec `"$1" -NoProfile -NonInteractive -C "$$target = ($$env:PAPERQUAY_CLI_PATH_DIR).Trim().TrimEnd('\'); if (-not $$target) { exit 0 }; $$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $$true); if (-not $$k) { exit 0 }; try { $$cur = [string]$$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$kept = @($$cur -split ';' | ? { $$s = $$_.Trim(); $$s -ne '' -and ($$s.TrimEnd('\') -ine $$target) }); $$k.SetValue('Path', ($$kept -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString) } finally { $$k.Close() }"`
       Pop $R0
+      ${if} $R0 != 0
+        DetailPrint "警告：从当前用户 HKCU PATH 移除 PaperQuay 路径失败（PowerShell 退出码 $R0）。"
+      ${endIf}
 
       DeleteRegValue HKCU "Software\PaperQuay" "CliPathEntry"
       SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
