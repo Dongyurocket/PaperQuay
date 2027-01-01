@@ -23,12 +23,12 @@
   <a href="#features">Features</a> |
   <a href="#recent-updates">Recent Updates</a> |
   <a href="#download-and-install">Download</a> |
-  <a href="#mcp-and-external-agents">MCP</a> |
+  <a href="#mcp-and-external-agents">MCP &amp; CLI</a> |
   <a href="#local-development">Development</a> |
   <a href="./CHANGELOG.md">Changelog</a>
 </p>
 
-> **About this repository**: maintained by [@Dongyurocket](https://github.com/Dongyurocket) under `AGPL-3.0-only`. It focuses on structured parsing & typography cleanup, full-text/table translation & RetainPDF integration, adaptive multi-round Q&A & research modes, local RAG, knowledge graphs, PDF filename normalization, an MCP server with companion skills, and selective Zotero sync.
+> **About this repository**: maintained by [@Dongyurocket](https://github.com/Dongyurocket) under `AGPL-3.0-only`. It focuses on structured parsing & typography cleanup, full-text/table translation & RetainPDF integration, adaptive multi-round Q&A & research modes, local RAG, knowledge graphs, PDF filename normalization, a unified MCP server & Agent-Native `pq` CLI (105 operations + 6 companion skills), and selective Zotero sync.
 
 <p align="center">
   <img src="./docs/assets/readme-hero.svg" alt="PaperQuay feature overview" width="920">
@@ -47,7 +47,7 @@ PaperQuay is built for graduate students, researchers, and anyone who reads many
 | Notes lose their source context | Notes, tags, wiki links, and excerpt anchors stay local and jump right back to PDF locations |
 | Screening many papers is slow | Generate cached structured overviews and run cross-paper Q&A or built-in research modes |
 | Model choice is limited | Connect any OpenAI-compatible endpoint, model, and parameters |
-| Library upkeep is manual | External agents batch-fill metadata, tags, categories, and clean filenames via MCP with previews and read-back |
+| Library upkeep is manual | External agents batch-index, parse, fill metadata, tag, categorize, and clean filenames via `pq` CLI or MCP with previews and read-back |
 
 <p align="center">
   <img src="./docs/assets/main.png" alt="PaperQuay library and details panel" width="1200">
@@ -94,18 +94,12 @@ See the [User Manual (Chinese)](./docs/USER_MANUAL.zh-CN.md) for step-by-step gu
 
 ## Recent Updates
 
-- **v0.13.4** fixes translated PDFs still showing “Language pending” after you set their language. The open reader and comparison pane update the selected attachment’s label and preserve unsaved form input.
-
-- **v0.13.3** updates the Windows updater's `semver` dependency to fix a denial-of-service vulnerability.
-
-- **v0.13.2** brings abstracts and summaries to the top of the paper inspector, combines PDF selection actions, and shows the input and scope for each research mode. Deleting a record keeps its files by default. Metadata and category edits are saved together.
-
-- **v0.6.22**: Reader pane, library column, and floating Q&A drags now use frame-coalesced clip/transform previews with a single release commit; PDF/block fitting, streaming and offscreen chat rendering, and graph preference persistence were optimized alongside.
-- **v0.6.16**: Added the domain glossary (`GLOSSARY.md`), 6 architecture decision records (ADRs), version-sync & contract ratchet tests, 100% `checkJs` coverage across JS/MJS targets, and a repeatable desktop verification suite.
-- **v0.6.15**: Refined trigger routing and progressive-disclosure reference packs across all 5 companion Agent Skills and locked 100% contract-test coverage for all 46 MCP tools.
-- **v0.6.14**: Shipped PDF (including translated PDF) filename normalization and safe regex cleanup with live preview, atomic rename, one-click undo, reader dual-pane hot-sync, and companion MCP tools.
-- **v0.6.11–v0.6.13**: Completed a 30-item comprehensive audit hardening path/Zotero/backup boundaries and Electron Fuses, upgraded core dependencies to 0 high/critical production vulnerabilities, and resolved CI and accessibility issues.
-- **v0.6.7–v0.6.10**: Added library quality tiering and Smart Views, institution-perspective Knowledge Graph & layout degeneracy recovery, concurrent batch AI visual block repair, one-click sidebar research-mode guidance, and nested-list math rendering fixes.
+- **v0.15.0**: Upgraded `pq` CLI to **Agent-Native CLI v2**—lazy cold start, 12/12 real streaming `--jsonl`, cross-process detached `--async` jobs (`pq job status/logs/cancel`), 100% static `pq describe --json`, output/pipeline controls (`--format`, `--fields`, `--ids-only`, `--input-json -`, `--stdin-ids`), stateful `pq session` and warm `pq repl`, `--from-preview last`, Windows PATH shadowing diagnostics & paired-shim repair (`pq doctor env`, `pq setup shim --fix`, and Settings UI controls), 6 CLI-First companion skills (including the new `paperquay-cli` entrypoint), and a 4-layer real-backend CLI test gate.
+- **v0.14.3**: Added automatic `RetainPDF Lite` discovery and launch alongside 5 integration reliability fixes (re-translation conflict resolution, response-body timeouts, atomic PDF header verification, cancel guards, and stage-action binding).
+- **v0.14.2**: Fixed immediate indexing after re-enabling a paper in the local knowledge base and resolved 25 full-stack state-sync, stale-cache, and concurrency consistency issues across the desktop app and MCP.
+- **v0.14.0–v0.14.1**: Fixed library-wide automatic/batch MinerU parsing and overviews, extracted a shared pure-Node two-stage RAG indexing engine (`lexical-only` + cross-process leases), unified external agents onto a **single-core dual full-surface catalog (105 MCP tools + `pq` CLI)**, and bundled skills with one-click Settings sync (`.bak` backups before write).
+- **v0.13.5–v0.13.7**: Added default translated-PDF language rules (`zh-CN`), `npm run test:quick`, extended Windows backup-restore handle retry windows, graph relation file retry guards, and local release preflight checks.
+- **v0.13.2–v0.13.4**: Reorganized the paper inspector, unified PDF selection actions, fixed live translated-PDF language badges and Windows updater `semver` vulnerability; deleting records keeps local files by default.
 
 See [CHANGELOG.md](./CHANGELOG.md) for the full history and [Releases](https://github.com/Dongyurocket/PaperQuay/releases) for installers.
 
@@ -131,22 +125,40 @@ Optional external services: OpenAI-compatible API (translation, overviews, Q&A, 
 
 ## MCP and External Agents
 
-PaperQuay ships an MCP stdio server (`2025-06-18` / `2025-03-26` / `2024-11-05` negotiation with standard tool `annotations`), letting external agents work directly with local SQLite data. It currently exposes **46 tools (28 read-only, 18 write)**, **4 MCP Resources**, and **7 MCP Prompts**.
+PaperQuay exposes two full-coverage external interfaces from a **single-core Operation Catalog**: **Agent-Native `pq` CLI v2** and an **MCP stdio server** (`2025-06-18` / `2025-03-26` / `2024-11-05` negotiation, `structuredContent`, and standard tool `annotations`), letting external agents work directly with local SQLite data. It currently exposes **105 operations (52 read-only, 53 write)**, **5 MCP Resources**, and **7 MCP Prompts**, with `PAPERQUAY_MCP_PROFILE=full|core` (`core` trims MCP to 21 high-frequency tools).
 
 | Category | Scope | Capabilities |
 | --- | --- | --- |
-| Read-only search | 25 tools | Library overview, paper/note/annotation/Q&A search, paginated & anchored content reads, figure inspection, citation export, graph analysis, delete/rename previews |
-| Zotero sync | 3 read + 1 write | Browse collections & items, preview sync deltas, selective import |
-| Library & graph writes | 11 tools | Import PDFs, batch-update metadata/tags/tiers/categories/RAG state, custom graph relations, translated PDFs, filename normalization |
-| Note maintenance | 6 tools | Create/update/delete notes & folders, distill Q&A sessions directly into anchored notes |
-| Resources / Prompts | 4 resources + 7 prompts | Library overview, notes charter, paper briefs & outlines; built-in prompts for X-ray reading, paper cards, synthesis, audits, and lineage graphs |
+| Read-only search, figures & diagnostics | 52 read-only ops | Library overview, paper/note/annotation/bookmark/Q&A search, hybrid search (optional `rerank`), content & figure reads, long-document overviews & estimates, comparison matrices, graph analysis, Zotero previews, storage/duplicate/runtime diagnostics, and delete/attachment/rename/index previews |
+| Indexing, parsing & asset writes | 38 write ops | Batch PDF import, two-stage RAG indexing/clearing, MinerU parsing & calibration, async job cancellation, long-document overview generation/export, full attachment lifecycle (original/translated/version/supplementary), PDF filename normalization, storage reclaim, duplicate merge, reference extraction, non-secret settings, and zero-secret encrypted backup export |
+| Notes, graph, annotations & Zotero writes | 15 write ops | Note/folder CRUD, trash restore, note index rebuild, `noteStore` anchor-safe annotations & bookmarks, Q&A session management, comparison matrices, custom graph relations & author aliases, selective Zotero sync |
+| Resources / Prompts | 5 resources + 7 prompts | Library overview, bundled offline notes charter, `server/capabilities` snapshot, paper briefs & outlines; built-in prompts for X-ray reading, paper cards, synthesis, audits, stress-testing, evidence packets, and lineage graphs |
 
-**Write guardrails**: write tools refuse writes while the desktop app is running unless `allowWhileAppRunning: true` and the observed optimistic-lock version are passed (stale versions return `*_CONFLICT`). Set `PAPERQUAY_MCP_WRITE=off` for a read-only server, or `PAPERQUAY_MCP_EMBEDDING=off` to disable network embedding calls.
+### Agent-Native `pq` CLI v2 (Preferred When a Terminal Is Available)
+
+Terminal-capable agents (Claude Code, Codex, Antigravity, etc.) should prefer `pq` CLI for zero MCP schema context overhead, no RPC call timeouts, static introspection, shell pipelines, stateful sessions, warm REPL batching, and detached cross-process background jobs. Use MCP when no terminal is available or when inline image blocks, MCP Resources, or MCP Prompts are needed.
+
+```bash
+pq doctor env --json                                 # Inspect runtime & Windows PATH / shim shadowing
+pq describe paper search --json                      # 100% static command schema (no SQLite/network cost)
+pq paper search --query "attention" --ids-only       # Compact/ID-only output ready for pipelines
+pq session use --paper <paperId>                     # Persist session context for @paper / @note / @cat aliases
+pq mineru figure @paper --out ./fig1.png             # Export figure image to file (strips raw Base64 by default)
+pq index run --all --async --json                    # Launch detached background worker + pq job status/logs/cancel
+pq repl --json                                       # Warm-process REPL (interactive TTY or piped NDJSON)
+pq setup shim --fix                                  # Repair ~/.local/bin/pq POSIX shims shadowing pq.cmd
+```
+
+**Write guardrails and non-negotiable boundaries**:
+
+- In default strict mode, write operations refuse writes while the desktop app is running unless `allowWhileAppRunning: true` and the observed optimistic-lock version are passed (stale versions return `*_CONFLICT`). You can also opt into autonomous parallel writes under **Settings → MCP Service** (`PAPERQUAY_MCP_ALLOW_PARALLEL=1` / CLI `--allow-parallel`) with Class A/B/C coordination.
+- Set `PAPERQUAY_MCP_WRITE=off` for a read-only mode, or `PAPERQUAY_MCP_EMBEDDING=off` to disable network embedding calls.
+- Across all modes, external agents can never read or write plaintext secrets or credentialed endpoints, backup exports always strip secrets into encrypted `.pqbackup` archives, and writes strictly enforce `UPSERT` and excerpt-anchor preservation.
 
 **Setup**:
 
-- **Installed app (recommended)**: bundles the full MCP server and env-free launchers with no separate Node.js install. Open **Settings → MCP Service**, choose Standard or Env-free compatible mode, and copy the snippet for Antigravity, Claude Code, Codex, Cursor, or Proma.
-- **From source** (Node.js ≥ 22.13): clone the repository and add the config below (omit `--data-dir` to auto-detect the local data directory):
+- **Installed app (recommended)**: bundles `server.cjs`, `cli.cjs` (`pq` CLI), `ragWorker.cjs`, env-free launchers, and all 6 skills with no separate Node.js install. Open **Settings → MCP Service** to switch Standard vs. Env-free mode, add/remove `pq` on user PATH or repair shadowed PATH shims in one click, and sync configs/skills for Antigravity, Claude Code, Claude Desktop, Codex, Cursor, or Proma (creating `.bak` backups before writing).
+- **From source** (Node.js ≥ 22.13): run CLI via `npm run pq -- <group> <action>`, or add the MCP config below (omit `--data-dir` to auto-detect the local data directory):
 
 ```json
 {"servers":{"paperquay":{"type":"stdio","command":"node","args":["<repo>/bin/paperquay-mcp.cjs","--data-dir","<data-dir>"],"enabled":true}}}
@@ -154,21 +166,22 @@ PaperQuay ships an MCP stdio server (`2025-06-18` / `2025-03-26` / `2024-11-05` 
 
 ### Companion Agent Skills
 
-The [`skills/`](./skills) directory is the single source of truth for five self-contained skills:
+The [`skills/`](./skills) directory (also bundled under `resources/paperquay-skills/`) is the single source of truth for **six self-contained skills**:
 
-- `paperquay-knowledge-search`: read-only evidence, outline, figure, annotation, and graph-neighbor retrieval
-- `paperquay-notes`: note/folder maintenance and sidebar Q&A distillation
-- `paperquay-zotero-sync`: preview-then-sync Zotero import
-- `paperquay-library-manage`: library writes, quality tiering, RAG hygiene, and filename normalization
-- `paperquay-research-workflow`: workflow router for deep single-paper reading, paper cards, multi-paper synthesis, audits, and lineage graphs
+- `paperquay-cli`: CLI-first entrypoint & environment self-healing (`pq describe`, `pq session`/`pq repl`, `--async`, `pq doctor env`/`pq setup shim`, and CLI vs. MCP routing)
+- `paperquay-knowledge-search`: read-only evidence, outline, figure, comparison-matrix, bookmark, diagnostics, and graph-neighbor retrieval
+- `paperquay-notes`: note/folder/trash/revision/backlink maintenance, `noteStore` annotations & bookmarks, and sidebar Q&A distillation
+- `paperquay-zotero-sync`: preview-then-sync Zotero collections, items, and related notes
+- `paperquay-library-manage`: batch indexing, MinerU parsing, storage reclaim, duplicate merge, full attachment lifecycle, non-secret settings, zero-secret backup, and filename normalization
+- `paperquay-research-workflow`: workflow router for deep single-paper reading, paper cards, long-document overview generation/export, comparison matrices, multi-paper synthesis, audits, and lineage graphs
 
 ```bash
 git clone --depth 1 https://github.com/Dongyurocket/PaperQuay.git
-node PaperQuay/scripts/sync-skills.cjs --target "<agent-skills-dir>"
+node PaperQuay/scripts/sync-skills.cjs --init --target "<agent-skills-dir>"
 node PaperQuay/scripts/sync-skills.cjs --check --target "<agent-skills-dir>"
 ```
 
-Use `npm run skills:sync` when updating repository skills and `npm run mcp:doctor` to verify tool counts, bundle integrity, and client configs. See the [MCP Integration Guide](./docs/MCP_AGENT_INTEGRATION.md) for full tool schemas, Resources/Prompts, and client setup details.
+Use `npm run skills:sync` when updating repository skills and `npm run mcp:doctor` to verify tool counts, bundle integrity, PATH shadowing, skill sync, and client configs. See the [MCP Integration Guide](./docs/MCP_AGENT_INTEGRATION.md) for full tool schemas, `pq` CLI reference, Resources/Prompts, and client setup details.
 
 ---
 
@@ -181,8 +194,10 @@ The Electron main process handles the filesystem, IPC, SQLite (`node:sqlite` + `
 | `src/features/` | Library (`literature`), reader & Q&A (`reader`), PDF rendering & annotations (`pdf`), parsed blocks (`blocks`), notes (`notes`) |
 | `src/shared/` | Cross-process shared modules (typography cleanup, PDF.js repair core, research skills, prompt registry) |
 | `electron/` | Main process, preload, and backend commands |
-| `bin/paperquay-mcp.cjs`, `electron/mcp/` | MCP server (modular domain handlers, Resources, and Prompts) |
-| `skills/`, `tests/` | Companion Agent Skills and automated tests |
+| `electron/core/` | Transport-agnostic Operation Catalog (105 unified operations) and shared error-hint engine |
+| `bin/paperquay-cli.cjs`, `electron/cli/` | Agent-Native `pq` CLI v2 (static introspection, formatters, session store, warm REPL, detached async worker, PATH/shim setup) |
+| `bin/paperquay-mcp.cjs`, `electron/mcp/` | MCP server (modular domain handlers, 105 tools, 5 Resources, and 7 Prompts) |
+| `skills/`, `tests/` | 6 companion Agent Skills and automated tests |
 
 ### Local Development
 
@@ -191,6 +206,9 @@ Requirements: Node.js 22.18 or newer (CI uses Node.js 24).
 ```bash
 npm ci                   # install dependencies
 npm run dev              # start the desktop app in development
+npm run pq -- --help     # run pq CLI from source
+npm run mcp:bundle       # bundle MCP / CLI / ragWorker and launchers to packaging/mcp/
+npm run mcp:doctor       # check tool counts, bundle, PATH shadowing, and skill sync
 npm run lint             # run ESLint (zero warnings)
 npm run build            # bundle preload, type-check, and build the frontend
 npm test                 # run automated tests
@@ -199,9 +217,9 @@ npm run electron:build   # build the Windows installer
 
 ### Documentation
 
-- **Usage & Integration**: [User Manual (Chinese)](./docs/USER_MANUAL.zh-CN.md) · [MCP Integration Guide](./docs/MCP_AGENT_INTEGRATION.md) · [Notes Charter](./docs/notes-charter.md)
+- **Usage & Integration**: [User Manual (Chinese)](./docs/USER_MANUAL.zh-CN.md) · [MCP & CLI Integration Guide](./docs/MCP_AGENT_INTEGRATION.md) · [Notes Charter](./docs/notes-charter.md)
 - **Architecture & Design**: [Architecture Diagrams](./docs/architecture/README.md) · [Glossary](./GLOSSARY.md) · [Architecture Decision Records (ADRs)](./docs/adr/)
-- **Development & Maintenance**: [Development Manual](./docs/DEVELOPMENT.zh-CN.md) · [Release Guide](./docs/RELEASE.md) · [Contributing](./CONTRIBUTING.md)
+- **Development & Maintenance**: [Development Manual](./docs/DEVELOPMENT.zh-CN.md) · [CLI Test Matrix](./docs/verification/cli-test-matrix.md) · [Release Guide](./docs/RELEASE.md) · [Contributing](./CONTRIBUTING.md)
 
 ---
 

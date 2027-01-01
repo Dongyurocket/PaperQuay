@@ -1,8 +1,8 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.15.0`，2027-01-01。对象是 PaperQuay 随安装包发布的单核心 Operation Catalog、`paperquay-knowledge-mcp` 服务、`pq` CLI、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.15.0`，2027-01-01。对象是 PaperQuay 随安装包发布的单核心 Operation Catalog、`paperquay-knowledge-mcp` 服务、Agent-Native `pq` CLI v2、仓库 `skills/` 下的六个作业规范（含总控 `paperquay-cli`、科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
-> 主要入口：传输无关单核心 `electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`（统一 105 项操作）同时驱动两套薄壳入口——① **MCP stdio**：`bin/paperquay-mcp.cjs`（传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（105 工具注册、`full`/`core` Profile、严格校验、5 Resources / 7 Prompts 与 JSON-RPC 分发）；② **`pq` CLI**：`bin/paperquay-cli.cjs` → `electron/cli/cliAdapter.cjs` + `electron/cli/formatters.cjs`（105 命令、21 组、`--json`/`--jsonl` 与 `SIGINT` 优雅取消）→ 共享领域服务 `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`。客户端配置与桌面端一键同步由 `electron/backend/mcpClientConfig.cjs` 驱动，设置页在 `src/app/settings/McpSettingsSection.tsx`。
+> 主要入口：传输无关单核心 `electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`（统一 105 项操作）与共享错误提示引擎 `electron/core/errorHints.cjs` 同时驱动两套薄壳入口——① **MCP stdio**：`bin/paperquay-mcp.cjs`（传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（105 工具注册、`full`/`core` Profile、严格校验、5 Resources / 7 Prompts 与 JSON-RPC 分发）；② **Agent-Native `pq` CLI v2**：`bin/paperquay-cli.cjs` → `electron/cli/cliAdapter.cjs` + `formatters.cjs` + `describe.cjs` + `sessionStore.cjs` + `repl.cjs` + `asyncWorker.cjs` + `setupShim.cjs`（105 命令、21 组、静态自描述、多格式/字段投影、有状态会话、热进程 REPL、detached 跨进程 `--async` 作业、Windows PATH 遮蔽诊断与双垫片修复）→ 共享领域服务 `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`。客户端配置、PATH/双垫片操作与桌面端一键同步由 `electron/backend/mcpClientConfig.cjs` 与 `electron/cli/setupShim.cjs` 驱动，设置页在 `src/app/settings/McpSettingsSection.tsx`。
 
 ## 图 2：单核心 Operation Catalog、MCP、`pq` CLI、Skills 与外部 Agent
 
@@ -14,22 +14,24 @@ flowchart TD
     PKG["发布打包<br/>npm run mcp:bundle → packaging/mcp<br/>(server.cjs + cli.cjs + ragWorker.cjs + launchers)<br/>electron-builder → resources/paperquay-mcp + paperquay-skills"] --> S3
     S3 -->|是| S4["标准模式：应用可执行文件 + server.cjs (ELECTRON_RUN_AS_NODE=1)<br/>免 env 模式：paperquay-mcp.cmd / .sh<br/>AppImage 自动刷新 dataDir/mcp-runtime"]
     S3 -->|否| S5["entry = bin/paperquay-mcp.cjs / bin/paperquay-cli.cjs<br/>command = 自动探测的系统 node 绝对路径（≥ 22.13）"]
-    S4 --> S6["生成配置片段 / 并行写开关 (mcpAllowParallelWrite)<br/>主动点击一键同步客户端配置与 Skills（写前留 .bak）"]
+    S4 --> S6["生成配置片段 / 并行写开关 (mcpAllowParallelWrite)<br/>PATH 遮蔽诊断与 mcp_update_cli_path 双垫片修复<br/>主动点击一键同步客户端配置与 6 套 Skills（写前留 .bak）"]
     S5 --> S6
   end
   S6 --> A1["外部 Agent<br/>Antigravity / Claude Code / Codex / Cursor / Proma / Pi"]
-  A1 --> SK{"按任务选择 Skill（5 套）"}
+  A1 --> SK{"按任务选择 Skill（6 套）"}
+  SK --> K0["paperquay-cli（总入口）<br/>CLI-First 路由 / pq describe / session / repl / --async / doctor env"]
   SK --> K1["paperquay-knowledge-search<br/>只读证据 / 矩阵 / 书签 / 诊断 + 5 Resources"]
   SK --> K2["paperquay-library-manage<br/>文库 / 批量索引 / MinerU / 存储治理 / 设置 / 备份 + 3 参考包"]
   SK --> K3["paperquay-notes<br/>笔记 / 回收站 / 修订 / 反链 / noteStore 批注 / 书签 / QA"]
   SK --> K4["paperquay-zotero-sync<br/>Zotero 分类 / 条目 / 关联笔记 / 预检 / 同步"]
   SK --> K5["paperquay-research-workflow<br/>路由器：7 路由 + 长文档导览生成导出 + 对比矩阵"]
-  K1 --> ROUTE{"终端可用？"}
+  K0 --> ROUTE{"终端可用？"}
+  K1 --> ROUTE
   K2 --> ROUTE
   K3 --> ROUTE
   K4 --> ROUTE
   K5 --> ROUTE
-  ROUTE -->|"有终端（推荐批量/零 Schema）"| CLI["pq CLI (bin/paperquay-cli.cjs / cli.cjs)<br/>21 命令组 / 105 命令 · --json / --jsonl<br/>--allow-parallel · --password-stdin · SIGINT 取消"]
+  ROUTE -->|"有终端（推荐批量/零 Schema）"| CLI["Agent-Native pq CLI v2 (bin/paperquay-cli.cjs / cli.cjs)<br/>21 组 / 105 命令 · pq describe · --format/--fields/--ids-only<br/>pq session(@alias) · pq repl · detached --async(cli_async_jobs)<br/>--from-preview last · --allow-parallel · pq doctor env / setup shim"]
   ROUTE -->|"无终端 / 需图块 / Resources / Prompts"| B1["MCP stdio (bin/paperquay-mcp.cjs / server.cjs)<br/>Node ≥ 22.13 · PAPERQUAY_MCP_PROFILE=full(105)|core(21)<br/>2025-06-18 / 2025-03-26(+structuredContent) / 2024-11-05<br/>5 Resources · 7 Prompts · 读并发 / 写 writeChain 串行"]
   CLI --> CAT["单核心 Operation Catalog<br/>electron/core/buildUnifiedCatalog.cjs (105 操作)"]
   B1 --> CAT
@@ -376,19 +378,20 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 
 ## 6. Skills
 
-仓库 `skills/` 下维护五个 Skill（唯一事实源），均为 Markdown 作业规范（`paperquay-research-workflow` 额外包含 `manifest.yaml` 路由清单，三个 Skill 含 `references/` 子目录）。`npm run skills:sync`（`scripts/sync-skills.cjs`）递归同步整个技能目录（含 `manifest.yaml` 与 `references/*.md`），按整目录 SHA-256 哈希比对变更（单字节变化即可检出），遇软链写向真实目录，并写入 `paperquay-skill.json` 版本元信息；`npm run mcp:doctor` 校验各目标目录同步状态。
+仓库 `skills/` 下维护六个 Skill（唯一事实源），均为 Markdown 作业规范（`paperquay-research-workflow` 额外包含 `manifest.yaml` 路由清单并含 `cliCommands` 字段，四个 Skill 含 `references/` 子目录）。`npm run skills:sync`（`scripts/sync-skills.cjs`，支持 `--init` 首次安装）递归同步整个技能目录（含 `manifest.yaml` 与 `references/*.md`），按整目录 SHA-256 哈希比对变更（单字节变化即可检出），遇软链写向真实目录，并写入 `paperquay-skill.json` 版本元信息；`npm run mcp:doctor` 校验各目标目录同步状态与 PATH 遮蔽状态。
 
 | Skill | 触发 | 声明的工具 / 资源 | 规定顺序与附属参考包 |
 | :--- | :--- | :--- | :--- |
+| `paperquay-cli` | 外部 Agent 通过终端调用 PaperQuay，或排查 `pq` PATH 遮蔽、使用 `pq describe`/`session`/`repl`/`--async` | 全量 21 组 105 项 `pq` CLI 命令与环境诊断子命令（`doctor env`、`setup path|shim`） | CLI-First 总控路由：优先 `pq` CLI + `pq describe --json` 自描述；大批量用 `--jsonl`/`--async`/`pq repl`；需图块或 MCP Resources/Prompts 时切换 MCP；PATH 异常先跑 `pq doctor env --json` |
 | `paperquay-knowledge-search` | 从本地文献正文、书目、图表目录、长文档导览、对比矩阵、书签、附件排查、索引/运行诊断或侧边栏问答中查证 | 32 个只读工具（原有 25 只读 + `list_comparison_matrices`、`list_pdf_bookmarks`、`list_attachment_history`、`find_pdf_candidates`、`list_rag_index_statuses`、`get_index_job_status`、`inspect_runtime_diagnostics`）+ 5 项 MCP Resources/模板（含 `paperquay://server/capabilities`） | 优先 `pq` CLI 查证（图块/Resources 走 MCP）；按导览/大纲 → 范围检索（可选 `rerank`）→ 按节/块/图表核验；未索引文献引导切 `paperquay-library-manage` 调 `index_papers`；定位细则见 `references/evidence-and-locator.md` |
-| `paperquay-library-manage` | 导入 PDF、批量建索引与 MinerU 解析、作业管理、改元数据/分类/保存视图、RAG 净度治理、存储审计回收、查重合并、参考文献提取、非密钥公开设置、无密钥加密备份、附件全生命周期、PDF 改名与删文献 | 覆盖全部文库读/写工具（含批量索引/解析/作业 9 工具、存储/查重/引文/视图/设置/备份/诊断 13 工具及全部附件/元数据/分类/别名工具） | 优先 `pq` CLI（大批量 `--jsonl`）；先读现状与版本 → 预览并确认 → 最小批次写入 → 回读核验；含 3 份参考包：`references/tiering-and-rag-hygiene.md`、`references/indexing-and-parsing.md`、`references/governance-and-matrix.md` |
+| `paperquay-library-manage` | 导入 PDF、批量建索引与 MinerU 解析、作业管理、改元数据/分类/保存视图、RAG 净度治理、存储审计回收、查重合并、参考文献提取、非密钥公开设置、无密钥加密备份、附件全生命周期、PDF 改名与删文献 | 覆盖全部文库读/写工具（含批量索引/解析/作业 9 工具、存储/查重/引文/视图/设置/备份/诊断 13 工具及全部附件/元数据/分类/别名工具） | 优先 `pq` CLI（大批量 `--jsonl` / `--async`）；先读现状与版本 → 预览并确认（支持 `--from-preview last`）→ 最小批次写入 → 回读核验；含 3 份参考包：`references/tiering-and-rag-hygiene.md`、`references/indexing-and-parsing.md`、`references/governance-and-matrix.md` |
 | `paperquay-notes` | 搜索、创建、修改、恢复笔记与文件夹，维护笔记索引/回收站/修订/反链，`noteStore` 批注与书签，管理并蒸馏侧边栏 QA | 12 读 + 11 写：原有笔记/QA/批注工具 + `get_notes_index_status`、`rebuild_notes_index`、`list_note_trash`、`restore_note`、`list_note_revisions`、`get_note_backlinks`、`manage_annotations`、`manage_qa_sessions`、`list_pdf_bookmarks`、`manage_pdf_bookmarks`；加 `paperquay://notes/charter` | 先读版本后局部更新；含锚点笔记与批注经 `noteStore` 与 `contentJson` 严格保真锚点；附 `references/notes-charter-summary.md` 与 `references/qa-distill-and-overview-refresh.md` |
 | `paperquay-zotero-sync` | 从本机 Zotero 查找分类/条目/关联笔记、预检并选择性导入，导入后衔接建立全文索引 | `zotero_list_collections`、`zotero_search_items`、`zotero_list_related_notes`、`zotero_preview_sync`、`list_categories`、`search_papers`、`get_paper_details`；写：`paperquay_sync_from_zotero` | 浏览/检索/查关联笔记 → 写前 `zotero_preview_sync` → 确认并同步 → 回读 → 按需衔接 `index_papers` / `pq index run` 建立全文索引 |
-| `paperquay-research-workflow` | 多阶段科研工作流路由器、长文档两层导览生成/导出与文献对比矩阵维护 | 入口 `SKILL.md` 与 `manifest.yaml` 7 条路由 + `estimate_document_overview`、`generate_document_overview`、`export_overview_to_note`、`list_comparison_matrices`、`manage_comparison_matrix`、`get_index_job_status`、`cancel_index_job` 及全部 7 个内置 MCP Prompt | 大批量优先 `pq` CLI；按阶段读取 `manifest.yaml` 对应参考包；长文档先估算再生成后导出带锚点笔记；保留 `locatorState` 边界，不代写论文/不制图 |
+| `paperquay-research-workflow` | 多阶段科研工作流路由器、长文档两层导览生成/导出与文献对比矩阵维护 | 入口 `SKILL.md` 与 `manifest.yaml` 7 条路由（含 `cliCommands`）+ `estimate_document_overview`、`generate_document_overview`、`export_overview_to_note`、`list_comparison_matrices`、`manage_comparison_matrix`、`get_index_job_status`、`cancel_index_job` 及全部 7 个内置 MCP Prompt | 大批量优先 `pq` CLI；按阶段读取 `manifest.yaml` 对应参考包；长文档先估算再生成后导出带锚点笔记；保留 `locatorState` 边界，不代写论文/不制图 |
 
 双重契约测试覆盖：
-- `tests/paperquaySkills.test.ts`：断言 5 个 Skill 目录覆盖全部 105 个已注册工具（52 只读 + 53 写入），`docs/MCP_AGENT_INTEGRATION.md` 完整列出全部 105 个工具与 5 个 Skill，且 `docs/USER_MANUAL.zh-CN.md` 工具总数与 `TOOLS.length`（105）一致。
-- `tests/skillsContract.test.mjs`：扫描全部 `skills/paperquay-*/**/*.{md,yaml}`，覆盖全部动宾前缀严格校验工具名、参数签名、读写分类（对照 `TOOL_ANNOTATIONS.readOnlyHint`）、Resource URI 与 Prompt 名，禁止泄露仓库相对路径（`docs/*.md`），断言 `manifest.yaml` 路由与入口 `SKILL.md` 行数上限（`<= 120` 行），并验证 `sync-skills.cjs` 递归复制与单字符变更检测。
+- `tests/paperquaySkills.test.ts`：断言 6 个 Skill 目录覆盖全部 105 个已注册工具（52 只读 + 53 写入），`docs/MCP_AGENT_INTEGRATION.md` 完整列出全部 105 个工具与 6 个 Skill，且 `docs/USER_MANUAL.zh-CN.md` 工具总数与 `TOOLS.length`（105）一致。
+- `tests/skillsContract.test.mjs`：扫描全部 `skills/paperquay-*/**/*.{md,yaml}`，覆盖全部动宾前缀严格校验工具名、参数签名、读写分类（对照 `TOOL_ANNOTATIONS.readOnlyHint`）、Resource URI 与 Prompt 名，自动解析并校验文档中出现的 `pq <group> <action>` 命令示例与选项名，禁止泄露仓库相对路径（`docs/*.md`），断言 `manifest.yaml` 路由与入口 `SKILL.md` 行数上限（`<= 120` 行），并验证 `sync-skills.cjs` 递归复制与单字符变更检测。
 
 ## 7. 打包与发布
 
@@ -400,15 +403,16 @@ npm run mcp:bundle
   → packaging/mcp/ragWorker.cjs（esbuild 打包 electron/backend/ragWorker.cjs）
   → packaging/mcp/paperquay-mcp.cmd（Windows CRLF 免 env 包装器）
   → packaging/mcp/paperquay-mcp.sh（macOS/Linux LF 免 env 包装器，非 win32 设 0755）
+  → packaging/wrappers/pq.cmd（Windows CRLF）与 packaging/wrappers/pq（macOS/Linux LF）CLI 启动包装器
   → packaging/mcp/node_modules/sqlite-vec*（sqlite-vec 与各平台原生包；基于 node:sqlite，无 WASM SQLite 文件）
-  → packaging/mcp/bundle-manifest.json（schemaVersion: 2，含 entrySha256 / serverSha256 / workerSha256 / sourceGraphSha256 / inputFileCount / sourceFiles / toolCount / toolNamesHash / profiles）
+  → packaging/mcp/bundle-manifest.json（schemaVersion: 2，含 entrySha256 / serverSha256 / cliSha256 / workerSha256 / sourceGraphSha256 / inputFileCount / sourceFiles / toolCount / toolNamesHash / profiles）
 
 electron-builder
-  → extraResources: packaging/mcp → resources/paperquay-mcp；skills → resources/paperquay-skills
+  → extraResources: packaging/mcp → resources/paperquay-mcp；skills → resources/paperquay-skills；packaging/wrappers → 安装根 / resources
 
 afterPack（electron/afterPack.cjs）
-  → assertMcpSqliteVec：断言 server.cjs / ragWorker.cjs / sqlite-vec package.json / 平台原生扩展 vec0.(dll|dylib|so) 存在（Windows 仅支持 x64，arm64 显式拒绝）
-  → assertMcpBundle：调用 auditMcpBundle 审计 schemaVersion、版本、运行文件 hash、源码图 hash、工具数，并断言当前平台免 env 启动器（.cmd / .sh）存在
+  → assertMcpSqliteVec：断言 server.cjs / cli.cjs / ragWorker.cjs / sqlite-vec package.json / 平台原生扩展 vec0.(dll|dylib|so) 存在（Windows 仅支持 x64，arm64 显式拒绝）
+  → assertMcpBundle：调用 auditMcpBundle 审计 schemaVersion、版本、运行文件 hash、源码图 hash、工具数，并断言当前平台免 env 启动器（.cmd / .sh）与 pq CLI 包装器存在
 ```
 
 注意：
@@ -433,8 +437,8 @@ afterPack（electron/afterPack.cjs）
 | 文件 | 作用 |
 | :--- | :--- |
 | `bin/paperquay-mcp.cjs` | MCP stdio 传输、参数解析、Node ≥ 22.13 检查、写串行调度（`createMessageDispatcher`）与优雅停机排空。 |
-| `bin/paperquay-cli.cjs`、`electron/cli/cliAdapter.cjs`、`electron/cli/formatters.cjs` | `pq` CLI 独立入口、参数/JSON/@file 解析、`--json`/`--jsonl` 格式化、零明文密码校验与 `SIGINT`/`SIGTERM` 优雅取消。 |
-| `electron/core/operationCatalog.cjs`、`electron/core/buildUnifiedCatalog.cjs` | 传输无关的单核心 Operation Catalog，统一注册并向 MCP 与 `pq` CLI 投影全部 105 项操作。 |
+| `bin/paperquay-cli.cjs`、`electron/cli/*.cjs` | Agent-Native `pq` CLI v2：`cliAdapter.cjs`、`formatters.cjs`、`describe.cjs`（静态自描述）、`sessionStore.cjs`（有状态会话与 `@` 别名）、`repl.cjs`（热进程 REPL）、`asyncWorker.cjs`（detached 跨进程作业与 `cli_async_jobs`）、`setupShim.cjs`（PATH 遮蔽诊断与双垫片修复）。 |
+| `electron/core/operationCatalog.cjs`、`electron/core/buildUnifiedCatalog.cjs`、`electron/core/errorHints.cjs` | 传输无关的单核心 Operation Catalog（统一投影全部 105 项操作）与 MCP/CLI 共享错误自愈提示引擎。 |
 | `electron/shared/mcpSecretGuard.cjs`、`electron/shared/crossProcessLease.cjs` | 独立非密钥公开设置投影、防端点凭证外泄校验，以及桌面端/MCP/CLI 共享 SQLite 跨进程租约与 `fencing_token`。 |
 | `electron/mcp/mcpTools.cjs` | 105 个工具 schema 与 `annotations`、`PAPERQUAY_MCP_PROFILE=full|core`、严格参数校验（`validateToolArguments`）、结构化错误信封（`createErrorEnvelope`）、5 Resources / 7 Prompts 与 JSON-RPC 分发。 |
 | `electron/mcp/prompts.cjs` | 7 个内置 MCP Prompts 定义与严格参数校验。 |
@@ -449,8 +453,8 @@ afterPack（electron/afterPack.cjs）
 | `src/shared/locatorState.cjs` | 确定性定位强度计算（`page-grounded` / `structure-grounded` / `source-limited`）与聚合。 |
 | `electron/backend/mcpClientConfig.cjs` | 安装版 / 开发版布局、启动命令、Proma / Claude / Codex 片段、AppImage 运行时与系统 Node 异步探测。 |
 | `src/app/settings/McpSettingsSection.tsx` | 设置页“MCP 服务”区块、标准/免 `env` 模式切换、复制与诊断。 |
-| `skills/paperquay-*/SKILL.md`、`manifest.yaml`、`references/*.md` | 五个外部 Agent 作业规范、科研路由器配置与参考包（仓库唯一源）。 |
-| `scripts/sync-skills.cjs` / `scripts/mcp-doctor.cjs` / `scripts/sync-mcp-config.cjs` | Skill 递归同步与目录哈希校验、MCP 全量自检与 Proma 配置同步/初始化。 |
-| `tests/paperquaySkills.test.ts` / `tests/skillsContract.test.mjs` | Skills 与 MCP 工具/参数/Resources/Prompts/路由器/同步契约自动化测试。 |
+| `skills/paperquay-*/SKILL.md`、`manifest.yaml`、`references/*.md` | 六个外部 Agent 作业规范（含总控 `paperquay-cli`）、科研路由器配置与参考包（仓库唯一源）。 |
+| `scripts/sync-skills.cjs` / `scripts/mcp-doctor.cjs` / `scripts/sync-mcp-config.cjs` | Skill 递归同步（支持 `--init`）与目录哈希校验、MCP/CLI/PATH 全量自检与 Proma 配置同步/初始化。 |
+| `tests/paperquaySkills.test.ts` / `tests/skillsContract.test.mjs` / `tests/paperquayCli*.test.ts` | Skills、MCP 工具/参数/Resources/Prompts/CLI 文档命令契约，以及 4 层真后端与打包 `cli.cjs` 跨目录子进程自动化测试（见 `docs/verification/cli-test-matrix.md`）。 |
 | `electron/mcpBundleManifest.cjs` / `scripts/bundle-mcp.cjs` / `electron/afterPack.cjs` | `schemaVersion: 2` bundle 打包、源码图哈希审计、安装态校验与 `sqlite-vec` 平台资产断言。 |
 | `docs/MCP_AGENT_INTEGRATION.md` | 用户向接入指南、工具表、Resources / Prompts 与参数边界说明。 |
