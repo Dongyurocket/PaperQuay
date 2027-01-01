@@ -1,42 +1,29 @@
-# PaperQuay 二次开发说明
+# PaperQuay 开发说明
 
-本仓库是 `WangQrkkk/PaperQuay` 的个人 Fork，用于修复问题、补充功能和维护本地发布。开发遵守三条原则：
+本仓库由 `Dongyurocket/PaperQuay` 独立维护与发布。开发遵守以下原则：
 
-- 保持与上游同步，修复放在独立分支，便于向上游提交 PR。
-- 本地安装版的更新源指向个人 Fork 的 Release。
+- 修复与新功能优先在独立分支验证后合入 `main`。
+- 本地安装版的自动更新源指向本仓库的 GitHub Releases。
 - 每个修复记录现象、根因、修改和验证，不只留在聊天记录里。
 
 ## 基本信息
 
-- 上游：`https://github.com/WangQrkkk/PaperQuay.git`
-- 个人 Fork：`Dongyurocket/PaperQuay`
+- 仓库：`https://github.com/Dongyurocket/PaperQuay.git`
 - 技术栈：Electron + React + TypeScript + Vite
 - Node.js：22.18 或更高；CI 使用 Node.js 24
 - 平台：自 0.4.24 起只维护和测试 Windows x64
 - 默认安装目录：`%LOCALAPPDATA%\Programs\PaperQuay`
 - 许可证：`AGPL-3.0-only`
 
-`package.json` 的 `build.publish` 和 `electron/backend/updateCommands.cjs` 的 `UPDATE_REPOSITORY` 必须指向同一个 Fork。同步上游后要核对这两处。
-
-## 首次配置 Fork
-
-在 GitHub Fork 上游仓库后运行：
-
-```powershell
-.\scripts\Configure-Fork.ps1 -ForkOwner "你的GitHub用户名"
-git remote -v
-```
-
-脚本会把原 `origin` 改名为 `upstream`，添加你的 Fork 为 `origin`，并更新发布目标。完成后，`upstream` 应指向 `WangQrkkk/PaperQuay`。
-
-远程分工和同步细节见 [UPSTREAM.md](./UPSTREAM.md)。
+`package.json` 的 `build.publish` 和 `electron/backend/updateCommands.cjs` 的 `UPDATE_REPOSITORY` 必须指向同一仓库。
 
 ## 日常工作流
 
-### 同步上游与建分支
+### 拉取最新主线与建分支
 
 ```powershell
-.\scripts\Sync-Upstream.ps1          # 工作区必须干净；默认同步 main 并推送到 origin
+git switch main
+git pull --ff-only origin main
 git switch -c fix/简短问题名
 ```
 
@@ -129,7 +116,7 @@ git push -u origin fix/简短问题名
 
 推送到 `main`、`master` 和 PR 会触发 Windows Build。Node.js 24 依次验证生产依赖、lint、七套类型检查、preload、前端、MCP bundle 与严格 doctor、活文档版本、默认并行全套测试、axe、MinerU 排版、离线桌面旅程及目录打包。Release 可复用本仓库 `main` 推送产生的、提交号完全一致且必需步骤均通过的 Build。发布路径及候选安装包验收见[发布流程](./RELEASE.md)。
 
-上游 PR 应聚焦一个问题，并附：
+PR 应聚焦一个问题，并附：
 
 - 复现步骤。
 - 根因。
@@ -157,20 +144,17 @@ git push -u origin fix/简短问题名
 
 ## 发布
 
-Windows 自动更新依赖 Fork 的 GitHub Release。完整流程和回滚见 [RELEASE.md](./RELEASE.md)。
+Windows 自动更新依赖本仓库的 GitHub Release。完整流程和回滚见 [RELEASE.md](./RELEASE.md)。
 
-1. 同步递增 `package.json` 和 `package-lock.json` 的版本号，且高于上游和已发布版本。
+1. 同步递增 `package.json` 和 `package-lock.json` 的版本号，且高于已发布版本。
 2. 更新 `CHANGELOG.md` 和 `.github/release-notes.md`。
 3. 运行 `npm run release:preflight`，核对输出的专项及安装版待验项。
 4. 提交、推送，再推送标准 SemVer `vX.Y.Z` 标签触发 Release（工作流同时向后兼容历史 `app-v*` 标签）。
-
-Fork 首次使用 Actions 时，GitHub 默认禁用工作流。先在 Actions 页面启用，标签推送才会触发发布。
 
 ## 文档约定
 
 - Bug 模板：`.github/ISSUE_TEMPLATE/bug_report.md`。
 - 发布流程：[RELEASE.md](./RELEASE.md)。
-- 上游同步：[UPSTREAM.md](./UPSTREAM.md)。
 - 版本变更：`CHANGELOG.md`。
 - 单项变更与验收：`docs/changes/`。
 
@@ -185,4 +169,4 @@ Fork 首次使用 Actions 时，GitHub 默认禁用工作流。先在 Actions �
 - SQLite 数据库、`.pqbackup` 和运行时目录。
 - `release/`、`dist/` 等构建产物。
 
-本仓库继承上游 `AGPL-3.0-only`。修改后再分发或通过网络提供服务时，遵守 AGPL 和 [TRADEMARKS.md](../TRADEMARKS.md)。
+本仓库使用 `AGPL-3.0-only` 协议。修改后再分发或通过网络提供服务时，遵守 AGPL 和 [TRADEMARKS.md](../TRADEMARKS.md)。

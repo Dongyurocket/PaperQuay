@@ -28,7 +28,7 @@
   <a href="./CHANGELOG.md">Changelog</a>
 </p>
 
-> **About this repository**: a fork of [WangQrkkk/PaperQuay](https://github.com/WangQrkkk/PaperQuay), maintained by [@Dongyurocket](https://github.com/Dongyurocket) under `AGPL-3.0-only`. The fork extends PaperQuay with structured parsing & typography cleanup, full-text/table translation & RetainPDF integration, adaptive multi-round Q&A & research modes, local RAG, knowledge graphs, PDF filename normalization, an MCP server with companion skills, and selective Zotero sync.
+> **About this repository**: maintained by [@Dongyurocket](https://github.com/Dongyurocket) under `AGPL-3.0-only`. It focuses on structured parsing & typography cleanup, full-text/table translation & RetainPDF integration, adaptive multi-round Q&A & research modes, local RAG, knowledge graphs, PDF filename normalization, an MCP server with companion skills, and selective Zotero sync.
 
 <p align="center">
   <img src="./docs/assets/readme-hero.svg" alt="PaperQuay feature overview" width="920">
@@ -201,7 +201,7 @@ npm run electron:build   # build the Windows installer
 
 - **Usage & Integration**: [User Manual (Chinese)](./docs/USER_MANUAL.zh-CN.md) · [MCP Integration Guide](./docs/MCP_AGENT_INTEGRATION.md) · [Notes Charter](./docs/notes-charter.md)
 - **Architecture & Design**: [Architecture Diagrams](./docs/architecture/README.md) · [Glossary](./GLOSSARY.md) · [Architecture Decision Records (ADRs)](./docs/adr/)
-- **Development & Maintenance**: [Development Manual](./docs/DEVELOPMENT.zh-CN.md) · [Upstream Sync](./docs/UPSTREAM.md) · [Release Guide](./docs/RELEASE.md) · [Contributing](./CONTRIBUTING.md)
+- **Development & Maintenance**: [Development Manual](./docs/DEVELOPMENT.zh-CN.md) · [Release Guide](./docs/RELEASE.md) · [Contributing](./CONTRIBUTING.md)
 
 ---
 
@@ -226,5 +226,5 @@ npm run electron:build   # build the Windows installer
 
 ## Acknowledgements and License
 
-- **Acknowledgements**: upstream [WangQrkkk/PaperQuay](https://github.com/WangQrkkk/PaperQuay), feedback from the [LinuxDo](https://linux.do/) community, and [Tiptap](https://github.com/ueberdosis/tiptap).
+- **Acknowledgements**: thanks to the original open-source project [WangQrkkk/PaperQuay](https://github.com/WangQrkkk/PaperQuay), feedback from the [LinuxDo](https://linux.do/) community, and [Tiptap](https://github.com/ueberdosis/tiptap).
 - **License**: PaperQuay Community Edition is licensed under `AGPL-3.0-only`. If you distribute modified versions or provide them over a network, keep the license and copyright notices, mark your changes, and provide the corresponding source code. Closed-source commercial licensing, commercial support, and brand permission require a separate agreement with the maintainer. See [TRADEMARKS.md](./TRADEMARKS.md).

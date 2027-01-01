@@ -4,7 +4,7 @@
 
 ## 发布前检查
 
-- `package.json` 和 `package-lock.json` 的版本号已同步递增，且高于已发布版本和上游版本。
+- `package.json` 和 `package-lock.json` 的版本号已同步递增，且高于已发布版本。
 - `CHANGELOG.md` 已新增本版本条目。
 - `.github/release-notes.md` 已改为本次实际变更（`{{VERSION}}` 为版本占位符），否则 Release 会沿用上一版说明。
 - 活文档版本头与关键变更已同步（如 `docs/MCP_AGENT_INTEGRATION.md`、`docs/USER_MANUAL.zh-CN.md`、`docs/architecture/*.md`、`README.md`、`README_EN.md`）。
@@ -54,12 +54,10 @@ git push origin vX.Y.Z
 
 ## 更新源
 
-以下两处必须指向同一个 Fork 仓库：
+以下两处必须指向同一个目标仓库（`Dongyurocket/PaperQuay`）：
 
 - `package.json` 中 `build.publish` 的 GitHub publisher
 - `electron/backend/updateCommands.cjs` 中的 `UPDATE_REPOSITORY`
-
-`scripts/Configure-Fork.ps1` 会同时更新这两处。同步上游后若它们被改回上游仓库，重新运行该脚本。
 
 ## 回滚
 

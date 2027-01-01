@@ -5,7 +5,7 @@
   "description": "AI-assisted desktop literature reader and library manager.",
   "author": {
     "name": "PaperQuay Developers",
-    "email": "WangQrkkk@users.noreply.github.com"
+    "email": "Dongyurocket@users.noreply.github.com"
   },
   "license": "AGPL-3.0-only",
   "main": "electron/main.cjs",
@@ -256,7 +256,7 @@
         "deb",
         "tar.gz"
       ],
-      "maintainer": "PaperQuay Developers <WangQrkkk@users.noreply.github.com>",
+      "maintainer": "PaperQuay Developers <Dongyurocket@users.noreply.github.com>",
       "category": "Office",
       "icon": "icon.png"
     }

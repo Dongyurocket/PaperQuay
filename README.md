@@ -28,7 +28,7 @@
   <a href="./CHANGELOG.md">更新日志</a>
 </p>
 
-> **仓库说明**：本项目基于 [WangQrkkk/PaperQuay](https://github.com/WangQrkkk/PaperQuay)，由 [@Dongyurocket](https://github.com/Dongyurocket) 维护，许可证为 `AGPL-3.0-only`。Fork 版持续增强了文档解析与排版清洗、全文/表格翻译与 RetainPDF 集成、自适应多轮问答与科研模式、本地 RAG、知识图谱、PDF 文件名规范化、MCP 服务与配套 Skills，以及 Zotero 选择性同步。
+> **仓库说明**：本项目由 [@Dongyurocket](https://github.com/Dongyurocket) 独立维护，许可证为 `AGPL-3.0-only`。核心能力覆盖文档解析与排版清洗、全文/表格翻译与 RetainPDF 集成、自适应多轮问答与科研模式、本地 RAG、知识图谱、PDF 文件名规范化、MCP 服务与配套 Skills，以及 Zotero 选择性同步。
 
 <p align="center">
   <img src="./docs/assets/readme-hero.svg" alt="PaperQuay 功能概览" width="920">
@@ -201,7 +201,7 @@ npm run electron:build   # 构建 Windows 安装包
 
 - **使用与集成**：[用户手册](./docs/USER_MANUAL.zh-CN.md) · [MCP 接入指南](./docs/MCP_AGENT_INTEGRATION.md) · [笔记宪章](./docs/notes-charter.md)
 - **架构与设计**：[架构流程图](./docs/architecture/README.md) · [领域词汇表](./GLOSSARY.md) · [架构决策记录（ADR）](./docs/adr/)
-- **开发与维护**：[开发手册](./docs/DEVELOPMENT.zh-CN.md) · [上游同步](./docs/UPSTREAM.md) · [发布指南](./docs/RELEASE.md) · [贡献指南](./CONTRIBUTING.md)
+- **开发与维护**：[开发手册](./docs/DEVELOPMENT.zh-CN.md) · [发布指南](./docs/RELEASE.md) · [贡献指南](./CONTRIBUTING.md)
 
 ---
 
@@ -226,5 +226,5 @@ npm run electron:build   # 构建 Windows 安装包
 
 ## 致谢与许可证
 
-- **致谢**：上游项目 [WangQrkkk/PaperQuay](https://github.com/WangQrkkk/PaperQuay)、[LinuxDo](https://linux.do/) 社区反馈，以及 [Tiptap](https://github.com/ueberdosis/tiptap)。
+- **致谢**：感谢原始开源项目 [WangQrkkk/PaperQuay](https://github.com/WangQrkkk/PaperQuay)、[LinuxDo](https://linux.do/) 社区反馈，以及 [Tiptap](https://github.com/ueberdosis/tiptap)。
 - **许可证**：PaperQuay Community Edition 采用 `AGPL-3.0-only`。分发修改版或通过网络提供服务时，请保留许可证和版权声明、说明修改内容，并提供对应源代码。闭源商业授权、商业支持或品牌许可需与维护者另行协商，品牌说明见 [TRADEMARKS.md](./TRADEMARKS.md)。
