@@ -79,7 +79,7 @@ PaperQuay 本地优先。`<数据目录>` 指 Electron 用户数据目录，Wind
 ### 2.1 导入 PDF
 
 1. 把 PDF 拖入文献库，或点顶栏“导入 PDF”。
-2. 在导入窗口检查元数据。应用先查 OpenAlex，未命中时查 Crossref；中文论文远程未命中时，由模型从首页提取。
+2. 在导入窗口检查元数据。应用先按 DOI / arXiv ID / 标题查询 OpenAlex 与 arXiv，未命中时回退 Crossref；中文论文远程未命中时，由模型从首页提取。
 3. 选择复制、移动或保留原路径。应用按内容哈希去重。
 
 ### 2.2 从 Zotero 导入
@@ -184,12 +184,11 @@ PaperQuay 本地优先。`<数据目录>` 指 Electron 用户数据目录，Wind
   - 无法可靠自动匹配时一律交由人工选页（严禁按总页数比例推算）。用户可核对原始摘录与候选上下文后采用候选页、手动输入实际页码、跳过或撤销；所有操作只写入独立定位映射表，原始摘录、坐标与笔记锚点（`paperquay://anchor/<id>`）始终只读保留。
 
 - **本地 PDF 身份质量检查**：
-  - 支持单篇与批量本地 PDF 身份检查（流式按范围读取文件，不整文件载入内存；快速模式抽读前 2 页以识别封面页与正文首页，深度模式增读中页与末页）。比对 DOI、题名、作者、年份、卷、期、电子文章号（如 `e1042`）、页数与中英文比例，输出 6 类明确判定标签：**一致**、**疑似译版**、**疑似错配**、**疑似页数异常**、**重复候选**、**证据不足**，并展开逐项依据与 SHA-256。全过程纯本地运行，零文库写入、零外部网络请求、零自动下载。
-
+  - 支持单篇与批量本地 PDF 身份检查（3-worker 有序并发池、流式按范围读取文件，不整文件载入内存；快速模式抽读前 2 页以识别封面页与正文首页，深度模式增读中页与末页）。比对 DOI、题名、作者、年份、卷、期、电子文章号（如 `e1042`）、页数与中英文比例，输出 6 类明确判定标签：**一致**、**疑似译版**、**疑似错配**、**疑似页数异常**、**重复候选**、**证据不足**，并展开逐项依据与 SHA-256。全过程纯本地运行，零文库写入、零外部网络请求、零自动下载。
 - **显式外部候选来源查询与可恢复批处理**：
   - 缺件补齐支持从已授权的本地目录（含目录指纹快速断点校验）或 Zotero 存储目录查找候选，也支持在用户**显式勾选**外部来源（**DOI** / **Crossref** / **CORE**）后发起结构化元数据查询。
   - **隐私与安全边界**：外部查询仅向所选公开接口发送规范化 DOI 或公开题名，绝不发送本地路径、笔记、标签或批注，绝不自动下载 PDF，也绝不自动替换附件。返回的候选展示来源、版本说明、公开链接、体积/页数、比对证据与冲突字段；人工下载或选定的本地/授权 PDF 逐项经附件预览确认后入库。
-  - 批量检查与补齐持久化逐文献结果台账（`success` / `conflict` / `skipped` / `failed`），支持暂停、继续、取消、断点续跑与多窗口冲突保护。
+  - 批量检查与补齐持久化三层断点续传状态（无上限 `completedPaperIds` + `outcomeSummary` + 最近 500 条展示台账，兼容超过 500 篇大文库续跑），记录 `success` / `conflict` / `skipped` / `failed`，支持暂停、继续、取消、断点续跑与多窗口冲突保护。
 
 文库首次从旧 SQLite 格式升级时会生成同目录的 `.pre-v3.sqlite` 快照。快照只含文库数据库，完整恢复还需要文件、笔记与索引。跨设备迁移请使用包含 PDF 的加密备份，恢复后核对外链缺件清单。
 
@@ -241,7 +240,7 @@ PaperQuay 本地优先。`<数据目录>` 指 Electron 用户数据目录，Wind
   - 解除旧版 15 块 / 12,000 字符、PDF 划词 2,000 字符与单块 4,000 字符静默截断（统一使用 `500,000` 字符防 OOM 护栏）；跨屏拖选及选区存活期间自动固定最多 `120` 块的虚拟窗口，避免滚出视口导致前段丢失（PDF 跨页未渲染文本层缺口时自动提示改用右侧多选块）。
   - 支持**块级多选模式**：点工具栏多选开关，或使用 `Ctrl/Cmd+单击`、`Shift+连选`、`Esc` 退出，也可在右键菜单一键「选中本节全部块」「选中当前页全部块」；底部悬浮动作条可直接提炼/追加摘录卡、合并加笔记、加入问答或复制 Markdown。
 - **局部高倍切片、跨页续段与图片入笔记**：查看原 PDF 切片、AI 视觉重析和带图提问改用 PDF.js 局部矩阵直渲（预览 2.0x、AI 视觉 2.75x，避免整页离屏大图开销）；结构块图片与原 PDF 切片均可携带图注和来源信息直接拖入笔记，或通过右键菜单快捷插入笔记。跨页/跨栏自然段自动附加逻辑续段标记，阅读时收紧段距、翻译与 RAG 自动衔接，单块点击仍精确回跳各自 PDF 页。
-- **编辑识别结果与隐藏多余块**：任意块可执行**区块 AI 重析**（排版纠错、表格/术语表结构化、公式提取），结果进入**编辑识别结果**对话框，可继续手动修改 Markdown 后保存；也可以直接手动编辑。人工编辑与 AI 重析覆盖块会自动跳过二次 OCR 启发式清洗（`skipOcrHeuristics`），防止误改手修内容。在悬浮胶囊或右键菜单选择**删除此块（隐藏）**即可从正文、翻译、摘要和重新索引中排除页眉、跨页碎片等多余块；工具行「识别结果」入口可逐条或全部恢复。
+- **编辑识别结果与隐藏多余块**：任意块可执行**区块 AI 重析**（排版纠错、表格/术语表结构化、公式提取），批量重析支持 `20 / 50 / 100 / 200 / 全部` 批次档位与 `1–16` 并发（默认 `3`），内置严格 24 MiB 页裁剪预算、1500 ms 节流落盘与 429/`Retry-After` AIMD 共享冷却退避；结果进入**编辑识别结果**对话框，可继续手动修改 Markdown 后保存，也可以直接手动编辑。人工编辑与 AI 重析覆盖块会自动跳过二次 OCR 启发式清洗（`skipOcrHeuristics`），防止误改手修内容。在悬浮胶囊或右键菜单选择**删除此块（隐藏）**即可从正文、翻译、摘要和重新索引中排除页眉、跨页碎片等多余块；工具行「识别结果」入口可逐条或全部恢复。
 - 编辑会同步到翻译：该块已有译文会立即标记为过期，配置了翻译模型时自动按修复后的文本重译；恢复原始识别后同样按原文重新校验。旧版本缓存没有源文本指纹，修复过的块在首次打开时会提示重新翻译。
 - 编辑结果只影响阅读与本机索引，不改写 MinerU 原始解析文件。需要让修改后的文本进入知识库检索时，请对该文献重新建立 RAG 索引。
 
@@ -480,10 +479,10 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 | 有 `id`，笔记已在应用内删除 | 跳过，不复活 |
 | 库内笔记 | 导出 Markdown，保留双链、标签、引用和锚点链接 |
 
-**注意**：
-
-- Obsidian 导入的正文经共享解析器重建基础 Markdown 结构（标题、列表、表格、公式、双链、标签与图片；图片往返保留 `src`、`alt`、`title` 并拒绝危险 URI 协议），但锚点块、引用节点等富文本专用结构在未知 ID 时会退化。
-- frontmatter 的 `anchors` 只是导出记录，导回时不写入数据库。
+- **注意**：
+  - Obsidian 导入的正文经共享解析器重建基础 Markdown 结构（标题、列表、表格、公式、双链、标签与图片；图片往返保留 `src`、`alt`、`title` 并拒绝危险 URI 协议），但锚点块、引用节点等富文本专用结构在未知 ID 时会退化。
+  - frontmatter 的 `anchors` 只是导出记录，导回时不写入数据库。
+  - 写回与清理阶段均执行严格安全校验：仅 `ENOENT` 视作缺失，防止 Windows 大小写重命名自删，删除前复核内容哈希与 `noteId`，拒绝误删符号链接或外部并发修改的新内容。
 
 ### 5.6 加密备份与迁移
 
@@ -503,7 +502,7 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 2. 点“一键导出备份包”，选择预设并设置密码。
 3. 在新设备点“从备份包导入”，选择文件、输入密码，检查内容后确认。
 
-导入会替换当前数据并重启应用。旧数据目录保留作回滚点。确认新数据可用后，可在历史记录中“回滚”或删除旧数据。
+导入会替换当前数据并重启应用。旧数据目录保留作回滚点，启动恢复前严格校验 `pending.json` 与现场身份（损坏、不可读或身份不匹配时 fail-closed 阻断并保留现场）。确认新数据可用后，可在历史记录中“回滚”或删除旧数据。
 
 恢复摘要会列出附件已恢复、未找回和包内缺失的数量，并核对问答会话与消息计数；问答会话中的本地独立文件路径与引用键会随附件改绑结果自动重映射。目标目录的父级含 junction 或符号链接时，应用解析为真实路径后继续。
 
@@ -545,7 +544,7 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 - **搜索与规模**：默认「聚光」保留全图并高亮匹配节点；可切换「仅显示匹配」。默认渲染器为 Canvas，可切换实验性 WebGL；总边预算默认 50,000，带三档 LOD（小图不隐藏边）；超过聚合阈值（默认 1,500 篇）时按主分类折叠，双击超节点展开。
 - **自定义关系**在右侧面板创建：选起点、终点，填关系名和说明，再点「添加关系」（新建后自动启用可见性）。关系名最多 80 字，说明最多 2000 字；可导出 PNG / JSON。
 
-![仅保留笔记节点的关系图](./assets/graph.png)
+![知识图谱：文献、笔记、标签与分类联动](./assets/graph.png)
 
 ---
 
@@ -569,18 +568,20 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 
 ## 8. MCP 与外部 Agent 接入
 
-- **启动方式与 Agent-Native `pq` CLI v2 单核心双入口**：安装版服务位于 `resources/paperquay-mcp/server.cjs`，同目录附带 `cli.cjs`（独立 **`pq` CLI v2**）、`ragWorker.cjs`、`schemaVersion: 2` 清单与 `paperquay-mcp.cmd` / `paperquay-mcp.sh` / `pq.cmd` / `pq` 启动包装器（AppImage 启动时自动刷新 `<数据目录>/mcp-runtime`）。“设置 → MCP 服务”支持切换**标准模式**（用应用自带 Electron 和 `ELECTRON_RUN_AS_NODE=1` 启动，无需另装 Node.js）与**免环境变量兼容模式**（Windows 经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`），也可用系统 Node.js ≥ 22.13 绝对路径直连 `server.cjs` 或运行 `pq` CLI。有终端环境的外部 Agent（Claude Code、Codex、Antigravity 等）推荐优先调用 **`pq <group> <action>`**：零 MCP Schema 上下文开销、无调用超时限制，支持 `pq describe <group> <action> --json` 静态自描述、`--format table|compact|json|jsonl|raw`、`--fields`、`--ids-only`/`-Q`、`--input-json -`/`@file`、`--stdin-ids`、`pq mineru figure --out`（默认剥离原始 Base64）、有状态 `pq session`（`@paper`/`@note`/`@cat`/`@matrix` 别名）、常驻热进程 `pq repl`、`--from-preview last` 预览令牌续接、跨进程 detached `--async` 后台作业（`pq job status/logs/cancel`）、`pq doctor env` 与 `pq setup path|shim` 环境诊断修复，以及 `--allow-parallel`、`--password-stdin` 与 `SIGINT` 优雅取消；无终端或需回传图片块 / 使用 Resources 与 Prompts 时使用 MCP。
+- **启动方式与 Agent-Native `pq` CLI v2 单核心双入口**：安装版服务位于 `resources/paperquay-mcp/server.cjs`，同目录附带 `cli.cjs`（独立 **`pq` CLI v2**）、`ragWorker.cjs`、`schemaVersion: 2` 清单与 `paperquay-mcp.cmd` / `paperquay-mcp.sh` / `pq.cmd` / `pq` 启动包装器（AppImage 启动时自动刷新 `<数据目录>/mcp-runtime`）。“设置 → Agent 集成”（内部路由键 `'mcp'`）支持分层实时健康自检（环境与 Node、MCP 握手、SQLite/`sqlite-vec` 可达性），支持切换**标准模式**（用应用自带 Electron 和 `ELECTRON_RUN_AS_NODE=1` 启动，无需另装 Node.js）与**免环境变量兼容模式**（Windows 经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`，且仅管理 `ELECTRON_RUN_AS_NODE` / `PAPERQUAY_MCP_ALLOW_PARALLEL` 两个托管键，完整保留用户 `PAPERQUAY_MCP_WRITE=off` 及 Codex TOML `enabled` 等字段），也可用系统 Node.js ≥ 22.13 绝对路径直连 `server.cjs` 或运行 `pq` CLI。有终端环境的外部 Agent（Claude Code、Codex、Antigravity 等）推荐优先调用 **`pq <group> <action>`**：零 MCP Schema 上下文开销、无调用超时限制，支持 `pq describe <group> <action> --json` 静态自描述、`--format table|compact|json|jsonl|raw`、`--fields`、`--ids-only`/`-Q`、`--input-json -`/`@file`、`--stdin-ids`、`pq mineru figure --out`（默认剥离原始 Base64）、有状态 `pq session`（`@paper`/`@note`/`@cat`/`@matrix` 别名）、常驻热进程 `pq repl`、`--from-preview last` 预览令牌续接、跨进程 detached `--async` 后台作业（`pq job status/logs/cancel`）、`pq doctor env` 与 `pq setup path|shim` 环境诊断修复，以及 `--allow-parallel`、`--password-stdin` 与 `SIGINT` 优雅取消；无终端或需回传图片块 / 使用 Resources 与 Prompts 时使用 MCP。
+
+![Agent 集成设置页](./assets/agent-settings.png)
 - **能力**：支持 `2025-06-18` / `2025-03-26` / `2024-11-05` 协议协商、会话级 `structuredContent`（`>= 2025-03-26`）与 `PAPERQUAY_MCP_PROFILE=full|core` 档位切换（`full` 默认全部工具，`core` 精简为 21 个高频工具），共提供 **105 个工具（52 个只读、53 个写入）**、**5 个 MCP Resources**（`library/overview`、离线打包的 `notes/charter`、`server/capabilities`、`paper/{paperId}/brief`、`paper/{paperId}/outline`）与 **7 个 MCP Prompts**（`paperquay_xray_paper`、`paperquay_lineage_graph` 等）。在既有文献检索、详情/精读上下文、长文档大纲/导览、图表读取、知识图谱、批注与 QA 只读查询、Zotero 同步、附件全生命周期与文件名规范化基础上，全面新增：
   - **批量建索引、MinerU 解析与作业管理**：`list_rag_index_statuses`、`preview_batch_index_papers`、`index_papers`（默认 `auto` 两阶段词法+向量，支持 `lexical`/`hybrid`/`enableBeforeIndex`/`resumePaused`/`async` 且无 50 篇上限）、`clear_paper_rag_indexes`、`set_category_rag_enabled`、`trigger_mineru_parse`、`calibrate_mineru_status`、`get_index_job_status`、`cancel_index_job`；
   - **长文档导览与对比矩阵**：`estimate_document_overview`、`generate_document_overview`、`export_overview_to_note`、`list_comparison_matrices`、`manage_comparison_matrix`；
   - **文库与存储治理、非密钥设置与安全备份**：`audit_storage`、`reclaim_storage`、`find_duplicate_papers`、`merge_duplicate_papers`、`extract_paper_references`、`list_missing_cited_papers`、`list_saved_views`、`manage_saved_views`、`list_attachment_history`、`find_pdf_candidates`、`inspect_runtime_diagnostics`、`get_app_settings`、`update_app_settings`、`estimate_backup`、`export_backup`；
   - **笔记治理、批注/书签/QA 写入与 Zotero 笔记**：`get_notes_index_status`、`rebuild_notes_index`、`list_note_trash`、`restore_note`、`list_note_revisions`、`get_note_backlinks`、`list_pdf_bookmarks`、`manage_pdf_bookmarks`、`manage_annotations`（全程走 `noteStore` 保真锚点）、`manage_qa_sessions`（严格 `UPSERT`）、`zotero_list_related_notes`；
   - **检索与引用增强**：`search_knowledge_base` 支持 `rerank: true`、`search_papers` 支持 `ragIndexStatus`/`mineruStatus`/`includeProcessingStatus`、`export_citations` 统一支持 BibTeX / RIS / CSL-JSON / GB/T 7714 / APA 7 / IEEE / LaTeX `\cite{}`。
-- **一键同步 MCP 客户端配置、内置 Skills 与 `pq` PATH 修复（写前留 `.bak`）**：安装包随附 `resources/paperquay-skills`（6 套自包含 Skill：总控 `paperquay-cli` 及 5 套领域 Skill）。在「设置 → MCP 服务」可自动巡检 Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma 的配置健康状态、本机 Skills 同步状态与 Windows `pq` PATH 遮蔽状态，仅在用户主动点击**「一键更新选中客户端配置（写前留 `.bak`）」**、**「一键同步内置 Skills（写前留 `.bak`）」**、**「加入/移出当前用户 PATH」**或**「一键修复桥接双垫片」**时原子执行并保留备份，绝不静默改写外部配置。
+- **一键同步 MCP 客户端配置、内置/自定义 Skills 与 `pq` PATH 修复（写前留 `.bak`）**：安装包随附 `resources/paperquay-skills`（6 套自包含 Skill：总控 `paperquay-cli` 及 5 套领域 Skill）。在「设置 → Agent 集成」可自动巡检 Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma 的配置健康状态、本机内置及自定义 Skills 目录（`mcpCustomSkillDirs`，支持手动增删且移除仅解除登记、不删磁盘文件）同步状态与 Windows `pq` PATH 遮蔽状态；已安装但尚未接入的客户端默认不勾选，写入前可预览差异并受代次锁与内容指纹校验保护，仅在用户主动点击同步或修复按钮时原子执行并保留 `.bak` 备份，绝不静默改写外部配置。
 - **写入护栏、并行写开关与两大硬底线**：
   1. `PAPERQUAY_MCP_WRITE=off` 时全局只读，优先级最高；存在待恢复 `.pqbackup` 时无条件拒绝写入（`BACKUP_RESTORE_PENDING`）。
   2. **默认严格档**：检测到桌面应用运行时默认拒绝写入；确需并行写入时传 `allowWhileAppRunning: true` 并携带读取到的版本令牌，版本冲突返回 `PAPER_CONFLICT` / `CATEGORY_CONFLICT` / `NOTE_CONFLICT`，绝不静默覆盖。
-  3. **可选自主并行写开关**：在「设置 → MCP 服务」开启**「允许外部 Agent 在桌面端运行时直接写入」**（保存为 `mcpAllowParallelWrite` 并在同步配置中写入 `PAPERQUAY_MCP_ALLOW_PARALLEL=1`，CLI 可传 `--allow-parallel`）后，按 Class A（幂等建索引/解析/追加创建直跑）/ Class B（白名单字段事务内合并）/ Class C（锁内重算计划与路径校验）协调并行写入；若桌面端存在未保存脏草稿，外部修改/删除会保留草稿并弹出冲突确认，绝不静默关闭丢稿。
+  3. **可选自主并行写开关**：在「设置 → Agent 集成」开启**「允许外部 Agent 在桌面端运行时直接写入」**（保存为 `mcpAllowParallelWrite` 并在同步配置中写入 `PAPERQUAY_MCP_ALLOW_PARALLEL=1`，CLI 可传 `--allow-parallel`）后，按 Class A（幂等建索引/解析/追加创建直跑）/ Class B（白名单字段事务内合并）/ Class C（锁内重算计划与路径校验）协调并行写入；若桌面端存在未保存脏草稿，外部修改/删除会保留草稿并弹出冲突确认，绝不静默关闭丢稿。
   4. **零明文密钥与物理安全底线**：外部 Agent 永远无法读取、写入或通过报错/备份获取 API Key、Token 或带凭证端点 URL；外部备份导出强制剔除全部密钥且仅生成加密 `.pqbackup` 容器；删除文献仍须先 `preview_delete_papers` 预览确认。
 
 完整工具清单、`pq` CLI 用法与配置见 [MCP 接入指南](./MCP_AGENT_INTEGRATION.md)。
@@ -598,19 +599,20 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 
 ## 10. 设置参考
 
-全应用已收敛为**统一单设置窗口**，侧栏按「常规与文库」「解析与 AI」「数据与系统」三组排列共 10 个分区：
+全应用已收敛为**统一单设置窗口**，侧栏按「常规与文库」「解析与 AI」「数据与系统」三组排列共 11 个分区：
 
 | 分组 | 分区 | 关键项 |
 | --- | --- | --- |
-| 常规与文库 | 通用 | 界面语言、主题、基础行为、笔记与 Vault（引用样式、定时同步） |
+| 常规与文库 | 通用 | 界面语言、牛津典藏蓝浅/深学术双主题、基础行为、笔记与 Vault（引用样式、定时同步） |
 | 常规与文库 | 文库与 Zotero | 文献存储目录、导入规则与文库显示（含阅读热力）、原版与译版 PDF 命名模板及自定义正则清洗规则与实时试算、分类文件夹、OpenAlex Key / mailto、Zotero 目录 |
 | 常规与文库 | 阅读显示 | 字体排版（无衬线/学术衬线）、滚动联动、阅读热力、布局与结构块显示选项 |
-| 解析与 AI | AI 模型 | 模型预设（基础连接 / 上下文窗口 / 工具调用 `supportsTools` 与视觉 `supportsVision` 能力）、功能角色绑定、本地 RAG Embedding |
-| 解析与 AI | 文档解析 | RetainPDF 凭证覆盖（PaddleOCR / MinerU / 翻译密钥与一键复用）、MinerU API Key、默认模型版本（`vlm`/`pipeline`）/语言/OCR 模式、缓存目录、自动解析、批量任务、图片引用修复、扫描并清理冗余缓存 |
+| 解析与 AI | AI 模型 | 模型预设（基础连接 / 上下文窗口 / 工具调用 `supportsTools` 与视觉 `supportsVision` 能力）、功能角色绑定、本地 RAG Embedding 与嵌入并发（`ragEmbeddingConcurrency`） |
+| 解析与 AI | 文档解析 | RetainPDF 凭证覆盖（PaddleOCR / MinerU / 翻译密钥与一键复用）、MinerU API Key、默认模型版本（`vlm`/`pipeline`）/语言/OCR 模式、缓存目录、自动解析、批量任务、逐块视觉重析并发（`1–16`）、图片引用修复、扫描并清理冗余缓存 |
 | 解析与 AI | 翻译 | 全文和划词开关、语言、并发、术语表、领域风格规则、RPM 限速、缓存清理 |
-| 解析与 AI | 概览与问答 | 概览输入、自动和批量概览、本地 RAG、检索来源、Top-K、多轮 Query 改写、默认问答检索模式（单轮/多轮）与最大轮数（2–6）、QA/摘要补充指令、笔记提炼语言偏好、侧边快捷模板、自定义声明式科研技能（新建/校验/JSON & YAML 导入导出/重置默认）、索引管理与「检查受解析更新影响的索引」 |
+| 解析与 AI | 概览与问答 | 概览输入、自动和批量概览（并发最高 6）、本地 RAG、检索来源、Top-K、多轮 Query 改写、默认问答检索模式（单轮/多轮）与最大轮数（2–6）、QA/摘要补充指令、笔记提炼语言偏好、侧边快捷模板、自定义声明式科研技能（新建/校验/JSON & YAML 导入导出/重置默认）、索引管理与「检查受解析更新影响的索引」 |
+| 数据与系统 | 存储与目录权限 | 授权本地候选扫描目录、目录权限管理与磁盘清理 |
 | 数据与系统 | 备份与迁移 | 导出、导入 `.pqbackup`（完整迁移 / 日常备份 / 自定义）、回滚 |
-| 数据与系统 | MCP 服务 | 切换标准 / 免环境变量兼容模式、并行写开关（`mcpAllowParallelWrite`）、`pq` CLI 状态与 PATH 遮蔽诊断（一键加入/移出当前用户 PATH 与修复双垫片）、生成 Proma / `Claude / Cursor / Antigravity` / `Codex` 配置片段、外部客户端配置与内置 6 套 Skills 一键同步（写前留 `.bak`）及运行时诊断 |
+| 数据与系统 | Agent 集成 | 顶部实时分层健康自检（Node / MCP 握手 / SQLite）、切换标准 / 免环境变量兼容模式、并行写开关（`mcpAllowParallelWrite`）、`pq` CLI 状态与 PATH 遮蔽诊断（一键加入/移出当前用户 PATH 与修复双垫片）、生成 Proma / `Claude / Cursor / Antigravity` / `Codex` 配置片段、外部客户端配置差异预览与指纹校验一键同步、内置 6 套与自定义 Skills 目录同步（写前留 `.bak`） |
 | 数据与系统 | 软件更新 | 检查 GitHub 发布版本并安装 Windows 更新 |
 
 ---
@@ -622,7 +624,7 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 - **检索或引用异常**：检查 Embedding 配置和索引统计。
 - **翻译或概览异常**：检查模型预设和连通性。
 - **MCP 写入被拒**：关闭桌面应用，或传 `allowWhileAppRunning: true` 并携带正确版本（或开启自主并行写）。
-- **`pq` CLI 在 PowerShell 中被遮蔽或无法调用**：运行 `pq doctor env --json` 检查是否存在前置 `~/.local/bin/pq` 无扩展名 POSIX 垫片遮蔽 `pq.cmd`，再运行 `pq setup shim --fix` 或在「设置 → MCP 服务」点击一键修复双垫片 / 加入当前用户 PATH。
+- **`pq` CLI 在 PowerShell 中被遮蔽或无法调用**：运行 `pq doctor env --json` 检查是否存在前置 `~/.local/bin/pq` 无扩展名 POSIX 垫片遮蔽 `pq.cmd`，再运行 `pq setup shim --fix` 或在「设置 → Agent 集成」点击一键修复双垫片 / 加入当前用户 PATH。
 - **性能**：大文库使用 SQL 分页和行窗口化；超长文档按视口渲染。仍卡顿时，先检查后台解析任务。
 
 ---

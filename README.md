@@ -31,7 +31,7 @@
 > **仓库说明**：本项目由 [@Dongyurocket](https://github.com/Dongyurocket) 独立维护，许可证为 `AGPL-3.0-only`。核心能力覆盖文档解析与排版清洗、全文/表格翻译与 RetainPDF 集成、自适应多轮问答与科研模式、本地 RAG、知识图谱、PDF 文件名规范化、单核心 MCP 服务与 Agent-Native `pq` CLI（105 项操作 + 6 套配套 Skills），以及 Zotero 选择性同步。
 
 <p align="center">
-  <img src="./docs/assets/readme-hero.svg" alt="PaperQuay 功能概览" width="920">
+  <img src="./docs/assets/readme-hero.svg" alt="PaperQuay 中英双语功能概览 / Bilingual Feature Overview" width="980">
 </p>
 
 ---
@@ -59,14 +59,14 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 | 模块 | 核心能力 |
 | --- | --- |
-| 文献库与资产治理 | 本地 SQLite 存储；拖拽导入（复制 / 移动 / 外链 `keep`）、多级分类与标签、质量分档（`T1`/`T2`/`T3`/`ref`/`archive`）与智能视图；受管 PDF（含译版）文件名规范化、正则清洗与一键撤销 |
-| 元数据与引用 | 按 DOI 或标题查询 OpenAlex（Crossref 兜底），中文文献支持 AI 首页提取；维护作者单位、ORCID、引用键，支持 BibTeX / RIS / CSL-JSON 导出 |
-| 文档解析与修复 | 支持 MinerU API v4（云端 200 页 / 200 MB 自动分卷与自建端点）；解析前自动探查扫描件与坏编码，内置本地乱码修复及单块 / 批量并发 AI 视觉重析 |
+| 文献库与资产治理 | 本地 SQLite 存储；拖拽导入（复制 / 移动 / 外链 `keep`）、多级分类与标签、质量分档（`T1`/`T2`/`T3`/`ref`/`archive`）与智能视图；3-worker 可断点续传（>500 篇）本地 PDF 身份体检、受管 PDF（含译版）文件名规范化与一键撤销 |
+| 元数据与引用 | 按 DOI、arXiv ID 或标题查询 OpenAlex / arXiv（Crossref 兜底），中文文献支持 AI 首页提取；维护作者单位、ORCID、引用键，支持 BibTeX / RIS / CSL-JSON 导出 |
+| 文档解析与修复 | 支持 MinerU API v4（云端 200 页 / 200 MB 自动分卷与自建端点）；解析前自动探查扫描件与坏编码，内置本地乱码修复及单块 / 批量并发（`1–16` 并发、24 MiB 页裁剪预算、429 AIMD 退避）AI 视觉重析 |
 | 沉浸阅读与翻译 | 原版 PDF、结构块与对照译版联动；支持批注、阅读热力、跨块高保真公式/表格复制与多块选区；块级缓存全文翻译、HTML 表格保排版翻译、划词翻译及 Windows RetainPDF 集成 |
-| 概览与侧栏问答 | 按背景、方法、实验与局限生成可缓存概览；SQLite 持久化跨文献会话，支持单轮 RAG 与自适应多轮检索，内置 6 个侧栏科研模式（`/xray` `/card` `/audit` `/synthesize` `/idea` `/polish`）及自定义技能 |
-| 笔记与知识图谱 | Tiptap 富文本编辑器（8 种页面类型、11 个模板、双链、摘录卡、图表拖入、Obsidian 兼容 Vault）；知识图谱涵盖文献、笔记、标签、分类、机构与引文，支持语义边与社区发现 |
-| 本地 RAG 与 Zotero | 向量 KNN + FTS5 + 精确兜底 RRF 混合检索，支持按文献/分类无损暂停或恢复知识库索引；以只读副本从 Zotero 全量导入或筛选同步，不改动原库 |
-| 备份与体验 | 密码保护的 `.pqbackup` 单文件完整迁移与日常备份（跨机路径自动重映射、导入可回滚）；浅色 / 深色主题（WCAG AA 对比度）、单设置窗口、命令面板（`Ctrl+K`）与应用内更新 |
+| 概览与侧栏问答 | 按背景、方法、实验与局限生成可缓存概览（批量并发最高 6）；SQLite 持久化跨文献会话，支持单轮 RAG 与自适应多轮检索，内置 6 个侧栏科研模式（`/xray` `/card` `/audit` `/synthesize` `/idea` `/polish`）及自定义技能 |
+| 笔记与知识图谱 | Tiptap 富文本编辑器（8 种页面类型、11 个模板、双链、摘录卡、图表拖入、Obsidian 兼容防冲突 Vault）；知识图谱涵盖文献、笔记、标签、分类、机构与引文，支持语义边与社区发现 |
+| 本地 RAG 与 Zotero | 向量 KNN + FTS5 + 精确兜底 RRF 混合检索（嵌入并发可配），支持按文献/分类无损暂停或恢复知识库索引；以只读副本从 Zotero 全量导入或筛选同步，不改动原库 |
+| 备份与体验 | 密码保护的 `.pqbackup` 单文件完整迁移与日常备份（跨机路径自动重映射、fail-closed 恢复校验与回滚）；**牛津典藏蓝（Oxford Archival Navy）**浅/深学术双主题（WCAG AA/AAA 对比度）、单设置窗口、命令面板（`Ctrl+K`）与应用内更新 |
 
 详细操作步骤见[用户手册](./docs/USER_MANUAL.zh-CN.md)。
 
@@ -85,8 +85,8 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
     <td width="50%"><img src="./docs/assets/graph.png" alt="PaperQuay 笔记关系图"></td>
   </tr>
   <tr>
-    <td align="center"><sub>富文本笔记、模板与大纲</sub></td>
-    <td align="center"><sub>双链与文献关系图</sub></td>
+    <td align="center"><sub>富文本笔记、摘录锚点、大纲与反向链接</sub></td>
+    <td align="center"><sub>混合知识图谱（文献、笔记、标签与分类联动）</sub></td>
   </tr>
 </table>
 
@@ -94,12 +94,11 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
+- **v0.16.0–v0.16.1**：全面上线**牛津典藏蓝（Oxford Archival Navy）学术双主题**与全新「典藏泊岸」矢量品牌图标；设置中心重构为**「Agent 集成」**（新增分层实时自检、配置 diff 预览与指纹代次锁、自定义 Skills 目录与 Codex TOML / `env-free` 策略保护）；逐块 AI 视觉重析升级为 `1–16` 并发、24 MiB 严格页裁剪预算与 429 AIMD 共享冷却；加固 `.pqbackup` 恢复状态机、SQLite 快照替换、Obsidian Vault Stage 2/3 与引用来源闭环；完成 Phase 5 架构去债（4 个超大前端文件零破坏拆解、105 工具 `electron/core/operations/*` 单一事实源、Bundle 死链切断与按 domain 懒加载），并修复 RetainPDF 取消竞态与 Windows 附件探测超时。
+- **v0.15.1**：千页长文档（~20,000 结构块）性能与内存三阶段治理——Fenwick Tree `O(log N)` 虚拟滚动、KaTeX/Markdown/表格与图片 Blob URL 有界 LRU、Worker 首段流式出屏、翻译增量落盘与 RAG 分批事务提交。
 - **v0.15.0**：将 `pq` CLI 全面升级为 **Agent-Native CLI v2**——补齐冷启动懒加载、12/12 真流式 `--jsonl`、跨进程 `--async` 后台作业（`pq job status/logs/cancel`）、100% 静态 `pq describe --json`、输出字段/管道控制（`--format`/`--fields`/`--ids-only`/`--input-json -`/`--stdin-ids`）、有状态 `pq session` 与热进程 `pq repl`、`--from-preview last`、Windows PATH 遮蔽诊断与双垫片一键修复（`pq doctor env` / `pq setup shim --fix` 及设置页按钮），并上线总控 `paperquay-cli` 等 6 套 CLI-First Skills 与 4 层真后端测试门禁。
 - **v0.14.3**：新增 `RetainPDF Lite` 自动发现与拉起，并修复重译冲突、响应体超时、原子下载校验、取消守卫与阶段动作绑定等 5 项集成可靠性问题。
-- **v0.14.2**：修复重加入知识库后立即建索误报问题，完成全栈 25 项前后端与 MCP 状态同步、陈旧缓存与并发一致性整改。
-- **v0.14.0–v0.14.1**：全面修复全库自动/批量 MinerU 解析与概览，抽离共享纯 Node 双阶段全文索引引擎（含 `lexical-only` 与跨进程租约），将外部 Agent 升级为**单核心、双全量入口（105 项 MCP 工具 + `pq` CLI）**，随安装包内置 Skills 并提供设置页一键同步（写前留 `.bak`）。
-- **v0.13.5–v0.13.7**：新增译版 PDF 默认语言规则（默认 `zh-CN`）、`npm run test:quick`、Windows 备份恢复句柄重试窗口、图谱关系文件并发读取重试与本地发版预检。
-- **v0.13.2–v0.13.4**：重排文献详情并统一 PDF 划词操作，修复译版语言标签热更新与 Windows 自动更新器 `semver` 安全告警；删除文献默认保留本地文件。
+- **v0.14.0–v0.14.2**：将外部 Agent 升级为**单核心、双全量入口（105 项 MCP 工具 + `pq` CLI）**，抽离共享纯 Node 双阶段全文索引引擎（含 `lexical-only` 与跨进程租约），修复全库自动/批量 MinerU 解析与 25 项全栈状态同步一致性问题。
 
 完整版本记录见 [CHANGELOG.md](./CHANGELOG.md)，安装包见 [Releases](https://github.com/Dongyurocket/PaperQuay/releases)。
 
@@ -151,18 +150,23 @@ pq setup shim --fix                                  # 修复前置 ~/.local/bin
 
 **写入护栏与两大底线**：
 
-- 默认严格档在桌面应用运行时拒绝写入；传 `allowWhileAppRunning: true` 并附带读取到的版本号可受检并行写入（冲突返回 `*_CONFLICT`）。也可在「设置 → MCP 服务」显式开启自主并行写模式（`PAPERQUAY_MCP_ALLOW_PARALLEL=1` / CLI `--allow-parallel`）按 Class A/B/C 协调。
-- 设置 `PAPERQUAY_MCP_WRITE=off` 强制全局只读，`PAPERQUAY_MCP_EMBEDDING=off` 禁用向量检索网络请求。
+- 默认严格档在桌面应用运行时拒绝写入；传 `allowWhileAppRunning: true` 并附带读取到的版本号可受检并行写入（冲突返回 `*_CONFLICT`）。也可在「设置 → Agent 集成」显式开启自主并行写模式（`PAPERQUAY_MCP_ALLOW_PARALLEL=1` / CLI `--allow-parallel`）按 Class A/B/C 协调。
+- 设置 `PAPERQUAY_MCP_WRITE=off` 强制全局只读，`PAPERQUAY_MCP_EMBEDDING=off` 禁用向量检索网络请求；`env-free` 模式仅改写托管键（`ELECTRON_RUN_AS_NODE` / `PAPERQUAY_MCP_ALLOW_PARALLEL`），完整保留用户自定义的 `PAPERQUAY_MCP_WRITE=off`、Codex TOML `enabled` 等策略字段。
 - 无论何种模式，外部 Agent 永远无法读取/写入明文密钥或带凭证端点，导出备份强制零密钥加密 `.pqbackup`，写入严格遵循 `UPSERT` 与笔记摘录锚点保真。
 
 **接入方式**：
 
-- **安装版（推荐）**：内置完整 `server.cjs`、`cli.cjs`（`pq` CLI）、`ragWorker.cjs`、免 `env` 启动器与 6 套 Skills，无需单独装 Node.js。打开「设置 → MCP 服务」，可切换标准/免环境变量模式、一键加入/移出 `pq` 到当前用户 PATH 或修复 PATH 遮蔽双垫片，并一键同步 Antigravity / Claude Code / Claude Desktop / Codex / Cursor / Proma 配置与内置 Skills（写前自动留 `.bak` 备份）。
+- **安装版（推荐）**：内置完整 `server.cjs`、`cli.cjs`（`pq` CLI）、`ragWorker.cjs`、免 `env` 启动器与 6 套 Skills，无需单独装 Node.js。打开「设置 → Agent 集成」，可执行分层实时健康自检（Node / MCP 握手 / SQLite 可达性），切换标准/免环境变量模式，一键加入/移出 `pq` 到当前用户 PATH 或修复 PATH 遮蔽双垫片，并经差异预览与内容指纹校验一键同步 Antigravity / Claude Code / Claude Desktop / Codex / Cursor / Proma 配置、内置 Skills 及自定义 Skills 目录（写前自动留 `.bak` 备份）。
 - **源码运行**（Node.js ≥ 22.13）：克隆仓库后可通过 `npm run pq -- <group> <action>` 运行 CLI，或在客户端加入以下 MCP 配置（省略 `--data-dir` 时自动探测本机数据目录）：
 
 ```json
 {"servers":{"paperquay":{"type":"stdio","command":"node","args":["<仓库>/bin/paperquay-mcp.cjs","--data-dir","<数据目录>"],"enabled":true}}}
 ```
+
+<p align="center">
+  <img src="./docs/assets/agent-settings.png" alt="PaperQuay 设置中心：Agent 集成页" width="1100"><br>
+  <sub>「设置 → Agent 集成」集中管理健康自检、外部 MCP 客户端同步、pq CLI 与 Skills 目录。</sub>
+</p>
 
 ### 配套 Agent Skills
 
@@ -194,7 +198,7 @@ Electron 主进程负责文件系统、IPC、SQLite（`node:sqlite` + `sqlite-ve
 | `src/features/` | 文献库（`literature`）、阅读器与问答（`reader`）、PDF 渲染与批注（`pdf`）、结构块（`blocks`）、笔记（`notes`） |
 | `src/shared/` | 主进程与渲染进程共享模块（排版清洗、PDF.js 修复核心、科研技能与提示词注册） |
 | `electron/` | 主进程、preload 与后端命令 |
-| `electron/core/` | 传输无关的单核心 Operation Catalog（105 项统一操作）与共享错误提示引擎 |
+| `electron/core/` | 传输无关的单核心 Operation Catalog（`operations/*` 105 项纯静态单一事实源、`schemaValidator.cjs`）与共享错误提示引擎 |
 | `bin/paperquay-cli.cjs`、`electron/cli/` | Agent-Native `pq` CLI v2（自描述、格式化器、有状态会话、热进程 REPL、detached 异步作业、PATH/垫片修复） |
 | `bin/paperquay-mcp.cjs`、`electron/mcp/` | MCP 服务（模块化领域服务、105 工具、5 Resources 与 7 Prompts） |
 | `skills/`、`tests/` | 6 套配套 Agent Skills 与自动化测试 |
@@ -209,6 +213,7 @@ npm run dev              # 启动桌面开发模式
 npm run pq -- --help     # 从源码运行 pq CLI
 npm run mcp:bundle       # 打包 MCP / CLI / ragWorker 与启动器到 packaging/mcp/
 npm run mcp:doctor       # 自检工具数、bundle、PATH 遮蔽与 Skills 同步
+npm run icons:build      # 从 public/icon.svg 生成 PNG 与多尺寸 ICO 图标
 npm run lint             # ESLint 检查（零警告）
 npm run build            # preload 打包、类型检查并构建前端
 npm test                 # 运行自动化测试
@@ -218,7 +223,7 @@ npm run electron:build   # 构建 Windows 安装包
 ### 文档导航
 
 - **使用与集成**：[用户手册](./docs/USER_MANUAL.zh-CN.md) · [MCP 与 CLI 接入指南](./docs/MCP_AGENT_INTEGRATION.md) · [笔记宪章](./docs/notes-charter.md)
-- **架构与设计**：[架构流程图](./docs/architecture/README.md) · [领域词汇表](./GLOSSARY.md) · [架构决策记录（ADR）](./docs/adr/)
+- **架构与设计**：[架构流程图](./docs/architecture/README.md) · [UI 设计系统](./docs/ui-design-system.md) · [领域词汇表](./GLOSSARY.md) · [架构决策记录（ADR）](./docs/adr/)
 - **开发与维护**：[开发手册](./docs/DEVELOPMENT.zh-CN.md) · [CLI 测试矩阵](./docs/verification/cli-test-matrix.md) · [发布指南](./docs/RELEASE.md) · [贡献指南](./CONTRIBUTING.md)
 
 ---
@@ -233,12 +238,13 @@ npm run electron:build   # 构建 Windows 安装包
 
 ## 待做计划
 
-- **元数据补全**：接入 arXiv 与 Semantic Scholar，支持 arXiv ID 查询和预印本合并提示。
-- **无文字层封面识别**：为扫描封面增加 OCR，并在候选冲突时显示依据。
-- **批注与笔记双向定位**：让 PDF 批注列出引用该批注的笔记，也让摘录卡定位到具体批注。
-- **导入自动化**：监听文件夹，新 PDF 自动入库；失败项进入可重试队列。
-- **写作衔接**：导出 Markdown / LaTeX 草稿、引用键和 BibTeX，成稿交给外部 Agent 或本地 LaTeX 流程。
-- **可选云同步**：本地优先模型稳定后，再评估端到端加密同步。
+- **多源元数据补全与预印本升级**：在现有 OpenAlex / Crossref / arXiv ID 查询基础上，接入 Semantic Scholar 与 CNKI 等扩展来源，并在 arXiv 预印本正式发表后提供合并与期刊版本升级提示。
+- **无文字层扫描封面识别**：为纯图片扫描 PDF 增加封面 OCR / 视觉题录提取，在多候选元数据冲突时展示逐字段证据。
+- **PDF 批注反向引用视图**：在现有笔记双链与摘录卡回跳原文基础上，支持在 PDF 批注气泡中直接反查列出引用该批注的全部笔记。
+- **目录监听自动导入**：实现本地文件夹监听，新放入的 PDF 自动入库；解析、查重或权限失败项进入可重试导入队列。
+- **论文写作交付衔接**：在现有 BibTeX / RIS / CSL-JSON 导出与 Obsidian Vault 基础上，支持按笔记大纲一键导出带已解析引文与图件包的 LaTeX / Word 手稿草稿。
+- **可选增量云同步**：在单文件加密 `.pqbackup` 与 fail-closed 恢复机制稳定后，评估按需开启的端到端加密增量同步（如 WebDAV / S3）。
+- **跨平台社区构建模板**：维持 Windows x64 作为主维护测试目标，补充 macOS / Linux 从源码构建的打包文档与自检脚本。
 
 ---
 

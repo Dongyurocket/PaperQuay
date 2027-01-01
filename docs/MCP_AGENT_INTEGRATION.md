@@ -1,8 +1,8 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.16.1。更新日期：2027-01-01。
+> 适用版本：v0.16.1。更新日期：2027-01-02。
 
-PaperQuay 基于**单核心 Operation Catalog**（`electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`）同时提供两套全量外部接口：
+PaperQuay 基于**单核心 Operation Catalog**（`electron/core/operations/*` 纯静态 105 项定义 + `electron/core/schemaValidator.cjs` + `electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`）同时提供两套全量外部接口：
 
 - **MCP stdio 服务（`paperquay-knowledge-mcp`）**：支持 `2025-06-18`、`2025-03-26` 与 `2024-11-05` 协议协商、标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）与 `PAPERQUAY_MCP_PROFILE=full|core` 档位切换。协商到 `2025-03-26` 或 `2025-06-18` 时，工具成功响应（普通 JSON 对象；`read_paper_figure` 附带图片时为其元数据对象）和失败响应（结构化错误信封）都会额外提供 `structuredContent`；旧客户端继续使用 `content[0].text` 中的 JSON 文本。
 - **`pq` 独立 CLI（`bin/paperquay-cli.cjs` / 打包产物 `resources/paperquay-mcp/cli.cjs`）**：投影全部 105 项统一操作，零 MCP 工具 Schema 上下文开销、无 MCP 调用超时限制，支持 `--json` / `--jsonl` 流式进度、`--input-json @file`、`--allow-parallel`、`--password-stdin` 与 `SIGINT` 优雅取消（见[单核心 `pq` CLI 使用说明](#单核心-pq-cli-使用说明)）。
@@ -344,7 +344,9 @@ get_paper_details({ "paperId": "p1" })
 - [`paperquay-zotero-sync`](../skills/paperquay-zotero-sync/SKILL.md)：预检 Zotero 分类/条目/关联笔记、选择性导入并衔接全文索引
 - [`paperquay-research-workflow`](../skills/paperquay-research-workflow/SKILL.md)：科研路由器（通过 `manifest.yaml` 按阶段路由至 7 份 `references/*.md` 方法包，并覆盖长文档导览生成/导出与对比矩阵工作流）
 
-**桌面端一键同步（写前留 `.bak`）**：在 PaperQuay 桌面端「设置 → MCP 服务」中，可自动巡检已配置的外部 MCP 客户端（Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma）的路径/版本/并行写环境变量漂移以及本机 Skills 目标目录同步状态。点击**「一键更新选中客户端配置（写前留 `.bak`）」**或**「一键同步内置 Skills（写前留 `.bak`）」**时，仅在用户主动触发后逐目标原子写入，写前为原文件/目录生成唯一 `.bak` 备份且单目标失败不污损其他客户端；应用绝不静默改写外部客户端配置。
+**桌面端一键同步（写前留 `.bak`）**：在 PaperQuay 桌面端「设置 → Agent 集成」（内部路由键 `'mcp'`）中，可先执行顶部**分层实时健康自检**（`mcp_run_health_probe`：环境/Node、MCP 握手、SQLite/`sqlite-vec` 可达性），并自动巡检已配置的外部 MCP 客户端（Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma）的路径/版本/并行写环境变量漂移，以及本机内置与自定义 Skills 目录（`mcpCustomSkillDirs`，支持手动增删，移除仅解除登记、不删磁盘文件）同步状态。已安装但尚未接入的客户端默认不勾选，写入前支持差异预览并受代次锁与内容指纹强校验保护（`CONFIG_CONFLICT`）；仅在用户主动触发后逐目标原子写入并保留 `.bak` 备份，单目标失败不污损其他客户端，应用绝不静默改写外部配置。
+
+![Agent 集成设置页](./assets/agent-settings.png)
 
 `skills/` 是唯一事实源。命令行同步可运行 `npm run skills:sync`（`scripts/sync-skills.cjs` 递归同步 `SKILL.md`、`manifest.yaml` 与 `references/` 子目录并按整目录 SHA-256 校验，遇软链自动写向真实目录；可用 `--target=<DIR>` 精确指定或加 `--init` 向空标准目录初始化种子 skills），运行 `npm run mcp:doctor` 校验版本、工具数、文档计数、数据目录、Skills 同步状态以及外部客户端 MCP 配置。仓库还通过 `tests/paperquaySkills.test.ts` 与 `tests/skillsContract.test.mjs` 强制校验：所有 Skill 及 `references/*.md`、`manifest.yaml` 中引用的工具、参数、读写分类、Resource URI、Prompt、`cliCommands` 以及全部 `pq` 命令示例均已注册且与 `TOOL_ANNOTATIONS` 和 `OperationCatalog` 严格一致，不泄露仓库相对路径（`docs/*.md`），入口 `SKILL.md` 保持在行数上限内（`<= 120` 行），且递归同步能检测子文件单字节漂移。需要批量更新 Proma 工作区 `description` 时可运行 `node scripts/sync-mcp-config.cjs --proma-all`。
 
@@ -373,7 +375,7 @@ PaperQuay MCP 与 RetainPDF 原生 MCP（`retainpdf`，支持独立纯翻译版 
 
 安装包把服务放在 asar 之外：`resources/paperquay-mcp/server.cjs`（同目录还包含 `ragWorker.cjs`、免环境变量启动器 `paperquay-mcp.cmd` / `paperquay-mcp.sh`、`bundle-manifest.json` `schemaVersion: 2`，以及 `node_modules/` 下的 `sqlite-vec` 和当前平台 `sqlite-vec-<os>-<arch>` 原生扩展；服务已全面使用 Node 内置 `node:sqlite`，无 WASM SQLite 依赖）。缺少 `sqlite-vec` 时启动会报 `Cannot find module 'sqlite-vec'`。不要执行 asar 内的文件。
 
-默认**标准模式**用应用自带的 `PaperQuay.exe` 并设置 `ELECTRON_RUN_AS_NODE=1` 启动，不需要另装 Node.js。设置页“MCP 服务”支持切换**标准模式**与**免环境变量兼容模式**（见下文[免环境变量启动](#免环境变量启动兼容禁用-env-的客户端)），并按当前安装路径生成 `Proma`、`Claude / Cursor / Antigravity (mcpServers)`、`Codex (TOML)` 的配置片段且带上 `--data-dir`，优先复制该片段。Proma 标准模式示例：
+默认**标准模式**用应用自带的 `PaperQuay.exe` 并设置 `ELECTRON_RUN_AS_NODE=1` 启动，不需要另装 Node.js。设置页“Agent 集成”支持切换**标准模式**与**免环境变量兼容模式**（见下文[免环境变量启动](#免环境变量启动兼容禁用-env-的客户端)），并按当前安装路径生成 `Proma`、`Claude / Cursor / Antigravity (mcpServers)`、`Codex (TOML)` 的配置片段且带上 `--data-dir`，优先复制该片段。Proma 标准模式示例：
 
 ```json
 {
@@ -463,7 +465,7 @@ Agent 调用 `search_knowledge_base({ query: "multi-head attention" })`，根据
 
 ## 免环境变量启动（兼容禁用 `env` 的客户端）
 
-Windows 使用 `cmd.exe /d /c "<resources>\paperquay-mcp\paperquay-mcp.cmd" --data-dir <dir>`，避免 Node 22/24 的 `shell: false` 直接启动 cmd 文件时报 `EINVAL`。macOS/Linux 普通安装使用 `paperquay-mcp.sh`。AppImage 保持 `APPIMAGE` 与 `ELECTRON_RUN_AS_NODE=1`。也可用系统 Node >= 22.13 的绝对路径直连 `server.cjs --data-dir <dir>`。新 Proma 工作区可使用 `npm run mcp:sync-config -- --init-proma=<workspace-dir>`（可附加 `--env-free` 写入免环境变量配置，若目标文件已存在会自动生成带时间戳的 `.bak` 备份并保留其他 server）；默认不带 `--init-proma` 时（如 `--proma-all`）仍仅同步已有 `servers.paperquay.description`。
+Windows 使用 `cmd.exe /d /c "<resources>\paperquay-mcp\paperquay-mcp.cmd" --data-dir <dir>`，避免 Node 22/24 的 `shell: false` 直接启动 cmd 文件时报 `EINVAL`。macOS/Linux 普通安装使用 `paperquay-mcp.sh`。AppImage 保持 `APPIMAGE` 与 `ELECTRON_RUN_AS_NODE=1`。也可用系统 Node >= 22.13 的绝对路径直连 `server.cjs --data-dir <dir>`。同步切至 `env-free` 模式时仅管理 `ELECTRON_RUN_AS_NODE` 与 `PAPERQUAY_MCP_ALLOW_PARALLEL` 两个托管键，完整保留用户自定义的 `PAPERQUAY_MCP_WRITE=off`、`PAPERQUAY_MCP_PROFILE`、`PAPERQUAY_DATA_DIR` 及 Codex TOML `enabled`/点号键/子表字段；若目标模式会移除不可丢弃的用户策略键或遇到无法安全解析的 TOML，返回 `ENV_POLICY_CONFLICT` / `TOML_PARSE_UNSUPPORTED` 拒绝静默覆盖。新 Proma 工作区可使用 `npm run mcp:sync-config -- --init-proma=<workspace-dir>`（可附加 `--env-free` 写入免环境变量配置，若目标文件已存在会自动生成带时间戳的 `.bak` 备份并保留其他 server）；默认不带 `--init-proma` 时（如 `--proma-all`）仍仅同步已有 `servers.paperquay.description`。
 
 `bundle-manifest.json` 的 `schemaVersion: 2` 记录 `runtimeEntry`、`workerFile`、`sourceEntry`、`sourceWorkerEntry`、`entrySha256`、`serverSha256`、`workerSha256`、`sourceGraphSha256`、`inputFileCount`、`sourceFiles` 和 `toolCount`。构建审计重算源码图哈希，`verifyInstalledMcpBundle` 在安装目录校验运行文件哈希和依赖。
 

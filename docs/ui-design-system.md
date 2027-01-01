@@ -192,7 +192,7 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 | 原语 | 用途 |
 | --- | --- |
-| `SettingsSidebarNav` | `w-56` 分组单行侧栏导航，共 3 组 11 项（`buildReaderPreferencesSections()`）：**常规与文库**（通用 / 文库与 Zotero / 阅读显示）、**解析与 AI**（AI 模型 / 文档解析 / 翻译 / 概览与问答，兼容旧入口 `embedding` 重定向至 `models`）、**数据与系统**（存储与目录权限 / 备份与迁移 / MCP 服务 / 软件更新） |
+| `SettingsSidebarNav` | `w-56` 分组单行侧栏导航，共 3 组 11 项（`buildReaderPreferencesSections()`）：**常规与文库**（通用 / 文库与 Zotero / 阅读显示）、**解析与 AI**（AI 模型 / 文档解析 / 翻译 / 概览与问答，兼容旧入口 `embedding` 重定向至 `models`）、**数据与系统**（存储与目录权限 / 备份与迁移 / Agent 集成（内部键 `'mcp'`） / 软件更新） |
 | `SettingsSectionHeader` | 主标题优先顶栏 + `Button` 关闭控件 |
 | `SettingsGroup` / `SettingsField` | 分组卡片容器（`--pq-radius-md` + `--pq-shadow-soft`）与字段包装 |
 | `SettingsRow` | 支持 `inline` 左右对照与 `stacked` 堆叠布局 |

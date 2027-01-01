@@ -1,232 +1,335 @@
 <svg
-  width="980"
-  height="380"
-  viewBox="0 0 980 380"
+  width="1120"
+  height="468"
+  viewBox="0 0 1120 468"
   fill="none"
   xmlns="http://www.w3.org/2000/svg"
   role="img"
-  aria-label="PaperQuay feature overview"
+  aria-label="PaperQuay — 本地优先的开源 AI 论文工作台 / Local-First Open-Source AI Research Workspace"
 >
   <defs>
-    <linearGradient
-      id="bg"
-      x1="0"
-      y1="0"
-      x2="980"
-      y2="380"
-      gradientUnits="userSpaceOnUse"
-    >
-      <stop offset="0" stop-color="#111827" />
-      <stop offset="0.48" stop-color="#1f2937" />
-      <stop offset="1" stop-color="#0f766e" />
+    <!-- Oxford Archival Navy backdrop aligned with PaperQuay v0.16 UI & icon.svg -->
+    <linearGradient id="hero-bg" x1="0" y1="0" x2="1120" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1324" />
+      <stop offset="52%" stop-color="#142544" />
+      <stop offset="100%" stop-color="#1E3A6E" />
     </linearGradient>
-    <linearGradient id="card" x1="0" y1="0" x2="1" y2="1">
-      <stop stop-color="#ffffff" stop-opacity="0.14" />
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0.06" />
+
+    <radialGradient id="hero-glow-sky" cx="84%" cy="22%" r="48%" gradientUnits="objectBoundingBox">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.18" />
+      <stop offset="65%" stop-color="#3B82F6" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#0B1324" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="hero-glow-brass" cx="14%" cy="88%" r="40%" gradientUnits="objectBoundingBox">
+      <stop offset="0%" stop-color="#D4A657" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#0B1324" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="frame-stroke" x1="0" y1="0" x2="1120" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.34" />
+      <stop offset="50%" stop-color="#D4A657" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#93C5FD" stop-opacity="0.22" />
     </linearGradient>
-    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow
-        dx="0"
-        dy="16"
-        stdDeviation="18"
-        flood-color="#020617"
-        flood-opacity="0.25"
-      />
-    </filter>
+
+    <linearGradient id="brass-rule" x1="60" y1="0" x2="1060" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D4A657" stop-opacity="0.92" />
+      <stop offset="32%" stop-color="#E8C57B" stop-opacity="0.55" />
+      <stop offset="72%" stop-color="#8EC2FF" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#8EC2FF" stop-opacity="0.06" />
+    </linearGradient>
+
+    <linearGradient id="card-fill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1A2F54" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#0F1C35" stop-opacity="0.82" />
+    </linearGradient>
+
+    <linearGradient id="airfoil-fill" x1="690" y1="54" x2="1075" y2="138" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#D4A657" stop-opacity="0.05" />
+    </linearGradient>
+
+    <linearGradient id="streamline-grad" x1="620" y1="0" x2="1100" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.02" />
+      <stop offset="35%" stop-color="#93C5FD" stop-opacity="0.28" />
+      <stop offset="75%" stop-color="#E8C57B" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#93C5FD" stop-opacity="0.03" />
+    </linearGradient>
+
+    <!-- Embedded official PaperQuay brand icon gradients -->
+    <linearGradient id="pq-icon-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#284C8C" />
+      <stop offset="52%" stop-color="#1E3A6E" />
+      <stop offset="100%" stop-color="#112242" />
+    </linearGradient>
+    <linearGradient id="pq-icon-brass" x1="12" y1="49" x2="52" y2="53" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E8C57B" />
+      <stop offset="50%" stop-color="#D4A657" />
+      <stop offset="100%" stop-color="#BA893A" />
+    </linearGradient>
+
+    <!-- Technical wind-tunnel / archival blueprint grid pattern -->
+    <pattern id="tech-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#93C5FD" stroke-width="0.6" stroke-opacity="0.075" />
+    </pattern>
+
+    <clipPath id="outer-clip">
+      <rect width="1120" height="468" rx="22" />
+    </clipPath>
   </defs>
 
-  <rect width="980" height="380" rx="28" fill="url(#bg)" />
-  <circle cx="846" cy="64" r="132" fill="#14b8a6" opacity="0.12" />
-  <circle cx="108" cy="314" r="152" fill="#60a5fa" opacity="0.1" />
+  <g clip-path="url(#outer-clip)">
+    <!-- Primary archival navy background + subtle radial lighting -->
+    <rect width="1120" height="468" fill="url(#hero-bg)" />
+    <rect width="1120" height="468" fill="url(#tech-grid)" />
+    <rect width="1120" height="468" fill="url(#hero-glow-sky)" />
+    <rect width="1120" height="468" fill="url(#hero-glow-brass)" />
 
-  <g filter="url(#shadow)">
-    <rect
-      x="54"
-      y="46"
-      width="872"
-      height="292"
-      rx="24"
-      fill="#0f172a"
-      opacity="0.42"
-    />
-    <rect
-      x="54.5"
-      y="46.5"
-      width="871"
-      height="291"
-      rx="23.5"
-      stroke="#ffffff"
-      stroke-opacity="0.16"
-    />
-  </g>
+    <!-- Subtle Aerospace Engineering Plate Layer (Upper-Right NACA Cambered Airfoil & Laminar Streamlines) -->
+    <g aria-hidden="true">
+      <!-- Laminar streamlines sweeping over and beneath airfoil -->
+      <path d="M 605 56 C 700 54, 758 26, 845 30 C 930 34, 995 56, 1098 62" stroke="url(#streamline-grad)" stroke-width="1.2" fill="none" />
+      <path d="M 615 74 C 705 72, 755 44, 840 48 C 925 52, 995 74, 1098 80" stroke="url(#streamline-grad)" stroke-width="1.35" fill="none" />
+      <path d="M 618 118 C 712 118, 768 128, 864 126 C 948 124, 1015 112, 1098 112" stroke="url(#streamline-grad)" stroke-width="1.15" fill="none" />
+      <path d="M 632 138 C 726 140, 795 148, 888 144 C 966 140, 1028 130, 1098 130" stroke="url(#streamline-grad)" stroke-width="1" fill="none" />
 
-  <text
-    x="490"
-    y="95"
-    text-anchor="middle"
-    fill="#f8fafc"
-    font-family="Inter, Segoe UI, Arial, sans-serif"
-    font-size="38"
-    font-weight="750"
-  >
-    PaperQuay
-  </text>
-  <text
-    x="490"
-    y="130"
-    text-anchor="middle"
-    fill="#cbd5e1"
-    font-family="Inter, Segoe UI, Arial, sans-serif"
-    font-size="17"
-  >
-    AI-assisted literature management, reading, translation, and agent workflows
-  </text>
+      <!-- Flow direction micro-chevrons -->
+      <path d="M 744 46 l 5 -1 l -3 4" stroke="#93C5FD" stroke-opacity="0.32" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+      <path d="M 964 64 l 5 2 l -4 3" stroke="#E8C57B" stroke-opacity="0.32" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+      <path d="M 918 122 l 5 -1 l -3 4" stroke="#93C5FD" stroke-opacity="0.26" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" fill="none" />
 
-  <g font-family="Inter, Segoe UI, Arial, sans-serif">
-    <g transform="translate(86 166)">
-      <rect
-        width="258"
-        height="62"
-        rx="14"
-        fill="url(#card)"
-        stroke="#ffffff"
-        stroke-opacity="0.14"
-      />
-      <circle cx="34" cy="31" r="16" fill="#2dd4bf" opacity="0.22" />
+      <!-- Cambered NACA-style airfoil profile (leading edge at 722,94; trailing edge at 1054,96) -->
       <path
-        d="M26 31h16M34 23v16"
-        stroke="#99f6e4"
-        stroke-width="2.4"
-        stroke-linecap="round"
+        d="M 722 94 C 722 72, 774 58, 846 62 C 920 66, 990 82, 1054 96 C 992 104, 922 108, 848 106 C 778 104, 722 106, 722 94 Z"
+        fill="url(#airfoil-fill)"
+        stroke="#93C5FD"
+        stroke-opacity="0.46"
+        stroke-width="1.4"
       />
-      <text x="62" y="27" fill="#f8fafc" font-size="15" font-weight="700">
-        Instant Translation
+      <!-- Mean camber line (dashed gold) -->
+      <path
+        d="M 724 94 C 776 82, 848 81, 926 86 C 974 89, 1018 93, 1052 96"
+        stroke="#E8C57B"
+        stroke-opacity="0.56"
+        stroke-width="1.15"
+        stroke-dasharray="4 4"
+        fill="none"
+      />
+      <!-- Chord line + station ticks -->
+      <line x1="704" y1="94" x2="1072" y2="96" stroke="#CBD5E1" stroke-opacity="0.22" stroke-width="0.9" />
+      <line x1="805" y1="88" x2="805" y2="101" stroke="#E8C57B" stroke-opacity="0.35" stroke-width="1" />
+      <circle cx="722" cy="94" r="2.6" fill="#E8C57B" fill-opacity="0.72" />
+      <circle cx="805" cy="94.5" r="2" fill="#93C5FD" fill-opacity="0.55" />
+      <circle cx="1054" cy="96" r="2" fill="#93C5FD" fill-opacity="0.55" />
+
+      <!-- Angle-of-attack reference arc at leading edge -->
+      <line x1="684" y1="104" x2="722" y2="94" stroke="#E8C57B" stroke-opacity="0.30" stroke-width="0.9" stroke-dasharray="2.5 2.5" />
+      <path d="M 696 94 A 26 26 0 0 0 698 100.5" stroke="#E8C57B" stroke-opacity="0.45" stroke-width="1" fill="none" />
+
+      <!-- Subtle aerospace engineering plate labels -->
+      <g font-family="JetBrains Mono, Cascadia Code, Consolas, monospace" font-size="9" fill="#93C5FD" fill-opacity="0.48" letter-spacing="0.6">
+        <text x="809" y="83">0.25c (A.C.)</text>
+        <text x="676" y="109" fill="#E8C57B" fill-opacity="0.58">α</text>
+        <text x="1062" y="144" text-anchor="end">NACA · ARCHIVAL PLATE</text>
+      </g>
+
+      <!-- Subtle lower-left orbital/compass arc -->
+      <circle cx="48" cy="442" r="118" stroke="#93C5FD" stroke-opacity="0.09" stroke-width="1" stroke-dasharray="3 6" />
+      <circle cx="48" cy="442" r="84" stroke="#D4A657" stroke-opacity="0.11" stroke-width="0.9" />
+    </g>
+
+    <!-- Inner technical archival frame & corner registration ticks -->
+    <rect x="20" y="20" width="1080" height="428" rx="16" stroke="url(#frame-stroke)" stroke-width="1" fill="#0B1426" fill-opacity="0.28" />
+    <g stroke="#D4A657" stroke-opacity="0.55" stroke-width="1.4" stroke-linecap="round">
+      <path d="M 20 38 V 24 Q 20 20 24 20 H 38" />
+      <path d="M 1082 20 H 1096 Q 1100 20 1100 24 V 38" />
+      <path d="M 20 430 V 444 Q 20 448 24 448 H 38" />
+      <path d="M 1082 448 H 1096 Q 1100 448 1100 444 V 430" />
+    </g>
+
+    <!-- Top chord-station micro-scale -->
+    <g font-family="JetBrains Mono, Cascadia Code, Consolas, monospace" font-size="9" fill="#8EA8CB" fill-opacity="0.55" letter-spacing="1.1">
+      <text x="48" y="40">PAPERQUAY · ARCHIVAL RESEARCH WORKSPACE</text>
+      <text x="1072" y="40" text-anchor="end">LOCAL-FIRST · SQLITE · MCP / PQ CLI</text>
+    </g>
+
+    <!-- Brand Identity Header -->
+    <g transform="translate(48 56)">
+      <!-- Embedded Official PaperQuay "Archival Quay & Folio" Brand Icon (64x64) -->
+      <g>
+        <rect x="0" y="0" width="64" height="64" rx="15" fill="url(#pq-icon-bg)" stroke="#93C5FD" stroke-opacity="0.34" stroke-width="1.2" />
+        <!-- Back folio -->
+        <rect x="13" y="13.5" width="27.5" height="32" rx="3" fill="#C8DCF4" fill-opacity="0.26" stroke="#C8DBF2" stroke-opacity="0.28" stroke-width="0.8" />
+        <!-- Front folio -->
+        <path d="M 21.5 10.5 H 39.8 L 48.2 18.8 V 43.8 C 48.2 45 47.2 46 46 46 H 21.5 C 20.3 46 19.3 45 19.3 43.8 V 12.7 C 19.3 11.5 20.3 10.5 21.5 10.5 Z" fill="#F8FAFC" />
+        <!-- Folded corner -->
+        <path d="M 39.8 10.5 V 16.8 C 39.8 17.9 40.7 18.8 41.8 18.8 H 48.2 L 39.8 10.5 Z" fill="#CBD5E1" />
+        <!-- Manuscript lines -->
+        <rect x="23.5" y="17" width="11.5" height="2.2" rx="1.1" fill="#1E3A6E" />
+        <rect x="23.5" y="23.2" width="20.5" height="1.8" rx="0.9" fill="#475569" fill-opacity="0.8" />
+        <rect x="23.5" y="27.8" width="20.5" height="1.8" rx="0.9" fill="#475569" fill-opacity="0.62" />
+        <rect x="23.5" y="32.4" width="14.8" height="1.8" rx="0.9" fill="#475569" fill-opacity="0.46" />
+        <rect x="23.5" y="38.6" width="6.5" height="1.4" rx="0.7" fill="#D4A657" />
+        <!-- Brass quay baseline -->
+        <rect x="12.2" y="49" width="39.6" height="3.6" rx="1.8" fill="url(#pq-icon-brass)" />
+        <rect x="19" y="54.2" width="26" height="1.4" rx="0.7" fill="#D4A657" fill-opacity="0.52" />
+      </g>
+
+      <!-- Title & Bilingual Subtitles -->
+      <text
+        x="82"
+        y="30"
+        fill="#F8FAFC"
+        font-family="Inter, Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans SC, sans-serif"
+        font-size="33"
+        font-weight="750"
+        letter-spacing="-0.4"
+      >
+        PaperQuay
       </text>
-      <text x="62" y="47" fill="#cbd5e1" font-size="10.5">
-        Source blocks to cached translations
+
+      <!-- Version & Architecture Pill -->
+      <g transform="translate(264 6)">
+        <rect width="128" height="24" rx="12" fill="#D4A657" fill-opacity="0.16" stroke="#E8C57B" stroke-opacity="0.52" stroke-width="1" />
+        <text
+          x="64"
+          y="15.5"
+          text-anchor="middle"
+          fill="#F4DC9E"
+          font-family="JetBrains Mono, Cascadia Code, Consolas, monospace"
+          font-size="11"
+          font-weight="600"
+          letter-spacing="0.4"
+        >
+          v0.16 · AGPL-3.0
+        </text>
+      </g>
+
+      <!-- Chinese Subtitle -->
+      <text
+        x="82"
+        y="53"
+        fill="#E2ECF8"
+        font-family="PingFang SC, Microsoft YaHei, Noto Sans SC, Segoe UI, sans-serif"
+        font-size="14.5"
+        font-weight="500"
+      >
+        本地优先的开源 AI 论文工作台 · 文献解析、翻译、概览、笔记、图谱与 Agent 协同
+      </text>
+
+      <!-- English Subtitle -->
+      <text
+        x="82"
+        y="74"
+        fill="#9CB5D6"
+        font-family="Inter, Segoe UI, Arial, sans-serif"
+        font-size="12.5"
+        font-weight="400"
+      >
+        Local-First Open-Source AI Research Workspace · Parsing, Translation, Overviews, Notes, Graph &amp; Agents
       </text>
     </g>
 
-    <g transform="translate(361 166)">
-      <rect
-        width="258"
-        height="62"
-        rx="14"
-        fill="url(#card)"
-        stroke="#ffffff"
-        stroke-opacity="0.14"
-      />
-      <circle cx="34" cy="31" r="16" fill="#60a5fa" opacity="0.2" />
-      <path
-        d="M26 25h16M26 32h16M26 39h10"
-        stroke="#bfdbfe"
-        stroke-width="2.2"
-        stroke-linecap="round"
-      />
-      <text x="62" y="27" fill="#f8fafc" font-size="15" font-weight="700">
-        Paper Overview
-      </text>
-      <text x="62" y="47" fill="#cbd5e1" font-size="10.5">
-        Screen methods, findings, limits
-      </text>
+    <!-- Brass-to-sky architectural divider rule -->
+    <line x1="48" y1="154" x2="1072" y2="154" stroke="url(#brass-rule)" stroke-width="1.2" />
+
+    <!-- 6 Bilingual Capability Cards (3 x 2 Grid) -->
+    <g font-family="Inter, Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans SC, sans-serif">
+      <!-- Row 1, Card 1: Structured Parsing & Reading -->
+      <g transform="translate(48 174)">
+        <rect width="328" height="106" rx="14" fill="url(#card-fill)" stroke="#8EC2FF" stroke-opacity="0.24" stroke-width="1" />
+        <rect x="0.5" y="14" width="3" height="28" rx="1.5" fill="#8EC2FF" />
+        <rect x="18" y="18" width="36" height="36" rx="10" fill="#8EC2FF" fill-opacity="0.16" stroke="#8EC2FF" stroke-opacity="0.34" stroke-width="1" />
+        <!-- Crisp geometric book/blocks icon -->
+        <path d="M 27 29 h 18 M 27 36 h 13 M 27 43 h 16" stroke="#BFDBFE" stroke-width="2" stroke-linecap="round" />
+        <rect x="43" y="34" width="4" height="4" rx="1" fill="#E8C57B" />
+        <text x="66" y="32" fill="#F8FAFC" font-size="14.5" font-weight="700">结构化解析与阅读</text>
+        <text x="66" y="49" fill="#93C5FD" font-size="11" font-weight="600" letter-spacing="0.2">Structured Parsing &amp; Reading</text>
+        <text x="18" y="75" fill="#D5E2F2" font-size="11.5">原版 PDF · MinerU 结构块 · 并发 AI 视觉重析</text>
+        <text x="18" y="93" fill="#8EA8CB" font-size="10.5">Linked PDF, MinerU blocks &amp; 24 MiB visual reparse</text>
+      </g>
+
+      <!-- Row 1, Card 2: Full-Text & Table Translation -->
+      <g transform="translate(396 174)">
+        <rect width="328" height="106" rx="14" fill="url(#card-fill)" stroke="#5EEAD4" stroke-opacity="0.22" stroke-width="1" />
+        <rect x="0.5" y="14" width="3" height="28" rx="1.5" fill="#5EEAD4" />
+        <rect x="18" y="18" width="36" height="36" rx="10" fill="#2DD4BF" fill-opacity="0.15" stroke="#5EEAD4" stroke-opacity="0.32" stroke-width="1" />
+        <!-- Crisp translation/columns icon -->
+        <path d="M 26 28 h 8 M 30 26 v 2 c 0 4 -2 7 -5 9 M 28 32 c 2 2 4 4 6 5" stroke="#99F6E4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M 38 44 l 3.5 -10 l 3.5 10 M 39.2 41 h 4.6" stroke="#99F6E4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+        <text x="66" y="32" fill="#F8FAFC" font-size="14.5" font-weight="700">全文与表格翻译</text>
+        <text x="66" y="49" fill="#5EEAD4" font-size="11" font-weight="600" letter-spacing="0.2">Full-Text &amp; Table Translation</text>
+        <text x="18" y="75" fill="#D5E2F2" font-size="11.5">块级增量缓存 · HTML 表格保排版 · RetainPDF</text>
+        <text x="18" y="93" fill="#8EA8CB" font-size="10.5">Block-cached translation, tables &amp; RetainPDF Lite</text>
+      </g>
+
+      <!-- Row 1, Card 3: Overviews & Adaptive Multi-Round Q&A -->
+      <g transform="translate(744 174)">
+        <rect width="328" height="106" rx="14" fill="url(#card-fill)" stroke="#E8C57B" stroke-opacity="0.26" stroke-width="1" />
+        <rect x="0.5" y="14" width="3" height="28" rx="1.5" fill="#D4A657" />
+        <rect x="18" y="18" width="36" height="36" rx="10" fill="#D4A657" fill-opacity="0.16" stroke="#E8C57B" stroke-opacity="0.34" stroke-width="1" />
+        <!-- Crisp compass/lens RAG icon -->
+        <circle cx="34.5" cy="34.5" r="7" stroke="#F4DC9E" stroke-width="1.9" />
+        <path d="M 40 40 l 5 5 M 34.5 31 v 7 M 31 34.5 h 7" stroke="#F4DC9E" stroke-width="1.8" stroke-linecap="round" />
+        <text x="66" y="32" fill="#F8FAFC" font-size="14.5" font-weight="700">概览、问答与本地 RAG</text>
+        <text x="66" y="49" fill="#E8C57B" font-size="11" font-weight="600" letter-spacing="0.2">Overviews, Adaptive Q&amp;A &amp; RAG</text>
+        <text x="18" y="75" fill="#D5E2F2" font-size="11.5">结构化速览 · 6 大科研模式 · 向量 + FTS5 混合检索</text>
+        <text x="18" y="93" fill="#8EA8CB" font-size="10.5">Research modes, multi-round Q&amp;A &amp; sqlite-vec RRF</text>
+      </g>
+
+      <!-- Row 2, Card 4: Agent Integration (MCP & pq CLI) -->
+      <g transform="translate(48 298)">
+        <rect width="328" height="106" rx="14" fill="url(#card-fill)" stroke="#C4B5FD" stroke-opacity="0.24" stroke-width="1" />
+        <rect x="0.5" y="14" width="3" height="28" rx="1.5" fill="#A78BFA" />
+        <rect x="18" y="18" width="36" height="36" rx="10" fill="#A78BFA" fill-opacity="0.16" stroke="#C4B5FD" stroke-opacity="0.32" stroke-width="1" />
+        <!-- Crisp terminal + hub icon -->
+        <path d="M 27 31 l 5 5 l -5 5 M 35 41 h 9" stroke="#DDD6FE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+        <text x="66" y="32" fill="#F8FAFC" font-size="14.5" font-weight="700">Agent 集成与 pq CLI</text>
+        <text x="66" y="49" fill="#C4B5FD" font-size="11" font-weight="600" letter-spacing="0.2">MCP Server, pq CLI &amp; Skills</text>
+        <text x="18" y="75" fill="#D5E2F2" font-size="11.5">105 统一操作 · 6 套配套 Skills · 预览指纹护栏</text>
+        <text x="18" y="93" fill="#8EA8CB" font-size="10.5">105 unified SSOT ops, REPL/async jobs &amp; diff sync</text>
+      </g>
+
+      <!-- Row 2, Card 5: Notes & Knowledge Graph -->
+      <g transform="translate(396 298)">
+        <rect width="328" height="106" rx="14" fill="url(#card-fill)" stroke="#FDA4AF" stroke-opacity="0.22" stroke-width="1" />
+        <rect x="0.5" y="14" width="3" height="28" rx="1.5" fill="#FB7185" />
+        <rect x="18" y="18" width="36" height="36" rx="10" fill="#FB7185" fill-opacity="0.15" stroke="#FDA4AF" stroke-opacity="0.32" stroke-width="1" />
+        <!-- Crisp graph nodes icon -->
+        <line x1="29" y1="30" x2="43" y2="30" stroke="#FECDD3" stroke-width="1.6" />
+        <line x1="29" y1="30" x2="36" y2="43" stroke="#FECDD3" stroke-width="1.6" />
+        <line x1="43" y1="30" x2="36" y2="43" stroke="#FECDD3" stroke-width="1.6" />
+        <circle cx="29" cy="30" r="3" fill="#FDA4AF" />
+        <circle cx="43" cy="30" r="3" fill="#FDA4AF" />
+        <circle cx="36" cy="43" r="3" fill="#F4DC9E" />
+        <text x="66" y="32" fill="#F8FAFC" font-size="14.5" font-weight="700">笔记与知识图谱</text>
+        <text x="66" y="49" fill="#FDA4AF" font-size="11" font-weight="600" letter-spacing="0.2">Notes, Vault &amp; Knowledge Graph</text>
+        <text x="18" y="75" fill="#D5E2F2" font-size="11.5">Tiptap 富文本 · 摘录锚点 · Obsidian 双向 Vault</text>
+        <text x="18" y="93" fill="#8EA8CB" font-size="10.5">Excerpt anchors, backlinks &amp; semantic graph communities</text>
+      </g>
+
+      <!-- Row 2, Card 6: Local SQLite, Zotero & Encrypted Backup -->
+      <g transform="translate(744 298)">
+        <rect width="328" height="106" rx="14" fill="url(#card-fill)" stroke="#6EE7B7" stroke-opacity="0.22" stroke-width="1" />
+        <rect x="0.5" y="14" width="3" height="28" rx="1.5" fill="#34D399" />
+        <rect x="18" y="18" width="36" height="36" rx="10" fill="#34D399" fill-opacity="0.15" stroke="#6EE7B7" stroke-opacity="0.32" stroke-width="1" />
+        <!-- Crisp shield / vault cylinder icon -->
+        <ellipse cx="36" cy="29" rx="8" ry="3.2" stroke="#A7F3D0" stroke-width="1.8" />
+        <path d="M 28 29 v 12 c 0 1.8 3.6 3.2 8 3.2 s 8 -1.4 8 -3.2 V 29" stroke="#A7F3D0" stroke-width="1.8" />
+        <path d="M 28 35 c 0 1.8 3.6 3.2 8 3.2 s 8 -1.4 8 -3.2" stroke="#A7F3D0" stroke-width="1.4" stroke-opacity="0.7" />
+        <text x="66" y="32" fill="#F8FAFC" font-size="14.5" font-weight="700">本地文库与安全迁移</text>
+        <text x="66" y="49" fill="#6EE7B7" font-size="11" font-weight="600" letter-spacing="0.2">Local SQLite, Zotero &amp; Backup</text>
+        <text x="18" y="75" fill="#D5E2F2" font-size="11.5">Zotero 只读同步 · 加密 .pqbackup · 原子回滚</text>
+        <text x="18" y="93" fill="#8EA8CB" font-size="10.5">Read-only Zotero sync &amp; crash-safe encrypted backup</text>
+      </g>
     </g>
 
-    <g transform="translate(636 166)">
-      <rect
-        width="258"
-        height="62"
-        rx="14"
-        fill="url(#card)"
-        stroke="#ffffff"
-        stroke-opacity="0.14"
-      />
-      <circle cx="34" cy="31" r="16" fill="#f59e0b" opacity="0.18" />
-      <path
-        d="M25 36c7-12 11-12 18 0M34 22v8M28 27l12 12"
-        stroke="#fde68a"
-        stroke-width="2.2"
-        stroke-linecap="round"
-      />
-      <text x="62" y="27" fill="#f8fafc" font-size="15" font-weight="700">
-        Agent Tools
-      </text>
-      <text x="62" y="47" fill="#cbd5e1" font-size="10.5">
-        Rename, tag, classify, enrich
-      </text>
-    </g>
-
-    <g transform="translate(86 248)">
-      <rect
-        width="258"
-        height="62"
-        rx="14"
-        fill="url(#card)"
-        stroke="#ffffff"
-        stroke-opacity="0.14"
-      />
-      <circle cx="34" cy="31" r="16" fill="#a78bfa" opacity="0.2" />
-      <path
-        d="M25 25h18v12H25zM29 41h10"
-        stroke="#ddd6fe"
-        stroke-width="2.2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      />
-      <text x="62" y="27" fill="#f8fafc" font-size="15" font-weight="700">
-        Local Library
-      </text>
-      <text x="62" y="47" fill="#cbd5e1" font-size="10.5">
-        SQLite, categories, tags, notes
-      </text>
-    </g>
-
-    <g transform="translate(361 248)">
-      <rect
-        width="258"
-        height="62"
-        rx="14"
-        fill="url(#card)"
-        stroke="#ffffff"
-        stroke-opacity="0.14"
-      />
-      <circle cx="34" cy="31" r="16" fill="#fb7185" opacity="0.18" />
-      <path
-        d="M27 36l7-14 7 14M30 32h8"
-        stroke="#fecdd3"
-        stroke-width="2.2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      />
-      <text x="62" y="27" fill="#f8fafc" font-size="15" font-weight="700">
-        PDF Annotation
-      </text>
-      <text x="62" y="47" fill="#cbd5e1" font-size="10.5">
-        Highlight, write, note, export
-      </text>
-    </g>
-
-    <g transform="translate(636 248)">
-      <rect
-        width="258"
-        height="62"
-        rx="14"
-        fill="url(#card)"
-        stroke="#ffffff"
-        stroke-opacity="0.14"
-      />
-      <circle cx="34" cy="31" r="16" fill="#34d399" opacity="0.18" />
-      <path
-        d="M25 31h18M34 22c5 5 5 13 0 18M34 22c-5 5-5 13 0 18"
-        stroke="#bbf7d0"
-        stroke-width="2.2"
-        stroke-linecap="round"
-      />
-      <text x="62" y="27" fill="#f8fafc" font-size="15" font-weight="700">
-        Zotero Compatible
-      </text>
-      <text x="62" y="47" fill="#cbd5e1" font-size="10.5">
-        Import collections, tags, PDFs
-      </text>
+    <!-- Bottom Rigorous Colophon Strip -->
+    <g font-family="JetBrains Mono, Cascadia Code, Consolas, monospace" font-size="9.5" fill="#8EA8CB" fill-opacity="0.68" letter-spacing="0.7">
+      <line x1="48" y1="421" x2="1072" y2="421" stroke="#93C5FD" stroke-opacity="0.16" stroke-width="0.9" />
+      <text x="48" y="438">OXFORD ARCHIVAL NAVY · WCAG AA/AAA · WINDOWS x64</text>
+      <text x="560" y="438" text-anchor="middle" fill="#E8C57B" fill-opacity="0.72">0.00c ── 0.25c ── 0.50c ── 0.75c ── 1.00c</text>
+      <text x="1072" y="438" text-anchor="end">ZERO CLOUD LOCK-IN · OPEN SOURCE</text>
     </g>
   </g>
 </svg>

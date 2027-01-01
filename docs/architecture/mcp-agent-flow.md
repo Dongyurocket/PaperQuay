@@ -2,14 +2,14 @@
 
 > 核对基线：`0.16.1`，2027-01-02。对象是 PaperQuay 随安装包发布的单核心 Operation Catalog、`paperquay-knowledge-mcp` 服务、Agent-Native `pq` CLI v2、仓库 `skills/` 下的六个作业规范（含总控 `paperquay-cli`、科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
-> 主要入口：传输无关单核心 `electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`（统一 105 项操作）与共享错误提示引擎 `electron/core/errorHints.cjs` 同时驱动两套薄壳入口——① **MCP stdio**：`bin/paperquay-mcp.cjs`（传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（105 工具注册、`full`/`core` Profile、严格校验、5 Resources / 7 Prompts 与 JSON-RPC 分发）；② **Agent-Native `pq` CLI v2**：`bin/paperquay-cli.cjs` → `electron/cli/cliAdapter.cjs` + `formatters.cjs` + `describe.cjs` + `sessionStore.cjs` + `repl.cjs` + `asyncWorker.cjs` + `setupShim.cjs`（105 命令、21 组、静态自描述、多格式/字段投影、有状态会话、热进程 REPL、detached 跨进程 `--async` 作业、Windows PATH 遮蔽诊断与双垫片修复）→ 共享领域服务 `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`。客户端配置、PATH/双垫片操作与桌面端一键同步由 `electron/backend/mcpClientConfig.cjs` 与 `electron/cli/setupShim.cjs` 驱动，设置页在 `src/app/settings/McpSettingsSection.tsx`。
+> 主要入口：传输无关单核心 `electron/core/operations/*`（纯静态 105 项操作单一事实源）+ `electron/core/schemaValidator.cjs` + `electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs` 与共享错误提示引擎 `electron/core/errorHints.cjs` 同时驱动两套薄壳入口——① **MCP stdio**：`bin/paperquay-mcp.cjs`（传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（从 SSOT 派生 105 工具注册、`full`/`core` Profile、严格校验、5 Resources / 7 Prompts 与 JSON-RPC 分发）；② **Agent-Native `pq` CLI v2**：`bin/paperquay-cli.cjs` → `electron/cli/cliAdapter.cjs` + `formatters.cjs` + `describe.cjs` + `sessionStore.cjs` + `repl.cjs` + `asyncWorker.cjs` + `setupShim.cjs`（105 命令、21 组、零后端加载静态自描述、多格式/字段投影、有状态会话、热进程 REPL、detached 跨进程 `--async` 作业、Windows PATH 遮蔽诊断与双垫片修复）→ 按 domain 惰性加载的共享领域服务 `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`。客户端配置、分层健康探测（`mcp_run_health_probe`）、PATH/双垫片操作与桌面端一键同步由 `electron/backend/mcpClientConfig.cjs`、`electron/shared/mcpClientDiagnostics.cjs` 与 `electron/cli/setupShim.cjs` 驱动，设置页「Agent 集成」（内部键 `'mcp'`）在 `src/app/settings/McpSettingsSection.tsx` 及 `src/app/settings/mcp/*.tsx`。
 
 ## 图 2：单核心 Operation Catalog、MCP、`pq` CLI、Skills 与外部 Agent
 
 ```mermaid
 flowchart TD
   subgraph CFG["应用内配置与一键同步"]
-    S1["设置 → MCP 服务"] --> S2["mcp_get_client_config / 巡检漂移"]
+    S1["设置 → Agent 集成 ('mcp')"] --> S2["mcp_get_client_config / mcp_run_health_probe / 巡检漂移"]
     S2 --> S3{"安装版？"}
     PKG["发布打包<br/>npm run mcp:bundle → packaging/mcp<br/>(server.cjs + cli.cjs + ragWorker.cjs + launchers)<br/>electron-builder → resources/paperquay-mcp + paperquay-skills"] --> S3
     S3 -->|是| S4["标准模式：应用可执行文件 + server.cjs (ELECTRON_RUN_AS_NODE=1)<br/>免 env 模式：paperquay-mcp.cmd / .sh<br/>AppImage 自动刷新 dataDir/mcp-runtime"]
@@ -438,12 +438,12 @@ afterPack（electron/afterPack.cjs）
 | :--- | :--- |
 | `bin/paperquay-mcp.cjs` | MCP stdio 传输、参数解析、Node ≥ 22.13 检查、写串行调度（`createMessageDispatcher`）与优雅停机排空。 |
 | `bin/paperquay-cli.cjs`、`electron/cli/*.cjs` | Agent-Native `pq` CLI v2：`cliAdapter.cjs`、`formatters.cjs`、`describe.cjs`（静态自描述）、`sessionStore.cjs`（有状态会话与 `@` 别名）、`repl.cjs`（热进程 REPL）、`asyncWorker.cjs`（detached 跨进程作业与 `cli_async_jobs`）、`setupShim.cjs`（PATH 遮蔽诊断与双垫片修复）。 |
-| `electron/core/operationCatalog.cjs`、`electron/core/buildUnifiedCatalog.cjs`、`electron/core/errorHints.cjs` | 传输无关的单核心 Operation Catalog（统一投影全部 105 项操作）与 MCP/CLI 共享错误自愈提示引擎。 |
+| `electron/core/operations/*.cjs`、`electron/core/schemaValidator.cjs`、`electron/core/operationCatalog.cjs`、`electron/core/buildUnifiedCatalog.cjs`、`electron/core/errorHints.cjs` | 传输无关的单核心 Operation Catalog（`operations/*` 纯静态 105 项单一事实源、共享 schema 校验、零后端加载 CLI 自描述）与 MCP/CLI 共享错误自愈提示引擎。 |
 | `electron/shared/mcpSecretGuard.cjs`、`electron/shared/crossProcessLease.cjs` | 独立非密钥公开设置投影、防端点凭证外泄校验，以及桌面端/MCP/CLI 共享 SQLite 跨进程租约与 `fencing_token`。 |
 | `electron/mcp/mcpTools.cjs` | 105 个工具 schema 与 `annotations`、`PAPERQUAY_MCP_PROFILE=full|core`、严格参数校验（`validateToolArguments`）、结构化错误信封（`createErrorEnvelope`）、5 Resources / 7 Prompts 与 JSON-RPC 分发。 |
 | `electron/mcp/prompts.cjs` | 7 个内置 MCP Prompts 定义与严格参数校验。 |
 | `electron/mcp/notesCharter.cjs` | 静态内嵌的笔记宪章 Markdown，供 `paperquay://notes/charter` 打包后离线读取。 |
-| `electron/mcp/knowledgeMcpService.cjs` | 服务入口门面：数据目录、只读/可写连接管理、ADR-0006 双档写护栏 `assertWritable`、无头 `pdfRebuildRunner`、外部写入标记与后台队列排空。 |
+| `electron/mcp/knowledgeMcpService.cjs` | 按 domain 惰性加载的服务入口门面：数据目录、只读/可写连接管理、ADR-0006 双档写护栏 `assertWritable`（复用轻量 `backupRestoreMarker.cjs` 切断 `backupImport.cjs` 死链）、无头 `pdfRebuildRunner`、外部写入标记与后台队列排空。 |
 | `electron/mcp/domains/*.cjs` | 37 个领域模块：`annotationsAndQaWrite.cjs`、`attachmentExtras.cjs`、`comparisonMatrix.cjs`、`diagnostics.cjs`、`graph.cjs`、`graphRelations.cjs`、`graphSummary.cjs`、`indexJobs.cjs`、`libraryGovernance.cjs`、`mineru.cjs`、`mineruBlockLookup.cjs`、`mineruLongDocHelpers.cjs`、`mineruTableHelpers.cjs`、`mineruWrite.cjs`、`noteAnchors.cjs`、`notes.cjs`、`notesGovernance.cjs`、`overviewWrite.cjs`、`paperBriefs.cjs`、`papers.cjs`、`papersBatchWrite.cjs`、`papersSearch.cjs`、`papersWrite.cjs`、`pdfAttachments.cjs`、`pdfBookmarks.cjs`、`pdfNaming.cjs`、`qaSessions.cjs`、`rag.cjs`、`ragIndexWrite.cjs`、`ragLongDocHelpers.cjs`、`ragRerankHelper.cjs`、`settingsAndBackup.cjs`、`shared.cjs`、`storageGovernance.cjs`、`translatedPdfs.cjs`、`zotero.cjs`、`zoteroRelatedNotes.cjs`。 |
 | `electron/backend/pdfAttachmentLifecycle.cjs` | 附件生命周期核心事务、跨进程 `BEGIN IMMEDIATE` 租约、零路径 `result_json` / `recovery_json` v2 与故障恢复。 |
 | `electron/backend/pdfRebuildDispatcher.cjs` | 桌面端与 MCP 共用的统一重建分发器（`dispatchRebuild`），规范输出 `rebuild` 与 `indexStatus`。 |
@@ -451,8 +451,8 @@ afterPack（electron/afterPack.cjs）
 | `electron/mcp/citationFormat.cjs` | BibTeX / RIS / CSL-JSON 格式化，与桌面端导出口径一致。 |
 | `electron/shared/ragSearch.cjs` | 桌面端与 MCP 共用的 FTS / KNN / RRF / exact / LIKE / 邻接片段。 |
 | `src/shared/locatorState.cjs` | 确定性定位强度计算（`page-grounded` / `structure-grounded` / `source-limited`）与聚合。 |
-| `electron/backend/mcpClientConfig.cjs` | 安装版 / 开发版布局、启动命令、Proma / Claude / Codex 片段、AppImage 运行时与系统 Node 异步探测。 |
-| `src/app/settings/McpSettingsSection.tsx` | 设置页“MCP 服务”区块、标准/免 `env` 模式切换、复制与诊断。 |
+| `electron/backend/mcpClientConfig.cjs`、`electron/shared/mcpClientDiagnostics.cjs` | 安装版 / 开发版布局、分层健康自检（`mcp_run_health_probe`）、启动命令、Proma / Claude / Codex（完整 TOML 解析保留用户字段）片段、diff 预览与指纹锁、`env-free` 托管键保护、AppImage 运行时与系统 Node 异步探测。 |
+| `src/app/settings/McpSettingsSection.tsx`、`src/app/settings/mcp/*.tsx` | 设置页「Agent 集成」（内部键 `'mcp'`）：顶部健康总览条、标准/免 `env` 模式切换、客户端差异预览与同步、pq CLI 与 PATH 治理、内置与自定义 Skills 目录（`mcpCustomSkillDirs`）。 |
 | `skills/paperquay-*/SKILL.md`、`manifest.yaml`、`references/*.md` | 六个外部 Agent 作业规范（含总控 `paperquay-cli`）、科研路由器配置与参考包（仓库唯一源）。 |
 | `scripts/sync-skills.cjs` / `scripts/mcp-doctor.cjs` / `scripts/sync-mcp-config.cjs` | Skill 递归同步（支持 `--init`）与目录哈希校验、MCP/CLI/PATH 全量自检与 Proma 配置同步/初始化。 |
 | `tests/paperquaySkills.test.ts` / `tests/skillsContract.test.mjs` / `tests/paperquayCli*.test.ts` | Skills、MCP 工具/参数/Resources/Prompts/CLI 文档命令契约，以及 4 层真后端与打包 `cli.cjs` 跨目录子进程自动化测试（见 `docs/verification/cli-test-matrix.md`）。 |
