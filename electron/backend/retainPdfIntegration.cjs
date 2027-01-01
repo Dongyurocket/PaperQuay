@@ -2016,17 +2016,17 @@ function createRetainPdfIntegration(context) {
       }
       const jobId = assertValidRetainPdfJobId(rawJobId);
 
+      if (isCurrentRun(record, runToken)) {
+        record.jobId = jobId;
+        record.submissionOutcomeUnknown = false;
+      }
       if (!isCurrentRun(record, runToken) || record.cancelRequested) {
         await cancelRetainPdfJob(apiBase, jobId).catch(() => {});
         if (isCurrentRun(record, runToken)) {
-          record.jobId = jobId;
-          record.submissionOutcomeUnknown = false;
           cancelRecord(record, runToken);
         }
         return;
       }
-      record.jobId = jobId;
-      record.submissionOutcomeUnknown = false;
       record.status = 'running';
       record.stage = cleanString(job?.stage ?? 'queued');
       record.stageDetail = 'RetainPDF 已接收任务';

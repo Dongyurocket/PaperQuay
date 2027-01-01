@@ -4,6 +4,13 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.16.1] - 2027-01-02
+
+本版是 0.16 系列首个 Windows x64 正式版（完整 0.16 功能更新见下方 0.16.0 条目）。额外修复两项在 Windows 高并发 CI 下暴露的竞态与超时边界：
+
+- **RetainPDF 取消在途创建竞态修复**：`electron/backend/retainPdfIntegration.cjs` 在 `createRetainPdfJob` 返回远端 `jobId` 后、调用 `cancelRetainPdfJob` 之前即刻写入 `record.jobId`，消除远端取消请求在途时查询任务短暂读到空 `jobId` 的竞态。
+- **Windows 附件属性探测超时放宽**：`electron/backend/libraryAttachmentAvailability.cjs` 将批量 Win32 属性探测默认超时由 `4000 ms` 提升至 `15000 ms`，避免高负载环境下冷启动 PowerShell 超过 4 秒导致本地可用 PDF 误降级为 `'checking'`。
+
 ## [0.16.0] - 2027-01-02
 
 本版本完成全栈深度审计整改、学术视觉重塑（牛津典藏蓝双主题 + 全新「典藏泊岸」品牌图标）、设置中心「Agent 集成」重构、逐块 AI 视觉重析并发与预算升级，以及 Phase 5 架构去债（4 个超大前端文件零破坏拆解、105 工具单一事实源目录与打包死链清理）。
