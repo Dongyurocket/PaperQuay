@@ -4,6 +4,12 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.18.1] - 2027-01-02
+
+本版是 0.18 系列首个 Windows x64 正式版（完整 0.18 功能更新见下方 0.18.0 条目）。额外修复一项在 Windows 高并发 CI 下暴露的 SQLite WAL 初始化锁竞争：
+
+- **外部写标记并发 WAL 初始化重试修复**：`electron/backend/externalWriteMarker.cjs` 将 `DatabaseSync` 超时提升至 `15000 ms`，并在 `PRAGMA journal_mode = WAL` 与写事务外层增加有界退避 `SQLITE_BUSY` 重试，避免两个进程在新建 `.paperquay-external-writes.sqlite` 的同一毫秒切换 WAL 时抛出 `database is locked`。
+
 ## [0.18.0] - 2027-01-02
 
 本版本围绕 **Agent 集成同步治理**、**五层混合级联章节切分引擎**与**长文档导览全链路重构**完成全面升级：根治 Skills 同步破坏外部硬链接与 `.bak` 污染，彻底解决千页教材书签丢失/垃圾书签退化与 65.3% 摘要截断损坏，并上线千页长书四阶段渐进式按需导览体验。

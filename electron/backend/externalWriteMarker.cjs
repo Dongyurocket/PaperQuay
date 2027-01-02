@@ -154,6 +154,53 @@ function readExternalWriteMarker(dataDir, options = {}) {
   }
 }
 
+const SQLITE_BUSY_RETRY_DELAYS_MS = [15, 40, 80, 150, 300, 600, 1000];
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+function isSqliteBusyError(error) {
+  if (!error || typeof error !== 'object') return false;
+  const err = /** @type {{ errcode?: number; code?: string; message?: string }} */ (error);
+  if (err.errcode === 5 || err.errcode === 6) return true;
+  return /database is locked|database table is locked|SQLITE_BUSY/i.test(String(err.message || ''));
+}
+
+/**
+ * @param {number} ms
+ */
+function sleepSyncMs(ms) {
+  try {
+    Atomics.wait(SLEEP_BUFFER, 0, 0, Math.max(1, ms));
+  } catch {
+    const end = Date.now() + Math.max(1, ms);
+    while (Date.now() < end) {
+      // Fallback only if Atomics.wait is disallowed on the current thread.
+    }
+  }
+}
+
+/**
+ * @template T
+ * @param {() => T} fn
+ * @returns {T}
+ */
+function retryOnSqliteBusy(fn) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return fn();
+    } catch (error) {
+      if (!isSqliteBusyError(error) || attempt >= SQLITE_BUSY_RETRY_DELAYS_MS.length) {
+        throw error;
+      }
+      const jitter = Math.floor(Math.random() * 25);
+      sleepSyncMs(SQLITE_BUSY_RETRY_DELAYS_MS[attempt] + jitter);
+    }
+  }
+}
+
 /**
  * 记录一次外部写入并返回最新状态。
  * revision 在单个写事务内原子 +1，多进程并发也不会丢失递增；即使标记库被删除，
@@ -170,47 +217,52 @@ function recordExternalWrite(dataDir, scope, { source = 'mcp', at = Date.now() }
   const sourceValue = normalizeSource(source);
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const db = new DatabaseSync(filePath, { timeout: 5000 });
+  const db = new DatabaseSync(filePath, { timeout: 15000 });
 
   try {
-    db.exec('PRAGMA journal_mode = WAL;');
-    withTransaction(db, () => {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS external_writes (
-          scope TEXT PRIMARY KEY,
-          revision INTEGER NOT NULL,
-          updated_at INTEGER,
-          source TEXT
-        );
-      `);
-
-      const rowCount = Number(
-        db.prepare('SELECT COUNT(*) AS count FROM external_writes').get()?.count,
-      ) || 0;
-      if (legacyState && rowCount === 0) {
-        const insertLegacy = db.prepare(`
-          INSERT OR IGNORE INTO external_writes (scope, revision, updated_at, source)
-          VALUES (?, ?, ?, ?)
+    retryOnSqliteBusy(() => {
+      db.exec('PRAGMA busy_timeout = 15000;');
+      db.exec('PRAGMA journal_mode = WAL;');
+    });
+    retryOnSqliteBusy(() => {
+      withTransaction(db, () => {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS external_writes (
+            scope TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL,
+            updated_at INTEGER,
+            source TEXT
+          );
         `);
-        for (const legacyScope of WRITE_SCOPES) {
-          const previous = legacyState[legacyScope];
-          if (previous.revision > 0 || previous.updatedAt !== null || previous.source !== null) {
-            insertLegacy.run(legacyScope, previous.revision, previous.updatedAt, previous.source);
+
+        const rowCount = Number(
+          db.prepare('SELECT COUNT(*) AS count FROM external_writes').get()?.count,
+        ) || 0;
+        if (legacyState && rowCount === 0) {
+          const insertLegacy = db.prepare(`
+            INSERT OR IGNORE INTO external_writes (scope, revision, updated_at, source)
+            VALUES (?, ?, ?, ?)
+          `);
+          for (const legacyScope of WRITE_SCOPES) {
+            const previous = legacyState[legacyScope];
+            if (previous.revision > 0 || previous.updatedAt !== null || previous.source !== null) {
+              insertLegacy.run(legacyScope, previous.revision, previous.updatedAt, previous.source);
+            }
           }
         }
-      }
 
-      db.prepare(`
-        INSERT INTO external_writes (scope, revision, updated_at, source)
-        VALUES (?, 1, ?, ?)
-        ON CONFLICT (scope) DO UPDATE SET
-          revision = external_writes.revision + 1,
-          updated_at = excluded.updated_at,
-          source = excluded.source
-      `).run(normalizedScope, updatedAt, sourceValue);
+        db.prepare(`
+          INSERT INTO external_writes (scope, revision, updated_at, source)
+          VALUES (?, 1, ?, ?)
+          ON CONFLICT (scope) DO UPDATE SET
+            revision = external_writes.revision + 1,
+            updated_at = excluded.updated_at,
+            source = excluded.source
+        `).run(normalizedScope, updatedAt, sourceValue);
+      });
     });
 
-    return readStateFromDb(db);
+    return retryOnSqliteBusy(() => readStateFromDb(db));
   } finally {
     try {
       db.close();
