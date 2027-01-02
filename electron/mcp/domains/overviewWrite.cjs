@@ -13,6 +13,10 @@ const { ALL_OPERATION_SPECS, bindDomainOperations } = require('../../core/operat
  */
 
 const fs = require('node:fs');
+const {
+  OVERVIEW_CONCURRENCY_MAX,
+  OVERVIEW_CONCURRENCY_MIN,
+} = require('../../../src/shared/appSettingsContract.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { createOperationError, createProgressEvent, } = require('../../core/operationCatalog.cjs');
 const { sanitizeErrorForExternal, stripSensitiveMineruFields } = require('../../shared/mcpSecretGuard.cjs');
@@ -27,6 +31,8 @@ const {
   exportOverviewToNote: exportOverviewToNoteCore,
   generateDocumentOverview: generateOverviewCore,
 } = require('../../backend/rag/overview.cjs');
+const { blockedSince } = require('../../backend/rag/sourceBarrier.cjs');
+const { buildDerivedOverviewOutline } = require('../../backend/rag/structureRecovery.cjs');
 const { createRagStore } = require('../../backend/ragStore.cjs');
 const { createNoteStore } = require('../../backend/noteStore.cjs');
 const { recordExternalWrite } = require('../../backend/externalWriteMarker.cjs');
@@ -35,7 +41,7 @@ const {
   SAFE_STORAGE_SECRET_PREFIX,
   resolveReaderConfigSecrets,
 } = require('../../backend/secretStorage.cjs');
-const { cleanString, getTableColumns, slimNote } = require('./shared.cjs');
+const { cleanString, getTableColumns, slimNote, sourceSnapshot } = require('./shared.cjs');
 const { isBackupRestorePending, startAsyncJob } = require('./indexJobs.cjs');
 
 const FORBIDDEN_LLM_OVERRIDE_KEYS = Object.freeze([
@@ -73,6 +79,26 @@ function assertNoUntrustedLlmOverrides(options) {
 function createReadOnlyOverviewRagAdapter(ragDb) {
   if (!ragDb) {
     return {
+      getDocumentOverviewOutlinePreview(request) {
+        return {
+          origin: 'unavailable',
+          unavailableReason: 'not_indexed',
+          documentKey: request?.documentKey ?? '',
+          sourceType: request?.sourceType ?? 'auto',
+          sourceSignature: null,
+          structureFingerprint: '',
+          document: null,
+          nodes: [],
+          totalCount: 0,
+          truncated: false,
+          structureSource: 'none',
+          structureConfidence: 0,
+          isLongDocument: false,
+          outlinePreferred: false,
+          pageCount: 0,
+          docType: 'paper',
+        };
+      },
       getDocumentOutlineTree() {
         return {
           document: null,
@@ -161,6 +187,9 @@ function createReadOnlyOverviewRagAdapter(ragDb) {
   }
 
   return {
+    getDocumentOverviewOutlinePreview(request) {
+      return buildDerivedOverviewOutline(ragDb, request);
+    },
     getDocumentStructureMeta({ documentKey, sourceType }) {
       const resolved = resolveDocRecord(documentKey, sourceType);
       return resolved ? mapDocRow(resolved.docRow) : null;
@@ -213,6 +242,7 @@ function createReadOnlyOverviewRagAdapter(ragDb) {
         summaryPreview: row.summary_text ? String(row.summary_text).slice(0, 240) : '',
         summaryStatus: row.summary_status ?? 'pending',
         summaryModelKey: row.summary_model_key ?? '',
+        summaryInputFingerprint: row.summary_input_fingerprint ?? null,
       }));
 
       const nextOffset = offset + nodes.length < totalCount ? offset + nodes.length : null;
@@ -239,21 +269,9 @@ function createReadOnlyOverviewRagAdapter(ragDb) {
  * Checks `summaryModelPresetId` / `qaActivePresetId` in `qaModelPresets` first, then `summaryBaseUrl`/`summaryModel`/`summaryApiKey`.
  *
  * @param {any} service
- * @returns {{ llmConfig: Record<string, any>; modelKey: string }}
+ * @returns {{ llmConfig: Record<string, any>; modelKey: string; overviewLowReasoning: boolean }}
  */
 function resolveTrustedOverviewLlmConfig(service) {
-  if (typeof service?.overviewChatRequestImpl === 'function' || typeof service?.chatRequestImpl === 'function') {
-    const customModel = cleanString(service?.overviewModelKey) || 'test-overview-model';
-    return {
-      llmConfig: {
-        baseUrl: 'http://127.0.0.1:0/v1',
-        model: customModel,
-        apiKey: '',
-      },
-      modelKey: customModel,
-    };
-  }
-
   const configPath = cleanString(service?.appPaths?.configPath);
   /** @type {Record<string, any>} */
   let rawConfig = {};
@@ -269,24 +287,45 @@ function resolveTrustedOverviewLlmConfig(service) {
   const rawSettings = rawConfig.settings && typeof rawConfig.settings === 'object'
     ? rawConfig.settings
     : {};
+  const overviewLowReasoning = rawSettings.overviewLowReasoning === true;
+  const hasMockChatImpl = typeof service?.overviewChatRequestImpl === 'function'
+    || typeof service?.chatRequestImpl === 'function';
+  const explicitTestModel = cleanString(service?.overviewModelKey);
+
+  if (hasMockChatImpl && explicitTestModel) {
+    return {
+      llmConfig: {
+        baseUrl: 'http://127.0.0.1:0/v1',
+        model: explicitTestModel,
+        apiKey: '',
+      },
+      modelKey: explicitTestModel,
+      overviewLowReasoning,
+    };
+  }
+
   const encryptedBlob = typeof rawConfig.secretsEncrypted === 'string'
     ? rawConfig.secretsEncrypted.trim()
     : '';
   const hasV1 = encryptedBlob.startsWith(SAFE_STORAGE_SECRET_PREFIX);
   const hasV2 = encryptedBlob.startsWith(AES_SECRET_PREFIX);
 
-  const decryptedSecrets = resolveReaderConfigSecrets(rawConfig, service.appPaths);
-  if (!decryptedSecrets && hasV1) {
-    throw createOperationError(
-      'SECRET_MIGRATION_REQUIRED',
-      'Stored LLM credentials use legacy Electron safeStorage (enc:v1:). Open PaperQuay desktop once to migrate to enc:v2:.',
-    );
-  }
-  if (!decryptedSecrets && hasV2) {
-    throw createOperationError(
-      'SECRET_KEY_UNAVAILABLE',
-      'Stored LLM credentials cannot be decrypted because PaperQuay-secrets.key is missing or unreadable.',
-    );
+  const decryptedSecrets = configPath && fs.existsSync(configPath)
+    ? resolveReaderConfigSecrets(rawConfig, service.appPaths)
+    : null;
+  if (!hasMockChatImpl) {
+    if (!decryptedSecrets && hasV1) {
+      throw createOperationError(
+        'SECRET_MIGRATION_REQUIRED',
+        'Stored LLM credentials use legacy Electron safeStorage (enc:v1:). Open PaperQuay desktop once to migrate to enc:v2:.',
+      );
+    }
+    if (!decryptedSecrets && hasV2) {
+      throw createOperationError(
+        'SECRET_KEY_UNAVAILABLE',
+        'Stored LLM credentials cannot be decrypted because PaperQuay-secrets.key is missing or unreadable.',
+      );
+    }
   }
 
   const secrets = decryptedSecrets && typeof decryptedSecrets === 'object' ? decryptedSecrets : {};
@@ -299,6 +338,13 @@ function resolveTrustedOverviewLlmConfig(service) {
   for (const presetId of preferredPresetIds) {
     const preset = presets.find((item) => item && item.id === presetId);
     if (preset && cleanString(preset.baseUrl) && cleanString(preset.model)) {
+      const reasoningEffort = cleanString(preset.reasoningEffort);
+      const rawMaxOutputTokens = typeof preset.maxOutputTokens === 'number'
+        ? preset.maxOutputTokens
+        : Number.NaN;
+      const maxOutputTokens = Number.isFinite(rawMaxOutputTokens) && rawMaxOutputTokens > 0
+        ? Math.trunc(rawMaxOutputTokens)
+        : null;
       return {
         llmConfig: {
           presetId,
@@ -306,8 +352,11 @@ function resolveTrustedOverviewLlmConfig(service) {
           model: cleanString(preset.model),
           apiKey: cleanString(preset.apiKey),
           ...(cleanString(preset.apiMode) ? { apiMode: cleanString(preset.apiMode) } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(maxOutputTokens !== null ? { maxOutputTokens } : {}),
         },
         modelKey: cleanString(preset.model),
+        overviewLowReasoning,
       };
     }
   }
@@ -323,6 +372,20 @@ function resolveTrustedOverviewLlmConfig(service) {
         apiKey: summaryApiKey,
       },
       modelKey: summaryModel,
+      overviewLowReasoning,
+    };
+  }
+
+  if (hasMockChatImpl) {
+    const customModel = explicitTestModel || 'test-overview-model';
+    return {
+      llmConfig: {
+        baseUrl: 'http://127.0.0.1:0/v1',
+        model: customModel,
+        apiKey: '',
+      },
+      modelKey: customModel,
+      overviewLowReasoning,
     };
   }
 
@@ -372,6 +435,153 @@ function readPaperTitleReadOnly(service, paperId) {
 }
 
 /**
+ * Classify why `sourceSnapshot` marked `paperId` as blocked, strictly read-only.
+ * Never fails open: falls back to `'source_changed'` if the specific cause cannot be determined.
+ *
+ * @param {any} service
+ * @param {any} ragDb
+ * @param {string} paperId
+ * @returns {'ambiguous' | 'excluded' | 'paused' | 'source_missing' | 'source_changed'}
+ */
+function inspectBlockedSourceReason(service, ragDb, paperId) {
+  const library = typeof service?.getLibraryDb === 'function' ? service.getLibraryDb() : null;
+  if (!library) return 'source_changed';
+  try {
+    const paperCols = getTableColumns(library, 'papers');
+    if (paperCols.size === 0) return 'source_changed';
+    const sourceCols = getTableColumns(library, 'paper_pdf_sources');
+    const hasSources = sourceCols.size > 0;
+    const hasSourceStatus = hasSources && sourceCols.has('source_status');
+
+    const row = hasSources
+      ? library.prepare(`
+          SELECT p.id AS paper_id, p.rag_enabled,
+                 COALESCE(s.source_revision, 0) AS source_revision,
+                 s.primary_attachment_id,
+                 s.source_paused,
+                 ${hasSourceStatus ? 's.source_status' : 'NULL'} AS source_status
+          FROM papers p
+          LEFT JOIN paper_pdf_sources s ON p.id = s.paper_id
+          WHERE p.id = ?
+        `).get(paperId)
+      : library.prepare('SELECT id AS paper_id, rag_enabled FROM papers WHERE id = ?').get(paperId);
+
+    if (!row) return 'source_missing';
+    if (Number(row.rag_enabled) === 0 || row.rag_enabled === false) return 'excluded';
+
+    const attachmentCols = getTableColumns(library, 'attachments');
+    if (attachmentCols.size > 0) {
+      const pdfCount = Number(
+        library.prepare(
+          "SELECT COUNT(*) AS count FROM attachments WHERE paper_id = ? AND (kind = 'pdf' OR kind IS NULL OR trim(kind) = '')",
+        ).get(paperId)?.count,
+      ) || 0;
+      if (pdfCount > 1) return 'ambiguous';
+    }
+    if (row.source_status === 'ambiguous') return 'ambiguous';
+    if (!hasSources) return 'source_changed';
+    if (row.source_paused) return 'paused';
+
+    let hasStamp = false;
+    let indexedRevision = 0;
+    if (ragDb && getTableColumns(ragDb, 'rag_pdf_sources').size > 0) {
+      const stamp = ragDb.prepare('SELECT source_revision FROM rag_pdf_sources WHERE paper_id = ?').get(paperId);
+      if (stamp) {
+        hasStamp = true;
+        indexedRevision = Number(stamp.source_revision) || 0;
+      }
+    }
+
+    const currentRevision = Number(row.source_revision) || 0;
+    if (!row.primary_attachment_id && (currentRevision > 0 || hasStamp)) {
+      return 'source_missing';
+    }
+    if (currentRevision !== indexedRevision) {
+      return 'source_changed';
+    }
+    return 'source_changed';
+  } catch {
+    return 'source_changed';
+  } finally {
+    try {
+      library.close();
+    } catch {}
+  }
+}
+
+/**
+ * Build a deterministic fail-closed unavailable estimate payload (zero nodes/tokens/calls).
+ *
+ * @param {{
+ *   paperId: string;
+ *   documentKey: string;
+ *   sourceType?: string;
+ *   docType?: string;
+ *   modelKey?: string;
+ *   granularity?: string;
+ *   unavailableReason: string;
+ *   sourceRevision?: number;
+ *   excluded?: boolean;
+ *   code?: string;
+ * }} params
+ */
+function buildUnavailableOverviewEstimate({
+  paperId,
+  documentKey,
+  sourceType,
+  docType,
+  modelKey,
+  granularity,
+  unavailableReason,
+  sourceRevision,
+  excluded = false,
+  code = undefined,
+}) {
+  return {
+    paperId,
+    ok: !excluded,
+    ...(excluded ? { excluded: true } : {}),
+    ...(code ? { code } : {}),
+    documentKey: documentKey || paperId,
+    sourceType: cleanString(sourceType) || 'mineru-markdown',
+    docType: cleanString(docType) || 'paper',
+    pageCount: 0,
+    totalNodes: 0,
+    chapterCount: 0,
+    leafCount: 0,
+    completedNodeCount: 0,
+    pendingNodeCount: 0,
+    estimatedInputTokens: 0,
+    estimatedOutputTokens: 0,
+    estimatedTotalTokens: 0,
+    estimatedCalls: 0,
+    modelKey: cleanString(modelKey),
+    alreadyReady: false,
+    excludedNoiseNodeCount: 0,
+    unavailableReason,
+    outlineOrigin: 'unavailable',
+    truncated: false,
+    sourceSignature: null,
+    structureFingerprint: '',
+    granularity: cleanString(granularity) || 'standard',
+    planFingerprint: '',
+    plannedChapters: [],
+    ...(sourceRevision !== undefined ? { sourceRevision } : {}),
+  };
+}
+
+/**
+ * Check whether `paperId` or any of its key aliases is marked blocked in a source snapshot.
+ * @param {{ blocked: Set<string>; revisions: Map<string, number> }} snap
+ * @param {string} paperId
+ */
+function isSnapshotBlockedForPaper(snap, paperId) {
+  if (!snap || !(snap.blocked instanceof Set)) return false;
+  if (snap.blocked.has(paperId)) return true;
+  return paperIdCandidates(paperId).some((candidate) => snap.blocked.has(candidate));
+}
+
+/**
  * Tool 1 (RO): `estimate_document_overview`
  * Deterministic pre-flight cost estimate for chapter overview generation (zero LLM calls, strictly read-only).
  *
@@ -388,24 +598,105 @@ async function estimateDocumentOverviewTool(service, options = {}) {
   const excludedIds = typeof service.getExcludedPaperIds === 'function'
     ? [...service.getExcludedPaperIds()]
     : [];
+  const excludedSet = new Set(excludedIds);
+  const isExcludedByList = paperIdCandidates(paperId).some((candidate) => excludedSet.has(candidate));
+  const requestedSourceType = cleanString(options.sourceType) || undefined;
+  const requestedDocType = cleanString(options.docType) || undefined;
+  const requestedModelKey = cleanString(options.modelKey) || undefined;
+  const requestedGranularity = cleanString(options.granularity) || undefined;
 
   const ragDb = service.getRagDb({ withVec: false });
   try {
     const documentKey = resolveStoredDocumentKey(ragDb, paperId);
+    const beforeSnap = sourceSnapshot(service, ragDb, { documentKey: paperId });
+    const beforeRev = beforeSnap.revisions.get(paperId);
     const ragAdapter = createReadOnlyOverviewRagAdapter(ragDb);
-    const estimate = await estimateOverviewCore({
+
+    if (isSnapshotBlockedForPaper(beforeSnap, paperId)) {
+      const blockedReason = inspectBlockedSourceReason(service, ragDb, paperId);
+      if (blockedReason === 'excluded') {
+        return buildUnavailableOverviewEstimate({
+          paperId,
+          documentKey,
+          sourceType: requestedSourceType,
+          docType: requestedDocType,
+          modelKey: requestedModelKey,
+          granularity: requestedGranularity,
+          unavailableReason: 'excluded',
+          sourceRevision: beforeRev,
+          excluded: true,
+          code: 'RAG_DOCUMENT_EXCLUDED',
+        });
+      }
+      return buildUnavailableOverviewEstimate({
+        paperId,
+        documentKey,
+        sourceType: requestedSourceType,
+        docType: requestedDocType,
+        modelKey: requestedModelKey,
+        granularity: requestedGranularity,
+        unavailableReason: blockedReason,
+        sourceRevision: beforeRev,
+      });
+    }
+
+    if (isExcludedByList) {
+      const estimate = /** @type {Record<string, any>} */ (await estimateOverviewCore(/** @type {any} */ ({
+        ragStore: ragAdapter,
+        documentKey,
+        sourceType: requestedSourceType,
+        docType: requestedDocType,
+        modelKey: requestedModelKey,
+        granularity: requestedGranularity,
+        excludedDocumentKeys: excludedIds,
+        includeCompleted: options.includeCompleted === true,
+        excludeRoles: Array.isArray(options.excludeRoles) ? options.excludeRoles : undefined,
+      })));
+      return {
+        paperId,
+        ...estimate,
+        unavailableReason: estimate.unavailableReason ?? 'excluded',
+        plannedChapters: Array.isArray(estimate.plannedChapters) ? estimate.plannedChapters : [],
+        ...(beforeRev !== undefined ? { sourceRevision: beforeRev } : {}),
+      };
+    }
+
+    const estimate = /** @type {Record<string, any>} */ (await estimateOverviewCore(/** @type {any} */ ({
       ragStore: ragAdapter,
       documentKey,
-      sourceType: cleanString(options.sourceType) || undefined,
-      docType: cleanString(options.docType) || undefined,
-      modelKey: cleanString(options.modelKey) || undefined,
+      sourceType: requestedSourceType,
+      docType: requestedDocType,
+      modelKey: requestedModelKey,
+      granularity: requestedGranularity,
       excludedDocumentKeys: excludedIds,
       includeCompleted: options.includeCompleted === true,
       excludeRoles: Array.isArray(options.excludeRoles) ? options.excludeRoles : undefined,
-    });
+    })));
+
+    const afterSnap = sourceSnapshot(service, ragDb, { documentKey: paperId });
+    const afterRev = afterSnap.revisions.get(paperId);
+    const changedBetweenSnapshots = isSnapshotBlockedForPaper(afterSnap, paperId)
+      || beforeRev !== afterRev
+      || blockedSince(beforeSnap, afterSnap).has(paperId);
+
+    if (changedBetweenSnapshots) {
+      return buildUnavailableOverviewEstimate({
+        paperId,
+        documentKey,
+        sourceType: requestedSourceType,
+        docType: requestedDocType,
+        modelKey: requestedModelKey,
+        granularity: requestedGranularity,
+        unavailableReason: 'source_changed',
+        sourceRevision: afterRev !== undefined ? afterRev : beforeRev,
+      });
+    }
+
+    const snapshotRevision = afterRev !== undefined ? afterRev : beforeRev;
     return {
       paperId,
       ...estimate,
+      ...(snapshotRevision !== undefined ? { sourceRevision: snapshotRevision } : {}),
     };
   } finally {
     ragDb?.close();
@@ -421,6 +712,7 @@ async function estimateDocumentOverviewTool(service, options = {}) {
  *   paperId: string;
  *   llmConfig: Record<string, any>;
  *   modelKey: string;
+ *   overviewLowReasoning: boolean;
  *   options: Record<string, any>;
  *   ownerId: string;
  *   externalWriteSource: string;
@@ -434,6 +726,7 @@ async function executeSinglePaperOverviewGeneration({
   paperId,
   llmConfig,
   modelKey,
+  overviewLowReasoning,
   options,
   ownerId,
   externalWriteSource,
@@ -507,6 +800,7 @@ async function executeSinglePaperOverviewGeneration({
     ragStore = createRagStore(service.appPaths, {
       skipOrphanStagingCleanup: true,
       deferVectorBackfill: true,
+      deferStructureBackfill: true,
     });
     const ragDbRo = service.getRagDb({ withVec: false });
     let documentKey = paperId;
@@ -516,23 +810,25 @@ async function executeSinglePaperOverviewGeneration({
       ragDbRo?.close();
     }
 
-    const res = await generateOverviewCore({
+    const res = /** @type {Record<string, any>} */ (await generateOverviewCore(/** @type {any} */ ({
       ragStore,
       documentKey,
       sourceType: cleanString(options.sourceType) || undefined,
       docType: cleanString(options.docType) || undefined,
+      granularity: cleanString(options.granularity) || undefined,
       paperTitle: paper.title || '',
       llmConfig,
       modelKey: cleanString(options.modelKey) || modelKey,
       responseLanguage: cleanString(options.responseLanguage) || undefined,
       concurrency: options.concurrency,
+      overviewLowReasoning,
       forceRegenerate: options.forceRegenerate === true,
       signal,
       ...(typeof onProgress === 'function' ? { onProgress } : {}),
       excludedDocumentKeys: excludedIds,
       excludeRoles: Array.isArray(options.excludeRoles) ? options.excludeRoles : undefined,
       chatRequestImpl: service.overviewChatRequestImpl ?? service.chatRequestImpl,
-    });
+    })));
 
     if (res.paused || signal?.aborted) {
       return {
@@ -559,6 +855,8 @@ async function executeSinglePaperOverviewGeneration({
       overviewStatus: res.overviewStatus || 'ready',
       sourceType: res.sourceType,
       docType: res.docType,
+      ...(res.granularity ? { granularity: res.granularity } : {}),
+      ...(res.planFingerprint ? { planFingerprint: res.planFingerprint } : {}),
       totalNodes: res.totalNodes,
       completedNodeCount: res.completedNodeCount,
       skippedNodeCount: res.skippedNodeCount,
@@ -602,6 +900,26 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
     service.assertWritable(options.allowWhileAppRunning === true, { writeClass: 'A' });
   }
 
+  if (options.concurrency !== undefined && options.concurrency !== null) {
+    const requestedConcurrency = options.concurrency;
+    if (
+      !Number.isSafeInteger(requestedConcurrency)
+      || requestedConcurrency < OVERVIEW_CONCURRENCY_MIN
+      || requestedConcurrency > OVERVIEW_CONCURRENCY_MAX
+    ) {
+      throw createOperationError(
+        'INVALID_ARGUMENT',
+        `concurrency must be an integer between ${OVERVIEW_CONCURRENCY_MIN} and ${OVERVIEW_CONCURRENCY_MAX}`,
+        {
+          field: 'concurrency',
+          min: OVERVIEW_CONCURRENCY_MIN,
+          max: OVERVIEW_CONCURRENCY_MAX,
+          actual: requestedConcurrency,
+        },
+      );
+    }
+  }
+
   const rawList = Array.isArray(options.paperIds)
     ? options.paperIds
     : (cleanString(options.paperId || options.documentKey) ? [options.paperId || options.documentKey] : []);
@@ -610,12 +928,18 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
     throw createOperationError('INVALID_ARGUMENT', 'paperId or non-empty paperIds is required');
   }
 
-  const { llmConfig, modelKey } = resolveTrustedOverviewLlmConfig(service);
+  const resolvedLlm = resolveTrustedOverviewLlmConfig(service);
+  const { llmConfig, modelKey } = resolvedLlm;
+  const overviewLowReasoning = typeof options.overviewLowReasoning === 'boolean'
+    ? options.overviewLowReasoning
+    : Boolean(resolvedLlm.overviewLowReasoning);
   const libraryStore = service.getLibraryStore();
   const ownerId = createProcessOwnerId();
   const externalWriteSource = ctx?.transport === 'cli' ? 'cli' : 'mcp';
 
   if (options.async === true) {
+    // Async batch runs items strictly serially inside indexJobs.cjs so multi-paper batches
+    // never multiply per-paper node concurrency across papers (Module 6.2.5 / C14).
     const job = startAsyncJob(service, {
       kind: 'overview-generate',
       items: paperIds.map((paperId) => ({ paperId })),
@@ -623,6 +947,8 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
       metadata: {
         modelKey: cleanString(options.modelKey) || modelKey,
         forceRegenerate: options.forceRegenerate === true,
+        ...(cleanString(options.granularity) ? { granularity: cleanString(options.granularity) } : {}),
+        overviewLowReasoning,
       },
       runItem: async ({ paperId }, { signal }) =>
         executeSinglePaperOverviewGeneration({
@@ -631,6 +957,7 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
           paperId,
           llmConfig,
           modelKey,
+          overviewLowReasoning,
           options,
           ownerId,
           externalWriteSource,
@@ -679,6 +1006,7 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
       paperId: singleId,
       llmConfig,
       modelKey,
+      overviewLowReasoning,
       options,
       ownerId,
       externalWriteSource,
@@ -748,12 +1076,14 @@ async function generateDocumentOverviewTool(service, options = {}, ctx = {}) {
       status: 'running',
     });
 
+    // Strictly serial across papers so per-paper concurrency (1-32) never multiplies across a batch (C14).
     const itemRes = await executeSinglePaperOverviewGeneration({
       service,
       libraryStore,
       paperId,
       llmConfig,
       modelKey,
+      overviewLowReasoning,
       options,
       ownerId,
       externalWriteSource,

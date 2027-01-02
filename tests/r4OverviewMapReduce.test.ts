@@ -620,6 +620,186 @@ test('generateDocumentOverview executes bottom-up two-layer synthesis, persists 
   }
 });
 
+test('overview granularity collapses micro-leaf subtrees in standard mode while preserving full expansion in detailed mode', async () => {
+  const buildMicroLeafNodes = (): MockNode[] => [
+    {
+      nodeId: 'ch1',
+      parentNodeId: null,
+      depth: 1,
+      ordinal: 1,
+      title: 'Chapter 1: Short Overview',
+      sectionPath: ['Chapter 1: Short Overview'],
+      role: 'body',
+      pageStart: 0,
+      pageEnd: 3,
+      pageNumber: 1,
+      chunkStart: 0,
+      chunkEnd: 3,
+      chunkCount: 4,
+      tokenEstimate: 300,
+      hasSummary: false,
+      summaryStatus: 'pending',
+      summaryPreview: '',
+      summaryText: '',
+    },
+    {
+      nodeId: 'ch1-1',
+      parentNodeId: 'ch1',
+      depth: 2,
+      ordinal: 2,
+      title: '1.1 Micro Motivation',
+      sectionPath: ['Chapter 1: Short Overview', '1.1 Micro Motivation'],
+      role: 'body',
+      pageStart: 0,
+      pageEnd: 1,
+      pageNumber: 1,
+      chunkStart: 0,
+      chunkEnd: 1,
+      chunkCount: 2,
+      tokenEstimate: 100,
+      hasSummary: false,
+      summaryStatus: 'pending',
+      summaryPreview: '',
+      summaryText: '',
+    },
+    {
+      nodeId: 'ch1-2',
+      parentNodeId: 'ch1',
+      depth: 2,
+      ordinal: 3,
+      title: '1.2 Micro Objectives',
+      sectionPath: ['Chapter 1: Short Overview', '1.2 Micro Objectives'],
+      role: 'body',
+      pageStart: 2,
+      pageEnd: 3,
+      pageNumber: 3,
+      chunkStart: 2,
+      chunkEnd: 3,
+      chunkCount: 2,
+      tokenEstimate: 120,
+      hasSummary: false,
+      summaryStatus: 'pending',
+      summaryPreview: '',
+      summaryText: '',
+    },
+    {
+      nodeId: 'ch2',
+      parentNodeId: null,
+      depth: 1,
+      ordinal: 4,
+      title: 'Chapter 2: Main Theory',
+      sectionPath: ['Chapter 2: Main Theory'],
+      role: 'body',
+      pageStart: 4,
+      pageEnd: 29,
+      pageNumber: 5,
+      chunkStart: 4,
+      chunkEnd: 27,
+      chunkCount: 24,
+      tokenEstimate: 2400,
+      hasSummary: false,
+      summaryStatus: 'pending',
+      summaryPreview: '',
+      summaryText: '',
+    },
+  ];
+
+  const mockChat = (called: string[]) => async (_cfg: any, messages: Array<{ role: string; content: string }>) => {
+    const user = JSON.parse(messages[1].content);
+    if (user.chapterSummaries) {
+      called.push('document');
+      return {
+        usage: { prompt_tokens: 200, completion_tokens: 80, total_tokens: 280 },
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              title: 'Micro Leaf Study',
+              executiveSummary: 'Document guide.',
+              coreThemes: ['Structure'],
+              readingGuide: 'Read Ch. 1 then Ch. 2.',
+              keyTakeaways: ['Compact cards'],
+              limitationsOrCaveats: 'None.',
+              chapters: user.chapterSummaries,
+            }),
+          },
+        }],
+      };
+    }
+    const nodeId = user.node.nodeId as string;
+    called.push(nodeId);
+    return {
+      usage: { prompt_tokens: 120, completion_tokens: 60, total_tokens: 180 },
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            summary: `Summary for ${nodeId}`,
+            keyPoints: [`Point ${nodeId}`],
+            keyEquationsOrTables: [],
+            pageRange: user.node.pageRange,
+          }),
+        },
+      }],
+    };
+  };
+
+  // Standard granularity collapses the micro-leaf subtree into ch1.
+  const stdStore = createMockRagStore({ nodes: buildMicroLeafNodes() });
+  const stdEstimate = await estimateDocumentOverview({
+    ragStore: stdStore,
+    documentKey: 'native-library:thesis-1',
+    granularity: 'standard',
+    modelKey: 'mock-granularity-model',
+  });
+  assert.equal(stdEstimate.ok, true);
+  assert.equal(stdEstimate.granularity, 'standard');
+  assert.equal(stdEstimate.totalNodes, 2);
+  assert.equal(stdEstimate.estimatedCalls, 3); // ch1 (collapsed) + ch2 + document
+
+  const stdCalled: string[] = [];
+  const stdResult = await generateDocumentOverview({
+    ragStore: stdStore,
+    documentKey: 'native-library:thesis-1',
+    granularity: 'standard',
+    llmConfig: { model: 'mock-granularity-model' },
+    modelKey: 'mock-granularity-model',
+    chatRequestImpl: mockChat(stdCalled),
+  });
+  assert.equal(stdResult.ok, true);
+  assert.equal(stdResult.llmCallsUsed, 3);
+  assert.equal(stdCalled.includes('ch1-1'), false);
+  assert.equal(stdCalled.includes('ch1-2'), false);
+  assert.equal(stdCalled.includes('ch1'), true);
+  assert.equal(stdCalled.includes('ch2'), true);
+
+  // Detailed granularity preserves full bottom-up expansion of both micro-leaves and parent.
+  const detStore = createMockRagStore({ nodes: buildMicroLeafNodes() });
+  const detEstimate = await estimateDocumentOverview({
+    ragStore: detStore,
+    documentKey: 'native-library:thesis-1',
+    granularity: 'detailed',
+    modelKey: 'mock-granularity-model',
+  });
+  assert.equal(detEstimate.ok, true);
+  assert.equal(detEstimate.granularity, 'detailed');
+  assert.equal(detEstimate.totalNodes, 4);
+  assert.equal(detEstimate.estimatedCalls, 5); // ch1-1 + ch1-2 + ch1 + ch2 + document
+
+  const detCalled: string[] = [];
+  const detResult = await generateDocumentOverview({
+    ragStore: detStore,
+    documentKey: 'native-library:thesis-1',
+    granularity: 'detailed',
+    llmConfig: { model: 'mock-granularity-model' },
+    modelKey: 'mock-granularity-model',
+    chatRequestImpl: mockChat(detCalled),
+  });
+  assert.equal(detResult.ok, true);
+  assert.equal(detResult.llmCallsUsed, 5);
+  assert.ok(detCalled.indexOf('ch1-1') >= 0 && detCalled.indexOf('ch1-1') < detCalled.indexOf('ch1'));
+  assert.ok(detCalled.indexOf('ch1-2') >= 0 && detCalled.indexOf('ch1-2') < detCalled.indexOf('ch1'));
+  assert.equal(detCalled[detCalled.length - 1], 'document');
+});
+
 test('generateDocumentOverview enforces ADR-0003 excludedDocumentKeys before any LLM call', async () => {
   const ragStore = createMockRagStore();
   let llmCalled = false;
@@ -1364,19 +1544,28 @@ test('IPC manifest validates all 7 new Release 4 overview & outline commands and
     assert.equal(COMMAND_SCHEMAS[cmd].ragLock, undefined, `${cmd} must not mutate RAG_INDEX_WRITE_COMMANDS ratchet`);
   }
 
-  // Valid args pass validation.
+  // Valid args pass validation (including expanded 1-32 concurrency in both top-level and nested request).
   assert.equal(validateIpcArgs('rag_estimate_document_overview', { documentKey: 'doc-1', docType: 'thesis' }), true);
   assert.equal(validateIpcArgs('rag_estimate_document_overview', { request: { documentKey: 'doc-1' } }), true);
   assert.equal(validateIpcArgs('rag_generate_document_overview', { requestId: 'r1', documentKey: 'doc-1', concurrency: 3 }), true);
+  assert.equal(validateIpcArgs('rag_generate_document_overview', { requestId: 'r1', documentKey: 'doc-1', concurrency: 9 }), true);
+  assert.equal(validateIpcArgs('rag_generate_document_overview', { requestId: 'r1', documentKey: 'doc-1', concurrency: 16 }), true);
+  assert.equal(validateIpcArgs('rag_generate_document_overview', { requestId: 'r1', documentKey: 'doc-1', concurrency: 32 }), true);
+  assert.equal(validateIpcArgs('rag_generate_document_overview', { request: { documentKey: 'doc-1', concurrency: 9 } }), true);
+  assert.equal(validateIpcArgs('rag_generate_document_overview', { request: { documentKey: 'doc-1', concurrency: 16 } }), true);
+  assert.equal(validateIpcArgs('rag_generate_document_overview', { request: { documentKey: 'doc-1', concurrency: 32 } }), true);
   assert.equal(validateIpcArgs('rag_pause_document_overview', { requestId: 'r1' }), true);
   assert.equal(validateIpcArgs('rag_get_document_overview', { documentKey: 'doc-1' }), true);
   assert.equal(validateIpcArgs('rag_export_overview_to_note', { documentKey: 'doc-1', paperId: 'doc-1', locale: 'en-US' }), true);
   assert.equal(validateIpcArgs('rag_get_document_outline_tree', { documentKey: 'doc-1', maxDepth: 2, limit: 40 }), true);
   assert.equal(validateIpcArgs('rag_set_long_doc_override', { documentKey: 'doc-1', override: true }), true);
 
-  // Invalid args rejected with IPC_INVALID_ARGS.
+  // Invalid args rejected with IPC_INVALID_ARGS (including concurrency > 32 in both top-level and nested request).
   assert.throws(() => validateIpcArgs('rag_pause_document_overview', {}), /IPC_INVALID_ARGS/);
-  assert.throws(() => validateIpcArgs('rag_generate_document_overview', { documentKey: 'doc-1', concurrency: 9 }), /IPC_INVALID_ARGS/);
+  assert.throws(() => validateIpcArgs('rag_generate_document_overview', { documentKey: 'doc-1', concurrency: 33 }), /IPC_INVALID_ARGS/);
+  assert.throws(() => validateIpcArgs('rag_generate_document_overview', { request: { documentKey: 'doc-1', concurrency: 33 } }), /IPC_INVALID_ARGS/);
+  assert.throws(() => validateIpcArgs('rag_generate_document_overview', { documentKey: 'doc-1', concurrency: 0 }), /IPC_INVALID_ARGS/);
+  assert.throws(() => validateIpcArgs('rag_generate_document_overview', { request: { documentKey: 'doc-1', concurrency: 0 } }), /IPC_INVALID_ARGS/);
   assert.throws(() => validateIpcArgs('rag_estimate_document_overview', { documentKey: 'doc-1', docType: 'invalid-type' }), /IPC_INVALID_ARGS/);
   assert.throws(() => validateIpcArgs('rag_get_document_outline_tree', { documentKey: 'doc-1', limit: 9999 }), /IPC_INVALID_ARGS/);
 

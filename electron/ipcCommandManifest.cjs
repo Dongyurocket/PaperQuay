@@ -94,6 +94,15 @@ const approvedRoots = {
 };
 const ragDocument = { documentKey: string, sourceType: string };
 const ragSnapshot = { ...ragDocument, sourceSignature: string, embeddingModelKey: string };
+const overviewDocument = {
+  documentKey: string,
+  sourceType: optionalString,
+  sourceRevision: { type: ['integer', 'null'], minimum: 0 },
+  expectedSourceSignature: optionalString,
+  docType: { type: ['string', 'null'], enum: ['thesis', 'textbook', 'report', 'manual', 'paper', null] },
+};
+const overviewGranularity = { type: ['string', 'null'], enum: ['compact', 'standard', 'detailed', null] };
+const refreshDocumentStructure = { ...overviewDocument, expectedStructureFingerprint: optionalString };
 const chunks = { type: 'array', items: record };
 
 const COMMAND_SCHEMAS = {
@@ -600,9 +609,8 @@ const COMMAND_SCHEMAS = {
   },
   rag_estimate_document_overview: {
     args: objectSchema({
-      documentKey: string,
-      sourceType: optionalString,
-      docType: { type: ['string', 'null'], enum: ['thesis', 'textbook', 'report', 'manual', 'paper', null] },
+      ...overviewDocument,
+      granularity: overviewGranularity,
       modelKey: optionalString,
       includeCompleted: bool,
       excludeRoles: stringArraySchema(),
@@ -610,9 +618,8 @@ const COMMAND_SCHEMAS = {
       request: {
         ...objectSchema(
           {
-            documentKey: string,
-            sourceType: optionalString,
-            docType: { type: ['string', 'null'], enum: ['thesis', 'textbook', 'report', 'manual', 'paper', null] },
+            ...overviewDocument,
+            granularity: overviewGranularity,
             modelKey: optionalString,
             includeCompleted: bool,
             excludeRoles: stringArraySchema(),
@@ -665,17 +672,29 @@ const COMMAND_SCHEMAS = {
       },
     ),
   },
+  rag_refresh_document_structure: {
+    ragLock: 'index',
+    args: objectSchema({
+      ...refreshDocumentStructure,
+      request: {
+        ...objectSchema(refreshDocumentStructure, { required: ['documentKey'], additionalProperties: true }),
+        type: ['object', 'null'],
+      },
+    }),
+    result: objectSchema({ status: string }, { required: ['status'], additionalProperties: true }),
+  },
   rag_generate_document_overview: {
     args: objectSchema({
       requestId: optionalString,
-      documentKey: string,
-      sourceType: optionalString,
-      docType: { type: ['string', 'null'], enum: ['thesis', 'textbook', 'report', 'manual', 'paper', null] },
+      ...overviewDocument,
+      expectedStructureFingerprint: optionalString,
+      granularity: overviewGranularity,
+      overviewLowReasoning: bool,
       paperTitle: optionalString,
       llmConfig: { type: ['object', 'null'] },
       modelKey: optionalString,
       responseLanguage: optionalString,
-      concurrency: { type: 'integer', minimum: 1, maximum: 6 },
+      concurrency: { type: 'integer', minimum: 1, maximum: 32 },
       forceRegenerate: bool,
       excludeRoles: stringArraySchema(),
       excludedDocumentKeys: stringArraySchema(),
@@ -688,14 +707,15 @@ const COMMAND_SCHEMAS = {
         ...objectSchema(
           {
             requestId: optionalString,
-            documentKey: string,
-            sourceType: optionalString,
-            docType: { type: ['string', 'null'], enum: ['thesis', 'textbook', 'report', 'manual', 'paper', null] },
+            ...overviewDocument,
+            expectedStructureFingerprint: optionalString,
+            granularity: overviewGranularity,
+            overviewLowReasoning: bool,
             paperTitle: optionalString,
             llmConfig: { type: ['object', 'null'] },
             modelKey: optionalString,
             responseLanguage: optionalString,
-            concurrency: { type: 'integer', minimum: 1, maximum: 6 },
+            concurrency: { type: 'integer', minimum: 1, maximum: 32 },
             forceRegenerate: bool,
             excludeRoles: stringArraySchema(),
             excludedDocumentKeys: stringArraySchema(),

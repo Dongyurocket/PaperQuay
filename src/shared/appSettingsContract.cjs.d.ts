@@ -4,6 +4,7 @@ declare module '../types/reader' {
   interface ReaderSettings {
     aiRepairBatchSize?: number;
     overviewConcurrency?: number;
+    overviewLowReasoning?: boolean;
   }
 }
 
@@ -21,6 +22,7 @@ export interface RerankSettingsValues {
 export type AppSettingsValues = Partial<ReaderSettings> & {
   aiRepairBatchSize?: number;
   overviewConcurrency?: number;
+  overviewLowReasoning?: boolean;
   ragEmbeddingConcurrency?: number;
   mcpCustomSkillDirs?: string[];
 } & Partial<RerankSettingsValues>;
@@ -48,6 +50,7 @@ export interface AppSettingsPublicDocument {
   settings: AppSettingsValues & {
     aiRepairBatchSize: number;
     overviewConcurrency: number;
+    overviewLowReasoning: boolean;
     ragEmbeddingConcurrency: number;
     mcpCustomSkillDirs: string[];
   } & RerankSettingsValues;
@@ -74,6 +77,7 @@ export const AI_REPAIR_BATCH_SIZE_PRESETS: readonly number[];
 export const OVERVIEW_CONCURRENCY_MIN: number;
 export const OVERVIEW_CONCURRENCY_DEFAULT: number;
 export const OVERVIEW_CONCURRENCY_MAX: number;
+export const OVERVIEW_LOW_REASONING_DEFAULT: boolean;
 export const DEFAULT_RAG_EMBEDDING_CONCURRENCY: number;
 export const MIN_RAG_EMBEDDING_CONCURRENCY: number;
 export const MAX_RAG_EMBEDDING_CONCURRENCY: number;
@@ -88,6 +92,7 @@ export const SETTING_KEYS: readonly (
   | keyof ReaderSettings
   | 'aiRepairBatchSize'
   | 'overviewConcurrency'
+  | 'overviewLowReasoning'
   | 'ragEmbeddingConcurrency'
   | keyof RerankSettingsValues
 )[];
@@ -112,6 +117,7 @@ export function normalizeAiRepairBatchSize(value: unknown): number;
 export function normalizeAiRepairConcurrency(value: unknown): number;
 export function normalizeNoteCitationStyle(value: unknown): string | null;
 export function normalizeOverviewConcurrency(value: unknown): number;
+export function normalizeOverviewLowReasoning(value: unknown): boolean;
 export function normalizeRagEmbeddingConcurrency(value: unknown): number;
 export function normalizeRerankProvider(value: unknown): RerankProvider;
 export function normalizeRerankTopN(value: unknown): number;

@@ -70,9 +70,11 @@ test('aiRepairBatchSize = 0 ("all") survives contract, readerShared, disk persis
   assert.deepEqual([...appSettingsContract.AI_REPAIR_BATCH_SIZE_PRESETS], [20, 50, 100, 200, 0]);
   assert.equal(appSettingsContract.OVERVIEW_CONCURRENCY_MIN, 1);
   assert.equal(appSettingsContract.OVERVIEW_CONCURRENCY_DEFAULT, 3);
-  assert.equal(appSettingsContract.OVERVIEW_CONCURRENCY_MAX, 6);
+  assert.equal(appSettingsContract.OVERVIEW_CONCURRENCY_MAX, 32);
+  assert.equal(appSettingsContract.OVERVIEW_LOW_REASONING_DEFAULT, false);
   assert.ok(appSettingsContract.SETTING_KEYS.includes('aiRepairBatchSize'));
   assert.ok(appSettingsContract.SETTING_KEYS.includes('overviewConcurrency'));
+  assert.ok(appSettingsContract.SETTING_KEYS.includes('overviewLowReasoning'));
 
   // Direct normalizer checks: 0 must NEVER be swallowed by || default.
   assert.equal(appSettingsContract.normalizeAiRepairBatchSize(0), 0);
@@ -86,9 +88,18 @@ test('aiRepairBatchSize = 0 ("all") survives contract, readerShared, disk persis
   assert.equal(appSettingsContract.normalizeAiRepairConcurrency(12), 12);
   assert.equal(appSettingsContract.normalizeAiRepairConcurrency(99), 16);
   assert.equal(appSettingsContract.normalizeAiRepairConcurrency(undefined), 3);
+  assert.equal(appSettingsContract.normalizeOverviewConcurrency(undefined), 3);
   assert.equal(appSettingsContract.normalizeOverviewConcurrency(6), 6);
-  assert.equal(appSettingsContract.normalizeOverviewConcurrency(99), 6);
+  assert.equal(appSettingsContract.normalizeOverviewConcurrency(9), 9);
+  assert.equal(appSettingsContract.normalizeOverviewConcurrency(16), 16);
+  assert.equal(appSettingsContract.normalizeOverviewConcurrency(32), 32);
+  assert.equal(appSettingsContract.normalizeOverviewConcurrency(33), 32);
+  assert.equal(appSettingsContract.normalizeOverviewConcurrency(99), 32);
   assert.equal(appSettingsContract.normalizeOverviewConcurrency(0), 1);
+  assert.equal(appSettingsContract.normalizeOverviewLowReasoning(undefined), false);
+  assert.equal(appSettingsContract.normalizeOverviewLowReasoning(false), false);
+  assert.equal(appSettingsContract.normalizeOverviewLowReasoning('true'), false);
+  assert.equal(appSettingsContract.normalizeOverviewLowReasoning(true), true);
 
   // Disk persistence + reload through createAppSettingsStore
   const tempDir = mkdtempSync(path.join(tmpdir(), 'pq-phase1-settings-'));
@@ -98,20 +109,30 @@ test('aiRepairBatchSize = 0 ("all") survives contract, readerShared, disk persis
     const initial = store.getPublic();
     assert.equal(initial.settings.aiRepairBatchSize, 20);
     assert.equal(initial.settings.overviewConcurrency, 3);
+    assert.equal(initial.settings.overviewLowReasoning, false);
 
     const patched = store.patch(
-      { aiRepairBatchSize: 0, aiRepairConcurrency: 12, overviewConcurrency: 6 },
+      { aiRepairBatchSize: 0, aiRepairConcurrency: 12, overviewConcurrency: 32, overviewLowReasoning: true },
       { expectedRevision: initial.revision },
     );
     assert.equal(patched.ok, true);
     assert.equal(patched.settings.aiRepairBatchSize, 0);
     assert.equal(patched.settings.aiRepairConcurrency, 12);
-    assert.equal(patched.settings.overviewConcurrency, 6);
+    assert.equal(patched.settings.overviewConcurrency, 32);
+    assert.equal(patched.settings.overviewLowReasoning, true);
+
+    const clampedPatch = store.patch(
+      { overviewConcurrency: 99 },
+      { expectedRevision: patched.revision },
+    );
+    assert.equal(clampedPatch.ok, true);
+    assert.equal(clampedPatch.settings.overviewConcurrency, 32);
 
     const reloaded = createAppSettingsStore({ appPaths: { dataDir: tempDir, configPath } }).getPublic();
     assert.equal(reloaded.settings.aiRepairBatchSize, 0, '0 must survive persistence and reload');
     assert.equal(reloaded.settings.aiRepairConcurrency, 12);
-    assert.equal(reloaded.settings.overviewConcurrency, 6);
+    assert.equal(reloaded.settings.overviewConcurrency, 32);
+    assert.equal(reloaded.settings.overviewLowReasoning, true);
   } finally {
     rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
@@ -122,15 +143,24 @@ test('aiRepairBatchSize = 0 ("all") survives contract, readerShared, disk persis
   );
   assert.equal(readerShared.DEFAULT_SETTINGS.aiRepairConcurrency, 3);
   assert.equal(readerShared.DEFAULT_SETTINGS.aiRepairBatchSize, 20);
+  assert.equal(readerShared.DEFAULT_SETTINGS.aiRepairLowReasoning, false);
   assert.equal(readerShared.DEFAULT_SETTINGS.overviewConcurrency, 3);
+  assert.equal(readerShared.DEFAULT_SETTINGS.overviewLowReasoning, false);
   const normalizedAll = readerShared.normalizeReaderSettings({
     aiRepairBatchSize: 0,
     aiRepairConcurrency: 16,
-    overviewConcurrency: 6,
+    overviewConcurrency: 32,
+    overviewLowReasoning: true,
   });
   assert.equal(normalizedAll.aiRepairBatchSize, 0);
   assert.equal(normalizedAll.aiRepairConcurrency, 16);
-  assert.equal(normalizedAll.overviewConcurrency, 6);
+  assert.equal(normalizedAll.overviewConcurrency, 32);
+  assert.equal(normalizedAll.overviewLowReasoning, true);
+  const normalizedClamped = readerShared.normalizeReaderSettings({
+    overviewConcurrency: 99,
+  });
+  assert.equal(normalizedClamped.overviewConcurrency, 32);
+  assert.equal(normalizedClamped.overviewLowReasoning, false);
 
   // appSettingsCache round-trip for aiRepairBatchSize = 0
   const state = {
@@ -163,16 +193,30 @@ test('aiRepairBatchSize = 0 ("all") survives contract, readerShared, disk persis
     cache.resetAppSettingsCache();
     await cache.hydrateAppSettings();
     assert.equal(cache.getAiRepairBatchSizePreference(), 20);
+    assert.equal(cache.getOverviewConcurrencyPreference(), 3);
+    assert.equal(cache.getOverviewLowReasoningPreference(), false);
 
     const outcome = await cache.saveAiRepairBatchSizePreference(0);
     assert.equal(outcome.ok, true);
     assert.equal(state.settings.aiRepairBatchSize, 0);
     assert.equal(cache.getAiRepairBatchSizePreference(), 0);
 
+    const overviewConcOutcome = await cache.saveOverviewConcurrencyPreference(24);
+    assert.equal(overviewConcOutcome.ok, true);
+    assert.equal(state.settings.overviewConcurrency, 24);
+    assert.equal(cache.getOverviewConcurrencyPreference(), 24);
+
+    const overviewLowOutcome = await cache.saveOverviewLowReasoningPreference(true);
+    assert.equal(overviewLowOutcome.ok, true);
+    assert.equal(state.settings.overviewLowReasoning, true);
+    assert.equal(cache.getOverviewLowReasoningPreference(), true);
+
     // Reload cache from persisted state
     cache.resetAppSettingsCache();
     await cache.hydrateAppSettings();
     assert.equal(cache.getAiRepairBatchSizePreference(), 0, '0 must survive appSettingsCache reload');
+    assert.equal(cache.getOverviewConcurrencyPreference(), 24);
+    assert.equal(cache.getOverviewLowReasoningPreference(), true);
   } finally {
     delete (globalThis as unknown as Record<string, unknown>).__pqPhase1SettingsBridge;
   }
@@ -394,10 +438,10 @@ test('reparse_block_openai_compatible shares a single destroyed listener per sen
   assert.equal(sender.listenerCount('destroyed'), 0);
 });
 
-test('overview concurrency expands to 6 while preserving default 3', () => {
+test('overview concurrency expands to 32 while preserving default 3', () => {
   assert.equal(overviewModule.DEFAULT_OVERVIEW_CONCURRENCY, 3);
   assert.equal(overviewModule.MIN_OVERVIEW_CONCURRENCY, 1);
-  assert.equal(overviewModule.MAX_OVERVIEW_CONCURRENCY, 6);
+  assert.equal(overviewModule.MAX_OVERVIEW_CONCURRENCY, 32);
 });
 
 test('createAiRepairPageCropScheduler enforces byte budget, page window, per-page eviction, and retry fallback', async () => {

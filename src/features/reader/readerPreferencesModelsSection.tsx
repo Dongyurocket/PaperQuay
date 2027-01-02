@@ -39,6 +39,7 @@ import {
   OVERVIEW_CONCURRENCY_MAX,
   OVERVIEW_CONCURRENCY_MIN,
   normalizeOverviewConcurrency,
+  normalizeOverviewLowReasoning,
   normalizeRagEmbeddingConcurrency,
 } from '../../shared/appSettingsContract.cjs';
 import type {
@@ -72,6 +73,20 @@ interface ReaderPreferencesModelsSectionProps {
   onQaModelPresetAdd: () => void;
   onQaModelPresetRemove: (presetId: string) => void;
   onQaModelPresetChange: (presetId: string, patch: Partial<QaModelPreset>) => void;
+}
+
+const OVERVIEW_CONCURRENCY_TIER_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32] as const;
+
+function buildOverviewConcurrencyOptions(currentValue: number): number[] {
+  const options = new Set<number>(OVERVIEW_CONCURRENCY_TIER_OPTIONS);
+  if (
+    Number.isInteger(currentValue) &&
+    currentValue >= OVERVIEW_CONCURRENCY_MIN &&
+    currentValue <= OVERVIEW_CONCURRENCY_MAX
+  ) {
+    options.add(currentValue);
+  }
+  return Array.from(options).sort((left, right) => left - right);
 }
 
 function buildModelRoleBindings(l: ReaderPreferencesLocalizer): ModelRoleBinding[] {
@@ -160,6 +175,11 @@ export function ReaderPreferencesModelsSection({
   const [expandedModelConfigKey, setExpandedModelConfigKey] = useState<string | null>(null);
   const [revealedPreset, setRevealedPreset] = useState<string | null>(null);
   const modelRoleBindings = buildModelRoleBindings(l);
+  const overviewConcurrency = normalizeOverviewConcurrency(
+    settings.overviewConcurrency ?? OVERVIEW_CONCURRENCY_DEFAULT,
+  );
+  const overviewConcurrencyOptions = buildOverviewConcurrencyOptions(overviewConcurrency);
+  const overviewLowReasoning = normalizeOverviewLowReasoning(settings.overviewLowReasoning);
 
   const handleListModelPresetModels = async (preset: QaModelPreset) => {
     setPresetModelListLoadingMap((current) => ({
@@ -784,8 +804,8 @@ export function ReaderPreferencesModelsSection({
               </label>
               <div className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
                 {l(
-                  '生成长文档章节摘要时的最大并发节点数（1–6，默认 3）。',
-                  'Maximum concurrent section summary calls when generating a long-document overview (1–6, default 3).',
+                  '生成长文档章节摘要时的最大并发节点数（1–32，默认 3）。',
+                  'Maximum concurrent section summary calls when generating a long-document overview (1–32, default 3).',
                 )}
               </div>
             </div>
@@ -793,11 +813,7 @@ export function ReaderPreferencesModelsSection({
               id="pq-overview-concurrency"
               name="overviewConcurrency"
               aria-label={l('长文档概览并发数', 'Document Overview Concurrency')}
-              value={String(
-                normalizeOverviewConcurrency(
-                  settings.overviewConcurrency ?? OVERVIEW_CONCURRENCY_DEFAULT,
-                ),
-              )}
+              value={String(overviewConcurrency)}
               onChange={(event) =>
                 onSettingChange(
                   'overviewConcurrency',
@@ -805,10 +821,7 @@ export function ReaderPreferencesModelsSection({
                 )
               }
             >
-              {Array.from(
-                { length: OVERVIEW_CONCURRENCY_MAX - OVERVIEW_CONCURRENCY_MIN + 1 },
-                (_, index) => OVERVIEW_CONCURRENCY_MIN + index,
-              ).map((count) => (
+              {overviewConcurrencyOptions.map((count) => (
                 <option key={count} value={count}>
                   {count === 1
                     ? l('1（串行）', '1 (Serial)')
@@ -818,6 +831,49 @@ export function ReaderPreferencesModelsSection({
                 </option>
               ))}
             </SettingsSelect>
+          </div>
+        </div>
+
+        <div className="px-4 py-3.5">
+          <div className="grid gap-3 lg:grid-cols-[minmax(180px,240px)_minmax(0,1fr)] lg:items-center">
+            <div className="min-w-0">
+              <div
+                id="pq-overview-low-reasoning-label"
+                className="block text-[13px] font-medium text-[var(--pq-text)]"
+              >
+                {l('长文档概览低推理模式', 'Document Overview Low-Reasoning Mode')}
+              </div>
+              <div className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
+                {l(
+                  '默认关闭；开启后在支持的推理模型上降低思考强度以缩短章节摘要耗时，不影响非推理模型网关。',
+                  'Off by default; lowers reasoning effort on supported reasoning models to reduce section summary latency without altering non-reasoning gateways.',
+                )}
+              </div>
+            </div>
+            <label
+              htmlFor="pq-overview-low-reasoning"
+              className="flex min-h-[38px] cursor-pointer items-center justify-between gap-3 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-[13px] text-[var(--pq-text)] transition hover:border-[var(--pq-border-strong)]"
+            >
+              <span>
+                {overviewLowReasoning
+                  ? l('已开启低推理提速', 'Low-reasoning enabled')
+                  : l('关闭（默认）', 'Off (Default)')}
+              </span>
+              <input
+                id="pq-overview-low-reasoning"
+                name="overviewLowReasoning"
+                type="checkbox"
+                aria-labelledby="pq-overview-low-reasoning-label"
+                checked={overviewLowReasoning}
+                onChange={(event) =>
+                  onSettingChange(
+                    'overviewLowReasoning',
+                    normalizeOverviewLowReasoning(event.target.checked),
+                  )
+                }
+                className="h-4 w-4 accent-[var(--pq-accent)]"
+              />
+            </label>
           </div>
         </div>
       </SettingsGroup>

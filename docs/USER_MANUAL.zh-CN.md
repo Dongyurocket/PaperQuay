@@ -1,6 +1,6 @@
 # PaperQuay 用户手册
 
-> 适用版本：**v0.16.1**。更新日期：2027-01-02。
+> 适用版本：**v0.17.0**。更新日期：2027-01-02。
 > 配套文档：[README](../README.md)、[笔记宪章](./notes-charter.md)、[MCP 接入指南](./MCP_AGENT_INTEGRATION.md)、[开发手册](./DEVELOPMENT.zh-CN.md)、[更新日志](../CHANGELOG.md)。
 
 本手册介绍导入、阅读、翻译、概览、问答、笔记和备份操作。开发、构建与发布流程见[开发手册](./DEVELOPMENT.zh-CN.md)。
@@ -609,7 +609,7 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 | 解析与 AI | AI 模型 | 模型预设（基础连接 / 上下文窗口 / 工具调用 `supportsTools` 与视觉 `supportsVision` 能力）、功能角色绑定、本地 RAG Embedding 与嵌入并发（`ragEmbeddingConcurrency`） |
 | 解析与 AI | 文档解析 | RetainPDF 凭证覆盖（PaddleOCR / MinerU / 翻译密钥与一键复用）、MinerU API Key、默认模型版本（`vlm`/`pipeline`）/语言/OCR 模式、缓存目录、自动解析、批量任务、逐块视觉重析并发（`1–16`）、图片引用修复、扫描并清理冗余缓存 |
 | 解析与 AI | 翻译 | 全文和划词开关、语言、并发、术语表、领域风格规则、RPM 限速、缓存清理 |
-| 解析与 AI | 概览与问答 | 概览输入、自动和批量概览（并发最高 6）、本地 RAG、检索来源、Top-K、多轮 Query 改写、默认问答检索模式（单轮/多轮）与最大轮数（2–6）、QA/摘要补充指令、笔记提炼语言偏好、侧边快捷模板、自定义声明式科研技能（新建/校验/JSON & YAML 导入导出/重置默认）、索引管理与「检查受解析更新影响的索引」 |
+| 解析与 AI | 概览与问答 | 概览输入、自动和批量概览（长文档导览并发最高 32、自适应限流与低推理强度开关 `overviewLowReasoning`、三档粒度章节卡片规划、生成前清单预览与一键刷新章节结构）、本地 RAG、检索来源、Top-K、多轮 Query 改写、默认问答检索模式（单轮/多轮）与最大轮数（2–6）、QA/摘要补充指令、笔记提炼语言偏好、侧边快捷模板、自定义声明式科研技能（新建/校验/JSON & YAML 导入导出/重置默认）、索引管理与「检查受解析更新影响的索引」 |
 | 数据与系统 | 存储与目录权限 | 授权本地候选扫描目录、目录权限管理与磁盘清理 |
 | 数据与系统 | 备份与迁移 | 导出、导入 `.pqbackup`（完整迁移 / 日常备份 / 自定义）、回滚 |
 | 数据与系统 | Agent 集成 | 顶部实时分层健康自检（Node / MCP 握手 / SQLite）、切换标准 / 免环境变量兼容模式、并行写开关（`mcpAllowParallelWrite`）、`pq` CLI 状态与 PATH 遮蔽诊断（一键加入/移出当前用户 PATH 与修复双垫片）、生成 Proma / `Claude / Cursor / Antigravity` / `Codex` 配置片段、外部客户端配置差异预览与指纹校验一键同步、内置 6 套与自定义 Skills 目录同步（写前留 `.bak`） |

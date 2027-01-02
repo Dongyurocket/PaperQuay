@@ -184,8 +184,9 @@ test('buildDocumentOutlineTree implements Priority 1 (PDF outline), Priority 2 (
       { chunkId: 'c-1', chunkIndex: 1, pageIndex: 5, text: 'Momentum theory basics.' },
       { chunkId: 'c-2', chunkIndex: 2, pageIndex: 12, text: 'Blade element equations.' },
       { chunkId: 'c-3', chunkIndex: 3, pageIndex: 25, text: 'Mid-chapter derivation.' },
-      { chunkId: 'c-4', chunkIndex: 4, pageIndex: 45, text: 'Late-chapter derivation.' },
-      { chunkId: 'c-5', chunkIndex: 5, pageIndex: 54, text: 'Appendix proof step.' },
+      { chunkId: 'c-3b', chunkIndex: 4, pageIndex: 34, text: 'Middle page-band derivation.' },
+      { chunkId: 'c-4', chunkIndex: 5, pageIndex: 45, text: 'Late-chapter derivation.' },
+      { chunkId: 'c-5', chunkIndex: 6, pageIndex: 54, text: 'Appendix proof step.' },
     ],
   });
 
@@ -196,15 +197,17 @@ test('buildDocumentOutlineTree implements Priority 1 (PDF outline), Priority 2 (
 
   const ch2 = pdfTree.nodes.find((n: any) => n.title === 'Chapter 2: Long Derivation Chapter');
   assert.ok(ch2, 'Chapter 2 must exist');
-  // Chapter 2 spans pages 19..50 (32 pages > 12 maxLeafPages) -> MUST recursively subdivide!
+  // Chapter 2 spans pages 19..50 (32 pages > 12 maxLeafPages) with chunks across all 3 bands -> MUST subdivide!
   const ch2Children = pdfTree.nodes.filter((n: any) => n.parentNodeId === ch2.nodeId);
   assert.ok(ch2Children.length >= 3, `expected >= 3 subdivided children for 32-page leaf, got ${ch2Children.length}`);
   for (const child of ch2Children) {
     assert.match(child.nodeId, /-p\d+$/, 'synthetic subdivisions use -p<k> node IDs');
     assert.ok((child.pageEnd - child.pageStart + 1) <= 12, 'subdivided leaf must be <= 12 pages');
+    assert.ok(child.chunkCount > 0, 'every subdivided leaf must contain real chunks');
   }
-  // Every chunk mapped to its deepest containing node (c-3 & c-4 map to ch2's -p<k> leaves, not ch2 itself).
+  // Every chunk mapped to its deepest containing node (c-3, c-3b, c-4 map to ch2's -p<k> leaves, not ch2 itself).
   assert.ok(pdfTree.chunkNodeMap['c-3'].startsWith(`${ch2.nodeId}-p`));
+  assert.ok(pdfTree.chunkNodeMap['c-3b'].startsWith(`${ch2.nodeId}-p`));
   assert.ok(pdfTree.chunkNodeMap['c-4'].startsWith(`${ch2.nodeId}-p`));
   assert.equal(pdfTree.nodes.find((n: any) => n.title === 'Preface')?.role, 'front_matter');
   assert.equal(pdfTree.nodes.find((n: any) => n.title === 'Appendix A: Proofs')?.role, 'appendix');
@@ -964,11 +967,15 @@ test('ragWorkerHost & ragWorker expose all 8 long-document structure methods end
       sourceType: 'mineru-markdown',
       sourceSignature: 'sig-w1',
       embeddingModelKey: 'embed-v1',
-      totalChunkCount: 2,
+      totalChunkCount: 6,
       pageCount: 55,
       chunks: [
-        { chunkId: 'w-0', chunkIndex: 0, pageIndex: 0, sectionPath: ['Chapter 1'], text: 'Worker chapter one text.' },
-        { chunkId: 'w-1', chunkIndex: 1, pageIndex: 30, sectionPath: ['Chapter 2'], text: 'Worker chapter two text.' },
+        { chunkId: 'w-0', chunkIndex: 0, pageIndex: 0, sectionPath: ['Chapter 1'], text: 'Worker chapter one early text.' },
+        { chunkId: 'w-1', chunkIndex: 1, pageIndex: 14, sectionPath: ['Chapter 1'], text: 'Worker chapter one mid text.' },
+        { chunkId: 'w-2', chunkIndex: 2, pageIndex: 26, sectionPath: ['Chapter 1'], text: 'Worker chapter one late text.' },
+        { chunkId: 'w-3', chunkIndex: 3, pageIndex: 30, sectionPath: ['Chapter 2'], text: 'Worker chapter two early text.' },
+        { chunkId: 'w-4', chunkIndex: 4, pageIndex: 42, sectionPath: ['Chapter 2'], text: 'Worker chapter two mid text.' },
+        { chunkId: 'w-5', chunkIndex: 5, pageIndex: 52, sectionPath: ['Chapter 2'], text: 'Worker chapter two late text.' },
       ],
     });
 
@@ -980,6 +987,10 @@ test('ragWorkerHost & ragWorker expose all 8 long-document structure methods end
 
     const fullOutline = await workerStore.getDocumentOutlineTree({ documentKey: 'worker-book' });
     assert.ok(fullOutline.nodes.length > 2, '55-page 2-chapter book subdivides oversized chapter leaves');
+    for (const leaf of fullOutline.nodes.filter((n: any) => n.parentNodeId !== null)) {
+      assert.ok((leaf.pageEnd - leaf.pageStart + 1) <= 12, 'every subdivided leaf must be <= 12 pages');
+      assert.ok(leaf.chunkCount > 0, 'every subdivided leaf must contain real chunks');
+    }
 
     await workerStore.saveNodeSummary({
       documentKey: 'worker-book',
@@ -998,7 +1009,7 @@ test('ragWorkerHost & ragWorker expose all 8 long-document structure methods end
       documentKey: 'worker-book',
       nodeId: topOutline.nodes[1].nodeId,
     });
-    assert.deepEqual(section.chunks.map((c: any) => c.chunkId), ['w-1']);
+    assert.deepEqual(section.chunks.map((c: any) => c.chunkId), ['w-3', 'w-4', 'w-5']);
 
     const override = await workerStore.setDocumentLongDocOverride({
       documentKey: 'worker-book',

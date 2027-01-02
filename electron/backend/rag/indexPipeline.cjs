@@ -1305,6 +1305,13 @@ async function indexPapersBatch(options) {
         const indexedSourceTypes = [];
         const docPageCount = mineruData?.pageCount ?? pdfData?.pageCount ?? null;
         const docType = normalizeDocType(paper.itemType);
+        const structureInputs = {
+          pdfOutline: pdfData?.pdfOutline,
+          mineruHeadings: mineruData?.mineruHeadings,
+          pageCount: docPageCount,
+          itemType: paper.itemType,
+          docType,
+        };
 
         for (const source of prepared.sources) {
           const currentStatus = allowResumeRebuild
@@ -1356,11 +1363,7 @@ async function indexPapersBatch(options) {
               ...chunk,
               textVersion: source.sourceSignature,
             })),
-            pdfOutline: pdfData?.pdfOutline,
-            mineruHeadings: mineruData?.mineruHeadings,
-            pageCount: docPageCount,
-            itemType: paper.itemType,
-            docType,
+            ...structureInputs,
             fencingCheck: makeFencingCheck('lexical'),
           });
 
@@ -1474,6 +1477,8 @@ async function indexPapersBatch(options) {
               totalChunkCount: source.chunks.length,
               extractorVersion: source.extractorVersion,
               expectedChunkIds: source.chunks.map((chunk) => chunk.chunkId),
+              ...structureInputs,
+              structurePolicy: 'reuse-if-current',
               ragSourceMode: sourcePreference,
               sourceRevision,
               ...(primaryAttachmentId ? { primaryAttachmentId } : {}),

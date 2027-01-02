@@ -348,6 +348,7 @@ function ensureLongDocStructureSchema(db) {
       summary_text TEXT,
       summary_status TEXT NOT NULL DEFAULT 'none',
       summary_model_key TEXT,
+      summary_input_fingerprint TEXT,
       updated_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (document_key, source_type, node_id)
     );
@@ -359,6 +360,11 @@ function ensureLongDocStructureSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_rag_nodes_depth
       ON ${RAG_NODES_TABLE_NAME} (document_key, source_type, depth, ordinal);
   `);
+
+  const nodeColumns = getTableColumns(db, RAG_NODES_TABLE_NAME);
+  if (nodeColumns.size > 0 && !nodeColumns.has('summary_input_fingerprint')) {
+    db.exec(`ALTER TABLE ${RAG_NODES_TABLE_NAME} ADD COLUMN summary_input_fingerprint TEXT`);
+  }
 
   try {
     db.exec(`
@@ -476,6 +482,7 @@ function ensureIndexMetadataColumns(db) {
 
 const VECTOR_BACKFILL_META_KEY = 'rag_document_vectors_v2';
 const VECTOR_BACKFILL_CURSOR_KEY = 'rag_document_vectors_v2_cursor';
+const STRUCTURE_BACKFILL_CURSOR_KEY = 'structure_backfill_cursor_v1';
 const VECTOR_BACKFILL_SYNC_LIMIT = 24;
 
 function readStoreMeta(db, key) {
@@ -1669,6 +1676,7 @@ module.exports = {
   RAG_NODES_TABLE_NAME,
   SUPPORTED_VECTOR_QUANTIZATIONS,
   VECTOR_BACKFILL_CURSOR_KEY,
+  STRUCTURE_BACKFILL_CURSOR_KEY,
   VECTOR_BACKFILL_META_KEY,
   VECTOR_BACKFILL_SYNC_LIMIT,
   VECTOR_QUANTIZATION_META_PREFIX,

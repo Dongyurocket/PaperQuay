@@ -178,7 +178,7 @@ function createAgentRun(db, request) {
   return rowToAgentRun(db.prepare('SELECT * FROM agent_runs WHERE run_id = ?').get(runId));
 }
 
-function appendAgentRunEvent(db, request) {
+function appendAgentRunEventInTx(db, request) {
   const runId = normalizeAgentRunId(request?.runId);
   const kind = normalizeAgentEventKind(request?.kind);
   const ts = normalizeNonNegativeInteger(request?.ts, Date.now());
@@ -192,23 +192,25 @@ function appendAgentRunEvent(db, request) {
     throw new Error(`Unknown agent run: ${runId}`);
   }
 
-  return withTransaction(db, () => {
-    db.prepare(`
-      INSERT INTO agent_run_events (run_id, ts, kind, payload)
-      VALUES (?, ?, ?, ?)
-    `).run(runId, ts, kind, serializedPayload);
-    const id = Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
+  db.prepare(`
+    INSERT INTO agent_run_events (run_id, ts, kind, payload)
+    VALUES (?, ?, ?, ?)
+  `).run(runId, ts, kind, serializedPayload);
+  const id = Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
 
-    db.prepare(`
-      UPDATE agent_runs
-      SET prompt_tokens = prompt_tokens + ?,
-          completion_tokens = completion_tokens + ?,
-          turns = MAX(turns, ?)
-      WHERE run_id = ?
-    `).run(promptTokens, completionTokens, turns, runId);
+  db.prepare(`
+    UPDATE agent_runs
+    SET prompt_tokens = prompt_tokens + ?,
+        completion_tokens = completion_tokens + ?,
+        turns = MAX(turns, ?)
+    WHERE run_id = ?
+  `).run(promptTokens, completionTokens, turns, runId);
 
-    return rowToAgentRunEvent(db.prepare('SELECT * FROM agent_run_events WHERE id = ?').get(id));
-  });
+  return rowToAgentRunEvent(db.prepare('SELECT * FROM agent_run_events WHERE id = ?').get(id));
+}
+
+function appendAgentRunEvent(db, request) {
+  return withTransaction(db, () => appendAgentRunEventInTx(db, request));
 }
 
 function finishAgentRun(db, request) {
@@ -325,6 +327,7 @@ function listAgentRunUsageBySession(db, request = {}) {
 
 module.exports = {
   appendAgentRunEvent,
+  appendAgentRunEventInTx,
   clearAgentHistory,
   createAgentRun,
   finishAgentRun,

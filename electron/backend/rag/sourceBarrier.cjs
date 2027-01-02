@@ -296,7 +296,65 @@ function createSourceBarrier(appPaths, getDb) {
     });
   }
 
-  return { snapshot, scoped, write, check, backfill, read, readWithSnapshot };
+  function writeDerived(db, request, operation) {
+    if (!filename || filename === ':memory:') return operation();
+    const resolveTargetDb = () => db || (typeof getDb === 'function' ? getDb() : null);
+    if (!existsSync(filename)) {
+      const targetDb = resolveTargetDb();
+      if (hasTable(targetDb, 'rag_pdf_sources')) {
+        return { status: 'blocked', reason: 'library_unavailable' };
+      }
+      return operation();
+    }
+    const library = openSqliteWithTimeout(filename, { readOnly: false });
+    try {
+      return withTransaction(library, () => {
+        const hasSources = hasTable(library, 'paper_pdf_sources');
+        const hasAttachments = hasTable(library, 'attachments');
+        if (!hasSources && !hasAttachments) return operation();
+        const canonicalId = canonicalPaperId(request?.documentKey);
+        if (!canonicalId || request?.sourceType === 'note') return operation();
+        const row = currentSource(library, canonicalId);
+        const targetDb = resolveTargetDb();
+        const stamp = hasTable(targetDb, 'rag_pdf_sources')
+          ? targetDb.prepare('SELECT source_revision FROM rag_pdf_sources WHERE paper_id=?').get(canonicalId)
+          : null;
+        if (!row) {
+          const isManagedKey = canonicalId.startsWith('paper_')
+            || String(request?.documentKey || '').trim().startsWith('native-library:')
+            || request?.sourceRevision != null
+            || stamp != null;
+          if (isManagedKey) return { status: 'blocked', reason: 'paper_missing' };
+          return operation();
+        }
+        if (row.ambiguous) return { status: 'blocked', reason: 'ambiguous' };
+        if (row.ragEnabled === false) return { status: 'blocked', reason: 'excluded' };
+        if (!hasSources) return operation();
+        if (row.sourceRevision == null) return { status: 'blocked', reason: 'source_missing' };
+        if (row.sourcePaused === true) return { status: 'blocked', reason: 'paused' };
+        if (!row.primaryAttachmentId && (row.sourceRevision > 0 || stamp != null)) {
+          return { status: 'blocked', reason: 'source_missing' };
+        }
+        if (
+          (request?.sourceRevision !== undefined && row.sourceRevision !== request.sourceRevision)
+          || (request?.primaryAttachmentId != null && row.primaryAttachmentId !== request.primaryAttachmentId)
+        ) {
+          return { status: 'stale', reason: 'source_changed' };
+        }
+        if ((stamp?.source_revision ?? 0) !== row.sourceRevision) {
+          return { status: 'stale', reason: 'revision_mismatch' };
+        }
+        return operation({
+          sourceRevision: row.sourceRevision,
+          primaryAttachmentId: row.primaryAttachmentId,
+        });
+      });
+    } finally {
+      library.close();
+    }
+  }
+
+  return { snapshot, scoped, write, writeDerived, check, backfill, read, readWithSnapshot };
 }
 
 module.exports = { assertSource, blockedSince, createSourceBarrier, readSourceBarrier };

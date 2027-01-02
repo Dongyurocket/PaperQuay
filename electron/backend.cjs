@@ -114,12 +114,15 @@ function createCommandInvoker(commands, context = null) {
     validateIpcArgs(command, normalizedArgs);
 
     const execute = () => entry.handler(normalizedArgs, event);
-    const key = context && entry.ragLock && ragIndexDocumentKey(normalizedArgs.request);
+    const lockRequest = normalizedArgs?.request && typeof normalizedArgs.request === 'object'
+      ? normalizedArgs.request
+      : normalizedArgs;
+    const key = context && entry.ragLock && ragIndexDocumentKey(lockRequest);
     let result;
     try {
       result = key
         ? await context.withPaperRagLock(key, () => {
-          if (entry.ragLock === 'index') assertPaperAllowsRagIndex(context.store, normalizedArgs.request);
+          if (entry.ragLock === 'index') assertPaperAllowsRagIndex(context.store, lockRequest);
           return execute();
         })
         : await execute();
@@ -167,6 +170,7 @@ function createUnavailableRagStore(error) {
         status: { pending: false, cursor: 0, processed: 0, total: 0, version: '', targetVersion: '' },
       };
     },
+    ensureDocumentStructure: fail,
     expandPostRerankContext: fail,
     failStagedRebuild: fail,
     finalizeDocumentIndex: fail,
@@ -184,6 +188,26 @@ function createUnavailableRagStore(error) {
         hasMore: false,
         nextOffset: null,
         structureSource: 'synthetic',
+        structureConfidence: 0,
+        isLongDocument: false,
+        outlinePreferred: false,
+        pageCount: 0,
+        docType: 'paper',
+      };
+    },
+    getDocumentOverviewOutlinePreview(request) {
+      return {
+        origin: 'unavailable',
+        unavailableReason: 'not_indexed',
+        documentKey: typeof request?.documentKey === 'string' ? request.documentKey : '',
+        sourceType: typeof request?.sourceType === 'string' ? request.sourceType : 'auto',
+        sourceSignature: null,
+        structureFingerprint: '',
+        document: null,
+        nodes: [],
+        totalCount: 0,
+        truncated: false,
+        structureSource: 'none',
         structureConfidence: 0,
         isLongDocument: false,
         outlinePreferred: false,
@@ -219,6 +243,7 @@ function createUnavailableRagStore(error) {
     prepareStagedRebuild: fail,
     pruneOrphanRagIndexes: fail,
     reclaimSupersededPdfText: fail,
+    refreshDocumentStructure: fail,
     migrateVectorQuantization: fail,
     readDocumentPages(request) {
       const pageStart = Number.isInteger(request?.pageStart) ? request.pageStart : 1;
@@ -259,6 +284,7 @@ function createUnavailableRagStore(error) {
       return [];
     },
     saveDocumentOverview: fail,
+    saveNodeSummariesBatch: fail,
     saveNodeSummary: fail,
     searchNodeSummaries() {
       return [];
@@ -271,10 +297,34 @@ function createUnavailableRagStore(error) {
     stepBackgroundFtsRebuild() {
       return { done: true, processed: 0, totalProcessed: 0, total: 0, cursor: 0, pending: false };
     },
+    stepStructureBackfill() {
+      return {
+        scanComplete: true,
+        scanned: 0,
+        written: 0,
+        skipped: 0,
+        blocked: 0,
+        deferred: 0,
+        cursor: null,
+      };
+    },
     stepVectorBackfill() {
       return { done: true, processed: 0 };
     },
     storageStats: fail,
+    structureBackfillStatus() {
+      return {
+        scanComplete: false,
+        running: false,
+        cursor: null,
+        deferredCount: 0,
+        scanned: 0,
+        written: 0,
+        skipped: 0,
+        blocked: 0,
+        lastError: null,
+      };
+    },
     upsertDocumentStructure: fail,
     vectorBackfillStatus() {
       return { done: false, cursor: '' };

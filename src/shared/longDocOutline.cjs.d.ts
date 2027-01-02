@@ -94,7 +94,9 @@ export interface BuildDocumentOutlineTreeInput {
   itemType?: string | null;
   docType?: string | null;
   longDocOverride?: boolean | number | null;
+  /** Used to recognize a standalone title root before independent body sections. */
   title?: string | null;
+  /** A soft limit when the leaf has fewer than two occupied page bands. */
   maxLeafPages?: number;
   maxLeafTokens?: number;
 }

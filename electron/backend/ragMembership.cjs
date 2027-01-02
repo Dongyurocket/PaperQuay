@@ -12,6 +12,7 @@ const RAG_INDEX_WRITE_COMMANDS = [
   'rag_index_document_lexical',
   'rag_attach_chunk_vectors',
   'rag_finalize_document_index',
+  'rag_refresh_document_structure',
   'rag_report_document_index_failure',
   'rag_prepare_staged_rebuild',
   'rag_stage_reused_chunks',
@@ -87,7 +88,7 @@ function guardRagIndexCommands(commands, { store, withPaperRagLock }) {
     if (typeof original !== 'function') continue;
 
     commands[name] = async function guardedRagIndexWrite(args, event) {
-      const request = args?.request;
+      const request = args?.request && typeof args.request === 'object' ? args.request : args;
       const documentKey = ragIndexDocumentKey(request);
       const write = () => original(args, event);
       if (!documentKey) return write();

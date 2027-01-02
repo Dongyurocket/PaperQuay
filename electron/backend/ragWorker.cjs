@@ -11,6 +11,7 @@ const storeOptions = role === 'reader'
     ...(workerData?.options ?? {}),
     readOnly: true,
     deferVectorBackfill: true,
+    deferStructureBackfill: true,
     deferFtsRebuild: true,
     skipOrphanStagingCleanup: true,
   }
@@ -25,6 +26,7 @@ const READ_PRIORITY_METHODS = new Set([
   'getChunkContext',
   'getDocumentIndexStatus',
   'getDocumentOutlineTree',
+  'getDocumentOverviewOutlinePreview',
   'getDocumentStructureMeta',
   'getFtsRebuildStatus',
   'listAgentRunUsageBySession',
@@ -41,6 +43,7 @@ const READ_PRIORITY_METHODS = new Set([
   'retrieveNoteVectors',
   'searchNodeSummaries',
   'storageStats',
+  'structureBackfillStatus',
   'vectorBackfillStatus',
 ]);
 

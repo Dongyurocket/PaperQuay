@@ -973,6 +973,11 @@ module.exports = [
           type: "string",
           description: "Optional document type hint (e.g. paper, book, thesis, textbook, report)."
         },
+        granularity: {
+          type: "string",
+          enum: ["compact","standard","detailed"],
+          description: "Optional chapter card planning granularity (compact, standard, or detailed; default standard)."
+        },
         includeCompleted: {
           type: "boolean",
           default: false,
@@ -1052,9 +1057,19 @@ module.exports = [
         concurrency: {
           type: "integer",
           minimum: 1,
-          maximum: 4,
+          maximum: 32,
           default: 3,
-          description: "Per-paper node summary concurrency (1-4, default 3)."
+          description: "Per-paper node summary concurrency (1-32, default 3)."
+        },
+        granularity: {
+          type: "string",
+          enum: ["compact","standard","detailed"],
+          description: "Optional chapter card planning granularity (compact, standard, or detailed; default standard)."
+        },
+        overviewLowReasoning: {
+          type: "boolean",
+          default: false,
+          description: "Reduce thinking latency on supported reasoning models without affecting non-reasoning gateways (default false)."
         },
         forceRegenerate: {
           type: "boolean",

@@ -2,6 +2,7 @@
 
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { normalizeDocType } = require('../../../src/shared/longDocOutline.cjs');
+const { computeStructureFingerprint, resolveOverviewSource } = require('../../backend/rag/structureRecovery.cjs');
 const { computeLocatorState } = require('../../../src/shared/locatorState.cjs');
 const { boundedInt, cleanString, getTableColumns, isRagSourceBlocked, isPdfSourceUnavailable } = require('./shared.cjs');
 
@@ -97,18 +98,6 @@ function parseJsonObjectSafely(rawJson) {
 }
 
 /**
- * @param {Iterable<string>} sourceTypes
- * @returns {string | null}
- */
-function selectPrimarySourceType(sourceTypes) {
-  const list = [...new Set([...sourceTypes].map(cleanString).filter((s) => s && s !== 'note'))];
-  if (list.length === 0) return null;
-  if (list.includes('mineru-markdown')) return 'mineru-markdown';
-  if (list.includes('pdf-text')) return 'pdf-text';
-  return list.sort()[0];
-}
-
-/**
  * @param {number | null} pageStart
  * @param {number | null} pageEnd
  * @returns {string | null}
@@ -119,6 +108,28 @@ function formatPageRangeLabel(pageStart, pageEnd) {
     return `pp. ${pageStart}-${pageEnd}`;
   }
   return `p. ${pageStart}`;
+}
+
+/**
+ * Parse an optional 1-based positive page number.
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function toPositivePage(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : null;
+}
+
+/**
+ * Convert an optional 0-based page index to a 1-based page number.
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function toZeroBasedPagePlusOne(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) + 1 : null;
 }
 
 /**
@@ -273,45 +284,24 @@ function getDocumentOverview(service, {
       };
     }
 
-    const allowedKeys = docCandidates.filter((key) => !excludedIds.has(key));
     /** @type {{ documentKey: string; sourceType: string; docRow: Record<string, any> | null } | null} */
     let resolved = null;
 
-    if (hasDocsTable) {
-      for (const key of allowedKeys) {
-        const rows = ragDb.prepare(
-          "SELECT * FROM rag_documents WHERE document_key = ? AND source_type != 'note'",
-        ).all(key);
-        if (rows.length > 0) {
-          const chosenSource = selectPrimarySourceType(rows.map((/** @type {any} */ r) => r.source_type));
-          const chosenRow = rows.find((/** @type {any} */ r) => r.source_type === chosenSource) ?? rows[0];
-          resolved = {
-            documentKey: chosenRow.document_key,
-            sourceType: chosenRow.source_type,
-            docRow: chosenRow,
-          };
-          break;
-        }
-      }
-    }
-
-    if (!resolved && hasNodesTable) {
-      for (const key of allowedKeys) {
-        const rows = ragDb.prepare(
-          "SELECT DISTINCT source_type AS sourceType FROM rag_nodes WHERE document_key = ? AND source_type != 'note'",
-        ).all(key);
-        if (rows.length > 0) {
-          const chosenSource = selectPrimarySourceType(rows.map((/** @type {any} */ r) => r.sourceType));
-          if (chosenSource) {
-            resolved = {
-              documentKey: key,
-              sourceType: chosenSource,
-              docRow: null,
-            };
-            break;
-          }
-        }
-      }
+    const preferredSource = resolveOverviewSource(ragDb, {
+      documentKey: id,
+      excludedDocumentKeys: [...excludedIds],
+    });
+    if (preferredSource && (preferredSource.hasNodes || preferredSource.hasDocumentMeta)) {
+      const docRow = hasDocsTable
+        ? ragDb.prepare(
+            'SELECT * FROM rag_documents WHERE document_key = ? AND source_type = ?',
+          ).get(preferredSource.documentKey, preferredSource.sourceType) ?? null
+        : null;
+      resolved = {
+        documentKey: preferredSource.documentKey,
+        sourceType: preferredSource.sourceType,
+        docRow,
+      };
     }
 
     // ADR-0003 Checkpoint 3: re-verify right before exposing persisted data.
@@ -383,13 +373,29 @@ function getDocumentOverview(service, {
     }
 
     const docRow = resolved.docRow;
-    const parsedOverview = parseJsonObjectSafely(docRow?.overview_json);
+    const rawParsedOverview = parseJsonObjectSafely(docRow?.overview_json);
+    const hasCompletedOverview = Boolean(
+      rawParsedOverview
+      && (cleanString(rawParsedOverview.executiveSummary)
+        || (Array.isArray(rawParsedOverview.chapters) && rawParsedOverview.chapters.length > 0)),
+    );
+    const cleanedOverview = hasCompletedOverview
+      ? (() => {
+          const {
+            _pendingDocumentGroups: _ignoredGroups,
+            _staleOverview: _ignoredStale,
+            _legacyNodeDocType: _ignoredLegacyDocType,
+            ...rest
+          } = rawParsedOverview;
+          return rest;
+        })()
+      : null;
     const rawStatus = cleanString(docRow?.overview_status).toLowerCase();
-    const overviewModelKey = cleanString(docRow?.overview_model_key ?? parsedOverview?.modelKey) || null;
+    const overviewModelKey = cleanString(docRow?.overview_model_key ?? cleanedOverview?.modelKey) || null;
     const pageCount = Number(docRow?.page_count) > 0
       ? Math.trunc(Number(docRow.page_count))
       : fallbackPageCount;
-    const docType = cleanString(docRow?.doc_type ?? parsedOverview?.docType) || fallbackDocType;
+    const docType = cleanString(docRow?.doc_type ?? cleanedOverview?.docType) || fallbackDocType;
     const isLongDocument = Boolean(docRow?.is_long_document);
     const outlinePreferred = Boolean(docRow?.outline_preferred);
     const structureSource = cleanString(docRow?.structure_source) || 'synthetic';
@@ -399,6 +405,7 @@ function getDocumentOverview(service, {
     /** @type {Array<Record<string, any>>} */
     let allDepthRows = [];
     let completedNodeCount = 0;
+    let currentStructureFingerprint = '';
 
     if (hasNodesTable) {
       const nodeCols = getTableColumns(ragDb, 'rag_nodes');
@@ -413,6 +420,32 @@ function getDocumentOverview(service, {
         `).get(resolved.documentKey, resolved.sourceType)?.n) || 0;
       }
 
+      const fullFingerprintRows = ragDb.prepare(`
+        SELECT node_id, parent_node_id, depth, ordinal, title, role,
+               page_start, page_end, chunk_start, chunk_end, chunk_count
+        FROM rag_nodes
+        WHERE document_key = ? AND source_type = ?
+        ORDER BY ordinal ASC, node_id ASC
+      `).all(resolved.documentKey, resolved.sourceType);
+      if (fullFingerprintRows.length > 0) {
+        currentStructureFingerprint = computeStructureFingerprint(
+          fullFingerprintRows.map((row) => ({
+            nodeId: row.node_id,
+            parentNodeId: row.parent_node_id ?? null,
+            depth: Number(row.depth) || 1,
+            ordinal: Number(row.ordinal) || 0,
+            title: row.title,
+            role: row.role || 'body',
+            pageStart: row.page_start == null ? null : Number(row.page_start),
+            pageEnd: row.page_end == null ? null : Number(row.page_end),
+            chunkStart: row.chunk_start == null ? null : Number(row.chunk_start),
+            chunkEnd: row.chunk_end == null ? null : Number(row.chunk_end),
+            chunkCount: Number(row.chunk_count) || 0,
+          })),
+          structureSource,
+        );
+      }
+
       allDepthRows = ragDb.prepare(`
         SELECT *
         FROM rag_nodes
@@ -422,6 +455,13 @@ function getDocumentOverview(service, {
         ORDER BY ordinal ASC, node_id ASC
       `).all(resolved.documentKey, resolved.sourceType, safeMaxDepth);
     }
+
+    const savedStructureFingerprint = cleanString(cleanedOverview?.structureFingerprint);
+    const isOverviewStale = Boolean(rawParsedOverview?._staleOverview === true)
+      || rawStatus === 'stale'
+      || Boolean(savedStructureFingerprint && currentStructureFingerprint && savedStructureFingerprint !== currentStructureFingerprint);
+    const parsedOverview = isOverviewStale ? null : cleanedOverview;
+    const staleOverview = isOverviewStale ? cleanedOverview : null;
 
     const overviewChaptersById = new Map();
     if (Array.isArray(parsedOverview?.chapters)) {
@@ -485,24 +525,228 @@ function getDocumentOverview(service, {
     const hasMore = safeOffset + pagedNodes.length < totalNodes;
     const nextOffset = hasMore ? safeOffset + pagedNodes.length : null;
 
-    const chapters = allMappedNodes
-      .filter((node) => node.depth === 1 || !node.parentNodeId)
-      .map((node) => ({
-        nodeId: node.nodeId,
-        title: node.title,
-        role: node.role,
-        pageStart: node.pageStart,
-        pageEnd: node.pageEnd,
-        pageNumber: node.pageNumber,
-        pageRange: node.pageRange,
-        hasSummary: node.hasSummary,
-        summaryStatus: node.summaryStatus,
-        summaryPreview: node.summaryPreview,
-        summaryText: node.summaryText,
-        locatorState: node.locatorState,
-      }));
+    /** @type {Array<Record<string, any>>} */
+    const persistedChapterItems = Array.isArray(parsedOverview?.chapters)
+      ? parsedOverview.chapters.filter((/** @type {any} */ ch) => ch && typeof ch === 'object')
+      : [];
 
-    const overviewStatus = rawStatus || (parsedOverview ? 'ready' : (completedNodeCount > 0 ? 'paused' : 'none'));
+    /** @type {Map<string, Record<string, any>>} */
+    const mappedNodeById = new Map();
+    /** @type {Map<string, string>} */
+    const rawSummaryByNodeId = new Map();
+    for (let i = 0; i < allDepthRows.length; i += 1) {
+      const row = allDepthRows[i];
+      const mapped = allMappedNodes[i];
+      if (mapped?.nodeId) {
+        mappedNodeById.set(mapped.nodeId, mapped);
+        const rawText = typeof row.summary_text === 'string' ? row.summary_text.trim() : '';
+        if (rawText) rawSummaryByNodeId.set(mapped.nodeId, rawText);
+      }
+    }
+
+    if (hasNodesTable && persistedChapterItems.length > 0) {
+      /** @type {Set<string>} */
+      const missingNodeIds = new Set();
+      /** @param {Record<string, any>} item */
+      const collectMissingIds = (item) => {
+        const nid = cleanString(item?.nodeId);
+        if (nid && !mappedNodeById.has(nid)) missingNodeIds.add(nid);
+        if (Array.isArray(item?.subSections)) {
+          for (const sub of item.subSections) {
+            if (sub && typeof sub === 'object') collectMissingIds(sub);
+          }
+        }
+      };
+      for (const ch of persistedChapterItems) {
+        collectMissingIds(ch);
+      }
+      if (missingNodeIds.size > 0) {
+        const extraRows = ragDb.prepare(`
+          SELECT *
+          FROM rag_nodes
+          WHERE document_key = ?
+            AND source_type = ?
+            AND node_id IN (SELECT value FROM json_each(?))
+        `).all(resolved.documentKey, resolved.sourceType, JSON.stringify([...missingNodeIds]));
+        for (const row of extraRows) {
+          const mapped = mapNodeRow(row);
+          if (mapped?.nodeId) {
+            mappedNodeById.set(mapped.nodeId, mapped);
+            const rawText = typeof row.summary_text === 'string' ? row.summary_text.trim() : '';
+            if (rawText) rawSummaryByNodeId.set(mapped.nodeId, rawText);
+          }
+        }
+      }
+    }
+
+    /**
+     * Normalize persisted `absorbedTitles` entries (supports both `string[]` from
+     * `overviewPlanner.cjs` and structured `{ nodeId, title, pageStart, pageEnd, pageRange }` objects).
+     * @param {unknown} rawList
+     */
+    const normalizeAbsorbedTitles = (rawList) => {
+      if (!Array.isArray(rawList) || rawList.length === 0) return null;
+      /** @type {Array<string | Record<string, any>>} */
+      const out = [];
+      for (const item of rawList) {
+        if (typeof item === 'string') {
+          const cleaned = cleanString(item);
+          if (cleaned) out.push(cleaned);
+        } else if (item && typeof item === 'object') {
+          const absStart = toPositivePage(item.pageStart ?? item.pageNumber)
+            ?? toZeroBasedPagePlusOne(item.pageStartIndex);
+          const rawAbsEnd = toPositivePage(item.pageEnd)
+            ?? toZeroBasedPagePlusOne(item.pageEndIndex);
+          const absEnd = (rawAbsEnd !== null && (absStart === null || rawAbsEnd >= absStart) ? rawAbsEnd : null)
+            ?? absStart;
+          out.push({
+            nodeId: cleanString(item.nodeId),
+            title: cleanString(item.title),
+            pageStart: absStart,
+            pageEnd: absEnd,
+            pageRange: cleanString(item.pageRange) || formatPageRangeLabel(absStart, absEnd),
+          });
+        }
+      }
+      return out.length > 0 ? out : null;
+    };
+
+    /**
+     * Recursively map persisted `subSections` while respecting `includeSummaries`.
+     * @param {unknown} rawSubSections
+     * @returns {Array<Record<string, any>> | null}
+     */
+    const mapPersistedSubSections = (rawSubSections) => {
+      if (!Array.isArray(rawSubSections) || rawSubSections.length === 0) return null;
+      const items = rawSubSections
+        .filter((/** @type {any} */ sub) => sub && typeof sub === 'object')
+        .map((/** @type {any} */ sub) => {
+          const subNodeId = cleanString(sub.nodeId);
+          const subNode = subNodeId ? mappedNodeById.get(subNodeId) : null;
+          const subStart = toPositivePage(sub.pageStart ?? sub.pageNumber)
+            ?? toZeroBasedPagePlusOne(sub.pageStartIndex)
+            ?? subNode?.pageStart
+            ?? null;
+          const rawSubEnd = toPositivePage(sub.pageEnd)
+            ?? toZeroBasedPagePlusOne(sub.pageEndIndex);
+          const subEnd = (rawSubEnd !== null && (subStart === null || rawSubEnd >= subStart) ? rawSubEnd : null)
+            ?? subNode?.pageEnd
+            ?? subStart;
+          const subSummary = cleanString(sub.summary)
+            || cleanString(sub.summaryText)
+            || (subNodeId ? (rawSummaryByNodeId.get(subNodeId) || '') : '');
+          const nestedSubSections = mapPersistedSubSections(sub.subSections);
+          const nestedAbsorbed = normalizeAbsorbedTitles(sub.absorbedTitles);
+          return {
+            nodeId: subNodeId,
+            title: cleanString(sub.title) || subNode?.title || '',
+            pageStart: subStart,
+            pageEnd: subEnd,
+            pageNumber: subStart,
+            pageRange: cleanString(sub.pageRange) || formatPageRangeLabel(subStart, subEnd) || subNode?.pageRange || null,
+            ...(sub.absorbed === true ? { absorbed: true } : {}),
+            ...(includeSummaries && subSummary ? { summary: subSummary } : {}),
+            ...(includeSummaries && Array.isArray(sub.keyPoints) && sub.keyPoints.length > 0
+              ? { keyPoints: sub.keyPoints }
+              : {}),
+            ...(nestedSubSections ? { subSections: nestedSubSections } : {}),
+            ...(nestedAbsorbed ? { absorbedTitles: nestedAbsorbed } : {}),
+          };
+        });
+      return items.length > 0 ? items : null;
+    };
+
+    const chapters = persistedChapterItems.length > 0
+      ? persistedChapterItems.map((ch) => {
+          const nid = cleanString(ch.nodeId);
+          const node = nid ? mappedNodeById.get(nid) : null;
+          const pageStart = toPositivePage(ch.pageStart ?? ch.pageNumber)
+            ?? toZeroBasedPagePlusOne(ch.pageStartIndex)
+            ?? node?.pageStart
+            ?? null;
+          const rawPageEnd = toPositivePage(ch.pageEnd)
+            ?? toZeroBasedPagePlusOne(ch.pageEndIndex);
+          const pageEnd = (rawPageEnd !== null && (pageStart === null || rawPageEnd >= pageStart) ? rawPageEnd : null)
+            ?? node?.pageEnd
+            ?? pageStart;
+          const pageNumber = pageStart;
+          const pageIndex = pageStart !== null ? pageStart - 1 : (node?.pageIndex ?? null);
+          const pageRange = cleanString(ch.pageRange)
+            || formatPageRangeLabel(pageStart, pageEnd)
+            || node?.pageRange
+            || null;
+
+          const chSummary = cleanString(ch.summary) || cleanString(ch.summaryText);
+          const rawNodeSummary = nid ? (rawSummaryByNodeId.get(nid) || '') : '';
+          const effectiveSummary = chSummary || rawNodeSummary;
+          const hasSummary = effectiveSummary.length > 0 || Boolean(node?.hasSummary);
+          const summaryStatus = cleanString(ch.summaryStatus) || node?.summaryStatus || (hasSummary ? 'ready' : 'none');
+
+          const mappedSubSections = mapPersistedSubSections(ch.subSections);
+          const mappedAbsorbedTitles = normalizeAbsorbedTitles(ch.absorbedTitles);
+
+          const rawAbsorbedCount = typeof ch.absorbedCount === 'number' && Number.isFinite(ch.absorbedCount)
+            ? Math.trunc(ch.absorbedCount)
+            : null;
+          const absorbedCount = rawAbsorbedCount !== null && rawAbsorbedCount > 0
+            ? rawAbsorbedCount
+            : (mappedAbsorbedTitles && mappedAbsorbedTitles.length > 0 ? mappedAbsorbedTitles.length : null);
+          const contentKind = cleanString(ch.contentKind);
+
+          return {
+            nodeId: nid,
+            title: cleanString(ch.title) || node?.title || '',
+            role: cleanString(ch.role) || node?.role || 'body',
+            pageStart,
+            pageEnd,
+            pageNumber,
+            pageRange,
+            hasSummary,
+            summaryStatus,
+            summary: includeSummaries && hasSummary ? effectiveSummary : null,
+            summaryPreview: includeSummaries && hasSummary ? buildSummaryPreview(effectiveSummary, 240) : null,
+            summaryText: includeSummaries && hasSummary ? effectiveSummary : null,
+            ...(includeSummaries && Array.isArray(ch.keyPoints) && ch.keyPoints.length > 0
+              ? { keyPoints: ch.keyPoints }
+              : {}),
+            ...(includeSummaries && Array.isArray(ch.keyEquationsOrTables) && ch.keyEquationsOrTables.length > 0
+              ? { keyEquationsOrTables: ch.keyEquationsOrTables }
+              : {}),
+            ...(contentKind ? { contentKind } : {}),
+            ...(mappedSubSections ? { subSections: mappedSubSections } : {}),
+            ...(mappedAbsorbedTitles ? { absorbedTitles: mappedAbsorbedTitles } : {}),
+            ...(absorbedCount !== null ? { absorbedCount } : {}),
+            locatorState: computeLocatorState({
+              paperId: id,
+              pageIndex,
+              pageNumber,
+            }),
+          };
+        })
+      : allMappedNodes
+          .filter((node) => (node.depth === 1 || !node.parentNodeId)
+            && (!isOverviewStale || !['references', 'index'].includes(cleanString(node.role).toLowerCase())))
+          .map((node) => ({
+            nodeId: node.nodeId,
+            title: node.title,
+            role: node.role,
+            pageStart: node.pageStart,
+            pageEnd: node.pageEnd,
+            pageNumber: node.pageNumber,
+            pageRange: node.pageRange,
+            hasSummary: node.hasSummary,
+            summaryStatus: node.summaryStatus,
+            summaryPreview: node.summaryPreview,
+            summaryText: node.summaryText,
+            locatorState: node.locatorState,
+          }));
+
+    const overviewGranularity = cleanString(parsedOverview?.granularity ?? parsedOverview?.plan?.granularity) || null;
+    const overviewPlanFingerprint = cleanString(parsedOverview?.planFingerprint ?? parsedOverview?.plan?.planFingerprint) || null;
+
+    const overviewStatus = isOverviewStale
+      ? (['running', 'paused', 'error'].includes(rawStatus) ? rawStatus : 'stale')
+      : (rawStatus || (parsedOverview ? 'ready' : (completedNodeCount > 0 ? 'paused' : 'none')));
     const hasPageRanges = pagedNodes.some((node) => node.pageStart !== null && node.pageStart >= 1)
       || chapters.some((chapter) => chapter.pageStart !== null && chapter.pageStart >= 1);
     const locatorState = hasPageRanges ? 'page-grounded' : 'source-limited';
@@ -517,7 +761,11 @@ function getDocumentOverview(service, {
       excluded: false,
       overviewStatus,
       overviewModelKey,
+      ...(currentStructureFingerprint ? { structureFingerprint: currentStructureFingerprint } : {}),
+      ...(overviewGranularity ? { granularity: overviewGranularity } : {}),
+      ...(overviewPlanFingerprint ? { planFingerprint: overviewPlanFingerprint } : {}),
       overview: parsedOverview,
+      ...(staleOverview ? { staleOverview } : {}),
       docType,
       pageCount,
       isLongDocument,

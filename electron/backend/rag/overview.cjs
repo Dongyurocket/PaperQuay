@@ -1,26 +1,21 @@
 'use strict';
 
 /**
- * On-demand resumable two-layer long-document chapter overview engine (Release 4 / v0.11.0).
- *
- * Pure Node / Worker / test safe — zero `electron` imports.
- *
- * Guarantees:
- * - NEVER auto-triggers on ingest; explicit on-demand API only.
- * - Deterministic pre-flight cost estimation (`estimateDocumentOverview`) makes ZERO LLM calls.
- * - Strict ADR-0003 guard (`excludedDocumentKeys`) blocks generation/export with coded error
- *   `RAG_DOCUMENT_EXCLUDED` before making any LLM call or writing any accounting record.
- * - Bottom-up two-layer execution (leaves -> parent chapters -> top-level document guide)
- *   with bounded concurrency (`1..6`, default `3`), immediate per-node persistence to `rag_nodes`,
- *   `agent_runs` token accounting, and clean pause/resume with zero duplicate billing.
- * - One-click export (`exportOverviewToNote`) writes valid Tiptap JSON with `paperquay://anchor/<id>`
- *   strictly to PaperQuay's SQLite `noteStore` (ADR-0002) and NEVER mutates or syncs Obsidian Vault.
+ * On-demand, resumable document overview. Estimation and execution share a pure plan.
+ * Only committed summaries satisfy dependencies. The scheduler owns all model retries.
+ * Export writes Tiptap JSON with paperquay:// anchors to the local note store.
  */
 
+const { isOpenAiReasoningModel } = require('../openAiRequestBuilder.cjs');
+const { computeStructureFingerprint } = require('./structureRecovery.cjs');
+const {
+  buildOverviewSynthesisPlan, normalizeOverviewGranularity, DEFAULT_DOC_OVERVIEW_INPUT_TOKEN_BUDGET,
+} = require('./overviewPlanner.cjs');
 const crypto = require('node:crypto');
 const { openAiChat } = require('../openAiTransport.cjs');
 const {
   OVERVIEW_DOC_TYPES,
+  buildLongDocChapterGroupPrompt,
   buildLongDocDocumentOverviewPrompt,
   buildLongDocNodeSummaryPrompt,
   formatNodePageRange,
@@ -55,7 +50,11 @@ const ESTIMATED_CHAPTER_OUTPUT_TOKENS = 450;
 const ESTIMATED_DOC_OVERVIEW_OUTPUT_TOKENS = 900;
 const DEFAULT_EXCLUDED_OVERVIEW_ROLES = Object.freeze(['references', 'index']);
 
-/** @type {Map<string, AbortController>} */
+/** @typedef {'user_pause'|'external_cancel'|'fatal_error'|'source_changed'|'flush_failed'} StopReason */
+/** @typedef {{ controller: AbortController, stopReason?: StopReason, fatalError?: any }} ActiveRun */
+/** @typedef {Record<string, any>} Row */
+/** @typedef {ReturnType<typeof buildOverviewSynthesisPlan>} Plan */
+/** @type {Map<string, ActiveRun>} */
 const activeOverviewControllers = new Map();
 
 /**
@@ -101,9 +100,7 @@ function buildExcludedKeySet(excludedDocumentKeys) {
 function isDocumentExcluded(documentKey, excludedDocumentKeys) {
   const key = cleanString(documentKey);
   if (!key) return false;
-  const excluded = excludedDocumentKeys instanceof Set
-    ? buildExcludedKeySet(excludedDocumentKeys)
-    : buildExcludedKeySet(excludedDocumentKeys);
+  const excluded = buildExcludedKeySet(excludedDocumentKeys);
   if (excluded.size === 0) return false;
   if (excluded.has(key)) return true;
   return paperIdCandidates(key).some((candidate) => excluded.has(candidate));
@@ -168,46 +165,6 @@ function detectZeroBasedOutlineNodes(nodes) {
 }
 
 /**
- * Convert an outline node into a 1-based page descriptor suitable for prompts and cards.
- * @param {Record<string, any>} node
- * @param {{ zeroBased?: boolean }} [options]
- * @returns {Record<string, any>}
- */
-function normalizePromptNodePages(node, options = {}) {
-  const resolved = resolveNodeOneBasedPages(node, options);
-  if (!resolved) return node;
-  return {
-    ...node,
-    pageStart: resolved.pageStart,
-    pageEnd: resolved.pageEnd,
-    pageNumber: resolved.pageNumber,
-    pageStartIndex: resolved.pageIndex,
-    pageEndIndex: resolved.pageEndIndex,
-  };
-}
-
-/**
- * Determine whether an outline node already has a reusable persisted summary for `modelKey`.
- * @param {Record<string, any> | null | undefined} node
- * @param {string} modelKey
- * @param {boolean} [forceRegenerate]
- * @returns {boolean}
- */
-function isNodeSummaryReusable(node, modelKey, forceRegenerate = false) {
-  if (forceRegenerate) return false;
-  if (!node || typeof node !== 'object') return false;
-  if (cleanString(node.summaryStatus).toLowerCase() !== 'ready') return false;
-  const hasSummaryText = Boolean(cleanString(node.summaryText) || cleanString(node.summaryPreview));
-  if (!hasSummaryText) return false;
-  const wantedModel = cleanString(modelKey);
-  const existingModel = cleanString(node.summaryModelKey);
-  if (wantedModel && existingModel && existingModel !== wantedModel) {
-    return false;
-  }
-  return true;
-}
-
-/**
  * Safely parse JSON string or pass through object.
  * @param {unknown} value
  * @returns {Record<string, any> | null}
@@ -237,12 +194,14 @@ function parseJsonSafely(value) {
  *   ragStore: any;
  *   documentKey: string;
  *   sourceType?: string;
+ *   exactPhysicalKey?: boolean;
  *   excludedDocumentKeys?: string[];
  * }} params
  */
-async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excludedDocumentKeys }) {
+async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excludedDocumentKeys, exactPhysicalKey = false }) {
   const empty = {
-    sourceRevision: undefined,
+    documentKey, sourceType, sourceRevision: undefined, sourceSignature: undefined,
+    structureFingerprint: '', truncated: false, origin: 'persisted',
     document: null,
     nodes: /** @type {Array<Record<string, any>>} */ ([]),
     totalCount: 0,
@@ -268,10 +227,12 @@ async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excl
   /** @type {Record<string, any> | null} */
   let firstResponse = null;
 
+  let truncated = false;
   while (allNodes.length < MAX_OUTLINE_NODES) {
     const page = await Promise.resolve(ragStore.getDocumentOutlineTree({
       documentKey,
       ...(sourceType ? { sourceType } : {}),
+      exactPhysicalKey,
       offset,
       limit: DEFAULT_OUTLINE_PAGE_LIMIT,
       ...(Array.isArray(excludedDocumentKeys) && excludedDocumentKeys.length
@@ -280,10 +241,23 @@ async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excl
     }));
 
     if (!page || typeof page !== 'object') break;
-    if (firstResponse && page.sourceRevision !== firstResponse.sourceRevision) {
-      throw new Error('rag_source_revision_mismatch');
+    const key = cleanString(page.documentKey || page.document?.documentKey) || documentKey;
+    const type = cleanString(page.sourceType || page.document?.sourceType) || sourceType;
+    if ((exactPhysicalKey && (key !== documentKey || type !== sourceType))
+        || (firstResponse && (page.sourceRevision !== firstResponse.sourceRevision
+          || page.sourceSignature !== firstResponse.sourceSignature))) {
+      throw sourceChanged();
     }
-    if (!firstResponse) firstResponse = page;
+    if (firstResponse && page.structureFingerprint !== firstResponse.structureFingerprint) {
+      throw structureChanged();
+    }
+    if (!firstResponse) {
+      firstResponse = page;
+      documentKey = key;
+      sourceType = type;
+      exactPhysicalKey = true;
+    }
+    truncated = Boolean(page.hasMore || page.truncated);
 
     const batchNodes = Array.isArray(page.nodes) ? page.nodes : [];
     let added = 0;
@@ -309,7 +283,7 @@ async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excl
   if (!documentMeta && typeof ragStore.getDocumentStructureMeta === 'function') {
     try {
       documentMeta = await Promise.resolve(ragStore.getDocumentStructureMeta({
-        documentKey,
+        documentKey, exactPhysicalKey,
         ...(sourceType ? { sourceType } : {}),
         ...(Array.isArray(excludedDocumentKeys) && excludedDocumentKeys.length
           ? { excludedDocumentKeys }
@@ -321,7 +295,13 @@ async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excl
   }
 
   return {
-    sourceRevision: firstResponse?.sourceRevision,
+    documentKey: cleanString(firstResponse?.documentKey || documentMeta?.documentKey) || documentKey,
+    sourceType: cleanString(firstResponse?.sourceType || documentMeta?.sourceType) || sourceType,
+    sourceRevision: firstResponse?.sourceRevision ?? documentMeta?.sourceRevision,
+    sourceSignature: firstResponse?.sourceSignature ?? documentMeta?.sourceSignature,
+    structureFingerprint: cleanString(firstResponse?.structureFingerprint),
+    origin: 'persisted',
+    truncated: truncated || Number(firstResponse?.totalCount) > allNodes.length,
     document: documentMeta,
     nodes: allNodes,
     totalCount: Number(firstResponse?.totalCount) || allNodes.length,
@@ -337,8 +317,7 @@ async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excl
 }
 
 /**
- * Partition outline nodes into eligible nodes, excluded noise nodes, leaves (Layer 1),
- * parent nodes (Layer 2), and top-level chapters.
+ * Legacy read fallback for documents without a persisted chapter plan.
  *
  * @param {Array<Record<string, any>>} rawNodes
  * @param {Set<string>} excludedRoles
@@ -346,17 +325,13 @@ async function loadFullDocumentOutline({ ragStore, documentKey, sourceType, excl
 function partitionOutlineNodes(rawNodes, excludedRoles) {
   /** @type {Array<Record<string, any>>} */
   const eligible = [];
-  let excludedNoiseNodeCount = 0;
 
   for (const node of Array.isArray(rawNodes) ? rawNodes : []) {
     if (!node || typeof node !== 'object') continue;
     const nodeId = cleanString(node.nodeId);
     if (!nodeId) continue;
     const role = cleanString(node.role).toLowerCase() || 'body';
-    if (excludedRoles.has(role)) {
-      excludedNoiseNodeCount += 1;
-      continue;
-    }
+    if (excludedRoles.has(role)) continue;
     eligible.push({
       ...node,
       nodeId,
@@ -375,188 +350,356 @@ function partitionOutlineNodes(rawNodes, excludedRoles) {
 
   /** @type {Map<string, Record<string, any>>} */
   const byId = new Map(eligible.map((node) => [node.nodeId, node]));
-  /** @type {Map<string, Array<Record<string, any>>>} */
-  const childrenByParent = new Map();
+  const topLevelChapters = eligible.filter(node => !node.parentNodeId || !byId.has(node.parentNodeId));
+  return { eligible, byId, topLevelChapters };
+}
 
-  for (const node of eligible) {
-    if (node.parentNodeId && byId.has(node.parentNodeId)) {
-      const list = childrenByParent.get(node.parentNodeId) ?? [];
-      list.push(node);
-      childrenByParent.set(node.parentNodeId, list);
-    }
-  }
+function sourceChanged() {
+  return createOverviewError('OVERVIEW_SOURCE_CHANGED', 'The indexed source changed. Estimate again.');
+}
 
-  /** @type {Array<Record<string, any>>} */
-  const leaves = [];
-  /** @type {Array<Record<string, any>>} */
-  const parents = [];
-  /** @type {Array<Record<string, any>>} */
-  const topLevelChapters = [];
+function structureChanged() {
+  return createOverviewError('OVERVIEW_STRUCTURE_CHANGED', 'The document outline changed. Estimate again.');
+}
 
-  for (const node of eligible) {
-    const children = childrenByParent.get(node.nodeId) ?? [];
-    if (children.length === 0) {
-      leaves.push(node);
-    } else {
-      parents.push(node);
-    }
-    if (!node.parentNodeId || !byId.has(node.parentNodeId)) {
-      topLevelChapters.push(node);
-    }
-  }
+function noOutline() {
+  return createOverviewError('OVERVIEW_NO_OUTLINE_NODES', 'No eligible outline with readable content.');
+}
 
+function sourceMismatch(expected, actual) {
+  return (expected.sourceRevision != null && expected.sourceRevision !== actual?.sourceRevision)
+    || (expected.expectedSourceSignature != null
+      && expected.expectedSourceSignature !== (actual?.sourceSignature ?? ''));
+}
+
+function physicalSource(outline, request) {
+  const type = cleanString(outline.sourceType || outline.document?.sourceType || request.sourceType);
   return {
-    eligible,
-    excludedNoiseNodeCount,
-    byId,
-    childrenByParent,
-    leaves,
-    parents,
-    topLevelChapters,
+    documentKey: cleanString(outline.documentKey || outline.document?.documentKey) || request.documentKey,
+    sourceType: type && type !== 'auto' ? type : 'mineru-markdown',
+    sourceRevision: outline.sourceRevision ?? outline.document?.sourceRevision,
+    sourceSignature: outline.sourceSignature ?? outline.document?.sourceSignature,
+    exactPhysicalKey: true,
+  };
+}
+
+// Some persisted tree readers only expose the signature through the index status.
+async function resolvePhysicalSource(ragStore, outline, request) {
+  const source = physicalSource(outline, request);
+  if (source.sourceSignature == null && typeof ragStore?.getDocumentIndexStatus === 'function'
+      && typeof ragStore?.getDocumentOverviewOutlinePreview === 'function' && outline.nodes.length) {
+    const status = await ragStore.getDocumentIndexStatus(source);
+    source.sourceSignature = status?.sourceSignature;
+  }
+  return source;
+}
+
+async function loadGenerationOutline(params, request, signal) {
+  const { ragStore } = params;
+  const hasPreview = typeof ragStore?.getDocumentOverviewOutlinePreview === 'function';
+  const preview = hasPreview
+    ? await ragStore.getDocumentOverviewOutlinePreview(request)
+    : null;
+  let outline = preview?.origin === 'persisted'
+    ? preview
+    : (preview ? { ...preview, nodes: [] } : await loadFullDocumentOutline({ ragStore, ...request }));
+  const source = await resolvePhysicalSource(ragStore, preview ?? outline, request);
+  if (sourceMismatch(params, source)) throw sourceChanged();
+  const { sourceSignature, ...physical } = source;
+  const lock = { ...physical, expectedSourceSignature: sourceSignature };
+  if (isDocumentExcluded(lock.documentKey, request.excludedDocumentKeys)
+      || preview?.unavailableReason === 'excluded') {
+    throw createOverviewError('RAG_DOCUMENT_EXCLUDED', 'Document excluded from RAG.');
+  }
+  if (!outline.nodes.length && typeof ragStore?.ensureDocumentStructure === 'function') {
+    signal.throwIfAborted();
+    const result = await ragStore.ensureDocumentStructure({ ...lock, docType: params.docType });
+    if (result?.status === 'no_chunks') throw noOutline();
+    if (result?.status === 'blocked') {
+      const code = {
+        excluded: 'RAG_DOCUMENT_EXCLUDED', paper_missing: 'RAG_DOCUMENT_EXCLUDED',
+        paused: 'rag_source_paused', ambiguous: 'MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW',
+        source_missing: 'rag_source_missing',
+      }[result.reason] || 'OVERVIEW_SOURCE_CHANGED';
+      throw createOverviewError(code, 'Document structure recovery blocked.');
+    }
+    if (!['written', 'already_present'].includes(result?.status)) throw sourceChanged();
+    outline = await loadFullDocumentOutline({ ragStore, ...request, ...lock });
+    const current = await resolvePhysicalSource(ragStore, outline, lock);
+    if (sourceMismatch(lock, current) || sourceMismatch(params, current)
+        || current.documentKey !== lock.documentKey || current.sourceType !== lock.sourceType) {
+      throw sourceChanged();
+    }
+    lock.sourceRevision = current.sourceRevision;
+    lock.expectedSourceSignature = current.sourceSignature;
+  }
+  return { outline: { ...outline, sourceSignature: lock.expectedSourceSignature }, lock };
+}
+
+function fingerprintOf(outline) {
+  const source = outline.structureSource || outline.document?.structureSource || 'none';
+  return outline.structureFingerprint || computeStructureFingerprint(outline.nodes, source);
+}
+
+/**
+ * A legacy fingerprintless summary is compatible only when its recorded `docType`
+ * matches the target `plan.docType` and the entire input tree preserves original
+ * single-node semantics without unread direct body text on synthesis parents.
+ * @param {Plan} plan
+ * @param {Map<string, Row>} nodeById
+ * @param {string} modelKey
+ * @param {boolean} forceRegenerate
+ * @param {string | null} legacyDocType
+ */
+function computePlanReuseState(plan, nodeById, modelKey, forceRegenerate, legacyDocType) {
+  const reusable = new Set();
+  const legacyCompatible = new Set();
+  const legacyDocTypeMatches = legacyDocType !== null && legacyDocType === plan.docType;
+  for (const unit of [...plan.units].sort((a, b) => b.depth - a.depth)) {
+    const node = nodeById.get(unit.primaryNodeId);
+    const children = unit.childUnitIds;
+    const hasDirectText = Boolean(unit.hasDirectText || unit.directChunkCount > 0 || unit.directTokens > 0);
+    if (legacyDocTypeMatches && (
+      unit.inputKind === 'leaf'
+      || (unit.inputKind === 'synthesis' && !hasDirectText && children.every(id => legacyCompatible.has(id)))
+    )) {
+      legacyCompatible.add(unit.unitId);
+    }
+    const fingerprint = cleanString(node?.summaryInputFingerprint);
+    if (!forceRegenerate && node?.summaryStatus === 'ready'
+        && (cleanString(node.summaryText) || cleanString(node.summaryPreview))
+        && cleanString(node.summaryModelKey) === modelKey
+        && (fingerprint ? fingerprint === unit.unitFingerprint : legacyCompatible.has(unit.unitId))
+        && children.every(id => reusable.has(id))) {
+      reusable.add(unit.unitId);
+    }
+  }
+  return reusable;
+}
+
+function hasCompletedOverviewPayload(parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  return Boolean(
+    cleanString(parsed.executiveSummary)
+    || (Array.isArray(parsed.chapters) && parsed.chapters.length > 0),
+  );
+}
+
+function isOverviewPayloadStale(rawOverview, dbStatus, currentStructureFingerprint) {
+  if (rawOverview && typeof rawOverview === 'object' && rawOverview._staleOverview === true) return true;
+  if (cleanString(dbStatus).toLowerCase() === 'stale') return true;
+  const savedFp = cleanString(rawOverview?.structureFingerprint);
+  if (savedFp && currentStructureFingerprint && savedFp !== currentStructureFingerprint) return true;
+  return false;
+}
+
+function stripInternalOverviewMeta(parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (!hasCompletedOverviewPayload(parsed)) return null;
+  if (!('_pendingDocumentGroups' in parsed) && !('_staleOverview' in parsed) && !('_legacyNodeDocType' in parsed)) {
+    return parsed;
+  }
+  const {
+    _pendingDocumentGroups: _ignoredGroups,
+    _staleOverview: _ignoredStale,
+    _legacyNodeDocType: _ignoredLegacyDocType,
+    ...rest
+  } = parsed;
+  return rest;
+}
+
+function computeReusableDocumentGroups(plan, rawOverview, reusableUnits, modelKey, forceRegenerate) {
+  /** @type {Map<string, Row>} */
+  const reusableGroups = new Map();
+  if (forceRegenerate || !plan.documentGroupUnits.length || !rawOverview || typeof rawOverview !== 'object') {
+    return reusableGroups;
+  }
+  const saved = rawOverview._pendingDocumentGroups && typeof rawOverview._pendingDocumentGroups === 'object'
+    ? rawOverview._pendingDocumentGroups
+    : null;
+  if (!saved) return reusableGroups;
+
+  const sortedGroups = [...plan.documentGroupUnits].sort((a, b) => a.level - b.level || a.ordinal - b.ordinal);
+  for (const group of sortedGroups) {
+    const entry = saved[group.groupId];
+    if (!entry || typeof entry !== 'object') continue;
+    if (cleanString(entry.unitFingerprint) !== group.unitFingerprint) continue;
+    if (cleanString(entry.modelKey) !== modelKey) continue;
+    if (!cleanString(entry.summary)) continue;
+    const inputsReady = group.level === 1
+      ? group.inputUnitIds.every((id) => reusableUnits.has(id))
+      : group.inputUnitIds.every((id) => reusableGroups.has(id));
+    if (!inputsReady) continue;
+    reusableGroups.set(group.groupId, {
+      ...entry,
+      ...group,
+      nodeId: group.groupId,
+      summary: cleanString(entry.summary),
+      keyPoints: Array.isArray(entry.keyPoints) ? entry.keyPoints : [],
+      keyEquationsOrTables: Array.isArray(entry.keyEquationsOrTables) ? entry.keyEquationsOrTables : [],
+    });
+  }
+  return reusableGroups;
+}
+
+function serializeDocumentGroupCheckpoint(baseOverview, groupSummaries, modelKey, options = {}) {
+  /** @type {Record<string, any>} */
+  const pendingGroups = {};
+  for (const [groupId, entry] of groupSummaries.entries()) {
+    if (!entry || !cleanString(entry.summary) || !cleanString(entry.unitFingerprint)) continue;
+    pendingGroups[groupId] = {
+      groupId,
+      level: entry.level,
+      unitFingerprint: entry.unitFingerprint,
+      modelKey,
+      title: entry.title,
+      pageStart: entry.pageStart ?? null,
+      pageEnd: entry.pageEnd ?? null,
+      pageRange: entry.pageRange || '',
+      summary: entry.summary,
+      keyPoints: Array.isArray(entry.keyPoints) ? entry.keyPoints : [],
+      keyEquationsOrTables: Array.isArray(entry.keyEquationsOrTables) ? entry.keyEquationsOrTables : [],
+    };
+  }
+  const cleanedBase = stripInternalOverviewMeta(baseOverview);
+  const base = cleanedBase ? { ...cleanedBase } : {};
+  const hasCompleted = Boolean(cleanedBase);
+  if (hasCompleted && options.stale === true) {
+    base._staleOverview = true;
+  }
+  const legacyDocType = cleanString(options.legacyNodeDocType);
+  if (legacyDocType) {
+    base._legacyNodeDocType = legacyDocType;
+  }
+  if (Object.keys(pendingGroups).length > 0) {
+    base._pendingDocumentGroups = pendingGroups;
+    return JSON.stringify(base);
+  }
+  return (hasCompleted || Boolean(legacyDocType)) ? JSON.stringify(base) : null;
+}
+
+function prepareOverview(params, outline, modelKey, structureFingerprint = fingerprintOf(outline)) {
+  const doc = outline.document;
+  const plan = buildOverviewSynthesisPlan({
+    nodes: outline.nodes,
+    granularity: normalizeOverviewGranularity(params.granularity),
+    docType: normalizeOverviewDocType(params.docType || outline.docType || doc?.docType),
+    excludeRoles: [...normalizeExcludedRoles(params.excludeRoles)],
+    sourceSignature: outline.sourceSignature || '',
+    structureFingerprint,
+    zeroBasedPages: detectZeroBasedOutlineNodes(outline.nodes),
+    maxDocumentOverviewInputTokens: params.maxDocumentOverviewInputTokens,
+  });
+  const nodeById = new Map(outline.nodes.map(node => [node.nodeId, node]));
+  const rawSavedOverview = parseJsonSafely(doc?.overviewJson);
+  const overviewStale = isOverviewPayloadStale(rawSavedOverview, doc?.overviewStatus, structureFingerprint);
+  const cleanedOverview = stripInternalOverviewMeta(rawSavedOverview);
+  const parsedOverview = overviewStale ? null : cleanedOverview;
+  const staleOverview = overviewStale ? cleanedOverview : null;
+  const legacyReadyNodeIds = outline.nodes
+    .filter(node => node?.summaryStatus === 'ready'
+      && (cleanString(node.summaryText) || cleanString(node.summaryPreview))
+      && !cleanString(node.summaryInputFingerprint))
+    .map(node => node.nodeId);
+  const rawStoredDocType = cleanString(
+    rawSavedOverview?._legacyNodeDocType ?? cleanedOverview?.docType ?? doc?.docType,
+  );
+  const legacyDocType = rawStoredDocType ? normalizeOverviewDocType(rawStoredDocType) : null;
+  const reusable = computePlanReuseState(
+    plan, nodeById, modelKey, params.forceRegenerate === true, legacyDocType,
+  );
+  const reusableGroups = computeReusableDocumentGroups(
+    plan, rawSavedOverview, reusable, modelKey, params.forceRegenerate === true,
+  );
+  const pendingNodeCount = plan.units.length - reusable.size;
+  const legacyOverviewDocTypeRaw = cleanString(
+    rawSavedOverview?._legacyNodeDocType ?? parsedOverview?.docType ?? doc?.docType,
+  );
+  const overviewPlanMatches = parsedOverview?.planFingerprint
+    ? parsedOverview.planFingerprint === plan.planFingerprint
+    : Boolean(legacyOverviewDocTypeRaw && normalizeOverviewDocType(legacyOverviewDocTypeRaw) === plan.docType);
+  const alreadyReady = Boolean(plan.units.length && !pendingNodeCount && doc?.overviewStatus === 'ready'
+    && parsedOverview && !overviewStale
+    && cleanString(doc.overviewModelKey ?? parsedOverview.modelKey) === modelKey
+    && overviewPlanMatches
+    && (!parsedOverview.structureFingerprint || !structureFingerprint
+      || parsedOverview.structureFingerprint === structureFingerprint));
+  return {
+    plan, structureFingerprint, reusable, reusableGroups, pendingNodeCount,
+    parsedOverview, staleOverview, overviewStale, legacyDocType, legacyReadyNodeIds, alreadyReady,
   };
 }
 
 /**
- * Deterministic pre-flight cost estimate for generating a long-document overview.
- * Makes ZERO LLM calls.
- *
- * @param {{
- *   ragStore: any;
- *   documentKey: string;
- *   sourceType?: string;
- *   docType?: string;
- *   modelKey?: string;
- *   excludedDocumentKeys?: string[];
- *   includeCompleted?: boolean;
- *   excludeRoles?: string[];
- * }} params
+ * @typedef {{
+ *   ragStore: any, documentKey: string, sourceType?: string, docType?: string, modelKey?: string,
+ *   excludedDocumentKeys?: string[], excludeRoles?: string[], forceRegenerate?: boolean,
+ *   sourceRevision?: number, expectedSourceSignature?: string, granularity?: 'compact'|'standard'|'detailed',
+ *   maxDocumentOverviewInputTokens?: number
+ * }} OverviewRequest
  */
+
+/** @param {OverviewRequest & { includeCompleted?: boolean }} params */
 async function estimateDocumentOverview(params) {
   const documentKey = cleanString(params?.documentKey);
-  if (!documentKey) {
-    throw createOverviewError('OVERVIEW_INVALID_ARGS', 'documentKey is required');
-  }
-  const sourceType = cleanString(params?.sourceType) || 'mineru-markdown';
-  const modelKey = cleanString(params?.modelKey);
-  const includeCompleted = params?.includeCompleted === true;
-  const excludedSet = buildExcludedKeySet(params?.excludedDocumentKeys);
-
-  if (isDocumentExcluded(documentKey, excludedSet)) {
-    return {
-      ok: false,
-      excluded: true,
-      code: 'RAG_DOCUMENT_EXCLUDED',
-      documentKey,
-      sourceType,
-      docType: normalizeOverviewDocType(params?.docType),
-      pageCount: 0,
-      totalNodes: 0,
-      chapterCount: 0,
-      leafCount: 0,
-      completedNodeCount: 0,
-      pendingNodeCount: 0,
-      estimatedInputTokens: 0,
-      estimatedOutputTokens: 0,
-      estimatedTotalTokens: 0,
-      estimatedCalls: 0,
-      modelKey,
-      alreadyReady: false,
-      excludedNoiseNodeCount: 0,
-    };
-  }
-
-  const outline = await loadFullDocumentOutline({
-    ragStore: params?.ragStore,
-    documentKey,
-    sourceType: cleanString(params?.sourceType) || undefined,
-    excludedDocumentKeys: [...excludedSet],
-  });
-
-  const resolvedSourceType = cleanString(params?.sourceType)
-    || cleanString(outline.document?.sourceType)
-    || 'mineru-markdown';
-  const resolvedDocType = params?.docType
-    ? normalizeOverviewDocType(params.docType)
-    : outline.docType;
-  const excludedRoles = normalizeExcludedRoles(params?.excludeRoles);
-  const tree = partitionOutlineNodes(outline.nodes, excludedRoles);
-
-  const totalNodes = tree.eligible.length;
-  const chapterCount = tree.topLevelChapters.length;
-  const leafCount = tree.leaves.length;
-
-  let completedNodeCount = 0;
-  /** @type {Array<Record<string, any>>} */
-  const nodesToEstimate = [];
-  for (const node of tree.eligible) {
-    const reusable = isNodeSummaryReusable(node, modelKey, false);
-    if (reusable) {
-      completedNodeCount += 1;
-      if (includeCompleted) nodesToEstimate.push(node);
-    } else {
-      nodesToEstimate.push(node);
-    }
-  }
-
-  const pendingNodeCount = totalNodes - completedNodeCount;
-
-  const doc = outline.document;
-  const docOverviewReusable = Boolean(
-    doc
-    && cleanString(doc.overviewStatus).toLowerCase() === 'ready'
-    && parseJsonSafely(doc.overviewJson)
-    && (!modelKey || !cleanString(doc.overviewModelKey) || cleanString(doc.overviewModelKey) === modelKey),
+  if (!documentKey) throw createOverviewError('OVERVIEW_INVALID_ARGS', 'documentKey is required');
+  const modelKey = cleanString(params.modelKey);
+  const excluded = isDocumentExcluded(documentKey, params.excludedDocumentKeys);
+  const request = {
+    documentKey, sourceType: cleanString(params.sourceType) || undefined,
+    excludedDocumentKeys: [...buildExcludedKeySet(params.excludedDocumentKeys)],
+  };
+  const { ragStore } = params;
+  const outline = excluded ? { origin: 'unavailable', unavailableReason: 'excluded', nodes: [] }
+    : typeof ragStore?.getDocumentOverviewOutlinePreview === 'function'
+      ? await ragStore.getDocumentOverviewOutlinePreview(request)
+      : await loadFullDocumentOutline({ ragStore, ...request });
+  const source = physicalSource(outline, request);
+  const unavailable = outline.origin === 'unavailable' ? outline.unavailableReason || 'not_indexed'
+    : sourceMismatch(params, source) ? 'source_changed' : undefined;
+  const { plan, structureFingerprint, reusable, reusableGroups, pendingNodeCount, alreadyReady } = prepareOverview(
+    params, { ...outline, sourceSignature: source.sourceSignature, nodes: unavailable ? [] : outline.nodes }, modelKey,
   );
-  const alreadyReady = totalNodes > 0 && pendingNodeCount === 0 && docOverviewReusable;
-
+  const totalNodes = plan.units.length;
+  const unavailableReason = unavailable || (totalNodes ? undefined
+    : plan.excludedNoiseNodeCount || plan.filteredContentCount ? 'all_nodes_filtered' : 'no_eligible_nodes');
+  const nodesToEstimate = plan.units.filter(unit => params.includeCompleted || !reusable.has(unit.unitId));
+  const needsDocumentCall = totalNodes > 0 && (params.includeCompleted || !alreadyReady);
   let estimatedInputTokens = 0;
   let estimatedOutputTokens = 0;
-
-  for (const node of nodesToEstimate) {
-    const children = tree.childrenByParent.get(node.nodeId) ?? [];
-    if (children.length === 0) {
-      const rawNodeTokens = Number(node.tokenEstimate);
-      const fallbackChunkTokens = Math.max(1, Math.trunc(Number(node.chunkCount) || 1)) * 350;
-      const sectionInput = Number.isFinite(rawNodeTokens) && rawNodeTokens > 0
-        ? Math.min(MAX_SECTION_INPUT_TOKENS, Math.max(150, Math.trunc(rawNodeTokens)))
-        : Math.min(MAX_SECTION_INPUT_TOKENS, fallbackChunkTokens);
-      estimatedInputTokens += sectionInput + NODE_PROMPT_OVERHEAD_TOKENS;
-      estimatedOutputTokens += ESTIMATED_LEAF_OUTPUT_TOKENS;
-    } else {
-      const childSummaryTokens = Math.min(MAX_SECTION_INPUT_TOKENS, children.length * 380);
-      estimatedInputTokens += childSummaryTokens + NODE_PROMPT_OVERHEAD_TOKENS;
+  for (const unit of nodesToEstimate) {
+    const synthesis = unit.inputKind === 'synthesis';
+    estimatedInputTokens += NODE_PROMPT_OVERHEAD_TOKENS + unit.estimatedInputTokens;
+    estimatedOutputTokens += synthesis ? ESTIMATED_CHAPTER_OUTPUT_TOKENS : ESTIMATED_LEAF_OUTPUT_TOKENS;
+  }
+  const groups = plan.documentGroupUnits;
+  const groupsToEstimate = needsDocumentCall
+    ? groups.filter((group) => params.includeCompleted || !reusableGroups.has(group.groupId))
+    : [];
+  if (needsDocumentCall) {
+    for (const group of groupsToEstimate) {
+      estimatedInputTokens += group.estimatedInputTokens + DOC_OVERVIEW_PROMPT_OVERHEAD_TOKENS;
       estimatedOutputTokens += ESTIMATED_CHAPTER_OUTPUT_TOKENS;
     }
-  }
-
-  const needsDocumentCall = totalNodes > 0 && (includeCompleted || pendingNodeCount > 0 || !docOverviewReusable);
-  if (needsDocumentCall) {
-    estimatedInputTokens += Math.min(MAX_SECTION_INPUT_TOKENS * 2, Math.max(1, chapterCount) * 420)
-      + DOC_OVERVIEW_PROMPT_OVERHEAD_TOKENS;
+    const finalCount = groups.length
+      ? groups.filter(group => group.level === groups.at(-1).level).length : plan.topLevelUnits.length;
+    estimatedInputTokens += finalCount * 420 + DOC_OVERVIEW_PROMPT_OVERHEAD_TOKENS;
     estimatedOutputTokens += ESTIMATED_DOC_OVERVIEW_OUTPUT_TOKENS;
   }
-
-  const estimatedCalls = nodesToEstimate.length + (needsDocumentCall ? 1 : 0);
-  const estimatedTotalTokens = estimatedInputTokens + estimatedOutputTokens;
-
+  const remainingDocumentCalls = needsDocumentCall ? groupsToEstimate.length + 1 : 0;
   return {
-    ok: true,
-    documentKey,
-    sourceType: resolvedSourceType,
-    docType: resolvedDocType,
-    pageCount: outline.pageCount,
-    totalNodes,
-    chapterCount,
-    leafCount,
-    completedNodeCount,
-    pendingNodeCount,
-    estimatedInputTokens,
-    estimatedOutputTokens,
-    estimatedTotalTokens,
-    estimatedCalls,
-    modelKey,
-    alreadyReady,
-    excludedNoiseNodeCount: tree.excludedNoiseNodeCount,
+    ok: !excluded, excluded, ...(excluded ? { code: 'RAG_DOCUMENT_EXCLUDED' } : {}),
+    documentKey: source.documentKey, sourceType: source.sourceType, docType: plan.docType,
+    sourceRevision: source.sourceRevision, sourceSignature: source.sourceSignature,
+    structureFingerprint, outlineOrigin: outline.origin, truncated: Boolean(outline.truncated), unavailableReason,
+    granularity: plan.granularity, planFingerprint: plan.planFingerprint, plannedChapters: plan.plannedChapters,
+    filteredContentCount: plan.filteredContentCount, emptySkippedNodeCount: plan.emptySkippedNodeCount,
+    documentGroupCount: groups.length, excludedNoiseNodeCount: plan.excludedNoiseNodeCount,
+    pageCount: outline.pageCount ?? 0, totalNodes, chapterCount: plan.topLevelUnits.length, leafCount: plan.leaves.length,
+    completedNodeCount: reusable.size, pendingNodeCount, estimatedInputTokens, estimatedOutputTokens,
+    estimatedTotalTokens: estimatedInputTokens + estimatedOutputTokens,
+    estimatedCalls: nodesToEstimate.length + remainingDocumentCalls,
+    modelKey, alreadyReady,
   };
 }
 
@@ -568,9 +711,10 @@ async function estimateDocumentOverview(params) {
 function pauseDocumentOverview(requestId) {
   const key = cleanString(requestId);
   if (!key) return { paused: false, requestId: '' };
-  const controller = activeOverviewControllers.get(key);
-  if (!controller) return { paused: false, requestId: key };
-  controller.abort();
+  const active = activeOverviewControllers.get(key);
+  if (!active) return { paused: false, requestId: key };
+  active.stopReason ??= 'user_pause';
+  active.controller.abort();
   return { paused: true, requestId: key };
 }
 
@@ -604,55 +748,40 @@ function extractResponseUsage(response, messages, responseText) {
  * Read a node's section text from `ragStore.readDocumentSection`, paginating if needed
  * up to `MAX_SECTION_INPUT_TOKENS` and formatting chunk/page groundings cleanly.
  *
- * @param {{
- *   ragStore: any;
- *   documentKey: string;
- *   sourceType: string;
- *   node: Record<string, any>;
- *   excludedDocumentKeys: string[];
- *   maxTokens?: number;
- * }} params
  * @returns {Promise<string>}
  */
-async function readNodeSectionText({
-  ragStore,
-  documentKey,
-  sourceType,
-  node,
-  excludedDocumentKeys,
-  maxTokens = MAX_SECTION_INPUT_TOKENS,
-}) {
+async function readNodeSectionText(ragStore, lock, unit, excludedDocumentKeys, signal, maxTokens = MAX_SECTION_INPUT_TOKENS) {
   if (!ragStore || typeof ragStore.readDocumentSection !== 'function') {
-    return cleanString(node.summaryText || node.summaryPreview || node.title);
+    return cleanString(unit.summaryText || unit.summaryPreview || unit.title);
   }
 
   /** @type {string[]} */
   const formattedChunks = [];
   let offsetChunks = 0;
   let accumulatedTokens = 0;
-  const maxPagesToRead = 6;
-
-  for (let page = 0; page < maxPagesToRead && accumulatedTokens < maxTokens; page += 1) {
+  while (accumulatedTokens < maxTokens) {
+    signal.throwIfAborted();
     const remainingBudget = Math.max(256, maxTokens - accumulatedTokens);
     const result = await Promise.resolve(ragStore.readDocumentSection({
-      documentKey,
-      sourceType,
-      nodeId: node.nodeId,
+      ...lock,
+      nodeId: unit.primaryNodeId,
+      readMode: unit.readMode,
+      nodeIds: unit.readMode === 'selected_nodes' ? unit.includedNodeIds : undefined,
       offsetChunks,
-      limitChunks: 24,
+      limitChunks: 64,
       maxTokens: remainingBudget,
       ...(excludedDocumentKeys.length ? { excludedDocumentKeys } : {}),
     }));
 
     const chunks = Array.isArray(result?.chunks) ? result.chunks : [];
-    if (chunks.length === 0) break;
+    assertCurrentSource(lock, result);
 
     for (const chunk of chunks) {
       const chunkText = cleanString(chunk?.text ?? chunk?.content);
       if (!chunkText) continue;
       const chunkId = cleanString(chunk?.chunkId ?? chunk?.id);
       const rawPageNum = Number(chunk?.pageNumber);
-      const rawPageIdx = Number(chunk?.pageIndex);
+      const rawPageIdx = Number(chunk?.pageIndex ?? NaN);
       const pageNum = Number.isInteger(rawPageNum) && rawPageNum >= 1
         ? rawPageNum
         : (Number.isInteger(rawPageIdx) && rawPageIdx >= 0 ? rawPageIdx + 1 : null);
@@ -669,721 +798,778 @@ async function readNodeSectionText({
       accumulatedTokens += blockTokens;
     }
 
-    if (!result?.hasMore || result?.truncated || accumulatedTokens >= maxTokens) break;
+    const stoppedByTokenCap = typeof result?.stoppedByTokenCap === 'boolean'
+      ? result.stoppedByTokenCap : result?.truncated === true && result?.hasMore !== true;
+    if (!result?.hasMore || stoppedByTokenCap || accumulatedTokens >= maxTokens) break;
     const nextOffset = Number(result.nextOffsetChunks);
     if (Number.isInteger(nextOffset) && nextOffset > offsetChunks) {
       offsetChunks = nextOffset;
     } else {
+      if (!chunks.length) throw new Error('Section pagination did not advance');
       offsetChunks += chunks.length;
     }
   }
 
   const joined = formattedChunks.join('\n\n').trim();
-  if (!joined) {
-    return cleanString(node.title);
-  }
   return trimTextToTokenBudget(joined, maxTokens);
 }
 
-/**
- * Bounded-concurrency worker loop that stops scheduling new work on abort.
- *
- * @template T
- * @param {T[]} items
- * @param {number} concurrency
- * @param {AbortSignal} signal
- * @param {(item: T, index: number) => Promise<void>} worker
- */
-async function runBoundedQueue(items, concurrency, signal, worker) {
-  if (!items.length) return;
-  let cursor = 0;
-  /** @type {unknown} */
-  let fatalError = null;
-  const workerCount = Math.max(1, Math.min(concurrency, items.length));
-
-  await Promise.all(Array.from({ length: workerCount }, async () => {
-    while (true) {
-      if (signal.aborted || fatalError) return;
-      const index = cursor;
-      cursor += 1;
-      if (index >= items.length) return;
-      try {
-        await worker(items[index], index);
-      } catch (error) {
-        if (signal.aborted || isAbortLikeError(error)) {
-          return;
-        }
-        if (!fatalError) fatalError = error;
-        return;
-      }
-    }
-  }));
-
-  if (fatalError && !signal.aborted) {
-    throw fatalError;
+function assertCurrentSource(lock, result) {
+  if (result?.status === 'blocked' || result?.status === 'stale'
+      || (result?.sourceRevision != null && lock.sourceRevision != null && result.sourceRevision !== lock.sourceRevision)
+      || (result && typeof result === 'object' && 'sourceSignature' in result && lock.expectedSourceSignature != null
+        && result.sourceSignature !== lock.expectedSourceSignature)) {
+    throw sourceChanged();
+  }
+  if (result?.structureFingerprint && result.structureFingerprint !== lock.expectedStructureFingerprint) {
+    throw structureChanged();
   }
 }
 
-/**
- * @param {any} error
- * @returns {boolean}
- */
-function isAbortLikeError(error) {
-  if (!error) return false;
-  if (error.name === 'AbortError' || error.code === 'OVERVIEW_PAUSED') return true;
-  return /aborted|cancelled|canceled/i.test(String(error.message ?? ''));
+function isSourceOrStructureDriftError(error) {
+  return /\b(?:rag_source_revision_mismatch|rag_source_attachment_mismatch|OVERVIEW_SOURCE_CHANGED|OVERVIEW_STRUCTURE_CHANGED|RAG_DOCUMENT_EXCLUDED|rag_index_excluded|rag_source_paused|rag_source_missing|MULTIPLE_ORIGINAL_PDFS_REQUIRE_REVIEW)\b/i
+    .test([error?.code, error?.message ?? error].join(' '));
+}
+
+function isReasoningEffortCapableModel(config) {
+  const bare = cleanString(config?.model).split('/').pop();
+  return isOpenAiReasoningModel(config?.model) || /^(?:claude-|gemini-|deepseek-(?:r1|reasoner)|qwq)/i.test(bare);
+}
+
+function buildNodeLlmConfig(llmConfig, { overviewLowReasoning, isDocumentOverview }) {
+  const clone = { ...llmConfig };
+  if (overviewLowReasoning === true && isReasoningEffortCapableModel(clone)) clone.reasoningEffort = 'low';
+  const cap = isDocumentOverview ? 2800 : 1600;
+  const presetMax = Number(clone.maxOutputTokens);
+  clone.maxOutputTokens = Number.isFinite(presetMax) && presetMax > 0 ? Math.min(Math.trunc(presetMax), cap) : cap;
+  return clone;
+}
+
+function isRateLimitError(error) {
+  return [429, 503].includes(error?.httpStatus) || /\bHTTP\s+(?:429|503)\b/i.test(error?.message);
+}
+
+function isTransientNetworkOr5xxError(error) {
+  return [500, 502, 504].includes(error?.httpStatus) || error?.name === 'TimeoutError'
+    || error?.retryable === true || [
+      'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET', 'AGENT_MODEL_TIMEOUT', 'AGENT_MODEL_NETWORK_ERROR',
+    ].includes(error?.code);
+}
+
+function longestFirst(a, b) {
+  const weight = unit => unit.tokenEstimate || unit.chunkCount * 350 || 0;
+  return weight(b) - weight(a);
+}
+
+function createSectionReader(limit, read) {
+  let available = limit;
+  const waiting = [];
+  return async (unit) => {
+    if (available > 0) available -= 1;
+    else await new Promise(resolve => waiting.push(resolve));
+    try {
+      return await read(unit);
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else available += 1;
+    }
+  };
 }
 
 /**
- * Generate (or resume) a two-layer chapter overview and document guide on demand.
- *
- * @param {{
- *   ragStore: any;
- *   documentKey: string;
- *   sourceType?: string;
- *   docType?: string;
- *   paperTitle?: string;
- *   llmConfig?: Record<string, any>;
- *   modelKey?: string;
- *   responseLanguage?: string;
- *   concurrency?: number;
- *   forceRegenerate?: boolean;
- *   requestId?: string;
- *   signal?: AbortSignal;
- *   onProgress?: (progress: {
- *     phase: 'leaf' | 'chapter' | 'document';
- *     completed: number;
- *     total: number;
- *     currentNodeId: string | null;
- *     currentNodeTitle: string;
- *     tokensUsed: { promptTokens: number; completionTokens: number; totalTokens: number };
- *   }) => void;
- *   excludedDocumentKeys?: string[];
- *   excludeRoles?: string[];
- *   timeoutMs?: number;
- *   chatRequestImpl?: (options: any, messages: any, extra?: any) => Promise<any>;
- * }} params
+ * One scheduler for the outline DAG, each reduction layer, and the final call.
+ * Only the dispatch loop starts batches. Workers, timers and the single writer
+ * signal changes to that loop, so no wake-up can start a second source check.
  */
+async function runAdaptiveDagOverviewQueue({
+  active, params, plan, reusable, reusableGroups = new Map(), targetConcurrency, checkSource, execute, persistBatch, committed,
+}) {
+  const { controller } = active;
+  const { signal } = controller;
+  const { nowImpl = Date.now, randomImpl = Math.random, launchStaggerMs = 50, flushIntervalMs = 400 } = params;
+  let effectiveConcurrency = targetConcurrency;
+  let slowStartWindow = launchStaggerMs > 0 ? Math.min(8, targetConcurrency) : targetConcurrency;
+  let rateLimitEpoch = 0;
+  let epochSuccessCount = 0;
+  let cooldownUntil = 0;
+  const retries = new Map();
+  const inFlight = new Set();
+  const writeBuffer = [];
+  const pendingChildrenCount = new Map();
+  const states = new Map();
+  const readyQueue = [];
+  let remaining = plan.units.length - reusable.size;
+  let flushTask;
+  let flushDue = false;
+  let flushTimer;
+  let rampTimer;
+  let cooldownTimer;
+  let wake;
+  const notify = () => wake?.();
+  const metrics = () => ({
+    effectiveConcurrency, targetConcurrency, inFlight: inFlight.size,
+    rateLimited: cooldownUntil > nowImpl() || effectiveConcurrency < targetConcurrency,
+  });
+  const batchSize = () => effectiveConcurrency <= 1 ? 1 : Math.min(8, Math.max(2, Math.ceil(effectiveConcurrency / 4)));
+
+  for (const unit of plan.units) {
+    if (reusable.has(unit.unitId)) {
+      states.set(unit, 'committed');
+      continue;
+    }
+    const count = unit.childUnitIds.filter(id => !reusable.has(id)).length;
+    pendingChildrenCount.set(unit.unitId, count);
+    states.set(unit, 'pending');
+    if (!count) readyQueue.push(unit);
+  }
+  readyQueue.sort(longestFirst);
+
+  function stopTimers() {
+    clearTimeout(rampTimer);
+    clearTimeout(cooldownTimer);
+    clearTimeout(flushTimer);
+    notify();
+  }
+  function fail(error, reason = 'fatal_error') {
+    if (isSourceOrStructureDriftError(error)) reason = 'source_changed';
+    if (reason === 'source_changed' || !active.fatalError
+        || (reason === 'flush_failed' && active.stopReason !== 'source_changed')) active.stopReason = reason;
+    active.fatalError ??= error;
+    controller.abort();
+    notify();
+  }
+  function ramp() {
+    if (signal.aborted || slowStartWindow >= targetConcurrency) return;
+    rampTimer = setTimeout(() => {
+      slowStartWindow += 1;
+      notify();
+      ramp();
+    }, launchStaggerMs);
+  }
+  function retry(unit, error, dispatchEpoch) {
+    if (isSourceOrStructureDriftError(error)) return false;
+    const limited = isRateLimitError(error);
+    const status = error?.httpStatus ?? Number(/\bHTTP\s+(\d{3})\b/i.exec(error?.message)?.[1]);
+    if (!limited && ((status >= 400 && status < 500) || !isTransientNetworkOr5xxError(error))) return false;
+    const attempts = retries.get(unit) ?? { limited: 0, transient: 0 };
+    retries.set(unit, attempts);
+    if (limited && dispatchEpoch === rateLimitEpoch) {
+      rateLimitEpoch += 1;
+      effectiveConcurrency = Math.max(1, Math.floor(effectiveConcurrency / 2));
+      epochSuccessCount = 0;
+      clearTimeout(rampTimer);
+      slowStartWindow = targetConcurrency;
+    }
+    const attempt = limited ? ++attempts.limited : ++attempts.transient;
+    if (attempt > (limited ? 3 : 2)) return false;
+    const delay = Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0
+      ? error.retryAfterMs : Math.round(Math.min(30000, 1000 * 2 ** (attempt - 1)) * (0.75 + randomImpl() * 0.5));
+    cooldownUntil = Math.max(cooldownUntil, nowImpl() + delay);
+    states.set(unit, 'pending');
+    readyQueue.unshift(unit);
+    return true;
+  }
+
+  function commit(entry) {
+    const { unit } = entry;
+    if (states.get(unit) !== 'buffered') return;
+    states.set(unit, 'committed');
+    remaining -= 1;
+    committed(entry, metrics());
+    if (unit.parentUnitId) {
+      const id = unit.parentUnitId;
+      const count = pendingChildrenCount.get(id) - 1;
+      pendingChildrenCount.set(id, count);
+      if (count === 0) {
+        readyQueue.unshift(plan.byId.get(id));
+        notify();
+      }
+    }
+  }
+
+  function flushPendingSummaries() {
+    if (flushTask || !writeBuffer.length) return flushTask;
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+    flushDue = false;
+    const batch = writeBuffer.splice(0, batchSize());
+    flushTask = persistBatch(batch, commit).catch(error => {
+      for (const { unit } of batch) {
+        if (states.get(unit) !== 'committed') states.set(unit, 'failed');
+      }
+      fail(error, 'flush_failed');
+    }).finally(() => {
+      flushTask = undefined;
+      notify();
+    });
+    return flushTask;
+  }
+
+  function scheduleFlush() {
+    if (!writeBuffer.length || flushTask || signal.aborted) return;
+    if (flushDue || writeBuffer.length >= batchSize() || (!inFlight.size && !readyQueue.length)) {
+      flushPendingSummaries();
+    } else if (!flushTimer) {
+      flushTimer = setTimeout(() => {
+        flushDue = true;
+        scheduleFlush();
+      }, flushIntervalMs);
+    }
+  }
+
+  async function dispatch(unit, dispatchEpoch) {
+    states.set(unit, 'running');
+    try {
+      const entry = await execute(unit, () => dispatchEpoch !== rateLimitEpoch || cooldownUntil > nowImpl());
+      if (signal.aborted) return;
+      if (!entry) {
+        // A sibling was rate limited while this job waited for a section read.
+        states.set(unit, 'pending');
+        readyQueue.unshift(unit);
+        return;
+      }
+      if (dispatchEpoch === rateLimitEpoch) {
+        epochSuccessCount += 1;
+        if (epochSuccessCount >= Math.min(12, Math.max(4, effectiveConcurrency))
+            && effectiveConcurrency < targetConcurrency) {
+          effectiveConcurrency += 1;
+          epochSuccessCount = 0;
+        }
+      }
+      states.set(unit, 'buffered');
+      writeBuffer.push(entry);
+    } catch (error) {
+      if (!signal.aborted && retry(unit, error, dispatchEpoch)) return;
+      states.set(unit, 'failed');
+      if (!signal.aborted || isSourceOrStructureDriftError(error)) fail(error);
+    }
+  }
+
+  // A single cancellable sleep handles an entire burst. A later 429 can extend
+  // the deadline while this sleep is outstanding, never shorten it.
+  let sleeping = false;
+  function waitForCooldown() {
+    if (sleeping) return;
+    const deadline = cooldownUntil;
+    const delay = Math.max(0, deadline - nowImpl());
+    const resumed = () => {
+      sleeping = false;
+      if (cooldownUntil === deadline && (params.sleepImpl || delay <= 2147483647)) cooldownUntil = 0;
+      notify();
+    };
+    sleeping = true;
+    if (params.sleepImpl) {
+      Promise.resolve(params.sleepImpl(delay, signal)).then(resumed, error => {
+        if (!signal.aborted) fail(error);
+      });
+    } else {
+      cooldownTimer = setTimeout(resumed, Math.min(delay, 2147483647));
+    }
+  }
+
+  async function runLayer() {
+    while (!signal.aborted && (remaining || inFlight.size || flushTask)) {
+      scheduleFlush();
+      const capacity = Math.min(effectiveConcurrency, slowStartWindow) - inFlight.size;
+      if (readyQueue.length && capacity > 0 && cooldownUntil <= nowImpl()) {
+        const count = Math.min(capacity, readyQueue.length);
+        try {
+          await checkSource();
+        } catch (error) {
+          fail(error, 'source_changed');
+          break;
+        }
+        if (signal.aborted || cooldownUntil > nowImpl()) continue;
+        for (let i = 0; i < count && !signal.aborted && inFlight.size < effectiveConcurrency; i += 1) {
+          const unit = readyQueue.shift();
+          const task = dispatch(unit, rateLimitEpoch).catch(error => fail(error)).finally(() => {
+            inFlight.delete(task);
+            scheduleFlush();
+            notify();
+          });
+          inFlight.add(task);
+        }
+        continue;
+      }
+      if (readyQueue.length && capacity > 0) waitForCooldown();
+      if (signal.aborted) break;
+      if (!readyQueue.length && !inFlight.size && !flushTask && !writeBuffer.length && remaining) {
+        throw new Error('Overview plan has unresolved dependencies');
+      }
+      await new Promise(resolve => { wake = resolve; });
+    }
+  }
+
+  signal.addEventListener('abort', stopTimers, { once: true });
+  try {
+    ramp();
+    await runLayer();
+    const layers = new Map();
+    for (const group of plan.documentGroupUnits) {
+      if (reusableGroups.has(group.groupId)) continue;
+      if (!layers.has(group.level)) layers.set(group.level, []);
+      layers.get(group.level).push(group);
+    }
+    for (const layer of [...layers.values(), [{ final: true }]]) {
+      if (signal.aborted) break;
+      remaining = layer.length;
+      for (const unit of layer) {
+        states.set(unit, 'pending');
+        readyQueue.push(unit);
+      }
+      await runLayer();
+    }
+  } catch (error) {
+    fail(error);
+  } finally {
+    stopTimers();
+    await Promise.allSettled(inFlight);
+    await flushTask;
+    while (writeBuffer.length && active.stopReason !== 'source_changed' && active.stopReason !== 'flush_failed') {
+      await flushPendingSummaries();
+    }
+    signal.removeEventListener('abort', stopTimers);
+  }
+  if (active.fatalError) throw active.fatalError;
+  signal.throwIfAborted();
+}
+
+/** @param {OverviewRequest & {
+ *   expectedStructureFingerprint?: string, overviewLowReasoning?: boolean,
+ *   paperTitle?: string, llmConfig?: Row, responseLanguage?: string, concurrency?: number,
+ *   requestId?: string, signal?: AbortSignal, timeoutMs?: number,
+ *   onProgress?: (event: any) => void,
+ *   chatRequestImpl?: (options: any, messages: any, extra?: any) => Promise<any>,
+ *   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>, nowImpl?: () => number,
+ *   randomImpl?: () => number, launchStaggerMs?: number, flushIntervalMs?: number,
+ *   maxSectionReadConcurrency?: number
+ * }} params */
 async function generateDocumentOverview(params) {
   const documentKey = cleanString(params?.documentKey);
-  if (!documentKey) {
-    throw createOverviewError('OVERVIEW_INVALID_ARGS', 'documentKey is required');
+  if (!documentKey) throw createOverviewError('OVERVIEW_INVALID_ARGS', 'documentKey is required');
+  const excludedDocumentKeys = [...buildExcludedKeySet(params.excludedDocumentKeys)];
+  if (isDocumentExcluded(documentKey, excludedDocumentKeys)) {
+    throw createOverviewError('RAG_DOCUMENT_EXCLUDED', 'Document excluded from RAG.');
   }
 
-  const excludedSet = buildExcludedKeySet(params?.excludedDocumentKeys);
-  // Strict ADR-0003 guard: reject excluded papers BEFORE any LLM calls or DB writes!
-  if (isDocumentExcluded(documentKey, excludedSet)) {
-    throw createOverviewError(
-      'RAG_DOCUMENT_EXCLUDED',
-      `Document "${documentKey}" is excluded from RAG (rag_enabled = 0).`,
-    );
-  }
-
-  const ragStore = params?.ragStore;
-  const llmConfig = params?.llmConfig && typeof params.llmConfig === 'object' ? params.llmConfig : {};
-  const resolvedModelKey = cleanString(params?.modelKey) || cleanString(llmConfig.model);
-  const responseLanguage = cleanString(params?.responseLanguage) || 'Simplified Chinese';
-  const concurrency = clampInteger(
-    params?.concurrency,
-    DEFAULT_OVERVIEW_CONCURRENCY,
-    MIN_OVERVIEW_CONCURRENCY,
-    MAX_OVERVIEW_CONCURRENCY,
-  );
-  const forceRegenerate = params?.forceRegenerate === true;
-  const resolvedRequestId = cleanString(params?.requestId) || crypto.randomUUID();
-  const onProgress = typeof params?.onProgress === 'function' ? params.onProgress : () => {};
-  const chatFn = typeof params?.chatRequestImpl === 'function' ? params.chatRequestImpl : openAiChat;
-  const timeoutMs = clampInteger(params?.timeoutMs, DEFAULT_OVERVIEW_TIMEOUT_MS, 1_000, 300_000);
-
+  const { ragStore, llmConfig = {}, signal: outerSignal } = params;
+  const modelKey = cleanString(params.modelKey) || cleanString(llmConfig?.model);
+  const requestId = cleanString(params.requestId) || crypto.randomUUID();
+  const runId = `overview_${requestId}`;
+  const targetConcurrency = clampInteger(params.concurrency, DEFAULT_OVERVIEW_CONCURRENCY,
+    MIN_OVERVIEW_CONCURRENCY, MAX_OVERVIEW_CONCURRENCY);
+  const maxReads = clampInteger(params.maxSectionReadConcurrency, 6, 1, Math.min(6, targetConcurrency));
+  const timeoutMs = clampInteger(params.timeoutMs, DEFAULT_OVERVIEW_TIMEOUT_MS, 1000, 300000);
+  const chatFn = params.chatRequestImpl ?? openAiChat;
   const controller = new AbortController();
-  const outerSignal = params?.signal;
-  const onOuterAbort = () => controller.abort();
-  if (outerSignal) {
-    if (outerSignal.aborted) {
-      controller.abort();
-    } else {
-      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-    }
-  }
-  activeOverviewControllers.get(resolvedRequestId)?.abort();
-  activeOverviewControllers.set(resolvedRequestId, controller);
+  const { signal } = controller;
+  /** @type {ActiveRun} */
+  const active = { controller };
+  const onOuterAbort = () => {
+    active.stopReason ??= 'external_cancel';
+    controller.abort();
+  };
+  if (outerSignal?.aborted) onOuterAbort();
+  else outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+  pauseDocumentOverview(requestId);
+  activeOverviewControllers.set(requestId, active);
 
-  const excludedList = [...excludedSet];
-  const runId = `overview_${resolvedRequestId}`;
-  const sessionId = `overview:${canonicalPaperId(documentKey) || documentKey}`;
   let agentRunCreated = false;
+  let runningPersisted = false;
   let llmCallsUsed = 0;
-  let unaccountedPromptTokens = 0;
-  let unaccountedCompletionTokens = 0;
   const tokensUsed = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  const unaccounted = { promptTokens: 0, completionTokens: 0 };
+  const nodeSummaryMap = new Map();
+  const groupSummaries = new Map();
+  let skippedNodeCount = 0;
+  let pageCount = 0;
+  let existingOverview = null;
+  let checkpointBaseOverview = null;
+  let preserveStaleOverview = false;
+  let preservedLegacyNodeDocType = null;
+  const remainingLegacyNodeIds = new Set();
+  let previousJson = null;
+  /** @type {Row} */
+  let lock = { documentKey, sourceType: params.sourceType || 'mineru-markdown' };
+  /** @type {Plan | undefined} */
+  let plan;
 
-  /**
-   * @param {string} phase
-   * @param {string | null} nodeId
-   * @param {string} title
-   * @param {number} completed
-   * @param {number} total
-   * @param {{ promptTokens: number; completionTokens: number; totalTokens: number }} callUsage
-   */
-  async function recordRunUsage(phase, nodeId, title, completed, total, callUsage) {
-    tokensUsed.promptTokens += callUsage.promptTokens;
-    tokensUsed.completionTokens += callUsage.completionTokens;
-    tokensUsed.totalTokens += callUsage.totalTokens;
-
-    if (agentRunCreated && typeof ragStore?.appendAgentRunEvent === 'function') {
-      try {
-        await Promise.resolve(ragStore.appendAgentRunEvent({
-          runId,
-          kind: 'stage_progress',
-          ts: Date.now(),
-          promptTokens: callUsage.promptTokens,
-          completionTokens: callUsage.completionTokens,
-          turn: llmCallsUsed,
-          payload: { phase, nodeId, title, completed, total },
-        }));
-        return;
-      } catch {
-        // Fall through to finishAgentRun accumulation if event append fails.
-      }
-    }
-    unaccountedPromptTokens += callUsage.promptTokens;
-    unaccountedCompletionTokens += callUsage.completionTokens;
-  }
-
-  /**
-   * @param {'done' | 'aborted' | 'error'} status
-   */
   async function finalizeAgentRun(status) {
     if (!agentRunCreated || typeof ragStore?.finishAgentRun !== 'function') return;
     try {
-      await Promise.resolve(ragStore.finishAgentRun({
-        runId,
-        status,
-        finishedAt: Date.now(),
-        promptTokens: unaccountedPromptTokens,
-        completionTokens: unaccountedCompletionTokens,
-        turns: llmCallsUsed,
-      }));
-    } catch {}
+      await ragStore.finishAgentRun({ runId, status, finishedAt: Date.now(), ...unaccounted, turns: llmCallsUsed });
+    } catch { /* Accounting must not mask a generation error. */ }
   }
 
-  /** @param {string} status @param {string | null} overviewJson @param {string} sourceType @param {string} docType */
-  async function persistDocumentOverview(status, overviewJson, sourceType, docType) {
-    if (typeof ragStore?.saveDocumentOverview !== 'function') return;
-    await Promise.resolve(ragStore.saveDocumentOverview({
-      documentKey,
-      sourceRevision,
-      sourceType,
-      overviewStatus: status,
-      overviewJson,
-      overviewModelKey: resolvedModelKey,
-      docType,
-    }));
+  async function appendEvent(event) {
+    if (!agentRunCreated || typeof ragStore?.appendAgentRunEvent !== 'function') return;
+    try {
+      await ragStore.appendAgentRunEvent(event);
+      accountEvent(event);
+    } catch { /* finishAgentRun accounts for any missing event. */ }
+  }
+  function accountEvent(event) {
+    unaccounted.promptTokens -= event.promptTokens;
+    unaccounted.completionTokens -= event.completionTokens;
   }
 
-  async function checkSource() {
-    if (sourceRevision == null) return;
-    await ragStore.getDocumentIndexStatus({
-      documentKey, sourceType: resolvedSourceType, sourceRevision, checkSource: true,
+  /** @returns {Promise<boolean>} */
+  async function persistDocumentOverview(overviewStatus, overviewJson) {
+    if (typeof ragStore?.saveDocumentOverview !== 'function') return false;
+    const saved = await ragStore.saveDocumentOverview({
+      ...lock, overviewStatus, overviewJson, overviewModelKey: modelKey, docType: plan.docType,
     });
+    assertCurrentSource(lock, saved);
+    return true;
   }
 
-  /** @type {number | undefined} */
-  let sourceRevision;
-  let resolvedSourceType = cleanString(params?.sourceType) || 'mineru-markdown';
-  let resolvedDocType = normalizeOverviewDocType(params?.docType);
-  /** @type {string | null} */
-  let existingOverviewJsonStr = null;
-  let trackedPageCount = 0;
-  let trackedTotalNodes = 0;
-  let trackedCompletedNodes = 0;
-  let trackedSkippedNodes = 0;
-  /** @type {Array<Record<string, any>>} */
-  let trackedChapters = [];
+  function result(paused, overview) {
+    const status = paused ? 'paused' : 'ready';
+    return {
+      ok: true, paused, status, overviewStatus: status, requestId, runId,
+      documentKey: lock.documentKey, sourceType: lock.sourceType,
+      sourceRevision: lock.sourceRevision, sourceSignature: lock.expectedSourceSignature,
+      structureFingerprint: lock.expectedStructureFingerprint,
+      docType: plan?.docType ?? normalizeOverviewDocType(params.docType), pageCount,
+      granularity: plan?.granularity, planFingerprint: plan?.planFingerprint,
+      plannedChapters: plan?.plannedChapters ?? [], documentGroupCount: plan?.documentGroupUnits.length ?? 0,
+      totalNodes: plan?.units.length ?? 0, completedNodeCount: nodeSummaryMap.size,
+      skippedNodeCount, llmCallsUsed, tokensUsed: { ...tokensUsed }, overview,
+      ...(paused && preserveStaleOverview && checkpointBaseOverview ? { staleOverview: checkpointBaseOverview } : {}),
+      chapters: !paused && Array.isArray(overview?.chapters) ? overview.chapters
+        : plan ? buildPlannedCards(plan, nodeSummaryMap) : [],
+    };
+  }
 
   try {
-    const outline = await loadFullDocumentOutline({
-      ragStore,
-      documentKey,
-      sourceType: cleanString(params?.sourceType) || undefined,
-      excludedDocumentKeys: excludedList,
-    });
-
-    sourceRevision = outline.sourceRevision;
-    resolvedSourceType = cleanString(params?.sourceType)
-      || cleanString(outline.document?.sourceType)
-      || 'mineru-markdown';
-    resolvedDocType = params?.docType
-      ? normalizeOverviewDocType(params.docType)
-      : outline.docType;
-    trackedPageCount = outline.pageCount;
-    const resolvedTitle = cleanString(params?.paperTitle)
-      || cleanString(outline.document?.title)
-      || documentKey;
-    const existingOverviewObj = parseJsonSafely(outline.document?.overviewJson);
-    existingOverviewJsonStr = existingOverviewObj
-      ? JSON.stringify(existingOverviewObj)
-      : (typeof outline.document?.overviewJson === 'string' ? outline.document.overviewJson : null);
-
-    const excludedRoles = normalizeExcludedRoles(params?.excludeRoles);
-    const outlineZeroBased = detectZeroBasedOutlineNodes(outline.nodes);
-    const tree = partitionOutlineNodes(outline.nodes, excludedRoles);
-    trackedTotalNodes = tree.eligible.length;
-
-    if (tree.eligible.length === 0) {
-      throw createOverviewError(
-        'OVERVIEW_NO_OUTLINE_NODES',
-        `No eligible outline nodes available for document "${documentKey}".`,
-      );
+    const loaded = await loadGenerationOutline(params, {
+      documentKey, sourceType: cleanString(params.sourceType) || undefined, excludedDocumentKeys,
+    }, signal);
+    const { outline } = loaded;
+    const structureFingerprint = fingerprintOf(outline);
+    lock = { ...loaded.lock, expectedStructureFingerprint: structureFingerprint };
+    if (params.expectedStructureFingerprint != null && params.expectedStructureFingerprint !== structureFingerprint) {
+      throw structureChanged();
     }
-
+    const prepared = prepareOverview(params, outline, modelKey, structureFingerprint);
+    plan = prepared.plan;
+    const {
+      reusable, reusableGroups, parsedOverview, staleOverview, overviewStale,
+      legacyDocType, legacyReadyNodeIds, alreadyReady,
+    } = prepared;
+    if (!plan.units.length) throw noOutline();
+    existingOverview = parsedOverview;
+    checkpointBaseOverview = staleOverview ?? parsedOverview;
+    preserveStaleOverview = overviewStale;
+    for (const id of legacyReadyNodeIds) remainingLegacyNodeIds.add(id);
+    if (remainingLegacyNodeIds.size > 0 && legacyDocType) {
+      preservedLegacyNodeDocType = legacyDocType;
+    }
+    for (const [groupId, groupEntry] of reusableGroups.entries()) {
+      groupSummaries.set(groupId, groupEntry);
+    }
+    previousJson = serializeDocumentGroupCheckpoint(
+      checkpointBaseOverview, groupSummaries, modelKey,
+      { stale: preserveStaleOverview, legacyNodeDocType: preservedLegacyNodeDocType },
+    );
+    pageCount = outline.pageCount;
+    const paperTitle = cleanString(params.paperTitle) || cleanString(outline.document?.title) || documentKey;
+    const promptOptions = {
+      paperTitle, docType: plan.docType, responseLanguage: cleanString(params.responseLanguage) || 'Simplified Chinese',
+    };
+    for (const unit of plan.units) {
+      if (reusable.has(unit.unitId)) {
+        nodeSummaryMap.set(unit.unitId, {
+          summary: cleanString(unit.summaryText) || cleanString(unit.summaryPreview),
+          keyPoints: [], keyEquationsOrTables: [],
+        });
+      }
+    }
+    skippedNodeCount = reusable.size;
+    // Probe lazily; retain at most one non-empty body and remember empty probes.
+    const prefetched = new Map();
+    const readSection = createSectionReader(maxReads, unit => {
+      if (!prefetched.has(unit)) {
+        return readNodeSectionText(ragStore, lock, unit, excludedDocumentKeys, signal, unit.maxReadTokens);
+      }
+      const text = prefetched.get(unit);
+      prefetched.delete(unit);
+      return text;
+    });
+    if (typeof ragStore?.readDocumentSection === 'function') {
+      const pending = plan.leaves.filter(unit => !reusable.has(unit.unitId)).sort(longestFirst);
+      for (const unit of pending) {
+        const text = await readSection(unit);
+        signal.throwIfAborted();
+        prefetched.set(unit, text);
+        if (text) break;
+        if (unit === pending.at(-1)) throw noOutline();
+      }
+    }
     if (typeof ragStore?.createAgentRun === 'function') {
       try {
-        await Promise.resolve(ragStore.createAgentRun({
-          runId,
-          sessionId,
-          startedAt: Date.now(),
-          status: 'running',
-          model: resolvedModelKey || cleanString(llmConfig.model),
-          presetId: cleanString(llmConfig.presetId),
-          instruction: `overview:${resolvedDocType}:${documentKey}`,
-        }));
+        await ragStore.createAgentRun({
+          runId, sessionId: `overview:${canonicalPaperId(documentKey) || documentKey}`,
+          startedAt: Date.now(), status: 'running', model: modelKey, presetId: cleanString(llmConfig?.presetId),
+          instruction: `overview:${plan.docType}:${lock.documentKey}`,
+        });
         agentRunCreated = true;
-      } catch {
-        agentRunCreated = false;
-      }
+      } catch { /* Optional run accounting. */ }
+    }
+    signal.throwIfAborted();
+    if (alreadyReady) {
+      await finalizeAgentRun('done');
+      return result(false, parsedOverview);
+    }
+    runningPersisted = await persistDocumentOverview('running', previousJson);
+    signal.throwIfAborted();
+
+    async function checkSource() {
+      if (typeof ragStore?.getDocumentIndexStatus !== 'function') return;
+      const status = await ragStore.getDocumentIndexStatus({ ...lock, checkSource: true, requestId });
+      if (status === null && (lock.expectedSourceSignature || lock.sourceRevision != null)) throw sourceChanged();
+      assertCurrentSource(lock, status);
     }
 
-    if (controller.signal.aborted) {
-      await persistDocumentOverview('paused', existingOverviewJsonStr, resolvedSourceType, resolvedDocType);
-      await finalizeAgentRun('aborted');
-      return {
-        ok: true,
-        paused: true,
-        status: 'paused',
-        overviewStatus: 'paused',
-        requestId: resolvedRequestId,
-        documentKey,
-        sourceType: resolvedSourceType,
-        docType: resolvedDocType,
-        pageCount: outline.pageCount,
-        totalNodes: tree.eligible.length,
-        completedNodeCount: 0,
-        skippedNodeCount: 0,
-        llmCallsUsed,
-        tokensUsed: { ...tokensUsed },
-        runId,
-        overview: existingOverviewObj,
-        chapters: [],
-      };
-    }
-
-    await persistDocumentOverview('running', existingOverviewJsonStr, resolvedSourceType, resolvedDocType);
-
-    /** @type {Map<string, { summary: string; keyPoints: string[]; keyEquationsOrTables: string[]; pageRange: string; formattedText: string }>} */
-    const nodeSummaryMap = new Map();
-    let skippedNodeCount = 0;
-
-    // Seed reusable summaries from persisted rag_nodes (enabling zero-duplicate-billing resume).
-    for (const node of tree.eligible) {
-      if (isNodeSummaryReusable(node, resolvedModelKey, forceRegenerate)) {
-        const text = cleanString(node.summaryText) || cleanString(node.summaryPreview);
-        nodeSummaryMap.set(node.nodeId, {
-          summary: text,
-          keyPoints: [],
-          keyEquationsOrTables: [],
-          pageRange: formatNodePageRange(node, { zeroBased: outlineZeroBased }),
-          formattedText: text,
-        });
-        skippedNodeCount += 1;
-      }
-    }
-    trackedSkippedNodes = skippedNodeCount;
-    trackedCompletedNodes = nodeSummaryMap.size;
-
-    // ---- Layer 1: Leaf nodes (sections / flat chapters) ----
-    const pendingLeaves = tree.leaves.filter((node) => !nodeSummaryMap.has(node.nodeId));
-    let completedLeaves = tree.leaves.length - pendingLeaves.length;
-
-    await runBoundedQueue(pendingLeaves, concurrency, controller.signal, async (node) => {
-      if (controller.signal.aborted) return;
-      const sectionText = await readNodeSectionText({
-        ragStore,
-        documentKey,
-        sourceType: resolvedSourceType,
-        node,
-        excludedDocumentKeys: excludedList,
-      });
-      if (controller.signal.aborted) return;
-
-      const promptNode = normalizePromptNodePages(node, { zeroBased: outlineZeroBased });
-      const prompt = buildLongDocNodeSummaryPrompt({
-        docType: resolvedDocType,
-        node: promptNode,
-        sectionText,
-        responseLanguage,
-        paperTitle: resolvedTitle,
-      });
-      await checkSource();
-      const response = await chatFn(llmConfig, prompt.messages, {
-        responseFormat: { type: 'json_object' },
-        signal: controller.signal,
-        timeoutMs,
-        maxRetries: 1,
-      });
-      if (controller.signal.aborted) return;
-
-      const rawText = pickChatText(response);
-      llmCallsUsed += 1;
-      const parsed = parseAndNormalizeNodeSummaryResponse(rawText, { node: promptNode, docType: resolvedDocType });
-      const callUsage = extractResponseUsage(response, prompt.messages, rawText);
-
-      if (typeof ragStore?.saveNodeSummary === 'function') {
-        await Promise.resolve(ragStore.saveNodeSummary({
-          documentKey,
-          sourceRevision,
-          sourceType: resolvedSourceType,
-          nodeId: node.nodeId,
-          summaryText: parsed.formattedText,
-          summaryStatus: 'ready',
-          summaryModelKey: resolvedModelKey,
-        }));
-      }
-
-      nodeSummaryMap.set(node.nodeId, parsed);
-      trackedCompletedNodes = nodeSummaryMap.size;
-      completedLeaves += 1;
-      await recordRunUsage('leaf', node.nodeId, cleanString(node.title), completedLeaves, tree.leaves.length, callUsage);
-      onProgress({
-        phase: 'leaf',
-        completed: completedLeaves,
-        total: tree.leaves.length,
-        currentNodeId: node.nodeId,
-        currentNodeTitle: cleanString(node.title),
-        tokensUsed: { ...tokensUsed },
-      });
-    });
-
-    if (controller.signal.aborted) {
-      await persistDocumentOverview('paused', existingOverviewJsonStr, resolvedSourceType, resolvedDocType);
-      await finalizeAgentRun('aborted');
-      return {
-        ok: true,
-        paused: true,
-        status: 'paused',
-        overviewStatus: 'paused',
-        requestId: resolvedRequestId,
-        documentKey,
-        sourceType: resolvedSourceType,
-        docType: resolvedDocType,
-        pageCount: outline.pageCount,
-        totalNodes: tree.eligible.length,
-        completedNodeCount: nodeSummaryMap.size,
-        skippedNodeCount,
-        llmCallsUsed,
-        tokensUsed: { ...tokensUsed },
-        runId,
-        overview: existingOverviewObj,
-        chapters: buildChapterCardsFromMap(tree.topLevelChapters, nodeSummaryMap, { zeroBased: outlineZeroBased }),
-      };
-    }
-
-    // ---- Layer 2: Parent nodes / chapters bottom-up (deepest depth -> top depth) ----
-    const pendingParentsAll = tree.parents.filter((node) => !nodeSummaryMap.has(node.nodeId));
-    let completedParents = tree.parents.length - pendingParentsAll.length;
-    const depthLevels = [...new Set(pendingParentsAll.map((node) => node.depth))].sort((a, b) => b - a);
-
-    for (const depth of depthLevels) {
-      if (controller.signal.aborted) break;
-      const levelNodes = pendingParentsAll.filter((node) => node.depth === depth);
-
-      await runBoundedQueue(levelNodes, concurrency, controller.signal, async (node) => {
-        if (controller.signal.aborted) return;
-        const children = tree.childrenByParent.get(node.nodeId) ?? [];
-        const childSummaries = children.map((child) => {
-          const cached = nodeSummaryMap.get(child.nodeId);
-          const childPages = resolveNodeOneBasedPages(child, { zeroBased: outlineZeroBased });
-          return {
-            nodeId: child.nodeId,
-            title: cleanString(child.title),
-            ...(childPages
-              ? {
-                  pageStart: childPages.pageStart,
-                  pageEnd: childPages.pageEnd,
-                  pageNumber: childPages.pageNumber,
-                  pageStartIndex: childPages.pageIndex,
-                  pageEndIndex: childPages.pageEndIndex,
-                }
-              : {}),
-            pageRange: cached?.pageRange || formatNodePageRange(child, { zeroBased: outlineZeroBased }),
-            summary: cached?.summary || cleanString(child.summaryText || child.summaryPreview),
-            keyPoints: cached?.keyPoints ?? [],
-            keyEquationsOrTables: cached?.keyEquationsOrTables ?? [],
-          };
-        });
-
-        const promptNode = normalizePromptNodePages(node, { zeroBased: outlineZeroBased });
-        const prompt = buildLongDocNodeSummaryPrompt({
-          docType: resolvedDocType,
-          node: promptNode,
-          childSummaries,
-          responseLanguage,
-          paperTitle: resolvedTitle,
-        });
-        await checkSource();
-        const response = await chatFn(llmConfig, prompt.messages, {
-          responseFormat: { type: 'json_object' },
-          signal: controller.signal,
-          timeoutMs,
-          maxRetries: 1,
-        });
-        if (controller.signal.aborted) return;
-
-        const rawText = pickChatText(response);
-        llmCallsUsed += 1;
-        const parsed = parseAndNormalizeNodeSummaryResponse(rawText, { node: promptNode, docType: resolvedDocType });
-        const callUsage = extractResponseUsage(response, prompt.messages, rawText);
-
-        if (typeof ragStore?.saveNodeSummary === 'function') {
-          await Promise.resolve(ragStore.saveNodeSummary({
-            documentKey,
-            sourceRevision,
-            sourceType: resolvedSourceType,
-            nodeId: node.nodeId,
-            summaryText: parsed.formattedText,
-            summaryStatus: 'ready',
-            summaryModelKey: resolvedModelKey,
-          }));
-        }
-
-        nodeSummaryMap.set(node.nodeId, parsed);
-        trackedCompletedNodes = nodeSummaryMap.size;
-        completedParents += 1;
-        await recordRunUsage(
-          'chapter',
-          node.nodeId,
-          cleanString(node.title),
-          completedParents,
-          tree.parents.length,
-          callUsage,
-        );
-        onProgress({
-          phase: 'chapter',
-          completed: completedParents,
-          total: tree.parents.length,
-          currentNodeId: node.nodeId,
-          currentNodeTitle: cleanString(node.title),
-          tokensUsed: { ...tokensUsed },
-        });
-      });
-    }
-
-    if (controller.signal.aborted) {
-      await persistDocumentOverview('paused', existingOverviewJsonStr, resolvedSourceType, resolvedDocType);
-      await finalizeAgentRun('aborted');
-      return {
-        ok: true,
-        paused: true,
-        status: 'paused',
-        overviewStatus: 'paused',
-        requestId: resolvedRequestId,
-        documentKey,
-        sourceType: resolvedSourceType,
-        docType: resolvedDocType,
-        pageCount: outline.pageCount,
-        totalNodes: tree.eligible.length,
-        completedNodeCount: nodeSummaryMap.size,
-        skippedNodeCount,
-        llmCallsUsed,
-        tokensUsed: { ...tokensUsed },
-        runId,
-        overview: existingOverviewObj,
-        chapters: buildChapterCardsFromMap(tree.topLevelChapters, nodeSummaryMap, { zeroBased: outlineZeroBased }),
-      };
-    }
-
-    // ---- Document Overview Synthesis ----
-    const chapterCards = buildChapterCardsFromMap(tree.topLevelChapters, nodeSummaryMap, { zeroBased: outlineZeroBased });
-    trackedChapters = chapterCards;
-    const existingDocOverviewReusable = Boolean(
-      !forceRegenerate
-      && llmCallsUsed === 0
-      && outline.document
-      && cleanString(outline.document.overviewStatus).toLowerCase() === 'ready'
-      && existingOverviewObj
-      && (!resolvedModelKey || !cleanString(outline.document.overviewModelKey) || cleanString(outline.document.overviewModelKey) === resolvedModelKey),
-    );
-
-    let overviewObj;
-    if (existingDocOverviewReusable && existingOverviewObj) {
-      overviewObj = existingOverviewObj;
-    } else {
-      const docPrompt = buildLongDocDocumentOverviewPrompt({
-        docType: resolvedDocType,
-        paperTitle: resolvedTitle,
-        pageCount: outline.pageCount,
-        chapterSummaries: chapterCards,
-        responseLanguage,
-      });
-      await checkSource();
-      const docResponse = await chatFn(llmConfig, docPrompt.messages, {
-        responseFormat: { type: 'json_object' },
-        signal: controller.signal,
-        timeoutMs,
-        maxRetries: 1,
-      });
-
-      if (controller.signal.aborted) {
-        await persistDocumentOverview('paused', existingOverviewJsonStr, resolvedSourceType, resolvedDocType);
-        await finalizeAgentRun('aborted');
-        return {
-          ok: true,
-          paused: true,
-          status: 'paused',
-          overviewStatus: 'paused',
-          requestId: resolvedRequestId,
-          documentKey,
-          sourceType: resolvedSourceType,
-          docType: resolvedDocType,
-          pageCount: outline.pageCount,
-          totalNodes: tree.eligible.length,
-          completedNodeCount: nodeSummaryMap.size,
-          skippedNodeCount,
-          llmCallsUsed,
-          tokensUsed: { ...tokensUsed },
-          runId,
-          overview: existingOverviewObj,
-          chapters: chapterCards,
-        };
-      }
-
-      const docRawText = pickChatText(docResponse);
-      llmCallsUsed += 1;
-      const normalizedDoc = parseAndNormalizeDocumentOverviewResponse(docRawText, {
-        docType: resolvedDocType,
-        paperTitle: resolvedTitle,
-        pageCount: outline.pageCount,
-        chapterSummaries: chapterCards,
-      });
-      const docUsage = extractResponseUsage(docResponse, docPrompt.messages, docRawText);
-
-      overviewObj = {
-        version: 1,
-        docType: resolvedDocType,
-        documentKey,
-        sourceType: resolvedSourceType,
-        paperTitle: normalizedDoc.title || resolvedTitle,
-        pageCount: outline.pageCount,
-        modelKey: resolvedModelKey,
-        generatedAt: Date.now(),
-        executiveSummary: normalizedDoc.executiveSummary,
-        coreThemes: normalizedDoc.coreThemes,
-        readingGuide: normalizedDoc.readingGuide,
-        keyTakeaways: normalizedDoc.keyTakeaways,
-        limitationsOrCaveats: normalizedDoc.limitationsOrCaveats,
-        chapters: normalizedDoc.chapters,
-      };
-
-      await persistDocumentOverview('ready', JSON.stringify(overviewObj), resolvedSourceType, resolvedDocType);
-      await recordRunUsage('document', null, resolvedTitle, 1, 1, docUsage);
-      onProgress({
-        phase: 'document',
-        completed: 1,
-        total: 1,
-        currentNodeId: null,
-        currentNodeTitle: resolvedTitle,
-        tokensUsed: { ...tokensUsed },
-      });
-    }
-
-    await finalizeAgentRun('done');
-    return {
-      ok: true,
-      paused: false,
-      status: 'ready',
-      overviewStatus: 'ready',
-      requestId: resolvedRequestId,
-      documentKey,
-      sourceType: resolvedSourceType,
-      docType: resolvedDocType,
-      pageCount: outline.pageCount,
-      totalNodes: tree.eligible.length,
-      completedNodeCount: nodeSummaryMap.size,
-      skippedNodeCount,
-      llmCallsUsed,
-      tokensUsed: { ...tokensUsed },
-      runId,
-      overview: overviewObj,
-      chapters: Array.isArray(overviewObj.chapters) ? overviewObj.chapters : chapterCards,
+    const totals = { leaf: plan.leaves.length, chapter: plan.parents.length, document: plan.estimatedDocumentSynthesisCalls };
+    const completed = {
+      leaf: plan.leaves.filter(unit => reusable.has(unit.unitId)).length,
+      chapter: plan.parents.filter(unit => reusable.has(unit.unitId)).length,
+      document: reusableGroups.size,
     };
-  } catch (error) {
-    if (controller.signal.aborted || isAbortLikeError(error)) {
-      await persistDocumentOverview('paused', existingOverviewJsonStr, resolvedSourceType, resolvedDocType).catch(() => {});
-      await finalizeAgentRun('aborted');
-      return {
-        ok: true,
-        paused: true,
-        status: 'paused',
-        overviewStatus: 'paused',
-        requestId: resolvedRequestId,
-        documentKey,
-        sourceType: resolvedSourceType,
-        docType: resolvedDocType,
-        pageCount: trackedPageCount,
-        totalNodes: trackedTotalNodes,
-        completedNodeCount: trackedCompletedNodes,
-        skippedNodeCount: trackedSkippedNodes,
-        llmCallsUsed,
-        tokensUsed: { ...tokensUsed },
-        runId,
-        overview: parseJsonSafely(existingOverviewJsonStr),
-        chapters: trackedChapters,
-      };
+    const documentBudget = Number.isFinite(params.maxDocumentOverviewInputTokens)
+      ? Math.max(840, Math.trunc(params.maxDocumentOverviewInputTokens)) : DEFAULT_DOC_OVERVIEW_INPUT_TOKEN_BUDGET;
+    /** @type {Row[] | undefined} */
+    let chapterCards;
+    /** @type {Row | undefined} */
+    let finalEntry;
+    let finalMetrics;
+    const finalLayer = plan.documentGroupUnits.filter(group => group.level === plan.documentGroupUnits.at(-1).level);
+
+    async function execute(unit, deferred) {
+      let prompt;
+      let phase;
+      if (unit.final || unit.groupId) {
+        phase = 'document';
+        chapterCards ??= buildPlannedCards(plan, nodeSummaryMap);
+        if (unit.final) {
+          const inputs = finalLayer.length ? finalLayer.map(group => groupSummaries.get(group.groupId)) : chapterCards;
+          prompt = buildLongDocDocumentOverviewPrompt({
+            ...promptOptions, pageCount, chapterSummaries: budgetCards(inputs, documentBudget),
+          });
+        } else {
+          const inputs = unit.inputUnitIds.map(id => unit.level > 1
+            ? groupSummaries.get(id) : unitCard(plan.byId.get(id), nodeSummaryMap));
+          prompt = buildLongDocChapterGroupPrompt({
+            ...promptOptions, groupId: unit.groupId, groupTitle: unit.title,
+            chapterSummaries: budgetCards(inputs, documentBudget),
+          });
+        }
+      } else if (unit.inputKind === 'synthesis') {
+        phase = 'chapter';
+        const children = plan.childrenByParent.get(unit.unitId).map(child => unitCard(child, nodeSummaryMap));
+        let directText = '';
+        if ((unit.hasDirectText || unit.directChunkCount > 0 || unit.directTokens > 0)
+            && typeof ragStore?.readDocumentSection === 'function') {
+          directText = await readSection({
+            ...unit,
+            readMode: 'direct_only',
+            maxReadTokens: 2000,
+          });
+        }
+        prompt = buildLongDocNodeSummaryPrompt({
+          ...promptOptions,
+          node: unit,
+          childSummaries: budgetCards(children, MAX_SECTION_INPUT_TOKENS - (directText ? 2000 : 0)),
+          ...(directText ? { sectionText: directText } : {}),
+        });
+      } else {
+        phase = 'leaf';
+        const sectionText = await readSection(unit);
+        if (!sectionText) {
+          await checkSource();
+        }
+        prompt = buildLongDocNodeSummaryPrompt({ ...promptOptions, node: unit, sectionText });
+      }
+      signal.throwIfAborted();
+      if (deferred()) return null;
+      const config = buildNodeLlmConfig(llmConfig, {
+        overviewLowReasoning: params.overviewLowReasoning, isDocumentOverview: unit.final === true,
+      });
+      const response = await chatFn(config, prompt.messages, {
+        responseFormat: { type: 'json_object' }, signal, timeoutMs, maxRetries: 0,
+      });
+      signal.throwIfAborted();
+      const raw = pickChatText(response);
+      const callUsage = extractResponseUsage(response, prompt.messages, raw);
+      const turn = ++llmCallsUsed;
+      unaccounted.promptTokens += callUsage.promptTokens;
+      unaccounted.completionTokens += callUsage.completionTokens;
+      const parsed = unit.final ? parseAndNormalizeDocumentOverviewResponse(raw, {
+        ...promptOptions, pageCount, chapterSummaries: chapterCards,
+      }) : parseAndNormalizeNodeSummaryResponse(raw, { node: unit, docType: plan.docType });
+      return { unit, phase, parsed, callUsage, turn, title: unit.final ? paperTitle : unit.title };
     }
-    await persistDocumentOverview('error', existingOverviewJsonStr, resolvedSourceType, resolvedDocType).catch(() => {});
-    await finalizeAgentRun('error');
+
+    function report(entry, metrics) {
+      const { phase, unit, title } = entry;
+      params.onProgress?.({
+        phase, completed: completed[phase], total: totals[phase],
+        currentNodeId: unit.unitId ?? unit.groupId ?? null, currentNodeTitle: title,
+        tokensUsed: { ...tokensUsed }, ...metrics,
+      });
+    }
+
+    function committed(entry, metrics) {
+      const { phase, unit, parsed, callUsage } = entry;
+      completed[phase] += 1;
+      tokensUsed.promptTokens += callUsage.promptTokens;
+      tokensUsed.completionTokens += callUsage.completionTokens;
+      tokensUsed.totalTokens += callUsage.totalTokens;
+      if (unit.final) {
+        finalEntry = entry;
+        finalMetrics = metrics;
+        return;
+      }
+      if (unit.groupId) {
+        groupSummaries.set(unit.groupId, { ...parsed, ...unit, nodeId: unit.groupId });
+      } else {
+        nodeSummaryMap.set(unit.unitId, parsed);
+        remainingLegacyNodeIds.delete(unit.primaryNodeId);
+      }
+      report(entry, metrics);
+    }
+
+    async function persistBatch(batch, commit) {
+      const counts = { ...completed };
+      const events = batch.map(({ phase, unit, title, turn, callUsage }) => ({
+        runId, kind: 'stage_progress', ts: Date.now(), turn,
+        promptTokens: callUsage.promptTokens, completionTokens: callUsage.completionTokens,
+        payload: {
+          phase, nodeId: unit.unitId ?? unit.groupId ?? null, title,
+          completed: ++counts[phase], total: totals[phase],
+        },
+      }));
+      const items = batch[0].phase === 'document' ? [] : batch.map(({ unit, parsed }) => ({
+        nodeId: unit.primaryNodeId, summaryText: parsed.formattedText, summaryStatus: 'ready',
+        summaryModelKey: modelKey, summaryInputFingerprint: unit.unitFingerprint,
+      }));
+      if (items.length && typeof ragStore?.saveNodeSummariesBatch === 'function') {
+        const saved = await ragStore.saveNodeSummariesBatch({ ...lock, items, runEvents: agentRunCreated ? events : [] });
+        assertCurrentSource(lock, saved);
+        if (saved?.updatedCount != null && saved.updatedCount !== items.length) {
+          throw new Error('Incomplete overview summary batch');
+        }
+        if (agentRunCreated) events.forEach(accountEvent);
+        batch.forEach(commit);
+      } else {
+        let groupCheckpointUpdated = false;
+        const nextGroupSummaries = new Map(groupSummaries);
+        for (const entry of batch) {
+          if (entry.unit.groupId) {
+            nextGroupSummaries.set(entry.unit.groupId, { ...entry.parsed, ...entry.unit, nodeId: entry.unit.groupId });
+            groupCheckpointUpdated = true;
+          }
+        }
+        if (groupCheckpointUpdated && runningPersisted && active.stopReason !== 'source_changed') {
+          const checkpointJson = serializeDocumentGroupCheckpoint(
+            checkpointBaseOverview, nextGroupSummaries, modelKey,
+            {
+              stale: preserveStaleOverview,
+              legacyNodeDocType: remainingLegacyNodeIds.size > 0 ? preservedLegacyNodeDocType : null,
+            },
+          );
+          await persistDocumentOverview('running', checkpointJson);
+          previousJson = checkpointJson;
+        }
+        for (const [index, entry] of batch.entries()) {
+          if (active.stopReason === 'source_changed') break;
+          if (items.length && typeof ragStore?.saveNodeSummary === 'function') {
+            const saved = await ragStore.saveNodeSummary({ ...lock, ...items[index] });
+            assertCurrentSource(lock, saved);
+          }
+          await appendEvent(events[index]);
+          commit(entry);
+        }
+      }
+    }
+
+    await runAdaptiveDagOverviewQueue({
+      active, params, plan, reusable, reusableGroups, targetConcurrency, checkSource, execute, persistBatch, committed,
+    });
+    signal.throwIfAborted();
+    if (!finalEntry || !chapterCards) throw new Error('Document overview synthesis did not complete');
+    const normalized = finalEntry.parsed;
+    const overview = {
+      ...normalized, version: 2, documentKey: lock.documentKey, sourceType: lock.sourceType,
+      paperTitle: normalized.title || paperTitle, modelKey, generatedAt: Date.now(),
+      granularity: plan.granularity, planFingerprint: plan.planFingerprint, structureFingerprint,
+      plannedChapters: plan.plannedChapters,
+      chapters: chapterCards.map((card, index) => ({ ...card, ...normalized.chapters[index] })),
+    };
+    const persistedOverviewPayload = (remainingLegacyNodeIds.size > 0 && preservedLegacyNodeDocType)
+      ? { ...overview, _legacyNodeDocType: preservedLegacyNodeDocType }
+      : overview;
+    await persistDocumentOverview('ready', JSON.stringify(persistedOverviewPayload));
+    report(finalEntry, finalMetrics);
+    await finalizeAgentRun('done');
+    return result(false, overview);
+  } catch (error) {
+    const drift = active.stopReason === 'source_changed' || isSourceOrStructureDriftError(error);
+    const paused = !drift && !active.fatalError
+      && (active.stopReason === 'user_pause' || active.stopReason === 'external_cancel');
+    if (runningPersisted && !drift) {
+      try {
+        await persistDocumentOverview(paused ? 'paused' : 'error', previousJson);
+      } catch (terminalError) {
+        if (paused) {
+          await finalizeAgentRun('error');
+          throw terminalError;
+        }
+      }
+    }
+    await finalizeAgentRun(paused ? 'aborted' : 'error');
+    if (paused) return result(true, existingOverview);
     throw error;
   } finally {
-    if (outerSignal) {
-      outerSignal.removeEventListener('abort', onOuterAbort);
-    }
-    if (activeOverviewControllers.get(resolvedRequestId) === controller) {
-      activeOverviewControllers.delete(resolvedRequestId);
-    }
+    outerSignal?.removeEventListener('abort', onOuterAbort);
+    if (activeOverviewControllers.get(requestId) === active) activeOverviewControllers.delete(requestId);
   }
 }
 
-/**
- * @param {Array<Record<string, any>>} topLevelChapters
- * @param {Map<string, { summary: string; keyPoints: string[]; keyEquationsOrTables: string[]; pageRange: string; formattedText: string }>} nodeSummaryMap
- * @param {{ zeroBased?: boolean }} [options]
- */
-function buildChapterCardsFromMap(topLevelChapters, nodeSummaryMap, options = {}) {
-  return topLevelChapters.map((node) => {
-    const entry = nodeSummaryMap.get(node.nodeId);
-    const resolvedPages = resolveNodeOneBasedPages(node, options);
-    return {
-      nodeId: node.nodeId,
-      title: cleanString(node.title),
-      depth: node.depth,
-      ordinal: node.ordinal,
-      sectionPath: node.sectionPath,
-      pageStart: resolvedPages?.pageStart ?? null,
-      pageEnd: resolvedPages?.pageEnd ?? null,
-      pageNumber: resolvedPages?.pageNumber ?? null,
-      ...(resolvedPages
-        ? {
-            pageStartIndex: resolvedPages.pageIndex,
-            pageEndIndex: resolvedPages.pageEndIndex,
-          }
-        : {}),
-      pageRange: entry?.pageRange || formatNodePageRange(node, options),
-      summary: entry?.summary || cleanString(node.summaryText || node.summaryPreview),
-      keyPoints: entry?.keyPoints ?? [],
-      keyEquationsOrTables: entry?.keyEquationsOrTables ?? [],
-      summaryStatus: entry ? 'ready' : (cleanString(node.summaryStatus) || 'pending'),
-    };
+// Keep identifiers and page references intact even if a gateway returns very
+// verbose cards. Trim only the prompt copies, never the persisted summaries.
+function budgetCards(cards, budget) {
+  const perCard = Math.max(1, Math.floor(budget / Math.max(1, cards.length)));
+  return cards.map(({ nodeId, title, pageStart, pageEnd, pageRange, summary, keyPoints, keyEquationsOrTables }) => {
+    const metadata = { nodeId, title, pageStart, pageEnd, pageRange };
+    const card = { ...metadata, summary, keyPoints, keyEquationsOrTables };
+    if (estimateTextTokens(JSON.stringify(card)) <= perCard) return card;
+    const available = Math.max(1, perCard - estimateTextTokens(JSON.stringify(metadata)) - 8);
+    return { ...metadata, summary: trimTextToTokenBudget(summary, available) };
   });
+}
+
+function unitCard(unit, summaries) {
+  const entry = summaries.get(unit.unitId);
+  const { nodeId, title, depth, ordinal, sectionPath, pageStart, pageEnd, pageNumber,
+    pageStartIndex, pageEndIndex, pageRange, absorbedTitles } = unit;
+  return {
+    nodeId, title, depth, ordinal, sectionPath, pageStart, pageEnd, pageNumber, pageStartIndex, pageEndIndex,
+    pageRange, summary: entry?.summary || '', summaryStatus: entry ? 'ready' : 'pending',
+    keyPoints: entry?.keyPoints ?? [], keyEquationsOrTables: entry?.keyEquationsOrTables ?? [],
+    ...(absorbedTitles?.length ? { absorbedTitles } : {}),
+  };
+}
+
+/** @param {Plan} plan @param {Map<string, Row>} summaries */
+function buildPlannedCards(plan, summaries) {
+  function build(unit) {
+    const card = unitCard(unit, summaries);
+    const children = plan.childrenByParent.get(unit.unitId);
+    return children?.length ? { ...card, subSections: children.map(build) } : card;
+  }
+  return plan.topLevelUnits.map(build);
 }
 
 /**
@@ -1428,79 +1614,109 @@ async function getDocumentOverview(params) {
     };
   }
 
-  const outline = await loadFullDocumentOutline({
-    ragStore: params?.ragStore,
+  const outlineRequest = {
     documentKey,
     sourceType: cleanString(params?.sourceType) || undefined,
     excludedDocumentKeys: [...excludedSet],
-  });
+  };
+  let outline;
+  if (typeof params?.ragStore?.getDocumentOverviewOutlinePreview === 'function') {
+    const preview = await params.ragStore.getDocumentOverviewOutlinePreview(outlineRequest);
+    if (preview?.origin === 'persisted' && !preview.truncated) {
+      outline = preview;
+    } else if (preview?.documentKey && preview?.sourceType) {
+      outline = await loadFullDocumentOutline({
+        ragStore: params.ragStore,
+        ...outlineRequest,
+        documentKey: preview.documentKey,
+        sourceType: preview.sourceType,
+        exactPhysicalKey: true,
+      });
+    } else {
+      outline = {
+        documentKey,
+        sourceType,
+        document: null,
+        nodes: [],
+        pageCount: 0,
+        docType: 'paper',
+        structureSource: 'none',
+        structureConfidence: 0,
+        isLongDocument: false,
+        outlinePreferred: false,
+      };
+    }
+  } else {
+    outline = await loadFullDocumentOutline({
+      ragStore: params?.ragStore,
+      ...outlineRequest,
+    });
+  }
 
-  const resolvedSourceType = cleanString(params?.sourceType)
+  const resolvedDocumentKey = cleanString(outline.documentKey || outline.document?.documentKey) || documentKey;
+  const resolvedSourceType = cleanString(outline.sourceType)
     || cleanString(outline.document?.sourceType)
     || 'mineru-markdown';
   const excludedRoles = normalizeExcludedRoles(params?.excludeRoles);
   const outlineZeroBased = detectZeroBasedOutlineNodes(outline.nodes);
   const tree = partitionOutlineNodes(outline.nodes, excludedRoles);
-  const parsedOverview = parseJsonSafely(outline.document?.overviewJson);
+  const rawSavedOverview = parseJsonSafely(outline.document?.overviewJson);
+  const structureFingerprint = fingerprintOf(outline);
+  const rawDbStatus = cleanString(outline.document?.overviewStatus).toLowerCase();
+  const stale = isOverviewPayloadStale(rawSavedOverview, rawDbStatus, structureFingerprint);
+  const cleanedOverview = stripInternalOverviewMeta(rawSavedOverview);
+  const parsedOverview = stale ? null : cleanedOverview;
+  const staleOverview = stale ? cleanedOverview : null;
 
-  /** @type {Map<string, Record<string, any>>} */
-  const overviewChaptersById = new Map();
-  if (Array.isArray(parsedOverview?.chapters)) {
-    for (const item of parsedOverview.chapters) {
-      const nodeId = cleanString(item?.nodeId);
-      if (nodeId) overviewChaptersById.set(nodeId, item);
-    }
-  }
-
-  let completedNodeCount = 0;
-  for (const node of tree.eligible) {
-    if (cleanString(node.summaryStatus).toLowerCase() === 'ready' && cleanString(node.summaryText || node.summaryPreview)) {
-      completedNodeCount += 1;
-    }
-  }
-
-  const chapters = tree.topLevelChapters.map((node) => {
-    const saved = overviewChaptersById.get(node.nodeId);
-    const summaryText = cleanString(node.summaryText || node.summaryPreview);
-    const resolvedPages = resolveNodeOneBasedPages(node, { zeroBased: outlineZeroBased })
-      ?? resolveNodeOneBasedPages(saved);
-    const canonicalPageRange = resolvedPages
-      ? (resolvedPages.pageEnd > resolvedPages.pageStart
-        ? `pp. ${resolvedPages.pageStart}-${resolvedPages.pageEnd}`
-        : `p. ${resolvedPages.pageStart}`)
-      : '';
+  // The saved plan controls order, promoted titles, and merged page ranges.
+  // A version 1 card can still use its node to fill missing page metadata.
+  const savedCards = Array.isArray(parsedOverview?.chapters)
+    ? parsedOverview.chapters.filter(card => card && typeof card === 'object') : [];
+  const planned = parsedOverview?.version >= 2 || Boolean(parsedOverview?.planFingerprint);
+  const chapters = (savedCards.length ? savedCards : tree.topLevelChapters).map(card => {
+    const node = tree.byId.get(card.nodeId);
+    const summaryText = cleanString(node?.summaryText) || cleanString(node?.summaryPreview);
+    const rawPages = resolveNodeOneBasedPages(node, { zeroBased: outlineZeroBased });
+    const savedPages = savedCards.length ? resolveNodeOneBasedPages(card) : null;
+    const pages = planned ? savedPages ?? rawPages : rawPages ?? savedPages;
     return {
-      nodeId: node.nodeId,
-      title: cleanString(node.title) || cleanString(saved?.title),
-      depth: node.depth,
-      ordinal: node.ordinal,
-      sectionPath: node.sectionPath,
-      pageStart: resolvedPages?.pageStart ?? null,
-      pageEnd: resolvedPages?.pageEnd ?? null,
-      pageNumber: resolvedPages?.pageNumber ?? null,
-      ...(resolvedPages
-        ? {
-            pageStartIndex: resolvedPages.pageIndex,
-            pageEndIndex: resolvedPages.pageEndIndex,
-          }
-        : {}),
-      pageRange: canonicalPageRange || cleanString(saved?.pageRange),
-      summary: cleanString(saved?.summary) || summaryText,
-      summaryText,
-      summaryStatus: cleanString(node.summaryStatus) || (summaryText ? 'ready' : 'pending'),
-      summaryModelKey: cleanString(node.summaryModelKey),
-      keyPoints: Array.isArray(saved?.keyPoints) ? saved.keyPoints : [],
-      keyEquationsOrTables: Array.isArray(saved?.keyEquationsOrTables) ? saved.keyEquationsOrTables : [],
+      ...(savedCards.length ? card : {}),
+      nodeId: card.nodeId, title: cleanString(card.title) || cleanString(node?.title),
+      depth: card.depth ?? node?.depth, ordinal: card.ordinal ?? node?.ordinal,
+      sectionPath: card.sectionPath ?? node?.sectionPath,
+      pageStart: pages?.pageStart ?? null, pageEnd: pages?.pageEnd ?? null,
+      pageNumber: pages?.pageNumber ?? null,
+      ...(pages ? { pageStartIndex: pages.pageIndex, pageEndIndex: pages.pageEndIndex } : {}),
+      pageRange: formatNodePageRange(pages) || cleanString(card.pageRange),
+      summary: cleanString(card.summary) || summaryText, summaryText,
+      summaryStatus: card.summaryStatus || node?.summaryStatus || (summaryText || card.summary ? 'ready' : 'pending'),
+      summaryModelKey: cleanString(node?.summaryModelKey ?? parsedOverview?.modelKey),
+      keyPoints: Array.isArray(card.keyPoints) ? card.keyPoints : [],
+      keyEquationsOrTables: Array.isArray(card.keyEquationsOrTables) ? card.keyEquationsOrTables : [],
     };
   });
-
-  const rawStatus = cleanString(outline.document?.overviewStatus).toLowerCase();
+  const rawStatus = stale
+    ? (['running', 'paused', 'error'].includes(rawDbStatus) ? rawDbStatus : 'idle')
+    : rawDbStatus;
+  let nodes = tree.eligible;
+  if (planned && savedCards.length && rawStatus === 'ready') {
+    const ids = new Set();
+    const pending = [...savedCards];
+    while (pending.length) {
+      const card = pending.pop();
+      if (card?.nodeId) ids.add(card.nodeId);
+      if (Array.isArray(card?.subSections)) pending.push(...card.subSections);
+    }
+    nodes = nodes.filter(node => ids.has(node.nodeId));
+  }
+  const completedNodeCount = nodes.filter(node => node.summaryStatus === 'ready'
+    && (cleanString(node.summaryText) || cleanString(node.summaryPreview))).length;
   const status = rawStatus || (parsedOverview ? 'ready' : (completedNodeCount > 0 ? 'paused' : 'idle'));
 
   return {
     ok: true,
     excluded: false,
-    documentKey,
+    documentKey: resolvedDocumentKey,
     sourceType: resolvedSourceType,
     docType: normalizeOverviewDocType(parsedOverview?.docType ?? outline.docType),
     pageCount: outline.pageCount,
@@ -1508,9 +1724,12 @@ async function getDocumentOverview(params) {
     overviewStatus: status,
     overviewModelKey: cleanString(outline.document?.overviewModelKey ?? parsedOverview?.modelKey),
     overview: parsedOverview,
+    ...(staleOverview ? { staleOverview } : {}),
+    structureFingerprint, planFingerprint: parsedOverview?.planFingerprint,
+    plannedChapters: parsedOverview?.plannedChapters, granularity: parsedOverview?.granularity,
     chapters,
-    nodes: tree.eligible,
-    totalNodes: tree.eligible.length,
+    nodes,
+    totalNodes: nodes.length,
     completedNodeCount,
     structureSource: outline.structureSource,
     structureConfidence: outline.structureConfidence,
@@ -1588,6 +1807,8 @@ function buildOverviewNotePayload(params) {
         pageEndIndex: resolvedPages?.pageEndIndex ?? null,
         pageRange: fallbackPageRange || cleanString(chapter?.pageRange),
         summary: cleanString(chapter?.summary) || cleanString(node?.summaryText || node?.summaryPreview),
+        subSections: chapter?.subSections,
+        absorbedTitles: chapter?.absorbedTitles,
         keyPoints: Array.isArray(chapter?.keyPoints) ? chapter.keyPoints : [],
         keyEquationsOrTables: Array.isArray(chapter?.keyEquationsOrTables) ? chapter.keyEquationsOrTables : [],
       };
@@ -1710,6 +1931,21 @@ function buildOverviewNotePayload(params) {
       mdLines.push('');
       if (chapter.summary) {
         mdLines.push(chapter.summary);
+        mdLines.push('');
+      }
+      if (Array.isArray(chapter.absorbedTitles) && chapter.absorbedTitles.length) {
+        const labels = chapter.absorbedTitles
+          .map((item) => (typeof item === 'string' ? cleanString(item) : cleanString(item?.title)))
+          .filter(Boolean);
+        if (labels.length) {
+          mdLines.push((isEnglish ? 'Covers: ' : '涵盖章节：') + labels.join(isEnglish ? ', ' : '、'), '');
+        }
+      }
+      if (Array.isArray(chapter.subSections)) {
+        for (const section of chapter.subSections) {
+          const heading = [section.title, section.pageRange].filter(Boolean).join(' · ');
+          mdLines.push(`- **${heading}** ${cleanString(section.summary)}`);
+        }
         mdLines.push('');
       }
       if (Array.isArray(chapter.keyPoints) && chapter.keyPoints.length > 0) {
@@ -1836,10 +2072,9 @@ async function exportOverviewToNote(params) {
     paperTitle: cleanString(params?.paperTitle) || cleanString(loaded.overview?.paperTitle),
     documentKey: documentKey || paperId,
     sourceType: loaded.sourceType,
-    overview: loaded.overview ?? {
-      docType: loaded.docType,
-      pageCount: loaded.pageCount,
-      chapters: loaded.chapters,
+    overview: {
+      docType: loaded.docType, pageCount: loaded.pageCount,
+      ...loaded.overview, chapters: loaded.chapters,
     },
     nodes: loaded.chapters.length > 0 ? loaded.chapters : loaded.nodes,
     locale: params?.locale,

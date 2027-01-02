@@ -1,6 +1,6 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.16.1`，2027-01-02。对象是 PaperQuay 随安装包发布的单核心 Operation Catalog、`paperquay-knowledge-mcp` 服务、Agent-Native `pq` CLI v2、仓库 `skills/` 下的六个作业规范（含总控 `paperquay-cli`、科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.17.0`，2027-01-02。对象是 PaperQuay 随安装包发布的单核心 Operation Catalog、`paperquay-knowledge-mcp` 服务、Agent-Native `pq` CLI v2、仓库 `skills/` 下的六个作业规范（含总控 `paperquay-cli`、科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
 > 主要入口：传输无关单核心 `electron/core/operations/*`（纯静态 105 项操作单一事实源）+ `electron/core/schemaValidator.cjs` + `electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs` 与共享错误提示引擎 `electron/core/errorHints.cjs` 同时驱动两套薄壳入口——① **MCP stdio**：`bin/paperquay-mcp.cjs`（传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（从 SSOT 派生 105 工具注册、`full`/`core` Profile、严格校验、5 Resources / 7 Prompts 与 JSON-RPC 分发）；② **Agent-Native `pq` CLI v2**：`bin/paperquay-cli.cjs` → `electron/cli/cliAdapter.cjs` + `formatters.cjs` + `describe.cjs` + `sessionStore.cjs` + `repl.cjs` + `asyncWorker.cjs` + `setupShim.cjs`（105 命令、21 组、零后端加载静态自描述、多格式/字段投影、有状态会话、热进程 REPL、detached 跨进程 `--async` 作业、Windows PATH 遮蔽诊断与双垫片修复）→ 按 domain 惰性加载的共享领域服务 `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`。客户端配置、分层健康探测（`mcp_run_health_probe`）、PATH/双垫片操作与桌面端一键同步由 `electron/backend/mcpClientConfig.cjs`、`electron/shared/mcpClientDiagnostics.cjs` 与 `electron/cli/setupShim.cjs` 驱动，设置页「Agent 集成」（内部键 `'mcp'`）在 `src/app/settings/McpSettingsSection.tsx` 及 `src/app/settings/mcp/*.tsx`。
 
@@ -180,7 +180,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `trigger_mineru_parse` | 触发单篇/多篇/分类/全库 MinerU 解析（仅受信任端点与凭证，脱敏不返 `usedToken`） | Class A；`autoIndex` 默认 `none`（可选 `auto`/`lexical`/`hybrid`）；支持 `async` | library-manage |
 | `calibrate_mineru_status` | 纯本地扫描 MinerU 缓存校准 `paper_processing_status`（幂等、零网络） | Class A；`force` 默认 false；`limit` 默认 500 | library-manage |
 | `cancel_index_job` | 经 `AbortController` 即时中止异步索引/MinerU/概览作业并释放租约 | Class A；`jobId` 必填；保留已完成文献结果 | library-manage、research-workflow |
-| `generate_document_overview` | 使用桌面配置 LLM 生成或续跑两层长文档章节与全文导览（不重复计费） | Class A；`concurrency` 默认 3；支持 `async: true` 与取消续跑 | research-workflow |
+| `generate_document_overview` | 使用桌面配置 LLM 生成或续跑两层长文档章节与全文导览（不重复计费） | Class A；`concurrency` 1–32（默认 3），支持 `granularity`、`overviewLowReasoning`、`async: true` 与取消续跑 | research-workflow |
 | `export_overview_to_note` | 将持久化长文档导览经 `noteStore.cjs` 导出为带锚点内部笔记（不动 Obsidian Vault） | Class A；`paperId` 必填；严格遵循 ADR-0002 | research-workflow |
 | `manage_comparison_matrix` | 创建、更新单元格、删除或导出（Markdown/CSV/LaTeX）文献对比矩阵 | Class B；`action` 必填；更新/删除可传 `expectedUpdatedAt` | research-workflow、library-manage |
 | `manage_saved_views` | 创建、更新或删除文献库保存视图 | Class B；`action` 必填；更新/删除可传 `expectedUpdatedAt` | library-manage |

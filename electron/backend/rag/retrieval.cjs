@@ -4,6 +4,7 @@ const { createAppSettingsStore, resolveRerankSettings } = require('../appSetting
 const { comparablePath } = require('../../shared/pathUtils.cjs');
 const { paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { estimateTextTokens } = require('../../../src/shared/qaTokenEstimate.cjs');
+const { buildDerivedOverviewOutline, computeStructureFingerprint } = require('./structureRecovery.cjs');
 const {
   buildFtsMatchQuery,
   buildLayeredFtsMatchQueries,
@@ -2904,15 +2905,18 @@ function mapOutlineNodeRow(row) {
     summaryPreview: hasSummary ? buildSummaryPreview(summaryText, 240) : null,
     summaryText,
     summaryModelKey: row.summary_model_key ?? null,
+    summaryInputFingerprint: row.summary_input_fingerprint ?? null,
   };
 }
 
-function resolveStructureDocRows(db, documentKey, requestedSourceType) {
+function resolveStructureDocRows(db, documentKey, requestedSourceType, exactPhysicalKey = false) {
   const explicitSource = cleanString(requestedSourceType);
   const pinnedSource = explicitSource && explicitSource !== 'auto'
     ? normalizeSourceType(explicitSource)
     : null;
-  const keys = [documentKey, ...paperIdCandidates(documentKey).filter((k) => k !== documentKey)];
+  const keys = exactPhysicalKey
+    ? [documentKey]
+    : [documentKey, ...paperIdCandidates(documentKey).filter((k) => k !== documentKey)];
 
   if (hasRagDocumentsTable(db)) {
     for (const key of keys) {
@@ -2970,7 +2974,7 @@ function getDocumentStructureMeta(db, request = {}) {
   if (isDocumentKeyExcluded(documentKey, excludedDocumentKeys)) {
     return null;
   }
-  const resolved = resolveStructureDocRows(db, documentKey, request?.sourceType);
+  const resolved = resolveStructureDocRows(db, documentKey, request?.sourceType, request?.exactPhysicalKey === true);
   if (!resolved || !resolved.document) {
     return null;
   }
@@ -2978,6 +2982,10 @@ function getDocumentStructureMeta(db, request = {}) {
     return null;
   }
   return resolved.document;
+}
+
+function getDocumentOverviewOutlinePreview(db, request = {}) {
+  return buildDerivedOverviewOutline(db, request);
 }
 
 /**
@@ -2992,6 +3000,7 @@ function getDocumentOutlineTree(db, request = {}) {
     totalCount: 0,
     hasMore: false,
     nextOffset: null,
+    structureFingerprint: '',
     structureSource: 'synthetic',
     structureConfidence: 0,
     isLongDocument: false,
@@ -3008,7 +3017,7 @@ function getDocumentOutlineTree(db, request = {}) {
     return empty;
   }
 
-  const resolved = resolveStructureDocRows(db, documentKey, request?.sourceType);
+  const resolved = resolveStructureDocRows(db, documentKey, request?.sourceType, request?.exactPhysicalKey === true);
   if (!resolved || isDocumentKeyExcluded(resolved.documentKey, excludedDocumentKeys)) {
     return empty;
   }
@@ -3025,11 +3034,8 @@ function getDocumentOutlineTree(db, request = {}) {
 
   if (!hasRagNodesTable(db)) {
     return {
+      ...empty,
       document,
-      nodes: [],
-      totalCount: 0,
-      hasMore: false,
-      nextOffset: null,
       structureSource: document?.structureSource ?? 'synthetic',
       structureConfidence: document?.structureConfidence ?? 0,
       isLongDocument: document?.isLongDocument ?? false,
@@ -3039,74 +3045,79 @@ function getDocumentOutlineTree(db, request = {}) {
     };
   }
 
-  const conditions = ['n.document_key = ?', 'n.source_type = ?'];
-  /** @type {any[]} */
-  const params = [targetDocKey, targetSourceType];
-  if (maxDepth !== null) {
-    conditions.push('n.depth <= ?');
-    params.push(maxDepth);
-  }
-  if (parentNodeId) {
-    conditions.push('n.parent_node_id = ?');
-    params.push(parentNodeId);
-  }
-
-  let rows = db.prepare(`
+  const rows = db.prepare(`
     SELECT n.rowid AS _rowid, n.*
     FROM ${RAG_NODES_TABLE_NAME} n
-    WHERE ${conditions.join(' AND ')}
+    WHERE n.document_key = ? AND n.source_type = ?
     ORDER BY n.ordinal ASC, n.node_id ASC
-  `).all(...params);
+  `).all(targetDocKey, targetSourceType);
+  // Fingerprint the persisted tree before applying any view filters or pagination.
+  const structureSource = document?.structureSource ?? 'synthetic';
+  const nodes = rows.map(mapOutlineNodeRow);
+  const structureFingerprint = nodes.length ? computeStructureFingerprint(nodes, structureSource) : '';
 
-  if (query) {
-    /** @type {Set<number>} */
-    const ftsRowIds = new Set();
-    if (hasRagNodesFtsTable(db)) {
-      const matchQueries = buildLayeredFtsMatchQueries(query);
-      const fallbackMatch = buildFtsMatchQuery(query);
-      const candidates = matchQueries.length > 0 ? matchQueries : (fallbackMatch ? [fallbackMatch] : []);
-      for (const ftsExpr of candidates) {
-        try {
-          const hits = db.prepare(`
-            SELECT n.rowid AS rowId
-            FROM ${RAG_NODES_FTS_TABLE_NAME}
-            JOIN ${RAG_NODES_TABLE_NAME} n ON n.rowid = ${RAG_NODES_FTS_TABLE_NAME}.rowid
-            WHERE ${RAG_NODES_FTS_TABLE_NAME} MATCH ?
-              AND n.document_key = ?
-              AND n.source_type = ?
-          `).all(ftsExpr, targetDocKey, targetSourceType);
-          for (const hit of hits) {
-            ftsRowIds.add(Number(hit.rowId));
-          }
-          if (ftsRowIds.size > 0) break;
-        } catch {
-          // Fall back to substring filtering below.
+  /** @type {Set<number>} */
+  const ftsRowIds = new Set();
+  if (query && hasRagNodesFtsTable(db)) {
+    const matchQueries = buildLayeredFtsMatchQueries(query);
+    const fallbackMatch = buildFtsMatchQuery(query);
+    const candidates = matchQueries.length > 0 ? matchQueries : (fallbackMatch ? [fallbackMatch] : []);
+    for (const ftsExpr of candidates) {
+      try {
+        const hits = db.prepare(`
+          SELECT n.rowid AS rowId
+          FROM ${RAG_NODES_FTS_TABLE_NAME}
+          JOIN ${RAG_NODES_TABLE_NAME} n ON n.rowid = ${RAG_NODES_FTS_TABLE_NAME}.rowid
+          WHERE ${RAG_NODES_FTS_TABLE_NAME} MATCH ?
+            AND n.document_key = ?
+            AND n.source_type = ?
+        `).all(ftsExpr, targetDocKey, targetSourceType);
+        for (const hit of hits) {
+          ftsRowIds.add(Number(hit.rowId));
         }
+        if (ftsRowIds.size > 0) break;
+      } catch {
+        // Fall back to substring filtering below.
       }
     }
-
-    const queryLower = query.toLowerCase();
-    const queryParts = queryLower.split(/\s+/).filter(Boolean);
-    rows = rows.filter((row) => {
-      if (ftsRowIds.has(Number(row._rowid))) return true;
-      const haystack = `${row.title || ''} ${row.section_path_json || ''} ${row.summary_text || ''}`.toLowerCase();
-      if (haystack.includes(queryLower)) return true;
-      return queryParts.length > 1 && queryParts.every((part) => haystack.includes(part));
-    });
   }
 
-  const totalCount = rows.length;
-  const pageRows = rows.slice(offset, offset + limit);
+  const queryLower = query.toLowerCase();
+  const queryParts = queryLower.split(/\s+/).filter(Boolean);
+  const filtered = nodes.filter((node, index) => {
+    if (maxDepth !== null && node.depth > maxDepth) return false;
+    if (parentNodeId && node.parentNodeId !== parentNodeId) return false;
+    const row = rows[index];
+    if (!query || ftsRowIds.has(Number(row._rowid))) return true;
+    const haystack = `${row.title || ''} ${row.section_path_json || ''} ${row.summary_text || ''}`.toLowerCase();
+    if (haystack.includes(queryLower)) return true;
+    return queryParts.length > 1 && queryParts.every((part) => haystack.includes(part));
+  });
+  const totalCount = filtered.length;
+  const pageRows = filtered.slice(offset, offset + limit);
   const hasMore = offset + pageRows.length < totalCount;
   const nextOffset = hasMore ? offset + pageRows.length : null;
+  let sourceSignature = null;
+  try {
+    const idxRow = db.prepare(
+      'SELECT source_signature AS sourceSignature FROM rag_indexes WHERE document_key = ? AND source_type = ?',
+    ).get(targetDocKey, targetSourceType);
+    sourceSignature = idxRow?.sourceSignature ?? null;
+  } catch {
+    sourceSignature = null;
+  }
 
   return {
+    documentKey: targetDocKey,
+    sourceType: targetSourceType,
+    sourceSignature,
     document,
-    nodes: pageRows.map(mapOutlineNodeRow),
+    nodes: pageRows,
     totalCount,
     hasMore,
     nextOffset,
-    structureSource: document?.structureSource ?? 'synthetic',
+    structureSource,
+    structureFingerprint,
     structureConfidence: document?.structureConfidence ?? 0,
     isLongDocument: document?.isLongDocument ?? false,
     outlinePreferred: document?.outlinePreferred ?? false,
@@ -3116,7 +3127,7 @@ function getDocumentOutlineTree(db, request = {}) {
 }
 
 /**
- * Sequentially read chunks belonging to `nodeId` and its descendant nodes,
+ * Sequentially read a subtree (default) or only the specified nodes' own chunks,
  * paginating by `offsetChunks`, `limitChunks`, and `maxTokens`, while strictly
  * honoring ADR-0003 `excludedDocumentKeys`.
  */
@@ -3135,6 +3146,7 @@ function readDocumentSection(db, request = {}) {
     nextOffsetChunks: null,
     hasMore: false,
     truncated: false,
+    stoppedByTokenCap: false,
     estimatedTokens: 0,
   };
 
@@ -3150,7 +3162,9 @@ function readDocumentSection(db, request = {}) {
   const pinnedSource = explicitSource && explicitSource !== 'auto'
     ? normalizeSourceType(explicitSource)
     : null;
-  const keys = [documentKey, ...paperIdCandidates(documentKey).filter((k) => k !== documentKey)];
+  const keys = request?.exactPhysicalKey === true
+    ? [documentKey]
+    : [documentKey, ...paperIdCandidates(documentKey).filter((k) => k !== documentKey)];
 
   let targetNodeRow = null;
   for (const key of keys) {
@@ -3174,101 +3188,115 @@ function readDocumentSection(db, request = {}) {
 
   const targetDocKey = targetNodeRow.document_key;
   const targetSourceType = targetNodeRow.source_type;
-  const descendantRows = db.prepare(`
-    WITH RECURSIVE subtree(node_id) AS (
-      SELECT node_id FROM ${RAG_NODES_TABLE_NAME}
-      WHERE document_key = ? AND source_type = ? AND node_id = ?
-      UNION
-      SELECT n.node_id
-      FROM ${RAG_NODES_TABLE_NAME} n
-      JOIN subtree s ON n.parent_node_id = s.node_id
-      WHERE n.document_key = ? AND n.source_type = ?
-    )
-    SELECT node_id AS nodeId FROM subtree
-  `).all(targetDocKey, targetSourceType, nodeId, targetDocKey, targetSourceType);
-  const descendantNodeIds = descendantRows.map((row) => row.nodeId).filter(Boolean);
-
-  const chunkColumns = getTableColumns(db, 'rag_chunks');
-  const selectSectionId = chunkColumns.has('section_id') ? 'section_id AS sectionId,' : 'NULL AS sectionId,';
-  const selectSectionPath = chunkColumns.has('section_path') ? 'section_path AS sectionPath,' : 'NULL AS sectionPath,';
-  const selectNodeId = chunkColumns.has('node_id') ? 'node_id AS nodeId,' : 'NULL AS nodeId,';
-
-  /** @type {Array<Record<string, any>>} */
-  let chunkRows = [];
-  if (chunkColumns.has('node_id') && descendantNodeIds.length > 0) {
-    chunkRows = db.prepare(`
-      SELECT
-        document_key AS documentKey,
-        source_type AS sourceType,
-        chunk_id AS chunkId,
-        chunk_index AS chunkIndex,
-        page_index AS pageIndex,
-        block_id AS blockId,
-        ${selectSectionId}
-        ${selectSectionPath}
-        ${selectNodeId}
-        text
-      FROM rag_chunks
-      WHERE document_key = ?
-        AND source_type = ?
-        AND node_id IN (SELECT value FROM json_each(?))
-      ORDER BY chunk_index ASC, id ASC
-    `).all(targetDocKey, targetSourceType, JSON.stringify(descendantNodeIds));
+  const readMode = request?.readMode ?? 'subtree';
+  let nodeIds;
+  let selectedRows;
+  if (readMode === 'direct_only') {
+    nodeIds = [nodeId];
+    selectedRows = [targetNodeRow];
+  } else if (readMode === 'selected_nodes') {
+    if (!Array.isArray(request?.nodeIds)) return empty;
+    const selectedIds = [...new Set(request.nodeIds.map(cleanString).filter(Boolean))];
+    if (!selectedIds.length) return empty;
+    selectedRows = db.prepare(`
+      SELECT * FROM ${RAG_NODES_TABLE_NAME}
+      WHERE document_key = ? AND source_type = ? AND node_id IN (SELECT value FROM json_each(?))
+    `).all(targetDocKey, targetSourceType, JSON.stringify(selectedIds));
+    if (selectedRows.length !== selectedIds.length) return empty;
+    nodeIds = selectedIds;
+  } else if (readMode === 'subtree') {
+    const descendantRows = db.prepare(`
+      WITH RECURSIVE subtree(node_id) AS (
+        SELECT node_id FROM ${RAG_NODES_TABLE_NAME}
+        WHERE document_key = ? AND source_type = ? AND node_id = ?
+        UNION
+        SELECT n.node_id
+        FROM ${RAG_NODES_TABLE_NAME} n
+        JOIN subtree s ON n.parent_node_id = s.node_id
+        WHERE n.document_key = ? AND n.source_type = ?
+      )
+      SELECT node_id AS nodeId FROM subtree
+    `).all(targetDocKey, targetSourceType, nodeId, targetDocKey, targetSourceType);
+    nodeIds = descendantRows.map((row) => row.nodeId).filter(Boolean);
+  } else {
+    return empty;
   }
 
-  // Fallback for legacy DBs or unlinked chunks using chunk_start..chunk_end or page_start..page_end.
-  if (chunkRows.length === 0) {
-    const chunkStart = targetNodeRow.chunk_start === null || targetNodeRow.chunk_start === undefined
-      ? null
-      : Number(targetNodeRow.chunk_start);
-    const chunkEnd = targetNodeRow.chunk_end === null || targetNodeRow.chunk_end === undefined
-      ? null
-      : Number(targetNodeRow.chunk_end);
-    const pageStart = targetNodeRow.page_start === null || targetNodeRow.page_start === undefined
-      ? null
-      : Number(targetNodeRow.page_start);
-    const pageEnd = targetNodeRow.page_end === null || targetNodeRow.page_end === undefined
-      ? null
-      : Number(targetNodeRow.page_end);
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  const hasNodeId = chunkColumns.has('node_id');
+  const selectChunks = `
+    SELECT
+      c.document_key AS documentKey,
+      c.source_type AS sourceType,
+      c.chunk_id AS chunkId,
+      c.chunk_index AS chunkIndex,
+      c.page_index AS pageIndex,
+      ${chunkColumns.has('block_id') ? 'c.block_id' : 'NULL'} AS blockId,
+      ${chunkColumns.has('section_id') ? 'c.section_id' : 'NULL'} AS sectionId,
+      ${chunkColumns.has('section_path') ? 'c.section_path' : 'NULL'} AS sectionPath,
+      ${hasNodeId ? 'c.node_id' : 'NULL'} AS nodeId,
+      c.text
+    FROM rag_chunks c
+  `;
+  const sourceFilter = 'c.document_key = ? AND c.source_type = ?';
+  const orderBy = 'ORDER BY c.chunk_index ASC, c.id ASC';
+  const idsJson = JSON.stringify(nodeIds);
+  /** @type {Array<Record<string, any>>} */
+  let chunkRows = [];
+  if (hasNodeId && nodeIds.length > 0) {
+    chunkRows = db.prepare(`
+      ${selectChunks}
+      WHERE ${sourceFilter} AND c.node_id IN (SELECT value FROM json_each(?))
+      ${orderBy}
+    `).all(targetDocKey, targetSourceType, idsJson);
+  }
 
-    if (chunkStart !== null && chunkEnd !== null && chunkEnd >= chunkStart) {
+  if (selectedRows) {
+    if (!chunkRows.length && selectedRows.some((row) => row.chunk_start != null && row.chunk_end != null)) {
+      // Parent ranges include all descendants. Subtract each immediate child's
+      // range, even for selected children, which contribute their own rows separately.
+      // Never use a page span or override an explicit link to an unselected node.
+      const unknownChildRange = 'chunk_count' in targetNodeRow ? 'COALESCE(child.chunk_count, 1) > 0' : '1';
       chunkRows = db.prepare(`
-        SELECT
-          document_key AS documentKey,
-          source_type AS sourceType,
-          chunk_id AS chunkId,
-          chunk_index AS chunkIndex,
-          page_index AS pageIndex,
-          block_id AS blockId,
-          ${selectSectionId}
-          ${selectSectionPath}
-          ${selectNodeId}
-          text
-        FROM rag_chunks
-        WHERE document_key = ?
-          AND source_type = ?
-          AND chunk_index BETWEEN ? AND ?
-        ORDER BY chunk_index ASC, id ASC
-      `).all(targetDocKey, targetSourceType, chunkStart, chunkEnd);
-    } else if (pageStart !== null && pageEnd !== null && pageEnd >= pageStart) {
+        ${selectChunks}
+        JOIN ${RAG_NODES_TABLE_NAME} n
+          ON n.document_key = c.document_key AND n.source_type = c.source_type
+          AND c.chunk_index BETWEEN n.chunk_start AND n.chunk_end
+        WHERE ${sourceFilter}
+          AND n.node_id IN (SELECT value FROM json_each(?))
+          ${hasNodeId ? "AND (c.node_id IS NULL OR c.node_id = '')" : ''}
+          AND NOT EXISTS (
+            SELECT 1 FROM ${RAG_NODES_TABLE_NAME} child
+            WHERE child.document_key = n.document_key AND child.source_type = n.source_type
+              AND child.parent_node_id = n.node_id
+              AND CASE WHEN child.chunk_start IS NULL OR child.chunk_end IS NULL OR child.chunk_end < child.chunk_start
+                THEN ${unknownChildRange}
+                ELSE c.chunk_index BETWEEN child.chunk_start AND child.chunk_end END
+          )
+        ${orderBy}
+      `).all(targetDocKey, targetSourceType, idsJson);
+    }
+    const seenChunkIds = new Set();
+    chunkRows = chunkRows.filter((row) => {
+      if (seenChunkIds.has(row.chunkId)) return false;
+      seenChunkIds.add(row.chunkId);
+      return true;
+    });
+  } else if (chunkRows.length === 0) {
+    // Preserve the legacy chunk/page fallback for whole subtrees only.
+    const { chunk_start: chunkStart, chunk_end: chunkEnd, page_start: pageStart, page_end: pageEnd } = targetNodeRow;
+    if (chunkStart != null && chunkEnd != null && Number(chunkEnd) >= Number(chunkStart)) {
       chunkRows = db.prepare(`
-        SELECT
-          document_key AS documentKey,
-          source_type AS sourceType,
-          chunk_id AS chunkId,
-          chunk_index AS chunkIndex,
-          page_index AS pageIndex,
-          block_id AS blockId,
-          ${selectSectionId}
-          ${selectSectionPath}
-          ${selectNodeId}
-          text
-        FROM rag_chunks
-        WHERE document_key = ?
-          AND source_type = ?
-          AND page_index BETWEEN ? AND ?
-        ORDER BY chunk_index ASC, id ASC
-      `).all(targetDocKey, targetSourceType, pageStart, pageEnd);
+        ${selectChunks}
+        WHERE ${sourceFilter} AND c.chunk_index BETWEEN ? AND ?
+        ${orderBy}
+      `).all(targetDocKey, targetSourceType, Number(chunkStart), Number(chunkEnd));
+    } else if (pageStart != null && pageEnd != null && Number(pageEnd) >= Number(pageStart)) {
+      chunkRows = db.prepare(`
+        ${selectChunks}
+        WHERE ${sourceFilter} AND c.page_index BETWEEN ? AND ?
+        ${orderBy}
+      `).all(targetDocKey, targetSourceType, Number(pageStart), Number(pageEnd));
     }
   }
 
@@ -3318,6 +3346,7 @@ function readDocumentSection(db, request = {}) {
     nextOffsetChunks,
     hasMore,
     truncated,
+    stoppedByTokenCap,
     estimatedTokens,
   };
 }
@@ -3449,6 +3478,7 @@ module.exports = {
   getChunkContext,
   getDocumentGeometryCacheStats,
   getDocumentOutlineTree,
+  getDocumentOverviewOutlinePreview,
   getDocumentStructureMeta,
   prepareRerankRetrievalCandidates,
   readDocumentPages,

@@ -24,7 +24,8 @@ const AI_REPAIR_BATCH_SIZE_MAX = 10_000;
 const AI_REPAIR_BATCH_SIZE_PRESETS = Object.freeze([20, 50, 100, 200, 0]);
 const OVERVIEW_CONCURRENCY_MIN = 1;
 const OVERVIEW_CONCURRENCY_DEFAULT = 3;
-const OVERVIEW_CONCURRENCY_MAX = 6;
+const OVERVIEW_CONCURRENCY_MAX = 32;
+const OVERVIEW_LOW_REASONING_DEFAULT = false;
 const DEFAULT_RAG_EMBEDDING_CONCURRENCY = 3;
 const MIN_RAG_EMBEDDING_CONCURRENCY = 1;
 const MAX_RAG_EMBEDDING_CONCURRENCY = 6;
@@ -117,6 +118,7 @@ const SETTING_KEYS = Object.freeze([
   'aiRepairBatchSize',
   'aiRepairLowReasoning',
   'overviewConcurrency',
+  'overviewLowReasoning',
   'noteCitationStyle',
   'notesVaultAutoSyncEnabled',
   'notesVaultAutoSyncIntervalMinutes',
@@ -229,6 +231,10 @@ function normalizeOverviewConcurrency(value) {
   );
 }
 
+function normalizeOverviewLowReasoning(value) {
+  return value === true ? true : OVERVIEW_LOW_REASONING_DEFAULT;
+}
+
 function normalizeRagEmbeddingConcurrency(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
     return DEFAULT_RAG_EMBEDDING_CONCURRENCY;
@@ -298,6 +304,11 @@ function normalizeKnownSettingsInPlace(target) {
   if (Object.prototype.hasOwnProperty.call(target, 'overviewConcurrency')) {
     target.overviewConcurrency = normalizeOverviewConcurrency(
       target.overviewConcurrency,
+    );
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'overviewLowReasoning')) {
+    target.overviewLowReasoning = normalizeOverviewLowReasoning(
+      target.overviewLowReasoning,
     );
   }
   if (Object.prototype.hasOwnProperty.call(target, 'ragEmbeddingConcurrency')) {
@@ -458,6 +469,7 @@ function buildPublicAppSettings(document) {
       ...baseSettings,
       aiRepairBatchSize: normalizeAiRepairBatchSize(baseSettings.aiRepairBatchSize),
       overviewConcurrency: normalizeOverviewConcurrency(baseSettings.overviewConcurrency),
+      overviewLowReasoning: normalizeOverviewLowReasoning(baseSettings.overviewLowReasoning),
       ragEmbeddingConcurrency: normalizeRagEmbeddingConcurrency(
         baseSettings.ragEmbeddingConcurrency,
       ),
@@ -541,6 +553,7 @@ module.exports = {
   OVERVIEW_CONCURRENCY_DEFAULT,
   OVERVIEW_CONCURRENCY_MAX,
   OVERVIEW_CONCURRENCY_MIN,
+  OVERVIEW_LOW_REASONING_DEFAULT,
   PDF_READING_APPEARANCES,
   RERANK_PROVIDERS,
   SECRET_KEYS,
@@ -555,6 +568,7 @@ module.exports = {
   normalizeAiRepairConcurrency,
   normalizeNoteCitationStyle,
   normalizeOverviewConcurrency,
+  normalizeOverviewLowReasoning,
   normalizeRagEmbeddingConcurrency,
   normalizeRerankProvider,
   normalizeRerankTopN,

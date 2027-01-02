@@ -8,7 +8,9 @@ import type {
   RagLongDocType,
   RagOverviewEstimate,
   RagOverviewExportNoteResult,
+  RagOverviewGranularity,
   RagOverviewProgressEvent,
+  RagRefreshDocumentStructureResult,
   RagSetLongDocOverrideResult,
   RerankProvider,
 } from '../types/reader';
@@ -808,6 +810,9 @@ export interface EstimateRagDocumentOverviewOptions {
   includeCompleted?: boolean;
   excludeRoles?: string[];
   excludedDocumentKeys?: string[];
+  sourceRevision?: number;
+  expectedSourceSignature?: string;
+  granularity?: RagOverviewGranularity;
 }
 
 export interface GenerateRagDocumentOverviewOptions {
@@ -820,10 +825,24 @@ export interface GenerateRagDocumentOverviewOptions {
   modelKey?: string | null;
   responseLanguage?: string | null;
   concurrency?: number;
+  overviewLowReasoning?: boolean;
   forceRegenerate?: boolean;
   excludeRoles?: string[];
   excludedDocumentKeys?: string[];
   timeoutMs?: number;
+  sourceRevision?: number;
+  expectedSourceSignature?: string;
+  expectedStructureFingerprint?: string;
+  granularity?: RagOverviewGranularity;
+}
+
+export interface RefreshRagDocumentStructureOptions {
+  documentKey: string;
+  sourceType?: string;
+  sourceRevision?: number;
+  expectedSourceSignature?: string;
+  expectedStructureFingerprint?: string;
+  docType?: RagLongDocType;
 }
 
 export interface GetRagDocumentOverviewOptions {
@@ -903,6 +922,19 @@ export async function generateRagDocumentOverview(
     );
   } catch (error) {
     throw new Error(toErrorMessage(error, '生成长文档导览失败'));
+  }
+}
+
+export async function refreshRagDocumentStructure(
+  options: RefreshRagDocumentStructureOptions,
+): Promise<RagRefreshDocumentStructureResult> {
+  try {
+    return await invoke<RagRefreshDocumentStructureResult>(
+      'rag_refresh_document_structure',
+      stripUndefinedFields(options),
+    );
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '刷新文档章节结构失败'));
   }
 }
 

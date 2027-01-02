@@ -303,19 +303,30 @@ function AssistantSidebar({
   const activeOverviewPreset =
     qaModelPresets.find((preset) => preset.id === selectedQaPresetId) ?? qaModelPresets[0] ?? null;
   const overviewDocumentKey = (currentPaperWorkspaceId ?? '').replace(/^native-library:/, '').trim();
-  const overviewLlmConfig = useMemo(
-    () =>
-      activeOverviewPreset
-        ? {
-            baseUrl: activeOverviewPreset.baseUrl,
-            apiKey: activeOverviewPreset.apiKey,
-            model: activeOverviewPreset.model,
-            apiMode: activeOverviewPreset.apiMode,
-            presetId: activeOverviewPreset.id,
-          }
-        : null,
-    [activeOverviewPreset],
-  );
+  const overviewLlmConfig = useMemo(() => {
+    if (!activeOverviewPreset) return null;
+    const resolvedReasoningEffort =
+      activeOverviewPreset.reasoningEffort !== undefined
+        ? activeOverviewPreset.reasoningEffort
+        : qaReasoningEffort && qaReasoningEffort !== 'auto'
+          ? qaReasoningEffort
+          : undefined;
+    return {
+      baseUrl: activeOverviewPreset.baseUrl,
+      apiKey: activeOverviewPreset.apiKey,
+      model: activeOverviewPreset.model,
+      apiMode: activeOverviewPreset.apiMode,
+      presetId: activeOverviewPreset.id,
+      ...(resolvedReasoningEffort !== undefined
+        ? { reasoningEffort: resolvedReasoningEffort }
+        : {}),
+      ...(typeof activeOverviewPreset.maxOutputTokens === 'number' &&
+      Number.isFinite(activeOverviewPreset.maxOutputTokens) &&
+      activeOverviewPreset.maxOutputTokens > 0
+        ? { maxOutputTokens: activeOverviewPreset.maxOutputTokens }
+        : {}),
+    };
+  }, [activeOverviewPreset, qaReasoningEffort]);
   const paneWidth = effectivePanel
     ? `var(--assistant-committed-width, ${panelWidth}px)`
     : 0;

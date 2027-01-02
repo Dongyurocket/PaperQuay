@@ -22,19 +22,39 @@ import {
   isDesktopBridgeAvailable,
   listenRagOverviewProgress,
   pauseRagDocumentOverview,
+  refreshRagDocumentStructure,
   setRagLongDocOverride,
 } from '../../services/desktop';
+import {
+  getOverviewConcurrencyPreference,
+  getOverviewLowReasoningPreference,
+  subscribeAppSettings,
+} from '../../app/settings/appSettingsCache';
+import {
+  OVERVIEW_CONCURRENCY_DEFAULT,
+  OVERVIEW_CONCURRENCY_MAX,
+  OVERVIEW_CONCURRENCY_MIN,
+  normalizeOverviewConcurrency,
+} from '../../shared/appSettingsContract.cjs';
 import type {
   RagDocumentOverviewPayload,
   RagLongDocType,
   RagOverviewChapterCard,
   RagOverviewEstimate,
   RagOverviewExportNoteResult,
+  RagOverviewGranularity,
   RagOverviewProgressEvent,
+  RagRefreshDocumentStructureResult,
   RagSetLongDocOverrideResult,
 } from '../../types/reader';
 import { cn } from '../../utils/cn';
 import { formatOutlineNodePageRange, resolveOutlineNodeDisplayPageRange } from './longDocQaHelpers';
+import {
+  formatOverviewErrorMessage,
+  getOverviewUnavailableMessage,
+  getOverviewUnavailableReason,
+  isOverviewEstimateUnavailable,
+} from './overviewErrorHelpers';
 
 export interface LongDocOverviewPanelApi {
   estimateOverview?: typeof estimateRagDocumentOverview;
@@ -44,11 +64,13 @@ export interface LongDocOverviewPanelApi {
   exportOverviewToNote?: typeof exportRagOverviewToNote;
   setLongDocOverride?: typeof setRagLongDocOverride;
   listenProgress?: typeof listenRagOverviewProgress;
+  refreshStructure?: typeof refreshRagDocumentStructure;
 }
 
 export interface LongDocOverviewPanelProps {
   documentKey: string;
   sourceRevision?: number;
+  expectedSourceSignature?: string;
   paperId?: string;
   paperTitle?: string;
   sourceType?: string;
@@ -80,7 +102,79 @@ const DOC_TYPE_OPTIONS: ReadonlyArray<{ value: RagLongDocType; zh: string; en: s
   { value: 'paper', zh: '学术论文 (Paper)', en: 'Research Paper' },
 ];
 
+const GRANULARITY_OPTIONS: ReadonlyArray<{
+  value: RagOverviewGranularity;
+  zh: string;
+  en: string;
+}> = [
+  { value: 'compact', zh: '精简', en: 'Compact' },
+  { value: 'standard', zh: '标准', en: 'Standard' },
+  { value: 'detailed', zh: '详尽', en: 'Detailed' },
+];
+
+const OVERVIEW_CONCURRENCY_TIER_OPTIONS = [
+  1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32,
+] as const;
+
 type LongDocModeOption = 'auto' | 'on' | 'off';
+
+function buildOverviewConcurrencyOptions(currentValue: number): number[] {
+  const options = new Set<number>(OVERVIEW_CONCURRENCY_TIER_OPTIONS);
+  if (
+    Number.isInteger(currentValue) &&
+    currentValue >= OVERVIEW_CONCURRENCY_MIN &&
+    currentValue <= OVERVIEW_CONCURRENCY_MAX
+  ) {
+    options.add(currentValue);
+  }
+  return Array.from(options).sort((left, right) => left - right);
+}
+
+function formatStructureRefreshNotice(
+  result: RagRefreshDocumentStructureResult | null | undefined,
+  l: (zh: string, en: string) => string,
+): string {
+  const status = typeof result?.status === 'string' ? result.status.trim() : '';
+  const nodeCount = Math.max(0, Math.round(Number(result?.nodeCount) || 0));
+  const preservedCount = Math.max(0, Math.round(Number(result?.preservedSummaryCount) || 0));
+
+  if (status === 'refreshed' || status === 'written') {
+    const preservedZh = preservedCount > 0 ? `，保留 ${preservedCount} 条未变摘要` : '';
+    const preservedEn = preservedCount > 0 ? `, preserved ${preservedCount} unchanged summaries` : '';
+    return l(
+      `已刷新章节划分：共 ${nodeCount} 个节点${preservedZh}（零 Embedding）。`,
+      `Chapter structure refreshed: ${nodeCount} nodes${preservedEn} (zero embedding).`,
+    );
+  }
+  if (status === 'preserved_native_outline' || result?.reason === 'pdf_outline_protected') {
+    return l(
+      `已保留原生 PDF 目录（${nodeCount} 个节点），未用分块降级；可通过粒度切换调整章节卡片划分。`,
+      `Preserved native PDF outline (${nodeCount} nodes) without downgrading; adjust granularity to tune card grouping.`,
+    );
+  }
+  if (status === 'unchanged') {
+    return l(
+      `章节结构已为最新（${nodeCount} 个节点），已有摘要已完整保留。`,
+      `Chapter structure is already up to date (${nodeCount} nodes); existing summaries preserved.`,
+    );
+  }
+  if (status === 'stale') {
+    return l(
+      '文献来源或章节结构已更新，正在按最新状态重新估算。',
+      'Document source or structure changed; re-estimating with latest state.',
+    );
+  }
+  if (status === 'no_chunks') {
+    return l(
+      '当前本地索引暂无可用正文分块，无法刷新章节划分。',
+      'No usable text chunks were found in the local index to refresh chapter structure.',
+    );
+  }
+  if (status === 'blocked') {
+    return getOverviewUnavailableMessage(result?.reason ?? 'no_eligible_nodes', 0, l);
+  }
+  return l('章节结构检查已完成，正在重新估算。', 'Chapter structure check completed; re-estimating.');
+}
 
 function overrideToModeOption(value: boolean | null | undefined): LongDocModeOption {
   if (value === true) return 'on';
@@ -112,6 +206,7 @@ function formatTokenCount(count: number | undefined): string {
 export function LongDocOverviewPanel({
   documentKey,
   sourceRevision,
+  expectedSourceSignature,
   paperId,
   paperTitle,
   sourceType,
@@ -142,9 +237,19 @@ export function LongDocOverviewPanel({
   const exportNoteFn = api?.exportOverviewToNote ?? exportRagOverviewToNote;
   const setOverrideFn = api?.setLongDocOverride ?? setRagLongDocOverride;
   const listenProgressFn = api?.listenProgress ?? listenRagOverviewProgress;
+  const refreshStructureFn = api?.refreshStructure ?? refreshRagDocumentStructure;
 
   const [docType, setDocType] = useState<RagLongDocType>(
     initialOverview?.docType ?? defaultDocType,
+  );
+  const [granularity, setGranularity] = useState<RagOverviewGranularity>(
+    initialOverview?.granularity ?? 'standard',
+  );
+  const [selectedConcurrency, setSelectedConcurrency] = useState<number>(() =>
+    getOverviewConcurrencyPreference(),
+  );
+  const [selectedLowReasoning, setSelectedLowReasoning] = useState<boolean>(() =>
+    getOverviewLowReasoningPreference(),
   );
   const [longDocMode, setLongDocMode] = useState<LongDocModeOption>(
     overrideToModeOption(initialLongDocOverride),
@@ -157,6 +262,9 @@ export function LongDocOverviewPanel({
   const [loadingPersisted, setLoadingPersisted] = useState(false);
   const [estimate, setEstimate] = useState<RagOverviewEstimate | null>(null);
   const [estimating, setEstimating] = useState(false);
+  const [refreshingStructure, setRefreshingStructure] = useState(false);
+  const [structureRefreshNotice, setStructureRefreshNotice] = useState('');
+  const [plannedChaptersExpanded, setPlannedChaptersExpanded] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [pausing, setPausing] = useState(false);
   const [progress, setProgress] = useState<RagOverviewProgressEvent | null>(null);
@@ -170,12 +278,17 @@ export function LongDocOverviewPanel({
   );
 
   const activeRequestIdRef = useRef<string | null>(null);
+  const estimateRequestSeqRef = useRef(0);
+  const concurrencyTouchedRef = useRef(false);
+  const lowReasoningTouchedRef = useRef(false);
   const mountedRef = useRef(true);
   const getOverviewFnRef = useRef(getOverviewFn);
   getOverviewFnRef.current = getOverviewFn;
   const loadedPersistedKeyRef = useRef<string | null>(null);
-  const docIdentity = `${documentKey}::${sourceRevision ?? 0}`;
+  const docIdentity = `${documentKey}::${sourceRevision === undefined ? 'none' : String(sourceRevision)}`;
   const docIdentityRef = useRef(docIdentity);
+  const estimateScopeKey = `${docIdentity}::${sourceType ?? ''}::${modelKey ?? ''}`;
+  const estimateScopeKeyRef = useRef(estimateScopeKey);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -184,21 +297,42 @@ export function LongDocOverviewPanel({
     };
   }, []);
 
+  useEffect(() => {
+    return subscribeAppSettings(() => {
+      if (!concurrencyTouchedRef.current) {
+        setSelectedConcurrency(getOverviewConcurrencyPreference());
+      }
+      if (!lowReasoningTouchedRef.current) {
+        setSelectedLowReasoning(getOverviewLowReasoningPreference());
+      }
+    });
+  }, []);
+
   // Defense-in-depth reset when documentKey or sourceRevision changes without unmounting.
   useEffect(() => {
     if (docIdentityRef.current === docIdentity) {
       return;
     }
     docIdentityRef.current = docIdentity;
+    estimateScopeKeyRef.current = estimateScopeKey;
     activeRequestIdRef.current = null;
     loadedPersistedKeyRef.current = null;
+    estimateRequestSeqRef.current += 1;
+    concurrencyTouchedRef.current = false;
+    lowReasoningTouchedRef.current = false;
     setDocType(initialOverview?.docType ?? defaultDocType);
+    setGranularity(initialOverview?.granularity ?? 'standard');
+    setSelectedConcurrency(getOverviewConcurrencyPreference());
+    setSelectedLowReasoning(getOverviewLowReasoningPreference());
     setLongDocMode(overrideToModeOption(initialLongDocOverride));
     setOverrideSaving(false);
     setOverviewData(initialOverview ?? null);
     setLoadingPersisted(false);
     setEstimate(null);
     setEstimating(false);
+    setRefreshingStructure(false);
+    setStructureRefreshNotice('');
+    setPlannedChaptersExpanded(false);
     setGenerating(false);
     setPausing(false);
     setProgress(null);
@@ -206,7 +340,20 @@ export function LongDocOverviewPanel({
     setExportedNoteResult(null);
     setErrorMessage('');
     setExpandedChapterIds(new Set());
-  }, [defaultDocType, docIdentity, initialLongDocOverride, initialOverview]);
+  }, [defaultDocType, docIdentity, estimateScopeKey, initialLongDocOverride, initialOverview]);
+
+  // Clear stale estimate whenever sourceType, modelKey, sourceRevision, or documentKey changes (never auto-triggers estimate/LLM).
+  useEffect(() => {
+    if (estimateScopeKeyRef.current === estimateScopeKey) {
+      return;
+    }
+    estimateScopeKeyRef.current = estimateScopeKey;
+    estimateRequestSeqRef.current += 1;
+    setEstimate(null);
+    setEstimating(false);
+    setPlannedChaptersExpanded(false);
+    setStructureRefreshNotice('');
+  }, [estimateScopeKey]);
 
   const hasCustomGetOverview = Boolean(api?.getOverview);
 
@@ -234,6 +381,9 @@ export function LongDocOverviewPanel({
         if (persisted.docType) {
           setDocType(persisted.docType);
         }
+        if (persisted.granularity) {
+          setGranularity(persisted.granularity);
+        }
       })
       .catch(() => {
         // Silent fallback when document has not been indexed yet.
@@ -244,7 +394,7 @@ export function LongDocOverviewPanel({
   }, [docIdentity, documentKey, hasCustomGetOverview, initialOverview, loadPersistedOnMount, sourceType]);
 
   const handleLoadPersistedOverview = useCallback(async () => {
-    if (!documentKey || loadingPersisted) return;
+    if (!documentKey || loadingPersisted || refreshingStructure) return;
     const expectedIdentity = docIdentity;
     setLoadingPersisted(true);
     setErrorMessage('');
@@ -255,69 +405,265 @@ export function LongDocOverviewPanel({
       if (persisted.docType) {
         setDocType(persisted.docType);
       }
+      if (persisted.granularity) {
+        setGranularity(persisted.granularity);
+      }
     } catch (err) {
       if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
       setErrorMessage(
-        err instanceof Error
-          ? err.message
-          : l('读取已保存导览失败', 'Failed to load saved guide'),
+        formatOverviewErrorMessage(
+          err,
+          l,
+          l('读取已保存导览失败', 'Failed to load saved guide'),
+        ),
       );
     } finally {
       if (mountedRef.current && docIdentityRef.current === expectedIdentity) setLoadingPersisted(false);
     }
-  }, [docIdentity, documentKey, l, loadingPersisted, sourceType]);
+  }, [docIdentity, documentKey, l, loadingPersisted, refreshingStructure, sourceType]);
 
   const handleRequestEstimate = useCallback(
-    async (nextDocType: RagLongDocType = docType) => {
+    async (
+      nextDocType: RagLongDocType = docType,
+      nextGranularity: RagOverviewGranularity = granularity,
+      options: { preserveRefreshNotice?: boolean } = {},
+    ) => {
       if (!documentKey) return;
       const expectedIdentity = docIdentity;
+      const expectedScopeKey = estimateScopeKey;
+      const seq = ++estimateRequestSeqRef.current;
       setEstimating(true);
       setErrorMessage('');
+      if (!options.preserveRefreshNotice) {
+        setStructureRefreshNotice('');
+      }
       try {
         const result = await estimateFn({
           documentKey,
           sourceType,
           docType: nextDocType,
           modelKey,
+          granularity: nextGranularity,
+          ...(typeof sourceRevision === 'number' && Number.isFinite(sourceRevision)
+            ? { sourceRevision }
+            : {}),
+          ...(expectedSourceSignature ? { expectedSourceSignature } : {}),
         });
-        if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
+        if (
+          !mountedRef.current ||
+          docIdentityRef.current !== expectedIdentity ||
+          estimateScopeKeyRef.current !== expectedScopeKey ||
+          estimateRequestSeqRef.current !== seq
+        ) {
+          return;
+        }
         setEstimate(result);
         if (result.docType) {
           setDocType(result.docType);
         }
+        if (result.granularity) {
+          setGranularity(result.granularity);
+        }
       } catch (err) {
-        if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
+        if (
+          !mountedRef.current ||
+          docIdentityRef.current !== expectedIdentity ||
+          estimateScopeKeyRef.current !== expectedScopeKey ||
+          estimateRequestSeqRef.current !== seq
+        ) {
+          return;
+        }
+        setEstimate(null);
+        setPlannedChaptersExpanded(false);
         setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : l('估算长文档导览开销失败', 'Failed to estimate overview cost'),
+          formatOverviewErrorMessage(
+            err,
+            l,
+            l('估算长文档导览开销失败', 'Failed to estimate overview cost'),
+          ),
         );
       } finally {
-        if (mountedRef.current && docIdentityRef.current === expectedIdentity) setEstimating(false);
+        if (
+          mountedRef.current &&
+          docIdentityRef.current === expectedIdentity &&
+          estimateScopeKeyRef.current === expectedScopeKey &&
+          estimateRequestSeqRef.current === seq
+        ) {
+          setEstimating(false);
+        }
       }
     },
-    [docIdentity, docType, documentKey, estimateFn, l, modelKey, sourceType],
+    [
+      docIdentity,
+      docType,
+      documentKey,
+      estimateFn,
+      estimateScopeKey,
+      expectedSourceSignature,
+      granularity,
+      l,
+      modelKey,
+      sourceRevision,
+      sourceType,
+    ],
   );
 
   const handleDocTypeChange = useCallback(
     (nextDocType: RagLongDocType) => {
       setDocType(nextDocType);
       if (estimate) {
-        void handleRequestEstimate(nextDocType);
+        void handleRequestEstimate(nextDocType, granularity);
       }
     },
-    [estimate, handleRequestEstimate],
+    [estimate, granularity, handleRequestEstimate],
   );
 
+  const handleGranularityChange = useCallback(
+    (nextGranularity: RagOverviewGranularity) => {
+      if (nextGranularity === granularity) return;
+      setGranularity(nextGranularity);
+      setPlannedChaptersExpanded(false);
+      void handleRequestEstimate(docType, nextGranularity);
+    },
+    [docType, granularity, handleRequestEstimate],
+  );
+
+  const handleCancelEstimate = useCallback(() => {
+    estimateRequestSeqRef.current += 1;
+    setEstimate(null);
+    setEstimating(false);
+    setPlannedChaptersExpanded(false);
+    setStructureRefreshNotice('');
+  }, []);
+
+  const handleRefreshStructure = useCallback(async () => {
+    if (!documentKey || generating || estimating || refreshingStructure) return;
+    const expectedIdentity = docIdentity;
+    const expectedScopeKey = estimateScopeKey;
+    const refreshSeq = ++estimateRequestSeqRef.current;
+    const activeEstimate = estimate;
+    const resolvedSourceRevision =
+      typeof activeEstimate?.sourceRevision === 'number' &&
+      Number.isFinite(activeEstimate.sourceRevision)
+        ? activeEstimate.sourceRevision
+        : typeof sourceRevision === 'number' && Number.isFinite(sourceRevision)
+          ? sourceRevision
+          : undefined;
+    const resolvedSourceSignature =
+      typeof activeEstimate?.sourceSignature === 'string' && activeEstimate.sourceSignature.trim()
+        ? activeEstimate.sourceSignature.trim()
+        : typeof expectedSourceSignature === 'string' && expectedSourceSignature.trim()
+          ? expectedSourceSignature.trim()
+          : undefined;
+    const resolvedStructureFingerprint =
+      typeof activeEstimate?.structureFingerprint === 'string' &&
+      activeEstimate.structureFingerprint.trim()
+        ? activeEstimate.structureFingerprint.trim()
+        : undefined;
+
+    setRefreshingStructure(true);
+    setErrorMessage('');
+    setStructureRefreshNotice('');
+    let shouldReestimate = false;
+    try {
+      const result = await refreshStructureFn({
+        documentKey,
+        sourceType,
+        docType,
+        ...(resolvedSourceRevision !== undefined ? { sourceRevision: resolvedSourceRevision } : {}),
+        ...(resolvedSourceSignature ? { expectedSourceSignature: resolvedSourceSignature } : {}),
+        ...(resolvedStructureFingerprint
+          ? { expectedStructureFingerprint: resolvedStructureFingerprint }
+          : {}),
+      });
+      if (
+        !mountedRef.current ||
+        docIdentityRef.current !== expectedIdentity ||
+        estimateScopeKeyRef.current !== expectedScopeKey
+      ) {
+        return;
+      }
+      setEstimate(null);
+      setPlannedChaptersExpanded(false);
+      setStructureRefreshNotice(formatStructureRefreshNotice(result, l));
+      shouldReestimate = estimateRequestSeqRef.current === refreshSeq;
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        docIdentityRef.current !== expectedIdentity ||
+        estimateScopeKeyRef.current !== expectedScopeKey
+      ) {
+        return;
+      }
+      setErrorMessage(
+        formatOverviewErrorMessage(
+          err,
+          l,
+          l('刷新章节划分失败', 'Failed to refresh chapter structure'),
+        ),
+      );
+    } finally {
+      if (mountedRef.current && docIdentityRef.current === expectedIdentity) {
+        setRefreshingStructure(false);
+      }
+    }
+
+    if (
+      shouldReestimate &&
+      mountedRef.current &&
+      docIdentityRef.current === expectedIdentity &&
+      estimateScopeKeyRef.current === expectedScopeKey
+    ) {
+      await handleRequestEstimate(docType, granularity, { preserveRefreshNotice: true });
+    }
+  }, [
+    docIdentity,
+    docType,
+    documentKey,
+    estimate,
+    estimateScopeKey,
+    estimating,
+    expectedSourceSignature,
+    generating,
+    granularity,
+    handleRequestEstimate,
+    l,
+    refreshStructureFn,
+    refreshingStructure,
+    sourceRevision,
+    sourceType,
+  ]);
+
   const runGeneration = useCallback(
-    async (options: { forceRegenerate?: boolean } = {}) => {
-      if (!documentKey || generating) return;
+    async (options: { forceRegenerate?: boolean; resumePaused?: boolean } = {}) => {
+      if (!documentKey || generating || refreshingStructure) return;
+      if (!options.resumePaused && (estimating || (estimate && isOverviewEstimateUnavailable(estimate)))) {
+        return;
+      }
       const expectedIdentity = docIdentity;
       const requestId = createOverviewRequestId();
+      const resolvedSourceRevision =
+        typeof estimate?.sourceRevision === 'number' && Number.isFinite(estimate.sourceRevision)
+          ? estimate.sourceRevision
+          : typeof sourceRevision === 'number' && Number.isFinite(sourceRevision)
+            ? sourceRevision
+            : undefined;
+      const resolvedExpectedSourceSignature =
+        typeof estimate?.sourceSignature === 'string' && estimate.sourceSignature.trim()
+          ? estimate.sourceSignature.trim()
+          : typeof expectedSourceSignature === 'string' && expectedSourceSignature.trim()
+            ? expectedSourceSignature.trim()
+            : undefined;
+      const resolvedExpectedStructureFingerprint =
+        typeof estimate?.structureFingerprint === 'string' && estimate.structureFingerprint.trim()
+          ? estimate.structureFingerprint.trim()
+          : undefined;
+
       activeRequestIdRef.current = requestId;
       setGenerating(true);
       setPausing(false);
       setErrorMessage('');
+      setStructureRefreshNotice('');
       setProgress(null);
 
       let unlisten: (() => void) | null = null;
@@ -339,16 +685,35 @@ export function LongDocOverviewPanel({
           modelKey,
           responseLanguage: resolvedLocale === 'en-US' ? 'English' : 'Simplified Chinese',
           forceRegenerate: options.forceRegenerate === true,
+          granularity,
+          concurrency: selectedConcurrency,
+          overviewLowReasoning: selectedLowReasoning,
+          ...(resolvedSourceRevision !== undefined ? { sourceRevision: resolvedSourceRevision } : {}),
+          ...(resolvedExpectedSourceSignature
+            ? { expectedSourceSignature: resolvedExpectedSourceSignature }
+            : {}),
+          ...(resolvedExpectedStructureFingerprint
+            ? { expectedStructureFingerprint: resolvedExpectedStructureFingerprint }
+            : {}),
         });
         if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
         setOverviewData(result);
+        if (result.docType) {
+          setDocType(result.docType);
+        }
+        if (result.granularity) {
+          setGranularity(result.granularity);
+        }
         setEstimate(null);
+        setPlannedChaptersExpanded(false);
       } catch (err) {
         if (!mountedRef.current || docIdentityRef.current !== expectedIdentity) return;
         setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : l('生成长文档导览失败', 'Failed to generate long-document guide'),
+          formatOverviewErrorMessage(
+            err,
+            l,
+            l('生成长文档导览失败', 'Failed to generate long-document guide'),
+          ),
         );
       } finally {
         unlisten?.();
@@ -365,14 +730,22 @@ export function LongDocOverviewPanel({
       docIdentity,
       docType,
       documentKey,
+      estimate,
+      estimating,
+      expectedSourceSignature,
       generateFn,
       generating,
+      granularity,
       l,
       listenProgressFn,
       llmConfig,
       modelKey,
       paperTitle,
+      refreshingStructure,
       resolvedLocale,
+      selectedConcurrency,
+      selectedLowReasoning,
+      sourceRevision,
       sourceType,
     ],
   );
@@ -386,7 +759,7 @@ export function LongDocOverviewPanel({
     } catch (err) {
       if (mountedRef.current) {
         setErrorMessage(
-          err instanceof Error ? err.message : l('暂停生成失败', 'Failed to pause generation'),
+          formatOverviewErrorMessage(err, l, l('暂停生成失败', 'Failed to pause generation')),
         );
       }
     } finally {
@@ -412,9 +785,11 @@ export function LongDocOverviewPanel({
     } catch (err) {
       if (!mountedRef.current) return;
       setErrorMessage(
-        err instanceof Error
-          ? err.message
-          : l('导出带锚点笔记失败', 'Failed to export anchored note'),
+        formatOverviewErrorMessage(
+          err,
+          l,
+          l('导出带锚点笔记失败', 'Failed to export anchored note'),
+        ),
       );
     } finally {
       if (mountedRef.current) setExportingNote(false);
@@ -451,9 +826,11 @@ export function LongDocOverviewPanel({
         if (!mountedRef.current) return;
         setLongDocMode(previousMode);
         setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : l('切换长文档模式失败', 'Failed to update long-document mode'),
+          formatOverviewErrorMessage(
+            err,
+            l,
+            l('切换长文档模式失败', 'Failed to update long-document mode'),
+          ),
         );
       } finally {
         if (mountedRef.current) setOverrideSaving(false);
@@ -488,6 +865,27 @@ export function LongDocOverviewPanel({
     }
     return [];
   }, [overviewData]);
+
+  const concurrencyOptions = useMemo(
+    () => buildOverviewConcurrencyOptions(selectedConcurrency),
+    [selectedConcurrency],
+  );
+  const estimateUnavailable = isOverviewEstimateUnavailable(estimate);
+  const unavailableReason = getOverviewUnavailableReason(estimate);
+  const plannedChapters = useMemo(
+    () => (Array.isArray(estimate?.plannedChapters) ? estimate.plannedChapters : []),
+    [estimate],
+  );
+  const filteredContentCount = Math.max(0, Number(estimate?.filteredContentCount) || 0);
+  const excludedNoiseNodeCount = Math.max(0, Number(estimate?.excludedNoiseNodeCount) || 0);
+  const showFilteredBadge =
+    Boolean(estimate) &&
+    estimate?.excluded !== true &&
+    (filteredContentCount > 0 || excludedNoiseNodeCount > 0);
+  const hasTelemetry =
+    typeof progress?.effectiveConcurrency === 'number' ||
+    typeof progress?.inFlight === 'number' ||
+    progress?.rateLimited === true;
 
   const isPaused =
     !generating &&
@@ -574,13 +972,23 @@ export function LongDocOverviewPanel({
         </div>
       ) : null}
 
+      {structureRefreshNotice ? (
+        <div
+          role="status"
+          data-testid="long-doc-structure-refresh-status"
+          className="rounded-lg border border-[var(--pq-border)] bg-[var(--pq-info-bg)] px-3 py-2 text-[11px] leading-4 text-[var(--pq-info)]"
+        >
+          {structureRefreshNotice}
+        </div>
+      ) : null}
+
       {/* Step 1 Trigger (never auto-runs on document open) */}
       {!generating && !estimate ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button
             data-testid="long-doc-overview-start-btn"
-            disabled={estimating || !documentKey}
-            onClick={() => void handleRequestEstimate(docType)}
+            disabled={estimating || refreshingStructure || !documentKey}
+            onClick={() => void handleRequestEstimate(docType, granularity)}
             variant="primary" className="inline-flex items-center rounded-lg font-medium disabled:opacity-50"
           >
             {estimating ? (
@@ -600,7 +1008,7 @@ export function LongDocOverviewPanel({
           {!hasPersistedOverview ? (
             <Button
               data-testid="long-doc-overview-load-btn"
-              disabled={loadingPersisted || !documentKey}
+              disabled={loadingPersisted || refreshingStructure || !documentKey}
               onClick={() => void handleLoadPersistedOverview()}
               className="inline-flex items-center rounded-lg font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
             >
@@ -616,7 +1024,7 @@ export function LongDocOverviewPanel({
           {hasPersistedOverview ? (
             <Button
               data-testid="long-doc-overview-force-regenerate-btn"
-              disabled={!aiConfigured || estimating || !documentKey}
+              disabled={!aiConfigured || estimating || refreshingStructure || !documentKey || estimateUnavailable}
               onClick={() => void runGeneration({ forceRegenerate: true })}
               className="inline-flex items-center rounded-lg font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
             >
@@ -628,8 +1036,8 @@ export function LongDocOverviewPanel({
           {isPaused ? (
             <Button
               data-testid="long-doc-overview-resume-btn"
-              disabled={!aiConfigured}
-              onClick={() => void runGeneration({ forceRegenerate: false })}
+              disabled={!aiConfigured || refreshingStructure}
+              onClick={() => void runGeneration({ forceRegenerate: false, resumePaused: true })}
               className="inline-flex items-center rounded-lg font-medium text-[var(--pq-accent)]"
             >
               <Play className="h-3.5 w-3.5" />
@@ -657,6 +1065,7 @@ export function LongDocOverviewPanel({
                 data-testid="long-doc-type-select"
                 aria-label={l('文档类型', 'Document type')}
                 value={docType}
+                disabled={refreshingStructure}
                 onChange={(event) => handleDocTypeChange(event.target.value as RagLongDocType)}
                 className="pq-input h-7 rounded-lg px-2 text-xs text-[var(--pq-text)]"
               >
@@ -669,11 +1078,70 @@ export function LongDocOverviewPanel({
             </label>
           </div>
 
-          {estimate.excluded ? (
-            <div className="rounded-lg bg-[var(--pq-warning-bg)] px-2.5 py-2 text-xs text-[var(--pq-warning)]">
-              {l(
-                '当前文献已暂停检索。恢复本地知识库检索后即可生成导览。',
-                'Resume local knowledge base retrieval for this paper to generate its guide.',
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-[var(--pq-text-muted)]">
+                {l('章节粒度', 'Granularity')}
+              </span>
+              <div
+                data-testid="long-doc-granularity-select"
+                role="radiogroup"
+                aria-label={l('章节划分粒度', 'Chapter granularity')}
+                className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-0.5"
+              >
+                {GRANULARITY_OPTIONS.map((option) => {
+                  const checked = granularity === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={checked}
+                      data-testid={`long-doc-granularity-${option.value}`}
+                      disabled={generating || refreshingStructure}
+                      onClick={() => handleGranularityChange(option.value)}
+                      className={cn(
+                        'rounded-md px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-50',
+                        checked
+                          ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]'
+                          : 'text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
+                      )}
+                    >
+                      {l(option.zh, option.en)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <Button
+              data-testid="long-doc-refresh-structure-btn"
+              size="sm"
+              disabled={generating || estimating || refreshingStructure || !documentKey}
+              onClick={() => void handleRefreshStructure()}
+              className="inline-flex items-center rounded-lg font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
+            >
+              {refreshingStructure ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {l('刷新章节划分（零 Embedding）', 'Refresh Chapter Structure (Zero Embedding)')}
+              </span>
+            </Button>
+          </div>
+
+          {estimateUnavailable ? (
+            <div
+              role="status"
+              data-testid="long-doc-overview-unavailable-notice"
+              className="rounded-lg bg-[var(--pq-warning-bg)] px-2.5 py-2 text-xs leading-5 text-[var(--pq-warning)]"
+            >
+              {getOverviewUnavailableMessage(
+                unavailableReason,
+                estimate.excludedNoiseNodeCount ?? 0,
+                l,
               )}
             </div>
           ) : (
@@ -705,7 +1173,41 @@ export function LongDocOverviewPanel({
             </div>
           )}
 
-          {estimate.alreadyReady ? (
+          {estimate.truncated === true ? (
+            <div
+              data-testid="long-doc-overview-truncated-notice"
+              className="rounded-lg bg-[var(--pq-info-bg)] px-2.5 py-1.5 text-[11px] leading-4 text-[var(--pq-info)]"
+            >
+              {l(
+                '目录大纲节点已达 5,000 上限，当前费用与章节预估仅覆盖已纳入节点。',
+                'Outline nodes reached the 5,000 cap; cost and chapter estimates cover only included nodes.',
+              )}
+            </div>
+          ) : null}
+
+          {showFilteredBadge ? (
+            <div
+              data-testid="long-doc-overview-filtered-badge"
+              className="rounded-lg border border-[var(--pq-border-soft)] bg-[var(--pq-surface-1)] px-2.5 py-1.5 text-[11px] leading-4 text-[var(--pq-text-muted)]"
+            >
+              {filteredContentCount > 0 && excludedNoiseNodeCount > 0
+                ? l(
+                    `已自动跳过 ${filteredContentCount} 个致谢/声明等非核心节与 ${excludedNoiseNodeCount} 个参考文献/索引噪声节点；切换至「详尽」可保留非核心节。`,
+                    `Skipped ${filteredContentCount} boilerplate and ${excludedNoiseNodeCount} reference/noise sections; switch to "Detailed" to keep boilerplate sections.`,
+                  )
+                : filteredContentCount > 0
+                  ? l(
+                      `已自动跳过 ${filteredContentCount} 个致谢/基金/声明等非核心节；切换至「详尽」可保留。`,
+                      `Skipped ${filteredContentCount} boilerplate sections; switch to "Detailed" to keep boilerplate sections.`,
+                    )
+                  : l(
+                      `已自动过滤 ${excludedNoiseNodeCount} 个参考文献/索引噪声节点；切换至「详尽」可保留非核心样板节。`,
+                      `Filtered ${excludedNoiseNodeCount} reference/index noise sections; switch to "Detailed" to keep boilerplate sections.`,
+                    )}
+            </div>
+          ) : null}
+
+          {!estimateUnavailable && estimate.alreadyReady ? (
             <div className="text-[11px] text-[var(--pq-success)]">
               {l(
                 '所有节点摘要与导览均已就绪；确认后可直接复用或选择强制重新生成。',
@@ -714,10 +1216,132 @@ export function LongDocOverviewPanel({
             </div>
           ) : null}
 
+          {plannedChapters.length > 0 ? (
+            <div className="overflow-hidden rounded-lg border border-[var(--pq-border-soft)] bg-[var(--pq-surface-1)]">
+              <button
+                type="button"
+                data-testid="long-doc-planned-chapters-toggle"
+                aria-expanded={plannedChaptersExpanded}
+                onClick={() => setPlannedChaptersExpanded((open) => !open)}
+                className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-[11px] font-medium text-[var(--pq-text)] transition hover:bg-[var(--pq-hover)]"
+              >
+                {plannedChaptersExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--pq-text-faint)]" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--pq-text-faint)]" />
+                )}
+                <span>
+                  {l(
+                    `查看将生成的章节划分（${plannedChapters.length} 章）`,
+                    `Preview planned chapters (${plannedChapters.length})`,
+                  )}
+                </span>
+              </button>
+              {plannedChaptersExpanded ? (
+                <ul
+                  data-testid="long-doc-planned-chapters-list"
+                  className="max-h-56 space-y-1 overflow-y-auto border-t border-[var(--pq-border-soft)] px-2.5 py-2 text-[11px]"
+                >
+                  {plannedChapters.map((chapter, index) => {
+                    const chapterPageRange =
+                      chapter.pageRange ||
+                      formatOutlineNodePageRange({
+                        pageStart: chapter.pageStart ?? null,
+                        pageEnd: chapter.pageEnd ?? null,
+                        pageNumber: chapter.pageNumber ?? null,
+                      });
+                    const subSectionCount = Math.max(0, Number(chapter.subSectionCount) || 0);
+                    const absorbedCount = Math.max(0, Number(chapter.absorbedCount) || 0);
+                    return (
+                      <li
+                        key={`${chapter.nodeId}-${index}`}
+                        className="flex flex-wrap items-center justify-between gap-1.5 rounded-md bg-[var(--pq-surface-2)] px-2 py-1"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-medium text-[var(--pq-text)]">
+                          {chapter.title}
+                        </span>
+                        <div className="flex shrink-0 flex-wrap items-center gap-1 text-[11px] tabular-nums text-[var(--pq-text-muted)]">
+                          {chapterPageRange ? (
+                            <span className="rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-1.5 py-0.5">
+                              {chapterPageRange}
+                            </span>
+                          ) : null}
+                          {typeof chapter.tokenEstimate === 'number' ? (
+                            <span className="text-[var(--pq-text-faint)]">
+                              ~{formatTokenCount(chapter.tokenEstimate)} tok
+                            </span>
+                          ) : null}
+                          {subSectionCount > 0 ? (
+                            <span className="rounded-full bg-[var(--pq-accent-soft)] px-1.5 py-0.5 text-[var(--pq-accent)]">
+                              {l(`${subSectionCount} 子节`, `${subSectionCount} sub`)}
+                            </span>
+                          ) : null}
+                          {absorbedCount > 0 ? (
+                            <span className="rounded-full bg-[var(--pq-surface-3)] px-1.5 py-0.5 text-[var(--pq-text-muted)]">
+                              {l(`合并 ${absorbedCount}`, `merged ${absorbedCount}`)}
+                            </span>
+                          ) : null}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--pq-border-soft)] bg-[var(--pq-surface-1)] px-2.5 py-1.5">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--pq-text-muted)]">
+              <span>{l('本次并发', 'Concurrency')}</span>
+              <select
+                data-testid="long-doc-concurrency-select"
+                aria-label={l('本次生成并发数', 'Per-run concurrency')}
+                value={String(selectedConcurrency)}
+                disabled={generating || refreshingStructure}
+                onChange={(event) => {
+                  concurrencyTouchedRef.current = true;
+                  setSelectedConcurrency(normalizeOverviewConcurrency(Number(event.target.value)));
+                }}
+                className="pq-input h-7 rounded-lg px-2 text-xs text-[var(--pq-text)]"
+              >
+                {concurrencyOptions.map((count) => (
+                  <option key={count} value={count}>
+                    {count === 1
+                      ? l('1（串行）', '1 (Serial)')
+                      : count === OVERVIEW_CONCURRENCY_DEFAULT
+                        ? l(`${count}（默认）`, `${count} (Default)`)
+                        : String(count)}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label
+              title={l(
+                '仅对已知支持的推理模型降低思考强度以加快章节摘要，不影响非推理网关。',
+                'Lowers reasoning effort only on supported reasoning models without affecting non-reasoning gateways.',
+              )}
+              className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--pq-text-muted)]"
+            >
+              <input
+                type="checkbox"
+                data-testid="long-doc-low-reasoning-toggle"
+                checked={selectedLowReasoning}
+                disabled={generating || refreshingStructure}
+                onChange={(event) => {
+                  lowReasoningTouchedRef.current = true;
+                  setSelectedLowReasoning(event.target.checked);
+                }}
+                className="h-3.5 w-3.5 rounded border-[var(--pq-border-strong)] accent-[var(--pq-accent)]"
+              />
+              <span className="text-[var(--pq-text)]">{l('低推理提速', 'Low reasoning')}</span>
+            </label>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
             <Button
               data-testid="long-doc-overview-confirm-btn"
-              disabled={!aiConfigured || estimate.excluded || estimating}
+              disabled={!aiConfigured || estimateUnavailable || estimating || refreshingStructure}
               onClick={() => void runGeneration({ forceRegenerate: false })}
               variant="primary" className="inline-flex items-center rounded-lg font-medium disabled:opacity-50"
             >
@@ -731,7 +1355,7 @@ export function LongDocOverviewPanel({
             {estimate.alreadyReady || hasPersistedOverview ? (
               <Button
                 data-testid="long-doc-overview-force-regenerate-btn"
-                disabled={!aiConfigured || estimate.excluded || estimating}
+                disabled={!aiConfigured || estimateUnavailable || estimating || refreshingStructure}
                 onClick={() => void runGeneration({ forceRegenerate: true })}
                 className="inline-flex items-center rounded-lg font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
               >
@@ -739,9 +1363,24 @@ export function LongDocOverviewPanel({
                 <span>{l('强制重新生成', 'Force regenerate')}</span>
               </Button>
             ) : null}
+            {estimateUnavailable ? (
+              <Button
+                data-testid="long-doc-overview-reestimate-btn"
+                disabled={estimating || refreshingStructure || !documentKey}
+                onClick={() => void handleRequestEstimate(docType, granularity)}
+                className="inline-flex items-center rounded-lg font-medium text-[var(--pq-accent)] disabled:opacity-50"
+              >
+                {estimating ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                <span>{l('重新估算', 'Re-estimate')}</span>
+              </Button>
+            ) : null}
             <Button
               data-testid="long-doc-overview-cancel-btn"
-              onClick={() => setEstimate(null)}
+              onClick={handleCancelEstimate}
               className="rounded-lg font-medium text-[var(--pq-text-muted)]"
             >
               {l('取消', 'Cancel')}
@@ -800,6 +1439,46 @@ export function LongDocOverviewPanel({
                 : l('初始化中…', 'Initializing…')}
             </span>
           </div>
+
+          {hasTelemetry ? (
+            <div
+              data-testid="long-doc-overview-telemetry"
+              className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--pq-text-faint)]"
+            >
+              <span className="tabular-nums">
+                {typeof progress?.inFlight === 'number' &&
+                typeof progress?.effectiveConcurrency === 'number'
+                  ? l(
+                      `并发 ${progress.inFlight}/${progress.effectiveConcurrency}`,
+                      `Concurrency ${progress.inFlight}/${progress.effectiveConcurrency}`,
+                    )
+                  : typeof progress?.effectiveConcurrency === 'number'
+                    ? l(
+                        `并发 ${progress.effectiveConcurrency}`,
+                        `Concurrency ${progress.effectiveConcurrency}`,
+                      )
+                    : typeof progress?.inFlight === 'number'
+                      ? l(`进行中 ${progress.inFlight}`, `In-flight ${progress.inFlight}`)
+                      : null}
+                {typeof progress?.effectiveConcurrency === 'number' &&
+                typeof progress?.targetConcurrency === 'number' &&
+                progress.targetConcurrency !== progress.effectiveConcurrency
+                  ? l(
+                      `（目标 ${progress.targetConcurrency}）`,
+                      ` (target ${progress.targetConcurrency})`,
+                    )
+                  : null}
+              </span>
+              {progress?.rateLimited === true ? (
+                <span
+                  data-testid="long-doc-overview-rate-limit-badge"
+                  className="rounded-full bg-[var(--pq-warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-warning)]"
+                >
+                  {l('触发限流，已自动降速退避', 'Rate-limited · backing off')}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -815,7 +1494,14 @@ export function LongDocOverviewPanel({
                 {hasPersistedOverview ? (
             <Button
               data-testid="long-doc-overview-force-regenerate-btn"
-              disabled={!aiConfigured || estimating || !documentKey}
+              disabled={
+                !aiConfigured ||
+                estimating ||
+                generating ||
+                refreshingStructure ||
+                !documentKey ||
+                estimateUnavailable
+              }
               onClick={() => void runGeneration({ forceRegenerate: true })}
               className="inline-flex items-center rounded-lg font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
             >
@@ -926,6 +1612,138 @@ export function LongDocOverviewPanel({
                               {l('关键公式 / 图表：', 'Key equations / tables: ')}
                             </span>
                             {chapter.keyEquationsOrTables.join(' · ')}
+                          </div>
+                        ) : null}
+                        {Array.isArray(chapter.subSections) && chapter.subSections.length > 0 ? (
+                          <div
+                            data-testid="long-doc-chapter-subsections"
+                            className="space-y-1.5 border-t border-[var(--pq-border-soft)] pt-2"
+                          >
+                            <div className="text-[11px] font-medium text-[var(--pq-text)]">
+                              {l(
+                                `下属小节（${chapter.subSections.length}）`,
+                                `Subsections (${chapter.subSections.length})`,
+                              )}
+                            </div>
+                            <ul className="space-y-1.5">
+                              {chapter.subSections.map((sub, index) => {
+                                const subPageRange =
+                                  sub.pageRange ||
+                                  formatOutlineNodePageRange({
+                                    pageStart: sub.pageStart ?? null,
+                                    pageEnd: sub.pageEnd ?? null,
+                                    pageNumber: sub.pageNumber ?? null,
+                                  });
+                                const subDisplayPages = resolveOutlineNodeDisplayPageRange({
+                                  pageStart: sub.pageStart ?? null,
+                                  pageEnd: sub.pageEnd ?? null,
+                                  pageNumber: sub.pageNumber ?? null,
+                                  pageRange: sub.pageRange ?? null,
+                                });
+                                return (
+                                  <li
+                                    key={`${sub.nodeId}-${index}`}
+                                    className="rounded-md border border-[var(--pq-border-soft)] bg-[var(--pq-surface-1)] px-2.5 py-1.5"
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                      <span className="min-w-0 flex-1 font-medium text-[var(--pq-text)]">
+                                        {sub.title}
+                                      </span>
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        {sub.absorbed ? (
+                                          <span className="rounded-full bg-[var(--pq-surface-3)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-muted)]">
+                                            {l('已合并', 'Merged')}
+                                          </span>
+                                        ) : null}
+                                        {onJumpToPage && subDisplayPages ? (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              onJumpToPage(subDisplayPages.startPage, sub.nodeId)
+                                            }
+                                            className="rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg-hover)]"
+                                          >
+                                            {subPageRange ||
+                                              l(
+                                                `第 ${subDisplayPages.startPage} 页`,
+                                                `p. ${subDisplayPages.startPage}`,
+                                              )}
+                                          </button>
+                                        ) : subPageRange ? (
+                                          <span className="rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2 py-0.5 text-[11px] tabular-nums text-[var(--pq-text-muted)]">
+                                            {subPageRange}
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    </div>
+                                    {sub.summary?.trim() ? (
+                                      <p className="mt-1 whitespace-pre-wrap text-[11px] leading-4 text-[var(--pq-text-muted)]">
+                                        {sub.summary}
+                                      </p>
+                                    ) : null}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        ) : Array.isArray(chapter.absorbedTitles) &&
+                          chapter.absorbedTitles.length > 0 ? (
+                          <div
+                            data-testid="long-doc-chapter-absorbed-sections"
+                            className="space-y-1.5 border-t border-[var(--pq-border-soft)] pt-2"
+                          >
+                            <div className="text-[11px] font-medium text-[var(--pq-text)]">
+                              {l('已合并涵盖小节', 'Merged sections')}
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {chapter.absorbedTitles.map((rawAbsorbed, index) => {
+                                const absorbed =
+                                  typeof rawAbsorbed === 'string'
+                                    ? {
+                                        nodeId: `${chapter.nodeId}-absorbed-${index}`,
+                                        title: rawAbsorbed,
+                                        pageStart: null,
+                                        pageEnd: null,
+                                        pageRange: null,
+                                      }
+                                    : rawAbsorbed;
+                                const absPageRange =
+                                  absorbed.pageRange ||
+                                  formatOutlineNodePageRange({
+                                    pageStart: absorbed.pageStart ?? null,
+                                    pageEnd: absorbed.pageEnd ?? null,
+                                    pageNumber: null,
+                                  });
+                                const absDisplayPages = resolveOutlineNodeDisplayPageRange({
+                                  pageStart: absorbed.pageStart ?? null,
+                                  pageEnd: absorbed.pageEnd ?? null,
+                                  pageNumber: null,
+                                  pageRange: absorbed.pageRange ?? null,
+                                });
+                                const tagLabel = absPageRange
+                                  ? `${absorbed.title} (${absPageRange})`
+                                  : absorbed.title;
+                                return onJumpToPage && absDisplayPages ? (
+                                  <button
+                                    key={`${absorbed.nodeId}-${index}`}
+                                    type="button"
+                                    onClick={() =>
+                                      onJumpToPage(absDisplayPages.startPage, absorbed.nodeId)
+                                    }
+                                    className="rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-2 py-0.5 text-[11px] text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg-hover)]"
+                                  >
+                                    {tagLabel}
+                                  </button>
+                                ) : (
+                                  <span
+                                    key={`${absorbed.nodeId}-${index}`}
+                                    className="rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 py-0.5 text-[11px] text-[var(--pq-text-muted)]"
+                                  >
+                                    {tagLabel}
+                                  </span>
+                                );
+                              })}
+                            </div>
                           </div>
                         ) : null}
                         {(onJumpToPage && displayPages) || onAskAboutChapter ? (

@@ -322,7 +322,7 @@ const OVERVIEW_DOC_TYPE_GUIDANCE = Object.freeze({
       'Specific chapter contributions and how they advance the overall thesis',
       'Modeling assumptions, theoretical framework, and boundary conditions',
       'Experimental or simulation validation setup, datasets/cases, and quantitative metrics',
-      'Explicit limitations, error sources, and unresolved gaps',
+      'Explicit limitations, error sources, and unresolved gaps grounded in supplied locators',
     ]),
     documentFocus: Object.freeze([
       'Overarching research question and thesis narrative arc',
@@ -352,7 +352,7 @@ const OVERVIEW_DOC_TYPE_GUIDANCE = Object.freeze({
       'Executive findings and primary conclusions of this section',
       'Concrete data, quantitative metrics, benchmarks, and comparisons',
       'Methodology, data sources, and analytical scope boundaries',
-      'Actionable recommendations, risks, and explicit caveats',
+      'Actionable recommendations, risks, and explicit caveats grounded in supplied evidence',
     ]),
     documentFocus: Object.freeze([
       'Executive findings and strategic conclusions across the report',
@@ -379,10 +379,10 @@ const OVERVIEW_DOC_TYPE_GUIDANCE = Object.freeze({
   paper: Object.freeze({
     label: 'Academic Paper',
     nodeFocus: Object.freeze([
-      'Section claims and core arguments',
-      'Method details, architecture, and key assumptions',
-      'Quantitative findings, baselines, and empirical evidence',
-      'Caveats, edge cases, and stated limitations',
+      'Section claims, problem framing, and core arguments',
+      'Method details, architecture, formulations, and key assumptions',
+      'Quantitative findings, baselines, ablations, and empirical evidence',
+      'Caveats, edge cases, and stated limitations without generic filler',
     ]),
     documentFocus: Object.freeze([
       'Core claims and contributions across sections',
@@ -579,10 +579,11 @@ function buildLongDocNodeSummaryPrompt(options = {}) {
     'Template focus for this document type:',
     ...guidance.nodeFocus.map((item) => `- ${item}`),
     'Evidence & grounding requirements:',
-    '- Ground claims with explicit page references (e.g., p. 12 or pp. 12-15) or chunk IDs present in the supplied input.',
-    '- Keep the card concise, high-signal, and free of boilerplate filler.',
+    '- Every item in keyPoints MUST cite ONLY page numbers (e.g., p. 12 or pp. 12-15), section headings/numbers, or chunk IDs (e.g., chunk:c1) that actually appear in the supplied input.',
+    '- NEVER fabricate, guess, or extrapolate page numbers. When page numbers are missing or unavailable in the supplied input, omit page numbers and cite the exact section heading/number or chunk ID instead (and return "" for pageRange).',
+    '- Keep the card concise, high-signal, and free of boilerplate filler; if the input covers multiple merged subsections, capture the substantive takeaways across all included subsections.',
     'Return compact JSON ONLY (no Markdown code fences, no commentary, no <think> blocks) with this exact object shape:',
-    '{"summary":"concise 2-4 sentence synthesis grounded with page/chunk refs","keyPoints":["point 1 (p. X)","point 2"],"keyEquationsOrTables":["Eq. (3.1): ... or Table 2.1: ..."],"pageRange":"pp. X-Y"}',
+    '{"summary":"concise 2-4 sentence synthesis grounded with supplied page/section/chunk refs","keyPoints":["point 1 (p. X, or section heading / chunk ID if page unavailable)","point 2"],"keyEquationsOrTables":["Eq. (3.1): ... or Table 2.1: ..."],"pageRange":"pp. X-Y (or empty string if no page numbers supplied)"}',
     'Escape LaTeX backslashes inside JSON strings (e.g., "\\\\alpha", "\\\\frac{a}{b}").',
   ].join('\n');
 
@@ -669,11 +670,12 @@ function buildLongDocDocumentOverviewPrompt(options = {}) {
     `You are PaperQuay's long-document reading guide synthesizer (doc_type: ${docType} - ${guidance.label}).`,
     'Synthesize a structured top-level document guide STRICTLY from the persisted chapter summaries supplied in the user message.',
     'ZERO FABRICATION: Do not invent chapters, page numbers, metrics, theorems, equations, datasets, or conclusions that are not grounded in the supplied chapter summaries.',
+    'Page & section locator rules: cite ONLY page ranges (p. X / pp. X-Y) or chapter/section headings that actually appear in the supplied chapter summaries. When page numbers are missing or unavailable for a chapter, NEVER fabricate page numbers — cite the chapter title instead.',
     `Write every user-visible string value in ${outputLanguage}.`,
     'Document synthesis focus for this doc_type:',
     ...guidance.documentFocus.map((item) => `- ${item}`),
     'Return compact JSON ONLY (no Markdown fences, no commentary, no <think> blocks) with this exact object shape:',
-    '{"title":"document title","executiveSummary":"concise whole-document synthesis grounded in chapter summaries","coreThemes":["theme 1","theme 2"],"readingGuide":"how to navigate chapters and dependencies with page ranges","keyTakeaways":["takeaway 1","takeaway 2"],"limitationsOrCaveats":"explicit limitations/caveats reported across chapters","chapters":[{"nodeId":"...","title":"...","pageRange":"pp. X-Y","summary":"1-2 sentence grounded summary"}]}',
+    '{"title":"document title","executiveSummary":"concise whole-document synthesis grounded in chapter summaries","coreThemes":["theme 1","theme 2"],"readingGuide":"how to navigate chapters and dependencies using only supplied page ranges or chapter titles","keyTakeaways":["takeaway 1","takeaway 2"],"limitationsOrCaveats":"explicit limitations/caveats reported across chapters","chapters":[{"nodeId":"...","title":"...","pageRange":"pp. X-Y or empty string if unavailable","summary":"1-2 sentence grounded summary"}]}',
     'Preserve each chapter nodeId verbatim from the input. Escape LaTeX backslashes inside JSON strings.',
   ].join('\n');
 
@@ -683,6 +685,97 @@ function buildLongDocDocumentOverviewPrompt(options = {}) {
     docType,
     paperTitle: typeof options.paperTitle === 'string' ? options.paperTitle.trim() : '',
     pageCount,
+    chapterSummaries: chapterSummaries.map((chapter) => ({
+      nodeId: typeof chapter?.nodeId === 'string' ? chapter.nodeId : '',
+      title: typeof chapter?.title === 'string' ? chapter.title : '',
+      pageRange: typeof chapter?.pageRange === 'string' && chapter.pageRange.trim()
+        ? chapter.pageRange.trim()
+        : formatNodePageRange(chapter),
+      summary: typeof chapter?.summary === 'string'
+        ? chapter.summary.trim()
+        : (typeof chapter?.summaryText === 'string' ? chapter.summaryText.trim() : ''),
+      ...(Array.isArray(chapter?.keyPoints) && chapter.keyPoints.length ? { keyPoints: chapter.keyPoints } : {}),
+      ...(Array.isArray(chapter?.keyEquationsOrTables) && chapter.keyEquationsOrTables.length
+        ? { keyEquationsOrTables: chapter.keyEquationsOrTables }
+        : {}),
+    })),
+  });
+
+  return {
+    docType,
+    systemPrompt,
+    userPrompt,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+  };
+}
+
+/**
+ * Build system & user prompts for intermediate Group-and-Reduce synthesis of a
+ * contiguous group of top-level chapters when total chapter cards exceed the
+ * final document overview input token budget (Module 7 D23).
+ *
+ * @param {{
+ *   docType?: string;
+ *   paperTitle?: string;
+ *   groupTitle?: string;
+ *   groupId?: string;
+ *   chapterSummaries?: Array<Record<string, any>>;
+ *   responseLanguage?: string;
+ *   additionalInstructions?: string;
+ * }} [options]
+ * @returns {{
+ *   docType: 'thesis' | 'textbook' | 'report' | 'manual' | 'paper';
+ *   systemPrompt: string;
+ *   userPrompt: string;
+ *   messages: Array<{ role: 'system' | 'user'; content: string }>;
+ * }}
+ */
+function buildLongDocChapterGroupPrompt(options = {}) {
+  const docType = normalizeOverviewDocType(options.docType);
+  const guidance = OVERVIEW_DOC_TYPE_GUIDANCE[docType];
+  const outputLanguage = normalizeSummaryLanguage(options.responseLanguage);
+  const chapterSummaries = Array.isArray(options.chapterSummaries) ? options.chapterSummaries : [];
+  const groupTitle = typeof options.groupTitle === 'string' ? options.groupTitle.trim() : '';
+  const groupId = typeof options.groupId === 'string' ? options.groupId.trim() : '';
+
+  let minPage = null;
+  let maxPage = null;
+  for (const chapter of chapterSummaries) {
+    const resolved = resolveNodeOneBasedPages(chapter);
+    if (!resolved) continue;
+    if (minPage === null || resolved.pageStart < minPage) minPage = resolved.pageStart;
+    if (maxPage === null || resolved.pageEnd > maxPage) maxPage = resolved.pageEnd;
+  }
+  const groupPageRange = minPage !== null
+    ? (maxPage !== null && maxPage > minPage ? `pp. ${minPage}-${maxPage}` : `p. ${minPage}`)
+    : '';
+
+  const systemCore = [
+    `You are PaperQuay's long-document chapter-group synthesis reducer (doc_type: ${docType} - ${guidance.label}).`,
+    'Condense this contiguous group of chapter summaries into a single high-signal intermediate group summary for final whole-document overview synthesis.',
+    'ZERO FABRICATION: Synthesize strictly from the supplied chapter summaries. Never invent metrics, equations, theorems, chapters, or conclusions.',
+    'Evidence & grounding requirements:',
+    '- Every item in keyPoints MUST cite ONLY page numbers (p. X / pp. X-Y) or chapter/section titles that actually appear in the supplied chapter summaries.',
+    '- NEVER fabricate page numbers; when page numbers are missing or unavailable, cite the chapter title instead (and return "" for pageRange).',
+    `Write every user-visible string value in ${outputLanguage}. Preserve exact mathematical symbols, equation numbers, table/figure labels, and technical identifiers.`,
+    'Synthesis focus for this doc_type:',
+    ...guidance.documentFocus.map((item) => `- ${item}`),
+    'Return compact JSON ONLY (no Markdown code fences, no commentary, no <think> blocks) with this exact object shape:',
+    '{"summary":"concise 3-5 sentence synthesis spanning all supplied chapters in this group","keyPoints":["point 1 (chapter title or supplied p. X)","point 2"],"keyEquationsOrTables":["Eq. ... or Table ..."],"pageRange":"pp. X-Y (or empty string if unavailable)"}',
+    'Escape LaTeX backslashes inside JSON strings (e.g., "\\\\alpha", "\\\\frac{a}{b}").',
+  ].join('\n');
+
+  const systemPrompt = appendAdditionalInstructions(systemCore, options.additionalInstructions);
+
+  const userPrompt = JSON.stringify({
+    docType,
+    paperTitle: typeof options.paperTitle === 'string' ? options.paperTitle.trim() : '',
+    ...(groupId ? { groupId } : {}),
+    groupTitle,
+    pageRange: groupPageRange,
     chapterSummaries: chapterSummaries.map((chapter) => ({
       nodeId: typeof chapter?.nodeId === 'string' ? chapter.nodeId : '',
       title: typeof chapter?.title === 'string' ? chapter.title : '',
@@ -896,6 +989,7 @@ module.exports = {
   buildPaperSummaryPrompt,
   buildLongDocNodeSummaryPrompt,
   buildLongDocDocumentOverviewPrompt,
+  buildLongDocChapterGroupPrompt,
   estimateTextTokens,
   formatNodePageRange,
   formatNodeSummaryCard,

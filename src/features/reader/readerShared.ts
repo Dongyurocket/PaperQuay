@@ -30,15 +30,18 @@ import {
   AI_REPAIR_BATCH_SIZE_DEFAULT,
   AI_REPAIR_CONCURRENCY_DEFAULT,
   OVERVIEW_CONCURRENCY_DEFAULT,
+  OVERVIEW_LOW_REASONING_DEFAULT,
   normalizeAiRepairBatchSize,
   normalizeAiRepairConcurrency,
   normalizeOverviewConcurrency,
+  normalizeOverviewLowReasoning,
 } from '../../shared/appSettingsContract.cjs';
 
 declare module '../../types/reader' {
   interface ReaderSettings {
     aiRepairBatchSize?: number;
     overviewConcurrency?: number;
+    overviewLowReasoning?: boolean;
   }
 }
 
@@ -480,6 +483,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   aiRepairBatchSize: AI_REPAIR_BATCH_SIZE_DEFAULT,
   aiRepairLowReasoning: false,
   overviewConcurrency: OVERVIEW_CONCURRENCY_DEFAULT,
+  overviewLowReasoning: OVERVIEW_LOW_REASONING_DEFAULT,
   noteCitationStyle: 'gbt7714',
   notesVaultAutoSyncEnabled: false,
   notesVaultAutoSyncIntervalMinutes: 30,
@@ -681,6 +685,10 @@ export function createQaPreset(partial?: Partial<QaModelPreset>): QaModelPreset 
       typeof partial?.maxOutputTokens === 'number' && Number.isFinite(partial.maxOutputTokens)
         ? Math.max(256, Math.min(200_000, Math.trunc(partial.maxOutputTokens)))
         : undefined,
+    ...(partial?.reasoningEffort &&
+    MODEL_REASONING_OPTIONS.some((option) => option.value === partial.reasoningEffort)
+      ? { reasoningEffort: partial.reasoningEffort }
+      : {}),
     supportsVision: partial?.supportsVision === true,
     supportsTools:
       partial?.supportsTools === 'on' || partial?.supportsTools === 'off'
@@ -1352,6 +1360,7 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
     aiRepairBatchSize: normalizeAiRepairBatchSize(merged.aiRepairBatchSize),
     aiRepairLowReasoning: merged.aiRepairLowReasoning === true,
     overviewConcurrency: normalizeOverviewConcurrency(merged.overviewConcurrency),
+    overviewLowReasoning: normalizeOverviewLowReasoning(merged.overviewLowReasoning),
     noteCitationStyle:
       merged.noteCitationStyle === 'apa7' || merged.noteCitationStyle === 'ieee'
         ? merged.noteCitationStyle

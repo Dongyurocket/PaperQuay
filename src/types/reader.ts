@@ -386,6 +386,67 @@ export interface RagSetLongDocOverrideResult {
   docType?: RagLongDocType;
 }
 
+export type RagOverviewGranularity = 'compact' | 'standard' | 'detailed';
+
+export type RagOverviewUnavailableReason =
+  | 'not_indexed'
+  | 'no_text'
+  | 'all_nodes_filtered'
+  | 'no_eligible_nodes'
+  | 'excluded'
+  | 'paused'
+  | 'source_changed'
+  | 'source_missing'
+  | 'ambiguous';
+
+export interface RagOverviewSubSectionSummary {
+  nodeId: string;
+  title: string;
+  pageStart?: number | null;
+  pageEnd?: number | null;
+  pageNumber?: number | null;
+  pageRange?: string;
+  summary?: string;
+  keyPoints?: string[];
+  absorbed?: boolean;
+}
+
+export interface RagOverviewPlannedChapter {
+  nodeId: string;
+  title: string;
+  pageStart?: number | null;
+  pageEnd?: number | null;
+  pageNumber?: number | null;
+  pageRange?: string;
+  tokenEstimate?: number;
+  subSectionCount?: number;
+  absorbedCount?: number;
+  role?: string;
+  contentKind?: string;
+  subSections?: Array<{
+    nodeId: string;
+    title: string;
+    pageStart?: number | null;
+    pageEnd?: number | null;
+    pageRange?: string;
+    absorbed?: boolean;
+  }>;
+}
+
+export interface RagRefreshDocumentStructureResult {
+  status: string;
+  reason?: string;
+  documentKey?: string;
+  sourceType?: string;
+  structureSource?: string;
+  previousStructureFingerprint?: string;
+  structureFingerprint?: string;
+  previousNodeCount?: number;
+  nodeCount?: number;
+  preservedSummaryCount?: number;
+  invalidatedSummaryCount?: number;
+}
+
 export interface RagOverviewEstimate {
   ok: boolean;
   excluded?: boolean;
@@ -406,6 +467,18 @@ export interface RagOverviewEstimate {
   modelKey: string;
   alreadyReady: boolean;
   excludedNoiseNodeCount?: number;
+  unavailableReason?: RagOverviewUnavailableReason | null;
+  sourceRevision?: number;
+  sourceSignature?: string | null;
+  structureFingerprint?: string;
+  outlineOrigin?: 'persisted' | 'derived' | 'unavailable';
+  truncated?: boolean;
+  granularity?: RagOverviewGranularity;
+  planFingerprint?: string;
+  plannedChapters?: RagOverviewPlannedChapter[];
+  filteredContentCount?: number;
+  emptySkippedNodeCount?: number;
+  documentGroupCount?: number;
 }
 
 export interface RagOverviewTokensUsed {
@@ -423,6 +496,10 @@ export interface RagOverviewProgressEvent {
   currentNodeId: string | null;
   currentNodeTitle: string;
   tokensUsed: RagOverviewTokensUsed;
+  effectiveConcurrency?: number;
+  targetConcurrency?: number;
+  inFlight?: number;
+  rateLimited?: boolean;
 }
 
 export interface RagOverviewChapterCard {
@@ -441,6 +518,17 @@ export interface RagOverviewChapterCard {
   summaryModelKey?: string | null;
   keyPoints?: string[];
   keyEquationsOrTables?: string[];
+  subSections?: RagOverviewSubSectionSummary[];
+  absorbedTitles?: Array<{
+    nodeId: string;
+    title: string;
+    pageStart?: number | null;
+    pageEnd?: number | null;
+    pageRange?: string;
+  }>;
+  absorbedCount?: number;
+  contentKind?: string;
+  role?: string;
 }
 
 export interface RagDocumentOverviewContent {
@@ -485,6 +573,12 @@ export interface RagDocumentOverviewPayload {
   structureConfidence?: number;
   isLongDocument?: boolean;
   outlinePreferred?: boolean;
+  granularity?: RagOverviewGranularity;
+  planFingerprint?: string;
+  structureFingerprint?: string;
+  sourceRevision?: number;
+  sourceSignature?: string | null;
+  plannedChapters?: RagOverviewPlannedChapter[];
 }
 
 export interface RagOverviewExportNoteResult {
@@ -766,6 +860,8 @@ export interface QaModelPreset {
   contextWindow?: number;
   /** Optional provider-advertised max output tokens limit. */
   maxOutputTokens?: number;
+  /** Optional per-preset reasoning effort override when supplied. */
+  reasoningEffort?: ModelReasoningEffort;
   /** Opt-in because OpenAI-compatible providers do not expose a reliable capability probe. */
   supportsVision?: boolean;
   /** Whether this preset may be used for adaptive tool-calling retrieval. */
@@ -1504,6 +1600,7 @@ export interface ReaderSettings {
   aiRepairPresetId: string;
   aiRepairConcurrency: number;
   aiRepairLowReasoning: boolean;
+  overviewLowReasoning?: boolean;
   noteCitationStyle: "gbt7714" | "apa7" | "ieee";
   notesVaultAutoSyncEnabled: boolean;
   notesVaultAutoSyncIntervalMinutes: number;

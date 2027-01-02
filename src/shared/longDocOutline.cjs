@@ -36,8 +36,12 @@ const APPENDIX_PREFIX_RE = /^(?:appendix|appendices|annex)\b/i;
 const APPENDIX_ZH_PREFIX_RE = /^(?:附录|附表|附图|补充材料|补充说明)/;
 const ZH_SECTION_RE = /^第\s*[一二三四五六七八九十百零0-9]+\s*节/;
 const DOTTED_NUMBER_RE = /^((?:[A-Z]|\d{1,3})(?:\.\d{1,3})+)(?=[\s:：.\-–—\u3400-\u9fff]|$)/;
-const TOP_NUMBER_RE = /^(?:\d{1,3}|[IVX]{1,6})(?:[\s.、:：]+)(?!\d)/;
-const TOP_ZH_NUMBER_RE = /^[一二三四五六七八九十]+[、.．]\s*\S/;
+const TOP_NUMBER_RE = /^(?:\d{1,3}|[IVX]{2,6})(?:[\s.、:：]+)(?!\d)/;
+const TOP_ZH_NUMBER_RE = /^[一二三四五六七八九十]+[、.．]/;
+const ZH_PAREN_RE = /^[（(][一二三四五六七八九十百零]+[）)]/;
+const INTEGER_HEADING_RE = /^(\d{1,3})[.．](?!\d)/;
+const PAREN_INTEGER_RE = /^[（(]\d+[）)]/;
+const EXAMPLE_HEADING_RE = /^(?:(?:example|problem|exercise|theorem|lemma|corollary|proposition|definition|remark|box)\s+|(?:例题?|习题|定理)\s*)\d/i;
 
 const REFERENCES_ROLE_RE = /\b(?:references|bibliography|works\s+cited|literature\s+cited|cited\s+literature|reference\s+list)\b|参考文献|引用文献|参考书目|书目/i;
 const INDEX_EN_ROLE_RE = /^(?:(?:subject|author|name|general|keyword|concept|term|analytical|cumulative|main)\s+)?index(?:\s+of\s+[\w\s]+)?$/i;
@@ -52,6 +56,11 @@ const NAMED_TOP_HEADING_RE = /^(?:abstract|preface|foreword|introduction|backgro
  */
 function cleanText(value) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+}
+
+/** @param {unknown} value */
+function normalizeHeading(value) {
+  return cleanText(value).replace(/\b[A-Z](?: [A-Z]){3,}\b/g, (run) => run.replaceAll(' ', ''));
 }
 
 /**
@@ -183,7 +192,7 @@ function evaluateLongDocumentFlags(input = {}) {
  * @returns {'front_matter' | 'body' | 'appendix' | 'references' | 'index'}
  */
 function classifySectionRole(title, pageStart = null, totalPages = null) {
-  const cleaned = cleanText(title);
+  const cleaned = normalizeHeading(title);
   if (!cleaned) return 'body';
 
   const stripped = cleaned
@@ -217,6 +226,7 @@ function classifySectionRole(title, pageStart = null, totalPages = null) {
     }
   }
 
+  if (/^contents\s+of\b/i.test(stripped)) return 'body';
   if (FRONT_MATTER_ROLE_RE.test(cleaned) || FRONT_MATTER_ROLE_RE.test(stripped)) {
     return 'front_matter';
   }
@@ -271,6 +281,8 @@ function isMeaningfulTitle(title) {
  * @returns {string}
  */
 function normalizeRepeatKey(title) {
+  // A trailing counter distinguishes sibling chapters and textbook exercises.
+  if (CHAPTER_RE.test(title) || EXAMPLE_HEADING_RE.test(title)) return cleanText(title).toLowerCase();
   return cleanText(title)
     .toLowerCase()
     .replace(/\bpage\s*\d+\b/g, '')
@@ -290,6 +302,7 @@ function normalizeRepeatKey(title) {
 function isNoisyHeading(title) {
   const cleaned = cleanText(title);
   if (!cleaned) return true;
+  if (/^outline$/i.test(cleaned)) return true;
   if (PAGE_NUMBER_ONLY_RE.test(cleaned)) return true;
   if (cleaned.length > 140) return true;
   if (CAPTION_EN_RE.test(cleaned) || CAPTION_ZH_RE.test(cleaned) || CAPTION_OTHER_RE.test(cleaned)) {
@@ -446,7 +459,7 @@ function flattenPdfOutline(rawOutline) {
   const walk = (list, fallbackDepth) => {
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
-      const title = cleanText(item.title ?? item.text);
+      const title = normalizeHeading(item.title ?? item.text);
       const children = Array.isArray(item.children)
         ? item.children
         : (Array.isArray(item.items) ? item.items : []);
@@ -508,6 +521,85 @@ function inferDepthFromNumbering(title, hasParts) {
   if (NAMED_TOP_HEADING_RE.test(cleaned)) return chapterBase;
 
   return null;
+}
+
+/**
+ * A Roman marker is only a candidate until a consecutive ordinal confirms it.
+ * @param {string} marker
+ */
+function romanOrdinal(marker) {
+  if (!/^(?=[IVXLCDM])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$/.test(marker)) return 0;
+  const values = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 };
+  let total = 0;
+  for (let i = 0; i < marker.length; i += 1) {
+    const value = values[marker[i]];
+    total += value < values[marker[i + 1]] ? -value : value;
+  }
+  return total;
+}
+
+/**
+ * Scan once before assigning depths. Roman siblings can be separated by a whole
+ * subtree, as can B. and C. when B. contains numbered subsections.
+ * @param {Array<{title: string; rawDepth: number | null}>} headings
+ */
+function detectHeadingGrammar(headings) {
+  const rawDepths = new Set();
+  const romanCandidates = new Map();
+  const romanRoots = new Set();
+  const letterRunStarts = new Map();
+  let lastLetter = '';
+  let lastLetterIndex = -1;
+  let hasParts = false;
+  let hasChapters = false;
+  let hasDecimal = false;
+  let hasLetters = false;
+  let lastInteger = '';
+
+  for (const [i, { title, rawDepth }] of headings.entries()) {
+    if (rawDepth !== null) rawDepths.add(rawDepth);
+    if (PART_RE.test(title)) hasParts = true;
+    if (CHAPTER_RE.test(title)) hasChapters = true;
+    const integer = title.match(INTEGER_HEADING_RE);
+    if (integer) lastInteger = integer[1];
+    const dotted = title.match(DOTTED_NUMBER_RE);
+    if (dotted && lastInteger && dotted[1].startsWith(lastInteger + '.')) hasDecimal = true;
+
+    const marker = title.match(/^([A-Z]+)\.(?!\d)/)?.[1] ?? '';
+    const roman = romanOrdinal(marker);
+    if (marker.length === 1) {
+      if (!roman) hasLetters = true;
+      if (lastLetter && marker.charCodeAt(0) === lastLetter.charCodeAt(0) + 1) {
+        const start = letterRunStarts.get(lastLetterIndex) ?? lastLetterIndex;
+        letterRunStarts.set(lastLetterIndex, start);
+        letterRunStarts.set(i, start);
+        hasLetters = true;
+      }
+      lastLetter = marker;
+      lastLetterIndex = i;
+    } else if (roman || CHAPTER_RE.test(title) || dotted) {
+      lastLetter = '';
+    }
+    if (roman && !letterRunStarts.has(i)) {
+      const previous = romanCandidates.get(roman - 1);
+      if (previous !== undefined) {
+        romanRoots.add(previous);
+        romanRoots.add(i);
+      }
+      romanCandidates.set(roman, i);
+    }
+  }
+  const isSingleRootFlatWrapper =
+    headings.length >= 3
+    && headings[0].rawDepth === 1
+    && headings.slice(1).every((item) => item.rawDepth === 2);
+  return {
+    hasParts,
+    hasHierarchy: rawDepths.size > 1 && !isSingleRootFlatWrapper,
+    ieee: !hasChapters && !hasDecimal && romanRoots.size >= 2 && hasLetters,
+    romanRoots,
+    letterRunStarts,
+  };
 }
 
 /**
@@ -603,6 +695,7 @@ function extractDenoisedMineruHeadings({ mineruHeadings, chunks }) {
   /** @type {Map<string, number>} */
   const countByKey = new Map();
   for (const item of raw) {
+    item.title = normalizeHeading(item.title);
     if (!item.fromExplicitHeadings) continue;
     const key = normalizeRepeatKey(item.title);
     if (!key) continue;
@@ -633,24 +726,63 @@ function extractDenoisedMineruHeadings({ mineruHeadings, chunks }) {
     return { entries: [], rawCount: raw.length };
   }
 
-  const hasParts = denoised.some((item) => PART_RE.test(item.title));
-  const distinctRawDepths = new Set(denoised.map((item) => item.rawDepth).filter((d) => d !== null));
-  const rawHierarchyFlat = distinctRawDepths.size <= 1;
+  const grammar = detectHeadingGrammar(denoised);
+  const chapterBase = grammar.hasParts ? 2 : 1;
 
   /** @type {Array<{ title: string; depth: number; pageStart: number | null; chunkIndex: number | null }>} */
   const entries = [];
   let prevDepth = 1;
+  let sectionDepth = 1;
+  let inChineseList = false;
+  let inRomanSection = false;
   let lastPage = 0;
 
-  for (const item of denoised) {
-    const inferred = inferDepthFromNumbering(item.title, hasParts);
+  // Valid PDF outlines bypass this path. Prefer explicit nesting, then document
+  // grammar, local parent/sibling context, and finally conservative inference.
+  for (const [i, item] of denoised.entries()) {
+    const { title, rawDepth } = item;
+    const example = EXAMPLE_HEADING_RE.test(title);
+    const parenSubItem = PAREN_INTEGER_RE.test(title) || /^(?:[a-z][)）]|[（(][a-z][)）])/.test(title);
+    const letter = /^[A-Z]\.(?!\d)/.test(title);
+    const letterRunStart = grammar.letterRunStarts.get(i);
+    const romanRoot = grammar.romanRoots.has(i) && letterRunStart === undefined;
+    const inferred = inferDepthFromNumbering(title, grammar.hasParts);
+    if (romanRoot || CHAPTER_RE.test(title) || PART_RE.test(title) || DOTTED_NUMBER_RE.test(title) ||
+        APPENDIX_PREFIX_RE.test(title) || APPENDIX_ZH_PREFIX_RE.test(title) ||
+        ZH_SECTION_RE.test(title) || NAMED_TOP_HEADING_RE.test(title)) {
+      inRomanSection = romanRoot;
+      inChineseList = false;
+    }
+    // A local A. under II. is still a subsection in a mixed document, but
+    // extending that hierarchy to 1. needs full document-level evidence.
+    if (!grammar.ieee && INTEGER_HEADING_RE.test(title)) inRomanSection = false;
+    if (TOP_ZH_NUMBER_RE.test(title) || ZH_PAREN_RE.test(title)) inChineseList = true;
+
     let depth;
-    if (inferred !== null) {
-      depth = inferred;
-    } else if (!rawHierarchyFlat && item.rawDepth !== null) {
-      depth = item.rawDepth;
+    if (grammar.hasHierarchy && rawDepth !== null) {
+      depth = rawDepth;
+    } else if (romanRoot) {
+      depth = chapterBase;
+    } else if (inChineseList && ZH_PAREN_RE.test(title)) {
+      depth = chapterBase + 1;
+    } else if (inChineseList && INTEGER_HEADING_RE.test(title)) {
+      depth = chapterBase + 2;
+    } else if (inChineseList && PAREN_INTEGER_RE.test(title)) {
+      depth = chapterBase + 3;
+    } else if (inRomanSection && letter) {
+      depth = chapterBase + 1;
+    } else if (inRomanSection && INTEGER_HEADING_RE.test(title)) {
+      depth = chapterBase + 2;
+    } else if (inRomanSection && grammar.ieee && parenSubItem) {
+      depth = chapterBase + 3;
+    } else if (example || (parenSubItem && entries.length > 0)) {
+      depth = sectionDepth + 1;
+    } else if (letterRunStart !== undefined) {
+      depth = letterRunStart === 0 ? 1 : chapterBase + 1;
+    } else if (letter && prevDepth > chapterBase) {
+      depth = prevDepth;
     } else {
-      depth = item.rawDepth ?? prevDepth;
+      depth = inferred ?? rawDepth ?? prevDepth;
     }
     if (entries.length === 0) {
       depth = 1;
@@ -659,6 +791,7 @@ function extractDenoisedMineruHeadings({ mineruHeadings, chunks }) {
     }
     depth = Math.max(1, Math.min(6, depth));
     prevDepth = depth;
+    if (!example && !parenSubItem) sectionDepth = depth;
 
     const pageStart = item.pageStart !== null ? item.pageStart : lastPage;
     lastPage = pageStart;
@@ -915,7 +1048,7 @@ function assignChunksToTree(roots, chunks, structureSource) {
   for (const chunk of chunks) {
     const page = chunk.pageIndex;
     const chunkPath = parseSectionPath(chunk.sectionPath);
-    const chunkLeafLower = chunkPath.length > 0 ? chunkPath[chunkPath.length - 1].toLowerCase() : '';
+    const chunkLeafLower = chunkPath.length > 0 ? normalizeHeading(chunkPath[chunkPath.length - 1]).toLowerCase() : '';
 
     /** @type {TreeNodeInternal | null} */
     let bestNode = null;
@@ -975,212 +1108,171 @@ function assignChunksToTree(roots, chunks, structureSource) {
  * @param {TreeNodeInternal} node
  * @param {number} maxLeafPages
  * @param {number} maxLeafTokens
+ * @param {boolean} outlineOnly True only when the entire document has no chunks.
  */
-function subdivideOversizedLeaves(node, maxLeafPages, maxLeafTokens) {
+function subdivideOversizedLeaves(node, maxLeafPages, maxLeafTokens, outlineOnly) {
   if (node.children.length > 0) {
     for (const child of node.children) {
-      subdivideOversizedLeaves(child, maxLeafPages, maxLeafTokens);
+      subdivideOversizedLeaves(child, maxLeafPages, maxLeafTokens, outlineOnly);
     }
     return;
   }
 
-  if (node.depth >= MAX_SUBDIVISION_DEPTH) {
-    return;
-  }
+  const assignedChunks = node.directChunks;
+  if (node.depth >= MAX_SUBDIVISION_DEPTH || (!outlineOnly && assignedChunks.length < 2)) return;
 
-  const pageStart = node.pageStart;
-  const pageEnd = node.pageEnd;
+  const { pageStart, pageEnd } = node;
   const pageSpan = pageStart !== null && pageEnd !== null && pageEnd >= pageStart
     ? pageEnd - pageStart + 1
     : 0;
-  const chunkTokens = node.directChunks.reduce((sum, chunk) => sum + chunk.tokenEstimate, 0);
-  const effectiveTokens = node.directChunks.length > 0 ? chunkTokens : 0;
+  const chunkTokens = assignedChunks.reduce((sum, chunk) => sum + chunk.tokenEstimate, 0);
+  if (pageSpan <= maxLeafPages && chunkTokens <= maxLeafTokens) return;
 
-  const exceedsPages = pageSpan > maxLeafPages;
-  const exceedsTokens = effectiveTokens > maxLeafTokens;
-  if (!exceedsPages && !exceedsTokens) {
-    return;
-  }
+  // Remove exactly the last generated label, preserving any original "(Part 1)".
+  const baseTitle = node.isSyntheticSubdivision
+    ? node.title.replace(/ \((?:Pages \d+–\d+|Page \d+|Part \d+)\)$/, '')
+    : node.title;
 
-  // Cannot split a single chunk on a single page (or empty single page).
-  if (pageSpan <= 1 && node.directChunks.length <= 1) {
-    return;
-  }
+  /**
+   * Never clear the parent's mapping on a failed split. Outline-only navigation
+   * is the only case in which page intervals alone establish progress.
+   * @param {Array<{title: string; chunks: Array<Record<string, any>>; pageStart: number | null; pageEnd: number | null; synthetic: boolean}>} candidates
+   */
+  const commitBands = (candidates) => {
+    const bands = outlineOnly ? candidates : candidates.filter((band) => band.chunks.length > 0);
+    if (bands.length < 2 || (!outlineOnly && bands.some((band) => band.chunks.length >= assignedChunks.length))) {
+      return false;
+    }
+    node.directChunks = [];
+    for (const band of bands) {
+      node.children.push({
+        title: band.title,
+        depth: node.depth + 1,
+        pageStart: band.pageStart,
+        pageEnd: band.pageEnd,
+        startChunkIndex: band.chunks[0]?.chunkIndex ?? null,
+        isSyntheticSubdivision: band.synthetic,
+        children: [],
+        directChunks: band.chunks,
+        nodeId: '',
+        parentNodeId: null,
+        ordinal: 0,
+        sectionPath: [],
+        role: 'body',
+        chunkStart: null,
+        chunkEnd: null,
+        chunkCount: 0,
+        tokenEstimate: 0,
+      });
+    }
+    for (const child of node.children) {
+      subdivideOversizedLeaves(child, maxLeafPages, maxLeafTokens, outlineOnly);
+    }
+    return true;
+  };
 
-  // Strategy 1: Subdivide by distinct deeper subheadings in assigned chunks' sectionPath.
-  if (node.directChunks.length >= 2) {
+  // Strategy 1: Group by distinct deeper subheadings in the chunks' sectionPath.
+  if (assignedChunks.length >= 2) {
     /** @type {Array<{ title: string; chunks: Array<Record<string, any>> }>} */
     const groups = [];
-    const nodeTitleLower = node.title.toLowerCase();
-    for (const chunk of node.directChunks) {
+    const nodeTitleLower = baseTitle.toLowerCase();
+    for (const chunk of assignedChunks) {
       const segs = parseSectionPath(chunk.sectionPath).filter((seg) => !PAGE_NUMBER_ONLY_RE.test(seg));
-      const leafSeg = segs.length > 0 ? segs[segs.length - 1] : '';
-      const subTitle = leafSeg && leafSeg.toLowerCase() !== nodeTitleLower ? leafSeg : '';
-      const lastGroup = groups[groups.length - 1];
+      const leafSeg = normalizeHeading(segs.at(-1));
+      const subTitle = leafSeg.toLowerCase() !== nodeTitleLower ? leafSeg : '';
+      const lastGroup = groups.at(-1);
       if (lastGroup && lastGroup.title.toLowerCase() === subTitle.toLowerCase()) {
         lastGroup.chunks.push(chunk);
       } else {
-        groups.push({ title: subTitle || `${node.title} (Part ${groups.length + 1})`, chunks: [chunk] });
+        groups.push({ title: subTitle, chunks: [chunk] });
       }
     }
-
-    const distinctNamed = new Set(groups.map((g) => g.title.toLowerCase()));
-    if (groups.length >= 2 && distinctNamed.size >= 2 && groups.every((g) => g.chunks.length < node.directChunks.length)) {
-      const hasRealSubtitles = groups.some((g) => !g.title.startsWith(`${node.title} (Part `));
-      if (hasRealSubtitles) {
-        node.directChunks = [];
-        for (const group of groups) {
-          const pages = group.chunks
-            .map((c) => c.pageIndex)
-            .filter((p) => p !== null);
-          const gStart = pages.length > 0 ? Math.min(...pages) : pageStart;
-          const gEnd = pages.length > 0 ? Math.max(...pages) : pageEnd;
-          /** @type {TreeNodeInternal} */
-          const child = {
-            title: group.title,
-            depth: node.depth + 1,
-            pageStart: gStart,
-            pageEnd: gEnd,
-            startChunkIndex: group.chunks[0]?.chunkIndex ?? null,
-            isSyntheticSubdivision: false,
-            children: [],
-            directChunks: group.chunks,
-            nodeId: '',
-            parentNodeId: null,
-            ordinal: 0,
-            sectionPath: [],
-            role: 'body',
-            chunkStart: null,
-            chunkEnd: null,
-            chunkCount: 0,
-            tokenEstimate: 0,
-          };
-          node.children.push(child);
-        }
-        for (const child of node.children) {
-          subdivideOversizedLeaves(child, maxLeafPages, maxLeafTokens);
-        }
-        return;
-      }
+    if (groups.length >= 2 && groups.some((group) => group.title)) {
+      const bands = groups.map((group, i) => {
+        const pages = group.chunks.map((c) => c.pageIndex).filter((p) => p !== null);
+        return {
+          title: group.title || `${baseTitle} (Part ${i + 1})`,
+          chunks: group.chunks,
+          pageStart: pages.length > 0 ? Math.min(...pages) : pageStart,
+          pageEnd: pages.length > 0 ? Math.max(...pages) : pageEnd,
+          synthetic: !group.title,
+        };
+      });
+      if (commitBands(bands)) return;
     }
   }
 
-  // Strategy 2: Page-band subdivision when leaf spans > 1 page.
+  // Strategy 2: Page bands. Sparse leaves may have only one occupied interval.
   if (pageSpan > 1 && pageStart !== null && pageEnd !== null) {
-    const kPages = exceedsPages ? Math.ceil(pageSpan / maxLeafPages) : 1;
-    const kTokens = exceedsTokens ? Math.ceil(effectiveTokens / maxLeafTokens) : 1;
+    const kPages = Math.ceil(pageSpan / maxLeafPages);
+    const kTokens = Math.ceil(chunkTokens / maxLeafTokens);
     const bandCount = Math.max(2, Math.min(pageSpan, Math.max(kPages, kTokens)));
-
-    const assignedChunks = node.directChunks;
-    node.directChunks = [];
-
+    const bands = [];
     for (let i = 0; i < bandCount; i += 1) {
       const bStart = pageStart + Math.floor((i * pageSpan) / bandCount);
-      const bEnd = i === bandCount - 1
-        ? pageEnd
-        : Math.max(bStart, pageStart + Math.floor(((i + 1) * pageSpan) / bandCount) - 1);
+      const bEnd = pageStart + Math.floor(((i + 1) * pageSpan) / bandCount) - 1;
       const bandLabel = bStart === bEnd ? `Page ${bStart + 1}` : `Pages ${bStart + 1}–${bEnd + 1}`;
-      const childTitle = /^Pages?\s+\d+/i.test(node.title)
-        ? bandLabel
-        : `${node.title} (${bandLabel})`;
-
       const bandChunks = assignedChunks.filter((chunk) => {
         if (chunk.pageIndex === null) return i === 0;
         if (i === 0 && chunk.pageIndex < bStart) return true;
         if (i === bandCount - 1 && chunk.pageIndex > bEnd) return true;
         return chunk.pageIndex >= bStart && chunk.pageIndex <= bEnd;
       });
-
-      /** @type {TreeNodeInternal} */
-      const child = {
-        title: childTitle,
-        depth: node.depth + 1,
+      bands.push({
+        title: /^Pages?\s+\d+(?:–\d+)?$/i.test(baseTitle) ? bandLabel : `${baseTitle} (${bandLabel})`,
+        chunks: bandChunks,
         pageStart: bStart,
         pageEnd: bEnd,
-        startChunkIndex: bandChunks[0]?.chunkIndex ?? null,
-        isSyntheticSubdivision: true,
-        children: [],
-        directChunks: bandChunks,
-        nodeId: '',
-        parentNodeId: null,
-        ordinal: 0,
-        sectionPath: [],
-        role: 'body',
-        chunkStart: null,
-        chunkEnd: null,
-        chunkCount: 0,
-        tokenEstimate: 0,
-      };
-      node.children.push(child);
+        synthetic: true,
+      });
     }
-
-    for (const child of node.children) {
-      subdivideOversizedLeaves(child, maxLeafPages, maxLeafTokens);
-    }
-    return;
+    if (commitBands(bands)) return;
   }
 
-  // Strategy 3: Single giant page with multiple chunks exceeding `maxLeafTokens`.
-  if (node.directChunks.length > 1 && exceedsTokens) {
-    const assignedChunks = node.directChunks;
-    node.directChunks = [];
-
+  // Strategy 3: Token bands, also when all content was in one page band.
+  if (chunkTokens > maxLeafTokens) {
     /** @type {Array<Array<Record<string, any>>>} */
     const bands = [];
-    /** @type {Array<Record<string, any>>} */
-    let currentBand = [];
     let currentTokens = 0;
-
     for (const chunk of assignedChunks) {
-      if (currentBand.length > 0 && currentTokens + chunk.tokenEstimate > maxLeafTokens) {
-        bands.push(currentBand);
-        currentBand = [chunk];
-        currentTokens = chunk.tokenEstimate;
-      } else {
-        currentBand.push(chunk);
-        currentTokens += chunk.tokenEstimate;
+      if (!bands.length || currentTokens + chunk.tokenEstimate > maxLeafTokens) {
+        bands.push([]);
+        currentTokens = 0;
       }
+      bands[bands.length - 1].push(chunk);
+      currentTokens += chunk.tokenEstimate;
     }
-    if (currentBand.length > 0) {
-      bands.push(currentBand);
-    }
-
-    // Ensure progress: if all chunks ended up in 1 band (e.g. first chunk itself huge), split in half.
-    if (bands.length < 2) {
-      const mid = Math.max(1, Math.floor(assignedChunks.length / 2));
-      bands.length = 0;
-      bands.push(assignedChunks.slice(0, mid), assignedChunks.slice(mid));
-    }
-
-    for (let i = 0; i < bands.length; i += 1) {
-      const bandChunks = bands[i];
-      /** @type {TreeNodeInternal} */
-      const child = {
-        title: `${node.title} (Part ${i + 1})`,
-        depth: node.depth + 1,
-        pageStart,
-        pageEnd,
-        startChunkIndex: bandChunks[0]?.chunkIndex ?? null,
-        isSyntheticSubdivision: true,
-        children: [],
-        directChunks: bandChunks,
-        nodeId: '',
-        parentNodeId: null,
-        ordinal: 0,
-        sectionPath: [],
-        role: 'body',
-        chunkStart: null,
-        chunkEnd: null,
-        chunkCount: 0,
-        tokenEstimate: 0,
-      };
-      node.children.push(child);
-    }
-
-    for (const child of node.children) {
-      subdivideOversizedLeaves(child, maxLeafPages, maxLeafTokens);
-    }
+    commitBands(bands.map((chunks, i) => ({
+      title: `${baseTitle} (Part ${i + 1})`,
+      chunks,
+      pageStart,
+      pageEnd,
+      synthetic: true,
+    })));
   }
+}
+
+/**
+ * @param {string} heading
+ * @param {string | null | undefined} title
+ */
+function matchesDocumentTitle(heading, title) {
+  if (!title) return false;
+  /** @param {string} value */
+  const words = (value) => normalizeHeading(value).normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const left = words(heading);
+  const right = words(title);
+  const a = left.join('');
+  const b = right.join('');
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const shorter = Math.min(a.length, b.length);
+  if (shorter < 18) return false;
+  if (a.includes(b) || b.includes(a)) return shorter / Math.max(a.length, b.length) >= 0.8;
+  const headingWords = new Set(left);
+  const titleWords = new Set(right);
+  const common = [...headingWords].filter((word) => titleWords.has(word)).length;
+  return common / Math.max(headingWords.size, titleWords.size) >= 0.8;
 }
 
 /**
@@ -1189,8 +1281,9 @@ function subdivideOversizedLeaves(node, maxLeafPages, maxLeafTokens) {
  *
  * @param {TreeNodeInternal[]} roots
  * @param {number} resolvedPageCount
+ * @param {string | null | undefined} title
  */
-function finalizeTreeNodes(roots, resolvedPageCount) {
+function finalizeTreeNodes(roots, resolvedPageCount, title) {
   /** @type {Array<{
    *   nodeId: string;
    *   parentNodeId: string | null;
@@ -1318,8 +1411,14 @@ function finalizeTreeNodes(roots, resolvedPageCount) {
     };
   };
 
+  // Check unmodified roles before inheritance can hide a real body subtree.
+  /** @param {TreeNodeInternal} node */
+  const isBody = (node) => classifySectionRole(node.title, node.pageStart, resolvedPageCount) === 'body';
   for (let i = 0; i < roots.length; i += 1) {
-    visit(roots[i], null, `n-${i + 1}`, [], null, 1);
+    const root = roots[i];
+    const titlePage = i === 0 && matchesDocumentTitle(root.title, title) &&
+      roots.slice(1).some(isBody) && !flattenTreePreorder(root.children).some(isBody);
+    visit(root, null, `n-${i + 1}`, [], titlePage ? 'front_matter' : null, 1);
   }
 
   return { nodes: flatNodes, chunkNodeMap };
@@ -1465,10 +1564,10 @@ function buildDocumentOutlineTree(input = {}) {
 
   // Oversized leaf recursive subdivision (PageIndex-inspired).
   for (const root of roots) {
-    subdivideOversizedLeaves(root, maxLeafPages, maxLeafTokens);
+    subdivideOversizedLeaves(root, maxLeafPages, maxLeafTokens, normalizedChunks.length === 0);
   }
 
-  const { nodes, chunkNodeMap } = finalizeTreeNodes(roots, resolvedPageCount);
+  const { nodes, chunkNodeMap } = finalizeTreeNodes(roots, resolvedPageCount, input?.title);
   const flags = evaluateLongDocumentFlags({
     pageCount: resolvedPageCount,
     totalChunkCount: normalizedChunks.length,

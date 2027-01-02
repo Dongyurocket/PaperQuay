@@ -2336,16 +2336,39 @@ function buildQwenMtRequest(options, text) {
       for (const key of Array.isArray(req?.excludedDocumentKeys) ? req.excludedDocumentKeys : []) {
         excluded.add(key);
       }
-      return estimateDocumentOverview({
+      const estimateRequest = {
         ragStore,
         documentKey: req.documentKey,
         sourceType: req.sourceType,
+        sourceRevision: req.sourceRevision !== undefined && req.sourceRevision !== null ? req.sourceRevision : undefined,
+        expectedSourceSignature: req.expectedSourceSignature,
+        granularity: req.granularity,
         docType: req.docType,
         modelKey: req.modelKey,
         includeCompleted: req.includeCompleted === true,
         excludeRoles: req.excludeRoles,
         excludedDocumentKeys: [...excluded],
-      });
+      };
+      return estimateDocumentOverview(estimateRequest);
+    },
+
+    /** @param {Record<string, any>} [payload] */
+    async rag_refresh_document_structure(payload) {
+      const req = payload?.request && typeof payload.request === 'object' ? payload.request : (payload ?? {});
+      if (isDocumentExcluded(req.documentKey, excludedRagKeys())) {
+        throw createCodedAiError(
+          'RAG_DOCUMENT_EXCLUDED',
+          `Document "${cleanString(req.documentKey)}" is excluded from RAG (rag_enabled = 0).`,
+        );
+      }
+      return Promise.resolve(ragStore.refreshDocumentStructure({
+        documentKey: req.documentKey,
+        sourceType: req.sourceType,
+        ...(req.sourceRevision !== undefined && req.sourceRevision !== null ? { sourceRevision: req.sourceRevision } : {}),
+        ...(req.expectedSourceSignature ? { expectedSourceSignature: req.expectedSourceSignature } : {}),
+        ...(req.expectedStructureFingerprint ? { expectedStructureFingerprint: req.expectedStructureFingerprint } : {}),
+        ...(req.docType ? { docType: req.docType } : {}),
+      }));
     },
 
     /** @param {Record<string, any>} [payload] @param {any} [event] */
@@ -2389,18 +2412,26 @@ function buildQwenMtRequest(options, text) {
         ? req.concurrency
         : appSettings?.getPublic?.()?.settings?.overviewConcurrency;
       const resolvedConcurrency = normalizeOverviewConcurrency(rawConcurrency);
+      const resolvedLowReasoning = typeof req.overviewLowReasoning === 'boolean'
+        ? req.overviewLowReasoning
+        : appSettings?.getPublic?.()?.settings?.overviewLowReasoning === true;
 
       try {
-        return await generateDocumentOverview({
+        const generationRequest = {
           ragStore,
           documentKey: req.documentKey,
           sourceType: req.sourceType,
+          sourceRevision: req.sourceRevision !== undefined && req.sourceRevision !== null ? req.sourceRevision : undefined,
+          expectedSourceSignature: req.expectedSourceSignature,
+          expectedStructureFingerprint: req.expectedStructureFingerprint,
+          granularity: req.granularity,
           docType: req.docType,
           paperTitle: req.paperTitle,
           llmConfig,
           modelKey: req.modelKey ?? llmConfig?.model,
           responseLanguage: req.responseLanguage,
           concurrency: resolvedConcurrency,
+          overviewLowReasoning: resolvedLowReasoning,
           forceRegenerate: req.forceRegenerate === true,
           requestId,
           signal: controller.signal,
@@ -2409,7 +2440,8 @@ function buildQwenMtRequest(options, text) {
           excludeRoles: req.excludeRoles,
           timeoutMs: req.timeoutMs,
           chatRequestImpl: context?.overviewChatRequestImpl ?? context?.chatRequestImpl,
-        });
+        };
+        return await generateDocumentOverview(generationRequest);
       } finally {
         if (typeof sender?.removeListener === 'function') {
           sender.removeListener('destroyed', onSenderDestroyed);

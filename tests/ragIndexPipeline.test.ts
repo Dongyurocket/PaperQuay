@@ -668,3 +668,105 @@ test('indexPapersBatch: single-paper failure isolation and AbortSignal cancellat
   assert.equal(abortRes.summary.cancelled, 1);
   assert.equal(abortRes.summary.succeeded, 0);
 });
+
+test('indexPapersBatch (Module 5): Phase 2 finalizeDocumentIndex with reuse-if-current preserves Phase 1 mineru_headings structure and node summaries', async (t) => {
+  const { appPaths, storageDir, mineruCacheDir } = createIsolatedAppPaths(t, 'module5-preserve');
+
+  const pdfPath = path.join(storageDir, 'mineru_m5.pdf');
+  await createRealTextPdf(pdfPath, [
+    'Placeholder PDF page 1.',
+    'Placeholder PDF page 2.',
+  ]);
+  const { paperId } = addPaperWithPdf(appPaths, storageDir, {
+    id: 'paper_m5_preserve',
+    title: 'Tiltrotor Aeroacoustics Structured Paper',
+    pdfPath,
+    sourceRevision: 1,
+  });
+
+  // Populate MinerU cache with structured headings so Phase 1 builds a high-precision mineru_headings tree.
+  const cachePaths = buildMineruCachePaths(mineruCacheDir, {
+    workspaceId: `native-library:${paperId}`,
+    itemKey: paperId,
+    title: 'Tiltrotor Aeroacoustics Structured Paper',
+    sourceRevision: 1,
+  });
+  mkdirSync(cachePaths.directory, { recursive: true });
+  writeFileSync(
+    cachePaths.contentJsonPath,
+    JSON.stringify([
+      [
+        { type: 'title', content: { title_content: [{ type: 'text', content: '1. Governing Equations' }], level: 1 } },
+        { type: 'paragraph', content: { text: 'Farassat 1A integral formulation resolves thickness and loading aeroacoustic noise.' } },
+      ],
+      [
+        { type: 'title', content: { title_content: [{ type: 'text', content: '2. Acoustic Wind Tunnel Results' }], level: 1 } },
+        { type: 'paragraph', content: { text: 'Measured rotor hover sound pressure levels agree within 1.2 dB across azimuth angles.' } },
+      ],
+    ]),
+    'utf8',
+  );
+
+  const encrypted = encryptSecretValue(JSON.stringify({ embeddingApiKey: 'sk-m5-test-secret-key-1234' }), appPaths);
+  writeConfig(
+    appPaths,
+    {
+      embeddingBaseUrl: 'https://api.example.com/v1',
+      embeddingModel: 'text-embedding-3-small',
+      embeddingDimensions: 4,
+    },
+    encrypted,
+  );
+
+  let phase1NodeIds: string[] = [];
+  let savedNodeId = '';
+
+  const res = await indexPapersBatch({
+    appPaths,
+    paperIds: [paperId],
+    indexMode: 'hybrid',
+    embedBatchFn: async (texts: string[]) => {
+      // Between Phase 1 lexical indexing and Phase 2 finalizeDocumentIndex, inspect the Phase 1 tree
+      // and attach a node summary to verify Phase 2 reuse-if-current preserves both tree and summary.
+      if (phase1NodeIds.length === 0) {
+        const midStore = createRagStore(appPaths, { deferVectorBackfill: true, deferFtsRebuild: true });
+        try {
+          const midTree = midStore.getDocumentOutlineTree({ documentKey: paperId, sourceType: 'mineru-markdown' });
+          assert.equal(midTree.structureSource, 'mineru_headings');
+          assert.ok(midTree.nodes.length >= 2);
+          phase1NodeIds = midTree.nodes.map((n: any) => n.nodeId);
+          savedNodeId = phase1NodeIds[0];
+          midStore.saveNodeSummary({
+            documentKey: paperId,
+            sourceType: 'mineru-markdown',
+            sourceRevision: 1,
+            nodeId: savedNodeId,
+            summaryText: 'Phase 1 preserved governing equations summary.',
+            summaryStatus: 'ready',
+            summaryModelKey: 'summary-m5',
+          });
+        } finally {
+          midStore.close();
+        }
+      }
+      return texts.map((_, i) => [i === 0 ? 1 : 0, i === 1 ? 1 : 0, 0.5, 0.25]);
+    },
+  });
+
+  assert.equal(res.resolvedIndexMode, 'hybrid');
+  assert.equal(res.summary.succeeded, 1, `expected succeeded=1, got ${JSON.stringify(res.results)}`);
+  assert.equal(res.results[0].ragIndexStatus, 'ready');
+  assert.ok(savedNodeId.length > 0);
+
+  const verifyStore = createRagStore(appPaths, { readOnly: true });
+  try {
+    const finalTree = verifyStore.getDocumentOutlineTree({ documentKey: paperId, sourceType: 'mineru-markdown' });
+    assert.equal(finalTree.structureSource, 'mineru_headings', 'Phase 2 finalize must preserve Phase 1 mineru_headings');
+    assert.deepEqual(finalTree.nodes.map((n: any) => n.nodeId), phase1NodeIds);
+    const savedNode = finalTree.nodes.find((n: any) => n.nodeId === savedNodeId);
+    assert.equal(savedNode?.summaryText, 'Phase 1 preserved governing equations summary.');
+    assert.equal(savedNode?.summaryStatus, 'ready');
+  } finally {
+    verifyStore.close();
+  }
+});

@@ -1281,6 +1281,522 @@ test('LongDocOverviewPanel enforces zero auto-trigger, pre-flight cost confirmat
   }
 });
 
+test('LongDocOverviewPanel guards empty/unavailable estimates, keeps alreadyReady enabled, strips IPC errors bilingually, and blocks stale estimate races', async () => {
+  const { LongDocOverviewPanel } = await loadUiComponents();
+  const env = setupJsdom();
+  const { React, act, container, root } = env;
+  const en = (_z: string, e: string) => e;
+  const zh = (z: string) => z;
+
+  const persistedSeed: RagDocumentOverviewPayload = {
+    ok: true,
+    documentKey: 'doc-guard-1',
+    sourceType: 'mineru-markdown',
+    docType: 'thesis',
+    pageCount: 120,
+    status: 'ready',
+    overviewStatus: 'ready',
+    overview: {
+      executiveSummary: 'Previously generated summary.',
+    },
+    chapters: [
+      {
+        nodeId: 'ch-1',
+        title: 'Chapter 1',
+        pageStart: 1,
+        pageEnd: 10,
+        pageNumber: 1,
+        pageRange: 'pp. 1-10',
+        summary: 'Existing summary.',
+      },
+    ],
+    nodes: [],
+    totalNodes: 1,
+    completedNodeCount: 1,
+  };
+
+  let estimateCalls = 0;
+  let generateCalls = 0;
+  let lastGenerateOpts: Record<string, unknown> | null = null;
+  let estimateImpl: (opts: Record<string, unknown>) => Promise<RagOverviewEstimate> = async () => ({
+    ok: true,
+    documentKey: 'doc-guard-1',
+    sourceType: 'mineru-markdown',
+    docType: 'thesis',
+    pageCount: 120,
+    totalNodes: 0,
+    chapterCount: 0,
+    leafCount: 0,
+    completedNodeCount: 0,
+    pendingNodeCount: 0,
+    estimatedInputTokens: 0,
+    estimatedOutputTokens: 0,
+    estimatedTotalTokens: 0,
+    estimatedCalls: 0,
+    modelKey: 'gpt-4o-mini',
+    alreadyReady: false,
+    unavailableReason: 'not_indexed',
+  });
+
+  const api = {
+    estimateOverview: async (opts: Record<string, unknown>) => {
+      estimateCalls += 1;
+      return estimateImpl(opts);
+    },
+    generateOverview: async (opts: Record<string, unknown>) => {
+      generateCalls += 1;
+      lastGenerateOpts = opts;
+      return persistedSeed;
+    },
+    listenProgress: async () => () => {},
+  };
+
+  try {
+    // 1. Empty-node unavailable ('not_indexed') disables Confirm & all Force Regenerate buttons and shows Re-estimate button.
+    await act(async () => {
+      root.render(
+        React.createElement(LongDocOverviewPanel, {
+          documentKey: 'doc-guard-1',
+          paperTitle: 'Guarded Paper',
+          defaultDocType: 'thesis',
+          initialOverview: persistedSeed,
+          aiConfigured: true,
+          l: en,
+          api,
+        }),
+      );
+    });
+
+    const startBtn = container.querySelector('[data-testid="long-doc-overview-start-btn"]') as HTMLButtonElement;
+    assert.ok(startBtn);
+    await act(async () => startBtn.click());
+    assert.equal(estimateCalls, 1);
+
+    const notice1 = container.querySelector('[data-testid="long-doc-overview-unavailable-notice"]');
+    assert.ok(notice1);
+    assert.match(notice1.textContent ?? '', /not been indexed locally/i);
+
+    const confirmBtn1 = container.querySelector('[data-testid="long-doc-overview-confirm-btn"]') as HTMLButtonElement;
+    const forceBtns1 = [...container.querySelectorAll('[data-testid="long-doc-overview-force-regenerate-btn"]')] as HTMLButtonElement[];
+    const reestimateBtn1 = container.querySelector('[data-testid="long-doc-overview-reestimate-btn"]') as HTMLButtonElement;
+    assert.equal(confirmBtn1.disabled, true, 'Confirm button must be disabled when totalNodes === 0');
+    assert.ok(forceBtns1.length >= 1, 'Force regenerate button(s) must render');
+    for (const btn of forceBtns1) {
+      assert.equal(btn.disabled, true, 'Force regenerate button must be disabled when estimate is unavailable');
+    }
+    assert.ok(reestimateBtn1, 'Unavailable confirm card must offer Re-estimate button');
+    await act(async () => confirmBtn1.click());
+    assert.equal(generateCalls, 0);
+
+    // 2. Re-estimate returning 'all_nodes_filtered' displays tiered noise warning and keeps Confirm/Force disabled.
+    estimateImpl = async () => ({
+      ok: true,
+      documentKey: 'doc-guard-1',
+      sourceType: 'mineru-markdown',
+      docType: 'thesis',
+      pageCount: 120,
+      totalNodes: 0,
+      excludedNoiseNodeCount: 5,
+      chapterCount: 0,
+      leafCount: 0,
+      completedNodeCount: 0,
+      pendingNodeCount: 0,
+      estimatedInputTokens: 0,
+      estimatedOutputTokens: 0,
+      estimatedTotalTokens: 0,
+      estimatedCalls: 0,
+      modelKey: 'gpt-4o-mini',
+      alreadyReady: false,
+      unavailableReason: 'all_nodes_filtered',
+    });
+    await act(async () => reestimateBtn1.click());
+    assert.equal(estimateCalls, 2);
+
+    const notice2 = container.querySelector('[data-testid="long-doc-overview-unavailable-notice"]');
+    assert.ok(notice2);
+    assert.match(notice2.textContent ?? '', /5 detected outline nodes/i);
+    assert.equal((container.querySelector('[data-testid="long-doc-overview-confirm-btn"]') as HTMLButtonElement).disabled, true);
+    for (const btn of [...container.querySelectorAll('[data-testid="long-doc-overview-force-regenerate-btn"]')] as HTMLButtonElement[]) {
+      assert.equal(btn.disabled, true);
+    }
+
+    // 3. alreadyReady: true && estimatedCalls === 0 && totalNodes > 0 stays ENABLED (not treated as unavailable).
+    estimateImpl = async () => ({
+      ok: true,
+      documentKey: 'doc-guard-1',
+      sourceType: 'mineru-markdown',
+      docType: 'thesis',
+      pageCount: 120,
+      totalNodes: 6,
+      chapterCount: 2,
+      leafCount: 4,
+      completedNodeCount: 6,
+      pendingNodeCount: 0,
+      estimatedInputTokens: 0,
+      estimatedOutputTokens: 0,
+      estimatedTotalTokens: 0,
+      estimatedCalls: 0,
+      modelKey: 'gpt-4o-mini',
+      alreadyReady: true,
+    });
+    const reestimateBtn2 = container.querySelector('[data-testid="long-doc-overview-reestimate-btn"]') as HTMLButtonElement;
+    await act(async () => reestimateBtn2.click());
+    assert.equal(estimateCalls, 3);
+    assert.equal(container.querySelector('[data-testid="long-doc-overview-unavailable-notice"]'), null);
+    const confirmReadyBtn = container.querySelector('[data-testid="long-doc-overview-confirm-btn"]') as HTMLButtonElement;
+    const forceReadyBtns = [...container.querySelectorAll('[data-testid="long-doc-overview-force-regenerate-btn"]')] as HTMLButtonElement[];
+    assert.equal(confirmReadyBtn.disabled, false, 'alreadyReady with totalNodes > 0 must remain enabled');
+    for (const btn of forceReadyBtns) {
+      assert.equal(btn.disabled, false, 'Force regenerate must remain enabled when alreadyReady with totalNodes > 0');
+    }
+
+    // 4. Rapid estimate race (out-of-order responses): older response must NOT overwrite newer response, and errors clear stale estimate.
+    let resolveSlowOlder!: (value: RagOverviewEstimate) => void;
+    let resolveFastNewer!: (value: RagOverviewEstimate) => void;
+    let rejectErrorReq!: (err: Error) => void;
+    let raceStep = 0;
+    estimateImpl = async (opts) => {
+      raceStep += 1;
+      if (raceStep === 1) {
+        assert.equal(opts.docType, 'textbook');
+        return new Promise<RagOverviewEstimate>((resolve) => {
+          resolveSlowOlder = resolve;
+        });
+      }
+      if (raceStep === 2) {
+        assert.equal(opts.docType, 'report');
+        return new Promise<RagOverviewEstimate>((resolve) => {
+          resolveFastNewer = resolve;
+        });
+      }
+      return new Promise<RagOverviewEstimate>((_resolve, reject) => {
+        rejectErrorReq = reject;
+      });
+    };
+
+    const typeSelect = container.querySelector('[data-testid="long-doc-type-select"]') as HTMLSelectElement;
+    await act(async () => {
+      typeSelect.value = 'textbook';
+      typeSelect.dispatchEvent(new env.dom.window.Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      typeSelect.value = 'report';
+      typeSelect.dispatchEvent(new env.dom.window.Event('change', { bubbles: true }));
+    });
+
+    // Resolve newer ('report') first.
+    await act(async () => {
+      resolveFastNewer({
+        ok: true,
+        documentKey: 'doc-guard-1',
+        sourceType: 'mineru-markdown',
+        docType: 'report',
+        pageCount: 120,
+        totalNodes: 18,
+        chapterCount: 7,
+        leafCount: 11,
+        completedNodeCount: 0,
+        pendingNodeCount: 18,
+        estimatedInputTokens: 20_000,
+        estimatedOutputTokens: 5_000,
+        estimatedTotalTokens: 25_000,
+        estimatedCalls: 19,
+        modelKey: 'gpt-4o-mini',
+        alreadyReady: false,
+      });
+    });
+    const confirmCardAfterNewer = container.querySelector('[data-testid="long-doc-overview-confirm-card"]');
+    assert.ok(confirmCardAfterNewer);
+    assert.match(confirmCardAfterNewer.textContent ?? '', /7 \/ 11/);
+
+    // Now resolve stale older ('textbook') -> must be ignored!
+    await act(async () => {
+      resolveSlowOlder({
+        ok: true,
+        documentKey: 'doc-guard-1',
+        sourceType: 'mineru-markdown',
+        docType: 'textbook',
+        pageCount: 120,
+        totalNodes: 2,
+        chapterCount: 1,
+        leafCount: 1,
+        completedNodeCount: 0,
+        pendingNodeCount: 2,
+        estimatedInputTokens: 1_000,
+        estimatedOutputTokens: 500,
+        estimatedTotalTokens: 1_500,
+        estimatedCalls: 3,
+        modelKey: 'gpt-4o-mini',
+        alreadyReady: false,
+      });
+    });
+    assert.match(
+      container.querySelector('[data-testid="long-doc-overview-confirm-card"]')?.textContent ?? '',
+      /7 \/ 11/,
+      'stale out-of-order estimate must NOT overwrite newer estimate',
+    );
+
+    // Next estimate rejects with IPC-wrapped OVERVIEW_NO_OUTLINE_NODES -> clears stale estimate and strips IPC wrapper cleanly (EN).
+    await act(async () => {
+      typeSelect.value = 'manual';
+      typeSelect.dispatchEvent(new env.dom.window.Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      rejectErrorReq(
+        new Error(
+          "Error invoking remote method 'paperquay:invoke': Error: OVERVIEW_NO_OUTLINE_NODES: No outline nodes available",
+        ),
+      );
+    });
+    assert.equal(
+      container.querySelector('[data-testid="long-doc-overview-confirm-card"]'),
+      null,
+      'estimate failure must clear stale confirmation card',
+    );
+    const errEn = container.querySelector('[data-testid="long-doc-overview-error"]')?.textContent ?? '';
+    assert.equal(errEn.includes('Error invoking remote method'), false);
+    assert.equal(errEn.includes('OVERVIEW_NO_OUTLINE_NODES'), false);
+    assert.match(errEn, /No usable chapter structure/i);
+
+    // 5. Same IPC-wrapped error renders clean Chinese copy under zh locale.
+    estimateImpl = async () => {
+      throw new Error(
+        "Error invoking remote method 'paperquay:invoke': Error: OVERVIEW_NO_OUTLINE_NODES: No outline nodes available",
+      );
+    };
+    await act(async () => {
+      root.render(
+        React.createElement(LongDocOverviewPanel, {
+          documentKey: 'doc-guard-zh',
+          paperTitle: '中文测试论文',
+          defaultDocType: 'paper',
+          aiConfigured: true,
+          l: zh,
+          api,
+        }),
+      );
+    });
+    await act(async () => (container.querySelector('[data-testid="long-doc-overview-start-btn"]') as HTMLButtonElement).click());
+    const errZh = container.querySelector('[data-testid="long-doc-overview-error"]')?.textContent ?? '';
+    assert.equal(errZh.includes('Error invoking remote method'), false);
+    assert.equal(errZh.includes('OVERVIEW_NO_OUTLINE_NODES'), false);
+    assert.match(errZh, /当前文献暂无可用的章节结构/);
+
+    // Verify confirm on alreadyReady works when invoked cleanly.
+    estimateImpl = async () => ({
+      ok: true,
+      documentKey: 'doc-guard-zh',
+      sourceType: 'mineru-markdown',
+      docType: 'paper',
+      pageCount: 20,
+      totalNodes: 3,
+      chapterCount: 3,
+      leafCount: 3,
+      completedNodeCount: 3,
+      pendingNodeCount: 0,
+      estimatedInputTokens: 0,
+      estimatedOutputTokens: 0,
+      estimatedTotalTokens: 0,
+      estimatedCalls: 0,
+      modelKey: 'gpt-4o-mini',
+      alreadyReady: true,
+    });
+    await act(async () => (container.querySelector('[data-testid="long-doc-overview-start-btn"]') as HTMLButtonElement).click());
+    await act(async () => (container.querySelector('[data-testid="long-doc-overview-confirm-btn"]') as HTMLButtonElement).click());
+    assert.equal(generateCalls, 1);
+    assert.equal(lastGenerateOpts?.forceRegenerate, false);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('LongDocOverviewPanel confirmation card controls concurrency up to 32, low-reasoning toggle, granularity switcher, planned chapters preview, and refresh structure', async () => {
+  const { LongDocOverviewPanel } = await loadUiComponents();
+  const env = setupJsdom();
+  const { React, act, container, root } = env;
+  const en = (_z: string, e: string) => e;
+
+  const estimateRequests: Array<Record<string, unknown>> = [];
+  const refreshRequests: Array<Record<string, unknown>> = [];
+  let lastGenerateOpts: Record<string, unknown> | null = null;
+  let refreshed = false;
+
+  const api = {
+    estimateOverview: async (opts: Record<string, unknown>): Promise<RagOverviewEstimate> => {
+      estimateRequests.push({ ...opts });
+      const gran = (opts.granularity as 'compact' | 'standard' | 'detailed' | undefined) ?? 'standard';
+      return {
+        ok: true,
+        documentKey: 'doc-m67-1',
+        sourceType: 'mineru-markdown',
+        docType: 'thesis',
+        granularity: gran,
+        pageCount: 180,
+        totalNodes: gran === 'detailed' ? 12 : 6,
+        chapterCount: 2,
+        leafCount: gran === 'detailed' ? 10 : 4,
+        completedNodeCount: 0,
+        pendingNodeCount: gran === 'detailed' ? 12 : 6,
+        estimatedInputTokens: 15_000,
+        estimatedOutputTokens: 3_000,
+        estimatedTotalTokens: 18_000,
+        estimatedCalls: gran === 'detailed' ? 13 : 7,
+        modelKey: 'o4-mini',
+        alreadyReady: false,
+        sourceRevision: 4,
+        sourceSignature: 'sig-m67',
+        structureFingerprint: refreshed ? 'fp-v2' : 'fp-v1',
+        filteredContentCount: gran === 'detailed' ? 0 : 1,
+        plannedChapters: [
+          {
+            nodeId: 'ch-1',
+            title: 'Chapter 1 Aeroacoustics',
+            pageStart: 1,
+            pageEnd: 30,
+            pageNumber: 1,
+            pageRange: 'pp. 1-30',
+            tokenEstimate: 6400,
+            subSectionCount: gran === 'detailed' ? 4 : 2,
+            absorbedCount: gran === 'detailed' ? 0 : 2,
+            role: 'body',
+            contentKind: 'normal',
+          },
+          {
+            nodeId: 'ch-2',
+            title: 'Chapter 2 Hover Validation',
+            pageStart: 31,
+            pageEnd: 80,
+            pageNumber: 31,
+            pageRange: 'pp. 31-80',
+            tokenEstimate: 8200,
+            subSectionCount: 2,
+            absorbedCount: 0,
+            role: 'body',
+            contentKind: 'normal',
+          },
+        ],
+      };
+    },
+    refreshStructure: async (opts: Record<string, unknown>) => {
+      refreshRequests.push({ ...opts });
+      refreshed = true;
+      return {
+        status: 'refreshed' as const,
+        documentKey: 'doc-m67-1',
+        sourceType: 'mineru-markdown',
+        nodeCount: 12,
+        preservedSummaryCount: 3,
+      };
+    },
+    generateOverview: async (opts: Record<string, unknown>): Promise<RagDocumentOverviewPayload> => {
+      lastGenerateOpts = { ...opts };
+      return {
+        ok: true,
+        paused: false,
+        status: 'ready',
+        overviewStatus: 'ready',
+        documentKey: 'doc-m67-1',
+        sourceType: 'mineru-markdown',
+        docType: 'thesis',
+        granularity: (opts.granularity as 'compact' | 'standard' | 'detailed') ?? 'standard',
+        pageCount: 180,
+        overview: { executiveSummary: 'Done.' },
+        chapters: [],
+        nodes: [],
+        totalNodes: 12,
+        completedNodeCount: 12,
+      };
+    },
+    listenProgress: async () => () => {},
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(LongDocOverviewPanel, {
+          documentKey: 'doc-m67-1',
+          paperTitle: 'High Concurrency Thesis',
+          defaultDocType: 'thesis',
+          sourceRevision: 4,
+          expectedSourceSignature: 'sig-m67',
+          modelKey: 'o4-mini',
+          aiConfigured: true,
+          l: en,
+          api,
+        }),
+      );
+    });
+
+    await act(async () => (container.querySelector('[data-testid="long-doc-overview-start-btn"]') as HTMLButtonElement).click());
+    assert.equal(estimateRequests.length, 1);
+    assert.equal(estimateRequests[0].granularity, 'standard');
+
+    // Concurrency selector exposes tiers up to 32 and accepts 32.
+    const concSelect = container.querySelector('[data-testid="long-doc-concurrency-select"]') as HTMLSelectElement;
+    assert.ok(concSelect);
+    const optionValues = [...concSelect.options].map((o) => Number(o.value));
+    assert.ok(optionValues.includes(32), 'concurrency selector must expose 32');
+    assert.equal(Math.max(...optionValues), 32);
+    await act(async () => {
+      concSelect.value = '32';
+      concSelect.dispatchEvent(new env.dom.window.Event('change', { bubbles: true }));
+    });
+    assert.equal(concSelect.value, '32');
+
+    // Low-reasoning toggle starts false and toggles cleanly to true.
+    const lowReasoningToggle = container.querySelector('[data-testid="long-doc-low-reasoning-toggle"]') as HTMLInputElement;
+    assert.ok(lowReasoningToggle);
+    assert.equal(lowReasoningToggle.checked, false);
+    await act(async () => lowReasoningToggle.click());
+    assert.equal(lowReasoningToggle.checked, true);
+
+    // Planned chapters collapsible preview renders chapters, page ranges, and merged counts.
+    const previewToggle = container.querySelector('[data-testid="long-doc-planned-chapters-toggle"]') as HTMLButtonElement;
+    assert.ok(previewToggle);
+    assert.equal(previewToggle.getAttribute('aria-expanded'), 'false');
+    await act(async () => previewToggle.click());
+    assert.equal(previewToggle.getAttribute('aria-expanded'), 'true');
+    const previewList = container.querySelector('[data-testid="long-doc-planned-chapters-list"]');
+    assert.ok(previewList);
+    assert.match(previewList.textContent ?? '', /Chapter 1 Aeroacoustics/);
+    assert.match(previewList.textContent ?? '', /pp\. 1-30/);
+    assert.match(previewList.textContent ?? '', /merged 2/i);
+
+    // Granularity switcher triggers re-estimate with 'detailed' and updates radio checked state.
+    const detailedBtn = container.querySelector('[data-testid="long-doc-granularity-detailed"]') as HTMLButtonElement;
+    assert.ok(detailedBtn);
+    await act(async () => detailedBtn.click());
+    assert.equal(estimateRequests.length, 2);
+    assert.equal(estimateRequests[1].granularity, 'detailed');
+    assert.equal(detailedBtn.getAttribute('aria-checked'), 'true');
+
+    // Refresh structure button invokes refreshStructure with expected revision/signature/fingerprint, shows status, and re-estimates!
+    const refreshBtn = container.querySelector('[data-testid="long-doc-refresh-structure-btn"]') as HTMLButtonElement;
+    assert.ok(refreshBtn);
+    await act(async () => refreshBtn.click());
+    assert.equal(refreshRequests.length, 1);
+    assert.equal(refreshRequests[0].sourceRevision, 4);
+    assert.equal(refreshRequests[0].expectedSourceSignature, 'sig-m67');
+    assert.equal(refreshRequests[0].expectedStructureFingerprint, 'fp-v1');
+    assert.equal(estimateRequests.length, 3, 'refresh structure must trigger fresh re-estimate');
+    assert.match(
+      container.querySelector('[data-testid="long-doc-structure-refresh-status"]')?.textContent ?? '',
+      /12 nodes.*preserved 3 unchanged summaries/i,
+    );
+
+    // Confirm forwards concurrency=32, overviewLowReasoning=true, granularity='detailed', and post-refresh fingerprint 'fp-v2'.
+    const confirmBtn = container.querySelector('[data-testid="long-doc-overview-confirm-btn"]') as HTMLButtonElement;
+    await act(async () => confirmBtn.click());
+    assert.ok(lastGenerateOpts);
+    assert.equal(lastGenerateOpts.concurrency, 32);
+    assert.equal(lastGenerateOpts.overviewLowReasoning, true);
+    assert.equal(lastGenerateOpts.granularity, 'detailed');
+    assert.equal(lastGenerateOpts.expectedStructureFingerprint, 'fp-v2');
+  } finally {
+    await env.cleanup();
+  }
+});
+
 // ===========================================================================
 // 6. Structural guardrails: adaptive coreference rewrite + token compliance + <=800 lines
 // ===========================================================================

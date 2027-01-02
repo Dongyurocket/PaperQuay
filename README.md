@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.16.1-2563eb?style=flat-square" alt="Version v0.16.1">
+  <img src="https://img.shields.io/badge/version-v0.17.0-2563eb?style=flat-square" alt="Version v0.17.0">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -94,6 +94,7 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
+- **v0.17.0**：全面升级**长文档导览与章节卡片引擎**——新增共享三级物理来源防遮蔽解析、历史旧索引纯只读内存估算与 `barrier.writeDerived` + 事务 CAS 按需物化/后台游标回填，彻底消除旧索引无大纲报错与前置脏写入；将长文档导览并发放开至 **1–32**（慢启动 + 429/503 AIMD 共享冷却 + 提交解锁五态 DAG + 同事务批量摘要落盘 + 低推理强度开关 + 修复 64 分块截断）；上线 `overviewPlanner` 三档粒度（精简/标准/详尽）卡片规划器、IEEE/中文大纲编号语法修复、多层分组归并断点检查点、生成前章节清单预览与零 Embedding 一键刷新章节结构（`rag_refresh_document_structure`），桌面端、MCP 与笔记导出全端读一致。
 - **v0.16.0–v0.16.1**：全面上线**牛津典藏蓝（Oxford Archival Navy）学术双主题**与全新「典藏泊岸」矢量品牌图标；设置中心重构为**「Agent 集成」**（新增分层实时自检、配置 diff 预览与指纹代次锁、自定义 Skills 目录与 Codex TOML / `env-free` 策略保护）；逐块 AI 视觉重析升级为 `1–16` 并发、24 MiB 严格页裁剪预算与 429 AIMD 共享冷却；加固 `.pqbackup` 恢复状态机、SQLite 快照替换、Obsidian Vault Stage 2/3 与引用来源闭环；完成 Phase 5 架构去债（4 个超大前端文件零破坏拆解、105 工具 `electron/core/operations/*` 单一事实源、Bundle 死链切断与按 domain 懒加载），并修复 RetainPDF 取消竞态与 Windows 附件探测超时。
 - **v0.15.1**：千页长文档（~20,000 结构块）性能与内存三阶段治理——Fenwick Tree `O(log N)` 虚拟滚动、KaTeX/Markdown/表格与图片 Blob URL 有界 LRU、Worker 首段流式出屏、翻译增量落盘与 RAG 分批事务提交。
 - **v0.15.0**：将 `pq` CLI 全面升级为 **Agent-Native CLI v2**——补齐冷启动懒加载、12/12 真流式 `--jsonl`、跨进程 `--async` 后台作业（`pq job status/logs/cancel`）、100% 静态 `pq describe --json`、输出字段/管道控制（`--format`/`--fields`/`--ids-only`/`--input-json -`/`--stdin-ids`）、有状态 `pq session` 与热进程 `pq repl`、`--from-preview last`、Windows PATH 遮蔽诊断与双垫片一键修复（`pq doctor env` / `pq setup shim --fix` 及设置页按钮），并上线总控 `paperquay-cli` 等 6 套 CLI-First Skills 与 4 层真后端测试门禁。

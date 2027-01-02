@@ -993,3 +993,280 @@ test('(f) ragWorkerHost round-trip works for indexDocumentLexical and attachChun
     cleanupTempDir(dataDir);
   }
 });
+
+test('(g) Module 5: Phase 2 finalizeDocumentIndex preserves Phase 1 high-precision structure/summaries, ignores empty outline arrays, and rebuilds on chunk delete or same-count replacement', () => {
+  const dataDir = makeTempDir('module5-finalize');
+  const dbPath = path.join(dataDir, 'paperquay-rag.sqlite');
+  const store = createRagStore({ ragDatabasePath: dbPath });
+
+  try {
+    // 1) Phase 1 builds high-precision pdf_outline tree; save a node summary on Chapter 1.
+    store.indexDocumentLexical({
+      documentKey: 'm5-pdf-outline',
+      title: 'Rotorcraft Monograph',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-m5-1',
+      embeddingModelKey: 'embed-v1',
+      totalChunkCount: 3,
+      pageCount: 20,
+      pdfOutline: [
+        { title: 'Chapter 1: Exact PDF Bookmark Alpha', pageNumber: 1, items: [] },
+        { title: 'Chapter 2: Exact PDF Bookmark Beta', pageNumber: 11, items: [] },
+      ],
+      chunks: [
+        { chunkId: 'm-0', chunkIndex: 0, pageIndex: 1, text: 'Alpha opening body text without headings.' },
+        { chunkId: 'm-1', chunkIndex: 1, pageIndex: 5, text: 'Alpha second page body text.' },
+        { chunkId: 'm-2', chunkIndex: 2, pageIndex: 14, text: 'Beta late chapter body text.' },
+      ],
+    });
+
+    const initialTree = store.getDocumentOutlineTree({ documentKey: 'm5-pdf-outline' });
+    assert.equal(initialTree.structureSource, 'pdf_outline');
+    assert.deepEqual(
+      initialTree.nodes.map((n: any) => n.title),
+      ['Chapter 1: Exact PDF Bookmark Alpha', 'Chapter 2: Exact PDF Bookmark Beta'],
+    );
+    const ch1NodeId = initialTree.nodes[0].nodeId;
+
+    store.saveNodeSummary({
+      documentKey: 'm5-pdf-outline',
+      sourceType: 'mineru-markdown',
+      nodeId: ch1NodeId,
+      summaryText: 'Preserved Phase 1 Chapter 1 summary.',
+      summaryStatus: 'ready',
+      summaryModelKey: 'summary-v1',
+    });
+
+    // Phase 2 attach vectors + finalizeDocumentIndex with structurePolicy='reuse-if-current' and EMPTY pdfOutline/mineruHeadings.
+    store.attachChunkVectors({
+      documentKey: 'm5-pdf-outline',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-m5-1',
+      embeddingModelKey: 'embed-v1',
+      deferDocumentVectorRebuild: true,
+      chunks: [
+        { chunkId: 'm-0', embedding: [1, 0, 0, 0] },
+        { chunkId: 'm-1', embedding: [0, 1, 0, 0] },
+        { chunkId: 'm-2', embedding: [0, 0, 1, 0] },
+      ],
+    });
+
+    const finalizedReuse = store.finalizeDocumentIndex({
+      documentKey: 'm5-pdf-outline',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-m5-1',
+      embeddingModelKey: 'embed-v1',
+      totalChunkCount: 3,
+      expectedChunkIds: ['m-0', 'm-1', 'm-2'],
+      pdfOutline: [],
+      mineruHeadings: [],
+      structurePolicy: 'reuse-if-current',
+    });
+    assert.equal(finalizedReuse.status, 'ready');
+
+    const treeAfterReuse = store.getDocumentOutlineTree({ documentKey: 'm5-pdf-outline' });
+    assert.equal(treeAfterReuse.structureSource, 'pdf_outline', 'reuse-if-current must NOT downgrade Phase 1 pdf_outline');
+    assert.deepEqual(
+      treeAfterReuse.nodes.map((n: any) => n.title),
+      ['Chapter 1: Exact PDF Bookmark Alpha', 'Chapter 2: Exact PDF Bookmark Beta'],
+    );
+    assert.equal(treeAfterReuse.nodes[0].summaryText, 'Preserved Phase 1 Chapter 1 summary.');
+    assert.equal(treeAfterReuse.nodes[0].summaryStatus, 'ready');
+
+    // Empty arrays without reuse-if-current also must NOT trigger a downgrade rebuild.
+    store.finalizeDocumentIndex({
+      documentKey: 'm5-pdf-outline',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-m5-1',
+      embeddingModelKey: 'embed-v1',
+      totalChunkCount: 3,
+      expectedChunkIds: ['m-0', 'm-1', 'm-2'],
+      pdfOutline: [],
+      mineruHeadings: [],
+    });
+    const treeAfterEmptyArrays = store.getDocumentOutlineTree({ documentKey: 'm5-pdf-outline' });
+    assert.equal(treeAfterEmptyArrays.structureSource, 'pdf_outline');
+    assert.equal(treeAfterEmptyArrays.nodes[0].summaryText, 'Preserved Phase 1 Chapter 1 summary.');
+
+    // 2) Phase 1 mineru_headings preservation under Phase 2 reuse-if-current.
+    store.indexDocumentLexical({
+      documentKey: 'm5-mineru-headings',
+      title: 'MinerU Headed Paper',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-m5-mh',
+      embeddingModelKey: 'embed-v1',
+      totalChunkCount: 2,
+      pageCount: 10,
+      mineruHeadings: [
+        { title: '1. Acoustic Governing Equations', level: 1, pageIndex: 0 },
+        { title: '2. Wind Tunnel Validation', level: 1, pageIndex: 5 },
+      ],
+      chunks: [
+        { chunkId: 'mh-0', chunkIndex: 0, pageIndex: 1, text: 'Governing equation derivation.' },
+        { chunkId: 'mh-1', chunkIndex: 1, pageIndex: 6, text: 'Wind tunnel test setup.' },
+      ],
+    });
+    const mhInitial = store.getDocumentOutlineTree({ documentKey: 'm5-mineru-headings' });
+    assert.equal(mhInitial.structureSource, 'mineru_headings');
+    store.saveNodeSummary({
+      documentKey: 'm5-mineru-headings',
+      sourceType: 'mineru-markdown',
+      nodeId: mhInitial.nodes[0].nodeId,
+      summaryText: 'Saved MinerU heading summary.',
+      summaryStatus: 'ready',
+      summaryModelKey: 'summary-v1',
+    });
+    store.attachChunkVectors({
+      documentKey: 'm5-mineru-headings',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-m5-mh',
+      embeddingModelKey: 'embed-v1',
+      deferDocumentVectorRebuild: true,
+      chunks: [
+        { chunkId: 'mh-0', embedding: [1, 0, 0, 0] },
+        { chunkId: 'mh-1', embedding: [0, 1, 0, 0] },
+      ],
+    });
+    store.finalizeDocumentIndex({
+      documentKey: 'm5-mineru-headings',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-m5-mh',
+      embeddingModelKey: 'embed-v1',
+      totalChunkCount: 2,
+      expectedChunkIds: ['mh-0', 'mh-1'],
+      mineruHeadings: [],
+      structurePolicy: 'reuse-if-current',
+    });
+    const mhAfter = store.getDocumentOutlineTree({ documentKey: 'm5-mineru-headings' });
+    assert.equal(mhAfter.structureSource, 'mineru_headings');
+    assert.equal(mhAfter.nodes[0].summaryText, 'Saved MinerU heading summary.');
+
+    // 3) Deleting a chunk via expectedChunkIds DOES trigger clean structure rebuild (even with reuse-if-current).
+    const afterDelete = store.finalizeDocumentIndex({
+      documentKey: 'm5-pdf-outline',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-m5-1',
+      embeddingModelKey: 'embed-v1',
+      totalChunkCount: 2,
+      expectedChunkIds: ['m-0', 'm-1'],
+      pdfOutline: [
+        { title: 'Chapter 1: Exact PDF Bookmark Alpha', pageNumber: 1, items: [] },
+        { title: 'Chapter 2: Exact PDF Bookmark Beta', pageNumber: 11, items: [] },
+      ],
+      pageCount: 20,
+      structurePolicy: 'reuse-if-current',
+    });
+    assert.equal(afterDelete.chunkCount, 2);
+    const dbAfterDelete = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const docRow = dbAfterDelete
+        .prepare("SELECT total_chunk_count FROM rag_documents WHERE document_key = 'm5-pdf-outline' AND source_type = 'mineru-markdown'")
+        .get() as { total_chunk_count: number };
+      const unmappedAfterDelete = Number(
+        dbAfterDelete
+          .prepare("SELECT COUNT(*) AS n FROM rag_chunks WHERE document_key = 'm5-pdf-outline' AND (node_id IS NULL OR trim(node_id) = '')")
+          .get().n,
+      );
+      assert.equal(docRow.total_chunk_count, 2, 'chunk deletion via expectedChunkIds must rebuild rag_documents count');
+      assert.equal(unmappedAfterDelete, 0, 'all surviving chunks must remain mapped after rebuild');
+    } finally {
+      dbAfterDelete.close();
+    }
+
+    // 4) Module 5 invariant: same-count chunk replacement invalidates rag_chunks.node_id = NULL,
+    //    forcing finalizeDocumentIndex (even with reuse-if-current) to rebuild structure cleanly.
+    store.indexDocumentLexical({
+      documentKey: 'm5-same-count',
+      title: 'Same Count Invariant Doc',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-sc-1',
+      embeddingModelKey: 'embed-v1',
+      totalChunkCount: 3,
+      pageCount: 12,
+      chunks: [
+        { chunkId: 'sc-0', chunkIndex: 0, pageIndex: 0, sectionPath: ['1. Original Intro'], text: 'Intro chunk zero.' },
+        { chunkId: 'sc-1', chunkIndex: 1, pageIndex: 4, sectionPath: ['1. Original Intro'], text: 'Middle chunk before replacement.' },
+        { chunkId: 'sc-2', chunkIndex: 2, pageIndex: 8, sectionPath: ['1. Original Intro'], text: 'Closing chunk two.' },
+      ],
+    });
+
+    // Replace chunk sc-1 in-place via incremental indexDocument (same count = 3, deferDocumentVectorRebuild = true, status stays pending).
+    store.indexDocument({
+      documentKey: 'm5-same-count',
+      title: 'Same Count Invariant Doc',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-sc-1',
+      embeddingModelKey: 'embed-v1',
+      totalChunkCount: 3,
+      deferDocumentVectorRebuild: true,
+      chunks: [
+        {
+          chunkId: 'sc-1',
+          chunkIndex: 1,
+          pageIndex: 4,
+          sectionPath: ['2. Replaced Section'],
+          text: 'Replaced middle chunk text.',
+          embedding: [0, 1, 0, 0],
+        },
+      ],
+    });
+
+    // Verify invariant immediately: chunk count is still 3, yet overwritten chunk sc-1 has node_id = NULL!
+    const dbMid = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const count = Number(
+        dbMid.prepare("SELECT COUNT(*) AS n FROM rag_chunks WHERE document_key = 'm5-same-count'").get().n,
+      );
+      const replacedRow = dbMid
+        .prepare("SELECT node_id FROM rag_chunks WHERE document_key = 'm5-same-count' AND chunk_id = 'sc-1'")
+        .get() as { node_id: string | null };
+      assert.equal(count, 3);
+      assert.equal(replacedRow.node_id, null, 'same-count chunk overwrite must invalidate rag_chunks.node_id to NULL');
+    } finally {
+      dbMid.close();
+    }
+
+    // Attach remaining 2 vectors, then finalize with reuse-if-current -> must rebuild due to hasUnmappedChunks!
+    store.attachChunkVectors({
+      documentKey: 'm5-same-count',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-sc-1',
+      embeddingModelKey: 'embed-v1',
+      deferDocumentVectorRebuild: true,
+      chunks: [
+        { chunkId: 'sc-0', embedding: [1, 0, 0, 0] },
+        { chunkId: 'sc-2', embedding: [0, 0, 1, 0] },
+      ],
+    });
+    const scFinal = store.finalizeDocumentIndex({
+      documentKey: 'm5-same-count',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-sc-1',
+      embeddingModelKey: 'embed-v1',
+      totalChunkCount: 3,
+      expectedChunkIds: ['sc-0', 'sc-1', 'sc-2'],
+      structurePolicy: 'reuse-if-current',
+    });
+    assert.equal(scFinal.status, 'ready');
+
+    const rebuiltTree = store.getDocumentOutlineTree({ documentKey: 'm5-same-count' });
+    assert.ok(
+      rebuiltTree.nodes.some((n: any) => n.title.includes('Replaced Section')),
+      'finalizeDocumentIndex must rebuild structure when any chunk has node_id = NULL',
+    );
+    const dbPost = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const unmapped = Number(
+        dbPost
+          .prepare("SELECT COUNT(*) AS n FROM rag_chunks WHERE document_key = 'm5-same-count' AND (node_id IS NULL OR trim(node_id) = '')")
+          .get().n,
+      );
+      assert.equal(unmapped, 0, 'all chunks must be cleanly mapped to rebuilt nodes after finalize');
+    } finally {
+      dbPost.close();
+    }
+  } finally {
+    store.close();
+    cleanupTempDir(dataDir);
+  }
+});

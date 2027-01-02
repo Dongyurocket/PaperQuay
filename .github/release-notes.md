@@ -4,40 +4,34 @@
 
 此版本适用于 Windows x64。
 
-本版本带来全新学术严谨风视觉体系与品牌图标、设置中心「Agent 集成」重构、逐块 AI 视觉重析并发与预算升级、全栈数据安全与恢复状态机深度加固，以及 Phase 5 架构去债：
+本版本围绕**长文档导览与章节卡片系统**完成 7 大模块全面升级，彻底解决历史旧索引缺大纲树报错与脏写入问题，推出最高 **32 并发自适应 DAG 调度引擎**与**三档粒度章节卡片规划器**：
 
-- **学术视觉重塑（牛津典藏蓝）与全新品牌图标**：
-  - 全局浅/深双主题升级为**牛津典藏蓝（Oxford Archival Navy）**（冷宣纸 `#f8f9fb` + 牛津蓝 `#1e3a6e` + 典藏赭告警色 `#854d0e`；深色冷石板底色 + `#8ec2ff` 主色），阅读正文满足 WCAG AAA，其余语义与辅助文本满足 WCAG AA；同步升级 `HtmlAnswerFrame`、知识图谱与 PDF 批注色板。
-  - 启用全新「典藏泊岸」品牌图标（矢量源 `public/icon.svg`、`512×512` `public/icon.png` 及 7 帧 16–256px `public/icon.ico`）。
-- **设置中心「Agent 集成」重构与策略安全**：
-  - 界面重组为顶部健康总览条（新增分层实时自检 `mcp_run_health_probe`：环境/Node、MCP 协议握手、数据库/向量可达性）+ 4 张设置卡片（写入安全与启动策略、外部 MCP 客户端批量同步与 diff 预览、pq CLI/PATH 治理、内置与自定义 Skills 目录）。
-  - 已安装未接入客户端默认不勾选且空选零写入；预览与正式写入共享代次锁与指纹校验；`env-free` 模式严格收缩托管键并完整支持 Codex TOML 点号/引号/子表 env，保留 `PAPERQUAY_MCP_WRITE=off`、`enabled` 等用户字段；支持手动添加/移除自定义 Skills 目录。
-- **窄窗工具栏防挤压 & 逐块 AI 视觉重析并发升级**：
-  - 修复非最大化/窄窗工具栏图标挤压与容器查询断点偏移 24px 问题，通过隔离 Electron 24 组（2 语言 × 2 状态 × 6 断点 `479–800 px`）硬断言几何验收。
-  - 逐块 AI 视觉重析放开批次档位（`20 / 50 / 100 / 200 / 全部`）与并发上限（`1..16`，默认 `3`），新增 1500 ms 独立定时落盘、结构化 429/`Retry-After` AIMD 退避与严格 24 MiB 裁剪预算调度；设置页开放 `ragEmbeddingConcurrency`、提升 `overviewConcurrency` 上限至 `6`；PDF 质量巡检升级为 3-worker 并发池与支持 >500 篇的三层断点续传。
-- **全栈数据安全、Vault 保护、引用闭环与 Phase 5 架构去债**：
-  - 备份恢复状态机全面加固（启动先于桌面运行标记、强退同步关库、`pending.json` 损坏/悬空符号链接/`ENOTDIR`/非目录父路径严格 fail-closed、`import`/`rollback` 双向身份强校验、发布后目录 `sync()` 失败原子撤回或保现场恢复）；统一三处 SQLite 事务化快照替换。
-  - Obsidian Vault Stage 2/3 严格按 `ENOENT` 判缺失，拒绝删除符号链接/非文件，删除前复验内容哈希与 `noteId` 保护外部并发编辑，防护 Windows 大小写重命名自删。
-  - 闭合笔记/批注附件来源身份与 `[N1]`/`[ANN1]` 引用跳转防错页；加固 RAG 写屏障超时隔离与关闭竞态、SSE 心跳组合帧、外壳滚动锁与 RetainPDF 集成边界。
-  - 完成 Phase 5 架构去债：4 个超大前端文件零破坏拆解（门面 8,220→3,620 行）、105 工具纯静态 SSOT 操作目录重构、切断 `server.cjs`/`cli.cjs` 的 `backupImport.cjs` 与 `ragWorker.cjs` 的 `adm-zip` 死链及按 domain 懒加载。
+- **历史旧索引大纲自愈与零脏写入守卫**：
+  - 新增共享物理来源三级防遮蔽解析与纯只读内存大纲派生（`structureRecovery.cjs`），桌面端与 MCP 估算历史缺树旧索引时返回准确非零节点且**零写库、零迁移**；生成前通过 `barrier.writeDerived` + 事务内 CAS 自动物化一次并清理历史空错误占位，后台通过单飞代次守卫与复合游标零启动阻塞异步回填全库。
+  - 修复 Phase 2 `finalizeDocumentIndex` 覆写降级 Phase 1 高精度 `pdf_outline`/`mineru_headings` 与摘要的缺陷；建立 `runningPersisted` 门禁与正文非空预检，阻断前置失败、取消与来源漂移污染导览状态；前端补齐 5 入口空节点防御、估算竞态防护与 IPC 错误信息净化。
+- **最高 32 并发自适应 DAG 调度与批量落盘**：
+  - `overviewConcurrency` 统一扩展至 **1–32**（默认 3），新增低推理强度开关（`overviewLowReasoning`）与节点/全文输出预算上限；调度器集成慢启动爬坡、429/503 同轮单次减半 AIMD 共享冷却、唯一有限重试、LPT 长任务优先与严格 `committed` 解锁五态 DAG（72 节点压测 `1 → 32` 并发墙钟提速约 `9.4×`）。
+  - 新增同事务批量摘要落盘（`saveNodeSummariesBatch` 含 FTS、`agent_run_events` 与结构/来源指纹围栏）、修复 64 分块提前截断分页缺陷（`stoppedByTokenCap`）、封顶章节读取并发 `<= 6`（HTTP 前释放）与零 TTL 同批来源校验，MCP 多篇批量严格跨文献串行。
+- **章节卡片规划器、大纲语法修复与全端一致读取**：
+  - 增强 `longDocOutline.cjs` 大纲编号语法（IEEE/AIAA 罗马/字母/数字层级、中文多级与 `（1）` 嵌套、例题/习题/定理防漂浮、装饰标题清洗与非空无套娃分片）。
+  - 新增 `overviewPlanner.cjs` 三档粒度（`精简 / 标准 / 详尽`）规划与确定性指纹（`rag_nodes.summary_input_fingerprint`），支持空节点跳过、预算门控同父微节合并（精确 `selected_nodes`/`direct_only` 读取防排除内容泄漏）、单子父节点直通、合成父节点有界直属正文读取，以及超长文档多层 Group-and-Reduce 分组检查点断点续跑（冷重启零重复计费）。
+  - 新增显式零 Embedding 刷新命令 `rag_refresh_document_structure`（防降级原生 PDF 目录、按分块内容指纹继承未变摘要、隔离旧 `staleOverview` 直至新导览完成）；确认卡片新增可折叠章节划分预览、三档粒度切换、一键刷新、实时并发遥测与小节/合并标题跳转；桌面、MCP 与笔记导出全端读取一致。
 
-> 验证说明：本次发布已完成 `version:check`、`npm audit --omit=dev`、`git diff --check`、`eslint --max-warnings 0`、`build`（7 套 tsconfig + Vite）、`mcp:bundle`、`mcp-doctor --ci`（12/12）、`release:preflight`、全量默认并行 `npm test`（3,506 项通过 / 0 失败 / 14 跳过）、隔离 Electron 无障碍 48 视图 + 24 组硬断言 CDP 几何验收、`verify:desktop` 8/8 离线桌面旅程，以及连续 8 轮独立只读 Codex 红队复审（最终结论 `PASS：0 P0 / 0 P1 / 0 P2`）。**待用户安装后核验项**：Windows 安装版实机启动/打开论文/导入 PDF/打开笔记/设置页/退出核心回归、备份包导出导入实机 smoke，以及 16–256px 桌面/任务栏图标清晰度目视核验。
+> 验证说明：本次发布已完成 3 轮独立只读 Codex Medium 复审（最终结论 `PASS: 0 P0 / 0 P1 / 0 P2`）、新增 4 组专项回归套件（A01–A20 / B01–B18 / C01–C14 / D01–D27）与既有回归更新、`version:check`、`npm audit --omit=dev`、`git diff --check`、`eslint --max-warnings 0`、`build`（7 套 tsconfig + Vite）、`mcp:bundle`、`mcp-doctor --ci`、`release:preflight` 与全量默认并行 `npm test`。**待用户安装后核验项**：Windows 安装版 `PaperQuay.exe --user-data-dir=<空目录>` 启动、打开论文、导入 PDF、打开笔记、设置页与退出的实机核心回归。
 
 ## English
 
 This release applies to Windows x64.
 
-This release introduces the Oxford Archival Navy academic visual system and refreshed brand icon, overhauls Settings into **Agent Integration**, upgrades block-level AI visual reparse concurrency and memory budgeting, hardens backup/Vault/SQLite data safety across 8 rounds of independent red-team review, and completes Phase 5 architectural debt cleanup:
+This release delivers a 7-module overhaul of the **Long-Document Overview & Chapter Card Engine**, eliminating legacy missing-outline errors and dirty writes, introducing an adaptive **up-to-32-concurrency DAG scheduler**, and adding a **3-tier chapter card planner** with pre-flight preview and zero-embedding structure refresh:
 
-- **Academic Visual Overhaul & Brand Icon**:
-  - Updated light/dark themes to **Oxford Archival Navy** (WCAG AAA reading body, WCAG AA UI/secondary text, `>= 30.2°` hue separation across semantic accents), including `HtmlAnswerFrame`, knowledge graph, and PDF annotation palettes.
-  - Added vector icon source `public/icon.svg` and `scripts/build-icons.cjs` generating `public/icon.png` (512×512) and 7-frame `public/icon.ico` (16–256px).
-- **Settings "Agent Integration" & Policy Safety**:
-  - Reorganized MCP/CLI/Skills into a top health strip (with layered `mcp_run_health_probe` checking runtime/Node, MCP handshake, and SQLite/sqlite-vec reachability) plus 4 structured cards, diff preview with generation/fingerprint locking, explicit empty-selection zero-write, custom Skills directories (`mcpCustomSkillDirs`), narrow managed env keys for `env-free`, and full Codex TOML dotted/quoted/sub-table env preservation.
-- **Narrow-Window Toolbar Fix & Block Visual Reparse Concurrency**:
-  - Fixed narrow-window toolbar icon squashing and 24px container-query padding offset (verified via 24 hard-asserted Electron CDP geometry checks across 2 locales × 2 states × 6 breakpoints).
-  - Expanded block AI visual reparse batch sizes (`20 / 50 / 100 / 200 / all`) and concurrency (`1..16`, default `3`) with 1500 ms incremental flushes, structured 429/`Retry-After` AIMD backoff, strict 24 MiB page-crop budgeting, `ragEmbeddingConcurrency`, `overviewConcurrency` up to `6`, and 3-worker resumable PDF quality inspection for >500 papers.
-- **Data Safety, Vault/Citation Hardening & Phase 5 Architecture Refactor**:
-  - Hardened backup restore state machine (`applyStartupRestore` before desktop marker, synchronous force-quit DB close, strict fail-closed on unreadable/corrupt/dangling-symlink/`ENOTDIR`/non-directory `pending.json`, verified `import`/`rollback` directory identity, atomic publish-sync retraction, unified `sqliteSnapshotReplace.cjs`).
-  - Hardened Obsidian Vault Stage 2/3 (strict `ENOENT`, symlink/non-file removal refusal, pre-unlink hash & `noteId` revalidation, Windows case-rename protection), note/annotation citation source identity, RAG write-barrier timeout & close isolation, and SSE keepalive frames.
-  - Completed Phase 5: zero-breaking split of 4 oversized frontend files (8,220 → 3,620 facade lines), static 105-tool SSOT operations catalog (`electron/core/operations/*`), lazy-loaded MCP domains, and bundle dead-link removal (`backupImport.cjs` removed from MCP/CLI bundles; `adm-zip` removed from `ragWorker.cjs`).
+- **Legacy Index Outline Self-Healing & Zero-Dirty-Write Guards**:
+  - Added shared 3-tier anti-shadowing physical source resolution and pure read-only in-memory outline derivation (`structureRecovery.cjs`) so both Desktop and MCP estimate legacy indices without `rag_nodes` accurately with zero DB writes or migrations. Generation materializes structures once via `barrier.writeDerived` + in-transaction CAS, while single-flight generation-guarded background cursor backfill heals existing libraries without blocking startup.
+  - Fixed Phase 2 `finalizeDocumentIndex` downgrading Phase 1 `pdf_outline`/`mineru_headings` trees; added `runningPersisted` gating, non-empty body probes, 5-entry UI empty-node guards, estimate race protection, and IPC error prefix stripping.
+- **Up to 32-Concurrency Adaptive DAG Scheduler & Batched Persistence**:
+  - Expanded `overviewConcurrency` across settings, IPC, MCP, and UI to **1–32** (default 3) alongside `overviewLowReasoning` and capped per-call output budgets. Added slow-start ramp, single-halving-per-epoch 429/503 AIMD with shared cooldown, single-owner bounded retries, LPT scheduling, and commit-gated 5-state DAG unlocking (~9.4× wall-time speedup on 72-node benchmark from concurrency 1 to 32).
+  - Added transactional `saveNodeSummariesBatch` (summaries + FTS + `agent_run_events` with source/structure fingerprint fencing), fixed 64-chunk premature pagination truncation (`stoppedByTokenCap`), capped section-read concurrency at `<= 6` (released prior to HTTP), coalesced zero-TTL per-batch source checks, and enforced strictly serial cross-paper execution for MCP batches.
+- **Chapter Card Planner, Outline Grammar Fixes & Cross-Surface Read Consistency**:
+  - Upgraded zero-dependency `longDocOutline.cjs` for IEEE/AIAA Roman/letter/numeric hierarchies, Chinese multi-level & `(1)` nesting, example/exercise/theorem anti-floating, spaced decorative heading cleanup, and non-empty non-nested leaf subdivision.
+  - Added `overviewPlanner.cjs` with `compact` / `standard` / `detailed` granularities, `rag_nodes.summary_input_fingerprint` caching (including `docType` provenance tracking across retries and refreshes), empty-node skipping, budget-gated micro-leaf merging (`selected_nodes`/`direct_only` reading without leaking excluded descendants), single-child parent passthrough, bounded direct-text reading for synthesis parents, and checkpointed multi-level Group-and-Reduce with zero duplicate billing across cold pause/resume.
+  - Added explicit zero-embedding `rag_refresh_document_structure` (with native `pdf_outline` anti-downgrade, chunk-fingerprint summary inheritance, and `staleOverview` isolation until regeneration commits), pre-flight chapter plan preview, granularity switcher, live scheduler telemetry, expandable subsections, and consistent chapter card reads across Desktop, MCP, and note export.

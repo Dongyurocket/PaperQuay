@@ -21,8 +21,10 @@ import {
   AI_REPAIR_CONCURRENCY_MAX,
   AI_REPAIR_CONCURRENCY_MIN,
   OVERVIEW_CONCURRENCY_DEFAULT,
+  OVERVIEW_LOW_REASONING_DEFAULT,
   normalizeAiRepairBatchSize,
   normalizeOverviewConcurrency,
+  normalizeOverviewLowReasoning,
 } from '../../shared/appSettingsContract.cjs';
 import type { PdfReadingAppearance, ReaderSecrets, ReaderSettings } from '../../types/reader';
 
@@ -63,6 +65,7 @@ const listeners = new Set<Listener>();
 const unhydratedAiRepairFallback: Partial<AiRepairPreferences> = {};
 let unhydratedAiRepairBatchSizeFallback: number | undefined;
 let unhydratedOverviewConcurrencyFallback: number | undefined;
+let unhydratedOverviewLowReasoningFallback: boolean | undefined;
 let unhydratedPdfReadingAppearanceFallback: PdfReadingAppearance | null = null;
 
 export const LEGACY_AI_REPAIR_PRESET_STORAGE_KEY = 'paperquay:ai-repair:preset-id';
@@ -188,6 +191,7 @@ export function resetAppSettingsCache(): void {
   delete unhydratedAiRepairFallback.aiRepairLowReasoning;
   unhydratedAiRepairBatchSizeFallback = undefined;
   unhydratedOverviewConcurrencyFallback = undefined;
+  unhydratedOverviewLowReasoningFallback = undefined;
   unhydratedPdfReadingAppearanceFallback = null;
   nextPatchId = 1;
   writeQueue = Promise.resolve();
@@ -566,7 +570,7 @@ export function saveAiRepairBatchSizePreference(
 }
 
 /**
- * 读取长文档章节概览并发偏好（1..6，默认 3）。
+ * 读取长文档章节概览并发偏好（1..32，默认 3）。
  */
 export function getOverviewConcurrencyPreference(): number {
   const currentSettings = snapshot?.settings;
@@ -583,7 +587,7 @@ export function getOverviewConcurrencyPreference(): number {
 }
 
 /**
- * 持久化长文档章节概览并发偏好（1..6，默认 3）。
+ * 持久化长文档章节概览并发偏好（1..32，默认 3）。
  */
 export function saveOverviewConcurrencyPreference(
   concurrency: number,
@@ -601,6 +605,44 @@ export function saveOverviewConcurrencyPreference(
   }
 
   return patchAppSettingsAndSync({ overviewConcurrency: normalized });
+}
+
+/**
+ * 读取长文档章节概览低推理模式偏好（默认 false）。
+ */
+export function getOverviewLowReasoningPreference(): boolean {
+  const currentSettings = snapshot?.settings;
+  if (hasExplicitSettingKey('overviewLowReasoning') && currentSettings) {
+    return normalizeOverviewLowReasoning(currentSettings.overviewLowReasoning);
+  }
+  if (unhydratedOverviewLowReasoningFallback !== undefined) {
+    return normalizeOverviewLowReasoning(unhydratedOverviewLowReasoningFallback);
+  }
+  if (currentSettings && typeof currentSettings.overviewLowReasoning === 'boolean') {
+    return normalizeOverviewLowReasoning(currentSettings.overviewLowReasoning);
+  }
+  return OVERVIEW_LOW_REASONING_DEFAULT;
+}
+
+/**
+ * 持久化长文档章节概览低推理模式偏好（默认 false）。
+ */
+export function saveOverviewLowReasoningPreference(
+  enabled: boolean,
+): Promise<SettingsPatchOutcome> {
+  const normalized = normalizeOverviewLowReasoning(enabled);
+  unhydratedOverviewLowReasoningFallback = normalized;
+
+  const hasBridge =
+    canonical !== null ||
+    (typeof window !== 'undefined' &&
+      Boolean((window as unknown as { paperquay?: unknown }).paperquay));
+  if (!hasBridge) {
+    emit();
+    return Promise.resolve({ ok: true, snapshot });
+  }
+
+  return patchAppSettingsAndSync({ overviewLowReasoning: normalized });
 }
 
 /**

@@ -4,6 +4,27 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.17.0] - 2027-01-02
+
+本版本围绕**长文档导览与章节卡片引擎**完成 7 大模块重构：彻底消除历史旧索引无大纲节点的 `OVERVIEW_NO_OUTLINE_NODES` 报错与前置脏写入，上线最高 **32 并发自适应 DAG 调度引擎**，并推出**章节卡片语义规划器**、大纲编号语法修复、生成前章节清单预览与零 Embedding 结构显式刷新。
+
+### 历史旧索引大纲自愈、纯只读预览与零脏写入守卫
+
+- **共享三级物理来源解析与纯只读内存估算**：新增 `electron/backend/rag/structureRecovery.cjs`，统一桌面端与 MCP 的别名/物理键三级防遮蔽解析（可用树 > 就绪分块 > 孤儿占位）、异常页码边界过滤与完整树 `structureFingerprint` 计算；`getDocumentOverviewOutlinePreview` 对缺少持久化 `rag_nodes` 的历史旧索引在内存中纯只读派生估算，零数据库写入、零表迁移，桌面端与 MCP 估算结果与双来源快照校验完全一致。
+- **严格 `barrier.writeDerived`、事务 CAS 按需物化与后台游标回填**：在 `sourceBarrier.cjs` 新增衍生写入屏障（严守先库后 RAG 锁序，绝不删索引、不改 `rag_pdf_sources`、不解除暂停）；抽离 `electron/backend/rag/structureBackfill.cjs` 实现单飞代次守卫、复合主键游标、软预算与大文档延期队列的零启动阻塞后台补齐；生成前通过 `ensureDocumentStructure` 事务内 CAS 自动物化一次并清理历史零标题 `error` 空占位。
+- **Phase 2 防降级与前置失败零污染守卫**：修复 `finalizeDocumentIndex` 复用 Phase 1 高精度 `pdf_outline`/`mineru_headings` 与摘要（并在同数量换块时失效旧 `node_id` 映射）；`overview.cjs` 建立 `runningPersisted` 门禁与正文非空预检，任何前置缺节点、取消或来源漂移均零导览状态写入；前端 `LongDocOverviewPanel.tsx` 与 `overviewErrorHelpers.ts` 补齐 5 入口空节点禁用态、估算请求序号防竞态与 IPC 错误前缀剥离。
+
+### 最高 32 并发自适应 DAG 调度、批量落盘与低推理预算优化
+
+- **1–32 并发慢启动 + AIMD + 提交解锁 DAG**：设置契约、IPC、MCP 与前端统一放开 `overviewConcurrency` 至 `1–32`（默认 `3`），新增 `overviewLowReasoning` 低推理强度开关与每次调用不可变克隆的 `maxOutputTokens` 上限（节点 1,600 / 全文 2,800）；调度器实现慢启动爬坡、429/503 同轮单次减半 AIMD 与共享冷却、唯一有限重试（`maxRetries: 0`）、LPT 长任务优先及严格 `committed` 解锁的五态 DAG，并发度 `1 → 32` 基准实测墙钟加速约 `9.4×`。
+- **同事务批量落盘、分页截断修复与有界并发读取**：新增 `saveNodeSummariesBatch` 将批量节点摘要、FTS 与 `agent_run_events` 纳入同一 `barrier.writeDerived` 事务（结合 `structureFingerprint` / `sourceSignature` 围栏与自适应批冲刷）；修复 `retrieval.cjs` 超过 64 分块被误判截断的 `stoppedByTokenCap` 缺陷；读取并发严格封顶 `<= 6` 且在进入模型 HTTP 请求前释放，配合零 TTL 同批 `checkSource()` 合并；MCP 多篇批量 `paperIds` 保持跨文献严格串行。
+
+### 章节卡片规划器、大纲语法修复与全端一致读取
+
+- **大纲层级语法修复与空分片消除**：增强零依赖 `src/shared/longDocOutline.cjs`（严守 5 种 `NODE_ROLES`），支持 IEEE/AIAA 罗马/字母/数字层级、单根包裹展平、中文编号与 `（1）` 嵌套、例题/习题/定理防漂浮、拉宽装饰标题清洗、安全标题根归一，以及 `subdivideOversizedLeaves` 跳过空段且杜绝套娃 `(Pages ...)` 标题。
+- **三档粒度卡片规划器、跨粒度指纹与超长文档分组归并**：新建 `electron/backend/rag/overviewPlanner.cjs`，支持 `compact` / `standard` / `detailed` 三档粒度，自动跳过空节点、在预算门限内合并同父微节（配合 `retrieval.cjs` 精确 `selected_nodes`/`direct_only` 读取防排除后代泄漏）、直通单子父节点，并为含直属正文的合成父节点补充有界直属正文读取；为 `rag_nodes` 增加可空列 `summary_input_fingerprint`，按 `unitFingerprint`（含 `docType`）与 `planFingerprint` 精准复用缓存，并在旧无指纹缓存切换 `docType` 或跨失败/暂停重试时通过 `_legacyNodeDocType` 独立保留类型归属；超预算全文汇总自动执行多层 Group-and-Reduce 并持久化分组检查点实现冷重启零重复计费。
+- **独立显式结构刷新与全端一致视图**：新增 `rag_refresh_document_structure` IPC 与 `refreshDocumentStructure`（受 `barrier.writeDerived` 与文献索引锁保护，防反向降级 `pdf_outline`、按分块内容指纹继承未变摘要、失效受影响节点与祖先并隔离旧 `staleOverview` 直至新导览提交）；桌面端确认卡片新增可折叠「将生成的章节划分」预览、三档粒度切换、一键刷新章节结构、实时并发/限流遥测与展开二级小节/合并标题页码跳转；桌面 `getDocumentOverview`、MCP `paperBriefs.cjs` 与 `exportOverviewToNote` 读到完全一致的规划章节结果。
+
 ## [0.16.1] - 2027-01-02
 
 本版是 0.16 系列首个 Windows x64 正式版（完整 0.16 功能更新见下方 0.16.0 条目）。额外修复两项在 Windows 高并发 CI 下暴露的竞态与超时边界：

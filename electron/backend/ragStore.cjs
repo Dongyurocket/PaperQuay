@@ -8,6 +8,7 @@ const { canonicalPaperId, paperIdCandidates } = require('../../src/shared/paperI
 const { createSourceBarrier, blockedSince } = require('./rag/sourceBarrier.cjs');
 const runs = require('./rag/runs.cjs');
 const { replaceRagDatabaseWithSnapshot } = require('./rag/snapshotReplace.cjs');
+const { createStructureBackfillController, saveNodeSummariesBatchWithBarrier } = require('./rag/structureBackfill.cjs');
 
 function createRagStore(appPaths, options = {}) {
   if (!appPaths?.ragDatabasePath) {
@@ -70,6 +71,18 @@ function createRagStore(appPaths, options = {}) {
       autoSchedule: options.deferFtsRebuild !== true,
     });
   let vectorBackfillClosed = readOnly;
+  const deferStructureBackfill = readOnly || Boolean(
+    options.deferStructureBackfill ?? options.deferVectorBackfill ?? false,
+  );
+  const structureBackfill = createStructureBackfillController({
+    getDb: () => db,
+    isClosed: () => vectorBackfillClosed,
+    readOnly,
+    deferStructureBackfill,
+    schema,
+    indexing,
+    barrier,
+  });
   const resolveRerankConfig = retrieval.createRerankConfigResolver(appPaths, options);
   const rerankCallOptions = {
     ...(resolveRerankConfig ? { resolveRerankConfig } : {}),
@@ -107,38 +120,33 @@ function createRagStore(appPaths, options = {}) {
     scheduleVectorBackfill();
   }
 
+  if (!deferStructureBackfill) {
+    structureBackfill.schedule(0);
+  }
+
+  const readWithRevision = (name) => (request) => {
+    const { result, snapshot } = barrier.readWithSnapshot(request, (scoped) => retrieval[name](db, scoped));
+    const revision = snapshot.revisions.get(canonicalPaperId(request?.documentKey));
+    return revision == null ? result : { ...result, sourceRevision: revision };
+  };
+  const writeGuarded = (method) => (request) => barrier.write(method, request, () => indexing[method](db, request));
+  const readGuarded = (name) => (request) => barrier.read(request, (scoped) => retrieval[name](db, scoped));
+
   const storeApi = {
-    appendAgentRunEvent(request) {
-      return runs.appendAgentRunEvent(db, request);
-    },
-    clearAgentHistory() {
-      return runs.clearAgentHistory(db);
-    },
+    appendAgentRunEvent: (request) => runs.appendAgentRunEvent(db, request),
+    clearAgentHistory: () => runs.clearAgentHistory(db),
     close() {
       vectorBackfillClosed = true;
+      structureBackfill.cancel();
       schema.cancelBackgroundFtsRebuild(db);
-      if (db.isOpen) {
-        db.close();
-      }
+      if (db.isOpen) db.close();
     },
-    createAgentRun(request) {
-      return runs.createAgentRun(db, request);
-    },
-    finalizeDocumentIndex(request) {
-      return barrier.write('finalizeDocumentIndex', request, () => indexing.finalizeDocumentIndex(db, request));
-    },
-    finishAgentRun(request) {
-      return runs.finishAgentRun(db, request);
-    },
-    getAgentRun(request) {
-      return runs.getAgentRun(db, request);
-    },
-    getAgentRunEvents(request) {
-      return runs.getAgentRunEvents(db, request);
-    },
-    getChunkContext(request) {
-      return barrier.read(request, (scoped) => retrieval.getChunkContext(db, scoped));
-    },
+    createAgentRun: (request) => runs.createAgentRun(db, request),
+    finalizeDocumentIndex: writeGuarded('finalizeDocumentIndex'),
+    finishAgentRun: (request) => runs.finishAgentRun(db, request),
+    getAgentRun: (request) => runs.getAgentRun(db, request),
+    getAgentRunEvents: (request) => runs.getAgentRunEvents(db, request),
+    getChunkContext: readGuarded('getChunkContext'),
     getDocumentIndexStatus(request) {
       if (request?.checkSource === true) barrier.check(request);
       const before = barrier.snapshot(request);
@@ -148,59 +156,28 @@ function createRagStore(appPaths, options = {}) {
       const blocked = blockedSince(before, barrier.snapshot(request));
       return blocked.has(canonicalPaperId(request?.documentKey)) ? null : status;
     },
-    upsertDocumentStructure(request) {
-      return barrier.write('upsertDocumentStructure', request, () => indexing.upsertDocumentStructure(db, request));
-    },
-    setDocumentLongDocOverride(request) {
-      return barrier.write('setDocumentLongDocOverride', request, () => indexing.setDocumentLongDocOverride(db, request));
-    },
-    saveNodeSummary(request) {
-      return barrier.write('saveNodeSummary', request, () => indexing.saveNodeSummary(db, request));
-    },
-    saveDocumentOverview(request) {
-      return barrier.write('saveDocumentOverview', request, () => indexing.saveDocumentOverview(db, request));
-    },
-    getDocumentStructureMeta(request) {
-      return barrier.read(request, (scoped) => retrieval.getDocumentStructureMeta(db, scoped));
-    },
-    getDocumentOutlineTree(request) {
-      const { result: tree, snapshot } = barrier.readWithSnapshot(
-        request,
-        (scoped) => retrieval.getDocumentOutlineTree(db, scoped),
-      );
-      const revision = snapshot.revisions.get(canonicalPaperId(request.documentKey));
-      return revision == null ? tree : { ...tree, sourceRevision: revision };
-    },
-    readDocumentSection(request) {
-      return barrier.read(request, (scoped) => retrieval.readDocumentSection(db, scoped));
-    },
-    searchNodeSummaries(request) {
-      return barrier.read(request, (scoped) => retrieval.searchNodeSummaries(db, scoped));
-    },
-    stepVectorBackfill(limit = 8) {
-      return indexing.stepDocumentVectorBackfill(db, limit, barrier);
-    },
-    vectorBackfillStatus() {
-      return indexing.documentVectorBackfillStatus(db);
-    },
-    indexDocument(request) {
-      return barrier.write('indexDocument', request, () => indexing.indexDocument(db, request));
-    },
-    indexDocumentLexical(request) {
-      return barrier.write('indexDocumentLexical', request, () => indexing.indexDocumentLexical(db, request));
-    },
-    attachChunkVectors(request) {
-      return barrier.write('attachChunkVectors', request, () => indexing.attachChunkVectors(db, request));
-    },
-    isFtsAvailable() {
-      return ftsAvailable;
-    },
-    listAgentRunUsageBySession(request) {
-      return runs.listAgentRunUsageBySession(db, request);
-    },
-    listDocumentSimilarities(request) {
-      return barrier.read(request, (scoped) => retrieval.listDocumentSimilarities(db, scoped));
-    },
+    upsertDocumentStructure: writeGuarded('upsertDocumentStructure'),
+    ensureDocumentStructure: (request) => barrier.writeDerived(db, request, () => indexing.ensureDocumentStructure(db, request)),
+    refreshDocumentStructure: (request) => barrier.writeDerived(db, request, () => indexing.refreshDocumentStructure(db, request)),
+    setDocumentLongDocOverride: writeGuarded('setDocumentLongDocOverride'),
+    saveNodeSummary: writeGuarded('saveNodeSummary'),
+    saveNodeSummariesBatch: (request) => saveNodeSummariesBatchWithBarrier(db, barrier, indexing, request),
+    saveDocumentOverview: writeGuarded('saveDocumentOverview'),
+    getDocumentStructureMeta: readGuarded('getDocumentStructureMeta'),
+    getDocumentOutlineTree: readWithRevision('getDocumentOutlineTree'),
+    getDocumentOverviewOutlinePreview: readWithRevision('getDocumentOverviewOutlinePreview'),
+    readDocumentSection: readGuarded('readDocumentSection'),
+    searchNodeSummaries: readGuarded('searchNodeSummaries'),
+    stepStructureBackfill: (stepOptions = {}) => structureBackfill.step(stepOptions),
+    structureBackfillStatus: () => structureBackfill.status(),
+    stepVectorBackfill: (limit = 8) => indexing.stepDocumentVectorBackfill(db, limit, barrier),
+    vectorBackfillStatus: () => indexing.documentVectorBackfillStatus(db),
+    indexDocument: writeGuarded('indexDocument'),
+    indexDocumentLexical: writeGuarded('indexDocumentLexical'),
+    attachChunkVectors: writeGuarded('attachChunkVectors'),
+    isFtsAvailable: () => ftsAvailable,
+    listAgentRunUsageBySession: (request) => runs.listAgentRunUsageBySession(db, request),
+    listDocumentSimilarities: readGuarded('listDocumentSimilarities'),
     listIndexedChunkIds(request) {
       const before = barrier.snapshot(request);
       if (hidden(request, before)) return [];
@@ -215,28 +192,16 @@ function createRagStore(appPaths, options = {}) {
       const blocked = blockedSince(before, barrier.snapshot());
       return rows.filter((row) => row?.sourceType === 'note' || !blocked.has(canonicalPaperId(row?.documentKey)));
     },
-    prepareStagedRebuild(request) {
-      return barrier.write('prepareStagedRebuild', request, () => indexing.prepareStagedRebuild(db, request));
-    },
-    stageReusedChunks(request) {
-      return barrier.write('stageReusedChunks', request, () => indexing.stageReusedChunks(db, request));
-    },
-    stageEmbeddedChunks(request) {
-      return barrier.write('stageEmbeddedChunks', request, () => indexing.stageEmbeddedChunks(db, request));
-    },
-    commitStagedRebuild(request) {
-      return barrier.write('commitStagedRebuild', request, () => indexing.commitStagedRebuild(db, request));
-    },
-    failStagedRebuild(request) {
-      return barrier.write('failStagedRebuild', request, () => indexing.failStagedRebuild(db, request));
-    },
+    prepareStagedRebuild: writeGuarded('prepareStagedRebuild'),
+    stageReusedChunks: writeGuarded('stageReusedChunks'),
+    stageEmbeddedChunks: writeGuarded('stageEmbeddedChunks'),
+    commitStagedRebuild: writeGuarded('commitStagedRebuild'),
+    failStagedRebuild: writeGuarded('failStagedRebuild'),
     discardStagedRebuild(request) {
       if (!request.sourceType) return indexing.discardStagedRebuild(db, request);
       return barrier.write('discardStagedRebuild', request, () => indexing.discardStagedRebuild(db, request));
     },
-    stampIndexExtractorVersion(request) {
-      return barrier.write('stampIndexExtractorVersion', request, () => indexing.stampIndexExtractorVersion(db, request));
-    },
+    stampIndexExtractorVersion: writeGuarded('stampIndexExtractorVersion'),
     storageStats(statsOptions = {}) {
       return indexing.computeDetailedStorageStats(db, appPaths.ragDatabasePath, statsOptions);
     },
@@ -337,6 +302,8 @@ function createRagStore(appPaths, options = {}) {
       return schema.snapshotTo(db, targetPath);
     },
     async replaceWithSnapshot(snapshotPath, replaceOptions = {}) {
+      structureBackfill.cancel();
+      structureBackfill.reset();
       await replaceRagDatabaseWithSnapshot({
         dbPath: appPaths.ragDatabasePath,
         snapshotPath,
@@ -363,6 +330,9 @@ function createRagStore(appPaths, options = {}) {
         onReopened: (opened) => {
           if (!schema.readStoreMeta(opened, schema.VECTOR_BACKFILL_META_KEY) && options.deferVectorBackfill !== true) {
             scheduleVectorBackfill();
+          }
+          if (!deferStructureBackfill) {
+            structureBackfill.schedule(0);
           }
         },
         replaceOptions,
