@@ -4,6 +4,12 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.18.2] - 2027-01-02
+
+本版是 0.18 系列首个 Windows x64 正式版（完整 0.18 功能更新见下方 0.18.0 与 0.18.1 条目）。额外放宽 Windows 高负载下的附件属性探测超时：
+
+- **Windows 批量 Win32 属性探测超时放宽**：`electron/backend/libraryAttachmentAvailability.cjs` 将 `DEFAULT_WINDOWS_ATTRIBUTES_TIMEOUT_MS` 由 `15000 ms` 提升至 `45000 ms`（正常 <300 ms 即返回并清除定时器），避免多进程高并发负载下冷启动 PowerShell 超过 15 秒导致本地可用 PDF 误降级为 `'checking'`。
+
 ## [0.18.1] - 2027-01-02
 
 本版是 0.18 系列首个 Windows x64 正式版（完整 0.18 功能更新见下方 0.18.0 条目）。额外修复一项在 Windows 高并发 CI 下暴露的 SQLite WAL 初始化锁竞争：
