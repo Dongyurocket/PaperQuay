@@ -23,6 +23,7 @@ const XREF_TABLE_NAME = 'rag_chunk_xrefs';
 const RAG_DOCUMENTS_TABLE_NAME = 'rag_documents';
 const RAG_NODES_TABLE_NAME = 'rag_nodes';
 const RAG_NODES_FTS_TABLE_NAME = 'rag_nodes_fts';
+const RAG_NODE_SUMMARY_CACHE_TABLE_NAME = 'rag_node_summary_cache';
 
 function normalizeVectorQuantization(value, fallback = DEFAULT_VECTOR_QUANTIZATION) {
   if (value === undefined || value === null || value === '') {
@@ -236,7 +237,7 @@ function createSchema(db) {
       session_id TEXT NOT NULL,
       started_at INTEGER NOT NULL,
       finished_at INTEGER,
-      status TEXT NOT NULL CHECK (status IN ('running', 'done', 'error', 'aborted')),
+      status TEXT NOT NULL CHECK (status IN ('running', 'done', 'error', 'aborted', 'paused')),
       model TEXT,
       preset_id TEXT,
       instruction TEXT,
@@ -291,6 +292,16 @@ function hasRagNodesFtsTable(db) {
   try {
     return Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(RAG_NODES_FTS_TABLE_NAME),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasSummaryCacheTable(db) {
+  try {
+    return Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(RAG_NODE_SUMMARY_CACHE_TABLE_NAME),
     );
   } catch {
     return false;
@@ -359,6 +370,26 @@ function ensureLongDocStructureSchema(db) {
       ON ${RAG_NODES_TABLE_NAME} (document_key, source_type, page_start, page_end);
     CREATE INDEX IF NOT EXISTS idx_rag_nodes_depth
       ON ${RAG_NODES_TABLE_NAME} (document_key, source_type, depth, ordinal);
+
+    CREATE TABLE IF NOT EXISTS ${RAG_NODE_SUMMARY_CACHE_TABLE_NAME} (
+      document_key TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      unit_fingerprint TEXT NOT NULL,
+      model_key TEXT NOT NULL,
+      summary_text TEXT NOT NULL,
+      summary_json TEXT,
+      doc_type TEXT NOT NULL DEFAULT 'paper',
+      granularity TEXT NOT NULL DEFAULT 'standard',
+      source_signature TEXT NOT NULL DEFAULT '',
+      node_id TEXT,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (document_key, source_type, unit_fingerprint, model_key)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_rag_node_summary_cache_doc_model
+      ON ${RAG_NODE_SUMMARY_CACHE_TABLE_NAME} (document_key, source_type, model_key);
+    CREATE INDEX IF NOT EXISTS idx_rag_node_summary_cache_doc_node
+      ON ${RAG_NODE_SUMMARY_CACHE_TABLE_NAME} (document_key, source_type, node_id);
   `);
 
   const nodeColumns = getTableColumns(db, RAG_NODES_TABLE_NAME);
@@ -1674,6 +1705,7 @@ module.exports = {
   RAG_DOCUMENTS_TABLE_NAME,
   RAG_NODES_FTS_TABLE_NAME,
   RAG_NODES_TABLE_NAME,
+  RAG_NODE_SUMMARY_CACHE_TABLE_NAME,
   SUPPORTED_VECTOR_QUANTIZATIONS,
   VECTOR_BACKFILL_CURSOR_KEY,
   STRUCTURE_BACKFILL_CURSOR_KEY,
@@ -1707,6 +1739,7 @@ module.exports = {
   hasRagDocumentsTable,
   hasRagNodesFtsTable,
   hasRagNodesTable,
+  hasSummaryCacheTable,
   hasVectorTable,
   initializeFtsSchema,
   inspectVectorTableSparsity,

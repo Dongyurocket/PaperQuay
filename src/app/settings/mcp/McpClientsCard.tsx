@@ -32,10 +32,20 @@ function previewActionTone(
   return 'neutral';
 }
 
+const MULTI_INSTANCE_FAMILIES = new Set(['proma', 't3-antigravity', 'trae-cn']);
+
+function familyDisplayName(clientType: string, l: ReaderPreferencesLocalizer): string {
+  if (clientType === 'proma') return l('Proma 工作区', 'Proma Workspaces');
+  if (clientType === 't3-antigravity') return l('T3 Code', 'T3 Code');
+  if (clientType === 'trae-cn') return l('Trae CN', 'Trae CN');
+  return clientType;
+}
+
 export function McpClientsCard({
   detectedClients,
   selectedClientPaths,
   onToggleClient,
+  onSelectClientPaths,
   previewing,
   previewReport,
   previewError,
@@ -56,6 +66,7 @@ export function McpClientsCard({
   detectedClients: DetectedMcpClientInfo[];
   selectedClientPaths: string[];
   onToggleClient: (configPath: string) => void;
+  onSelectClientPaths?: (paths: string[]) => void;
   previewing: boolean;
   previewReport: McpClientSyncPreviewReport | null;
   previewError: string;
@@ -75,25 +86,46 @@ export function McpClientsCard({
 }) {
   const configuredClients = detectedClients.filter(isClientConfigured);
   const unconfiguredClients = detectedClients.filter((item) => !isClientConfigured(item));
+  const pendingConfiguredPaths = configuredClients
+    .filter((item) => item.needsSync || item.metadataOnlyDrift)
+    .map((item) => item.configPath);
+
+  const toggleFamilyPaths = (familyPaths: string[]) => {
+    if (!onSelectClientPaths) return;
+    const allSelected = familyPaths.every((p) => selectedClientPaths.includes(p));
+    if (allSelected) {
+      const removeSet = new Set(familyPaths);
+      onSelectClientPaths(selectedClientPaths.filter((p) => !removeSet.has(p)));
+    } else {
+      onSelectClientPaths([...new Set([...selectedClientPaths, ...familyPaths])]);
+    }
+  };
 
   const renderClientRow = (item: DetectedMcpClientInfo) => {
     const checked = selectedClientPaths.includes(item.configPath);
     const configured = isClientConfigured(item);
     const detailMessages = [...item.issues, ...item.warnings];
+    const infoNotes = item.metadataOnlyDrift && detailMessages.length === 0
+      ? item.notes.filter((note) => /description|版本/i.test(note))
+      : [];
     const badgeTone = !configured
       ? 'neutral'
       : item.health === 'healthy'
         ? 'healthy'
-        : item.health === 'error'
-          ? 'error'
-          : 'warning';
+        : item.health === 'info'
+          ? 'info'
+          : item.health === 'error'
+            ? 'error'
+            : 'warning';
     const badgeText = !configured
       ? l('已安装·未接入', 'Installed · Not configured')
       : item.health === 'healthy'
         ? l('已同步', 'Synced')
-        : item.health === 'error'
-          ? l('异常', 'Error')
-          : l('需更新', 'Needs sync');
+        : item.health === 'info'
+          ? l('已同步 · 描述待刷新', 'Synced · Version info')
+          : item.health === 'error'
+            ? l('异常', 'Error')
+            : l('需更新', 'Needs sync');
 
     return (
       <label
@@ -148,18 +180,107 @@ export function McpClientsCard({
                 <li key={msg} className="break-words">{msg}</li>
               ))}
             </ul>
+          ) : infoNotes.length > 0 ? (
+            <div className="mt-0.5 text-[11px] text-[var(--pq-text-muted)]">
+              {l(
+                '运行配置正常，仅描述版本号滞后，可按需一键同步刷新。',
+                'Runtime config is valid; only the description version lags and can be refreshed on demand.',
+              )}
+            </div>
           ) : null}
         </div>
       </label>
     );
   };
 
+  const renderClientCollection = (items: DetectedMcpClientInfo[], sectionKey: string) => {
+    const familyCounts = new Map<string, number>();
+    for (const item of items) {
+      if (MULTI_INSTANCE_FAMILIES.has(item.clientType)) {
+        familyCounts.set(item.clientType, (familyCounts.get(item.clientType) ?? 0) + 1);
+      }
+    }
+    const grouped = new Map<string, DetectedMcpClientInfo[]>();
+    const output: Array<{ kind: 'single'; item: DetectedMcpClientInfo } | { kind: 'group'; family: string; items: DetectedMcpClientInfo[] }> = [];
+    for (const item of items) {
+      const count = familyCounts.get(item.clientType) ?? 0;
+      if (count >= 2) {
+        let list = grouped.get(item.clientType);
+        if (!list) {
+          list = [];
+          grouped.set(item.clientType, list);
+          output.push({ kind: 'group', family: item.clientType, items: list });
+        }
+        list.push(item);
+      } else {
+        output.push({ kind: 'single', item });
+      }
+    }
+
+    return output.map((entry) => {
+      if (entry.kind === 'single') {
+        return renderClientRow(entry.item);
+      }
+      const groupPaths = entry.items.map((item) => item.configPath);
+      const selectedInGroup = groupPaths.filter((p) => selectedClientPaths.includes(p)).length;
+      const syncedInGroup = entry.items.filter(
+        (item) => item.health === 'healthy' || item.health === 'info',
+      ).length;
+      const anyNeedsSync = entry.items.some((item) => item.needsSync);
+      const allSelectedInGroup = selectedInGroup === groupPaths.length;
+      const familyTitle = familyDisplayName(entry.family, l);
+
+      return (
+        <details
+          key={`${sectionKey}:group:${entry.family}`}
+          open={anyNeedsSync ? true : undefined}
+          className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
+        >
+          <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium text-[var(--pq-text)]">
+                {familyTitle} ({entry.items.length})
+              </span>
+              {sectionKey === 'configured' ? (
+                <span
+                  className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusPillClass(
+                    anyNeedsSync ? 'warning' : 'healthy',
+                  )}`}
+                >
+                  {l(`${syncedInGroup}/${entry.items.length} 已同步`, `${syncedInGroup}/${entry.items.length} synced`)}
+                </span>
+              ) : null}
+              <span className="text-[11px] text-[var(--pq-text-faint)]">
+                {l(`已选 ${selectedInGroup}`, `${selectedInGroup} selected`)}
+              </span>
+            </div>
+          </summary>
+          <div className="space-y-2 border-t border-[var(--pq-border-soft)] p-2.5">
+            {onSelectClientPaths ? (
+              <div className="flex justify-end">
+                <Button
+                  size="sm"
+                  onClick={() => toggleFamilyPaths(groupPaths)}
+                >
+                  {allSelectedInGroup
+                    ? l(`取消全选 ${familyTitle}`, `Deselect ${familyTitle}`)
+                    : l(`全选 ${familyTitle}`, `Select all ${familyTitle}`)}
+                </Button>
+              </div>
+            ) : null}
+            {entry.items.map(renderClientRow)}
+          </div>
+        </details>
+      );
+    });
+  };
+
   return (
     <SettingsGroup
       title={l('外部 MCP 客户端接入', 'External MCP Clients')}
       description={l(
-        '巡检 Antigravity、Claude Code、Claude Desktop、Codex、Cursor 与 Proma；未接入客户端默认不勾选，写入前可预览差异并自动备份 .bak。',
-        'Detects Antigravity, Claude Code, Claude Desktop, Codex, Cursor, and Proma. Unconfigured clients stay unchecked by default; preview diffs and create verified .bak backups before writing.',
+        '巡检 Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma、Trae CN 与 T3 Code；未接入客户端默认不勾选，写入前可预览差异并在 PaperQuay 数据目录自动备份。',
+        'Detects Antigravity, Claude Code, Claude Desktop, Codex, Cursor, Proma, Trae CN, and T3 Code. Unconfigured clients stay unchecked by default; preview diffs and create verified backups in PaperQuay data dir before writing.',
       )}
       action={
         <div className="flex flex-wrap items-center gap-2">
@@ -193,12 +314,46 @@ export function McpClientsCard({
           </div>
         ) : (
           <div className="space-y-3">
+            {onSelectClientPaths ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border-soft)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs">
+                <span className="text-[var(--pq-text-muted)]">
+                  {l(
+                    `已选择 ${selectedClientPaths.length} / ${detectedClients.length} 个客户端`,
+                    `Selected ${selectedClientPaths.length} / ${detectedClients.length} client(s)`,
+                  )}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    disabled={pendingConfiguredPaths.length === 0}
+                    onClick={() => onSelectClientPaths(pendingConfiguredPaths)}
+                  >
+                    {l('全选待更新', 'Select needing sync')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={configuredClients.length === 0}
+                    onClick={() => onSelectClientPaths(configuredClients.map((item) => item.configPath))}
+                  >
+                    {l('全选已接入', 'Select configured')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={selectedClientPaths.length === 0}
+                    onClick={() => onSelectClientPaths([])}
+                  >
+                    {l('清空选择', 'Clear selection')}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
             {configuredClients.length > 0 ? (
               <div className="space-y-2">
                 <div className="text-[11px] font-semibold tracking-[0.02em] text-[var(--pq-text-faint)]">
                   {l(`已接入客户端（${configuredClients.length}）`, `Configured clients (${configuredClients.length})`)}
                 </div>
-                {configuredClients.map(renderClientRow)}
+                {renderClientCollection(configuredClients, 'configured')}
               </div>
             ) : null}
 
@@ -210,7 +365,7 @@ export function McpClientsCard({
                     `Installed · Not configured (${unconfiguredClients.length}, unchecked by default)`,
                   )}
                 </div>
-                {unconfiguredClients.map(renderClientRow)}
+                {renderClientCollection(unconfiguredClients, 'unconfigured')}
               </div>
             ) : null}
           </div>

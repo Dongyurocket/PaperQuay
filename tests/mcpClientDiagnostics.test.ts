@@ -244,12 +244,14 @@ test('symlink targets and path-root escapes are rejected before mutating files o
   mkdirSync(path.join(validSkillsTarget, 'paperquay-alpha'), { recursive: true });
   writeFileSync(path.join(validSkillsTarget, 'paperquay-alpha', 'SKILL.md'), '# old alpha\n', 'utf8');
 
+  const skillsBackupRoot = path.join(dir, 'skills-backups');
   const skillsReport = syncSkillsTargetsAtomic({
     sourceDir: sourceSkills,
     targetDirs: [linkDir, validSkillsTarget, path.join(dir, 'missing-skills-dir')],
     version: '0.13.7',
     now: new Date('2026-12-30T12:00:00.000Z'),
     allowedRoots: [dir],
+    backupRootDir: skillsBackupRoot,
   });
 
   assert.equal(skillsReport.ok, false);
@@ -279,7 +281,7 @@ test('sync-skills --check --strict-version exits non-zero on missingMeta and sta
   const syncScript = path.join(repoRoot, 'scripts', 'sync-skills.cjs');
 
   // 1. Sync repo skills into isolated target dir.
-  const initSync = spawnSync(process.execPath, [syncScript, '--target', targetDir], {
+  const initSync = spawnSync(process.execPath, [syncScript, '--target', targetDir, '--backup-dir', path.join(dir, 'skills-backups')], {
     encoding: 'utf8',
     windowsHide: true,
   });
@@ -420,6 +422,7 @@ test('prepareMcpRuntimeDirectory syncs cli.cjs and resources/pdfjs, and parallel
     targetDirs: [skillsTarget],
     version: pkg.version,
     allowedRoots: [dir],
+    backupRootDir: path.join(dir, 'skills-backups'),
   });
   assert.equal(syncSkillsRes.ok, true);
   assert.equal(syncSkillsRes.updatedCount, 1);
@@ -642,6 +645,7 @@ test('afterPack assertPackagedSkills validates resources/paperquay-skills comple
     targetDirs: [packagedSkillsDir],
     version: pkg.version,
     allowedRoots: [dir],
+    backupRootDir: path.join(dir, 'skills-backups'),
   });
   assert.equal(syncRes.ok, true);
   await assert.doesNotReject(assertPackagedSkills(makeCtx()));

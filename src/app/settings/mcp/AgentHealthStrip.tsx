@@ -65,7 +65,9 @@ export function AgentHealthStrip({
   const allClients: DetectedMcpClientInfo[] = config?.detectedClients ?? [];
   const configuredClients = allClients.filter(isClientConfigured);
   const unconfiguredCount = allClients.length - configuredClients.length;
-  const syncedClients = configuredClients.filter((item) => item.health === 'healthy').length;
+  const syncedClients = configuredClients.filter(
+    (item) => item.health === 'healthy' || item.health === 'info',
+  ).length;
   const clientTone: 'healthy' | 'warning' | 'error' | 'neutral' = configuredClients.length === 0
     ? 'neutral'
     : configuredClients.some((item) => item.health === 'error')
@@ -75,7 +77,9 @@ export function AgentHealthStrip({
         : 'warning';
 
   const skillTargets = config?.skillsStatus?.targets ?? [];
-  const syncedSkills = skillTargets.filter((item) => item.strictInSync).length;
+  const syncedSkills = skillTargets.filter(
+    (item) => Boolean(item.contentInSync ?? item.inSync ?? item.strictInSync),
+  ).length;
   const skillTone: 'healthy' | 'warning' | 'neutral' = skillTargets.length === 0
     ? 'neutral'
     : syncedSkills === skillTargets.length

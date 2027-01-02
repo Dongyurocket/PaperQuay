@@ -4,34 +4,37 @@
 
 此版本适用于 Windows x64。
 
-本版本围绕**长文档导览与章节卡片系统**完成 7 大模块全面升级，彻底解决历史旧索引缺大纲树报错与脏写入问题，推出最高 **32 并发自适应 DAG 调度引擎**与**三档粒度章节卡片规划器**：
+本版本围绕 **Agent 集成同步治理**、**五层混合级联章节切分引擎**与**长文档导览全链路重构**完成全面升级：
 
-- **历史旧索引大纲自愈与零脏写入守卫**：
-  - 新增共享物理来源三级防遮蔽解析与纯只读内存大纲派生（`structureRecovery.cjs`），桌面端与 MCP 估算历史缺树旧索引时返回准确非零节点且**零写库、零迁移**；生成前通过 `barrier.writeDerived` + 事务内 CAS 自动物化一次并清理历史空错误占位，后台通过单飞代次守卫与复合游标零启动阻塞异步回填全库。
-  - 修复 Phase 2 `finalizeDocumentIndex` 覆写降级 Phase 1 高精度 `pdf_outline`/`mineru_headings` 与摘要的缺陷；建立 `runningPersisted` 门禁与正文非空预检，阻断前置失败、取消与来源漂移污染导览状态；前端补齐 5 入口空节点防御、估算竞态防护与 IPC 错误信息净化。
-- **最高 32 并发自适应 DAG 调度与批量落盘**：
-  - `overviewConcurrency` 统一扩展至 **1–32**（默认 3），新增低推理强度开关（`overviewLowReasoning`）与节点/全文输出预算上限；调度器集成慢启动爬坡、429/503 同轮单次减半 AIMD 共享冷却、唯一有限重试、LPT 长任务优先与严格 `committed` 解锁五态 DAG（72 节点压测 `1 → 32` 并发墙钟提速约 `9.4×`）。
-  - 新增同事务批量摘要落盘（`saveNodeSummariesBatch` 含 FTS、`agent_run_events` 与结构/来源指纹围栏）、修复 64 分块提前截断分页缺陷（`stoppedByTokenCap`）、封顶章节读取并发 `<= 6`（HTTP 前释放）与零 TTL 同批来源校验，MCP 多篇批量严格跨文献串行。
-- **章节卡片规划器、大纲语法修复与全端一致读取**：
-  - 增强 `longDocOutline.cjs` 大纲编号语法（IEEE/AIAA 罗马/字母/数字层级、中文多级与 `（1）` 嵌套、例题/习题/定理防漂浮、装饰标题清洗与非空无套娃分片）。
-  - 新增 `overviewPlanner.cjs` 三档粒度（`精简 / 标准 / 详尽`）规划与确定性指纹（`rag_nodes.summary_input_fingerprint`），支持空节点跳过、预算门控同父微节合并（精确 `selected_nodes`/`direct_only` 读取防排除内容泄漏）、单子父节点直通、合成父节点有界直属正文读取，以及超长文档多层 Group-and-Reduce 分组检查点断点续跑（冷重启零重复计费）。
-  - 新增显式零 Embedding 刷新命令 `rag_refresh_document_structure`（防降级原生 PDF 目录、按分块内容指纹继承未变摘要、隔离旧 `staleOverview` 直至新导览完成）；确认卡片新增可折叠章节划分预览、三档粒度切换、一键刷新、实时并发遥测与小节/合并标题跳转；桌面、MCP 与笔记导出全端读取一致。
+- **Agent 集成：硬链接无损原地同步、外置有界备份与宿主扩展**：
+  - Skills 与 MCP 配置备份全面外置至 `<数据目录>/backups/{skills-sync,mcp-config-sync}`（纯 CLI 缺省 `~/.paperquay/backups/skills-sync`，每目标自动保留最近 5 份），不再向 Skills 目录或外部工作区写入 `.bak`/暂存目录。
+  - 推出全量可写性预检与「先写后截断」硬链接无损原地更新（失败回滚同样保硬链接），100% 保留 NTFS 硬链接 `ino`/`nlink` 且消除 CLI Junction 瞬态断链与 0-byte 风险；外部共享主仓默认不勾选并展示硬链接/软链拓扑徽标。
+  - `paperquay-skill.json` 新增 `contentHash`，解耦技能内容一致性与 App 版本号漂移；扩展 Trae CN 与 T3 Code 宿主发现、多实例分组折叠 UI、语义路径比对防抖动，并补齐 IPC 白名单与既有目录全祖先符号链接防逃逸校验；统一 `scripts/sync-skills.cjs` 与 `scripts/mcp-doctor.cjs` 复用共享核心。
+- **五层混合级联章节切分引擎**：
+  - 新建锁外流式 `pdfStructureExtractor.cjs` 与 Tier 2 `printedTocParser.cjs`，全链路打通原生 PDF 书签、MinerU 归一化 `bbox`/折行校正单行高 `lineHeight`、`tableBboxes` 与书目 `itemType`。
+  - 重构零依赖 `longDocOutline.cjs` 落地 Stage 0 奇偶页眉/水印去噪、Tier 1 垃圾书签门禁（拦截 `.tif` 路径与 `hw000..hw999` 扫描码，三级分级 `FULL / SKELETON / IGNORE` 并守住 `D21`）、Tier 2 印刷目录偏移校准与质量分仲裁、Tier 3 退化层级熔断/视觉聚类/全路径高频样板与表格区去噪/语法角色补全、可选 Tier 4 显式触发滑窗 AI 校准协议与 Tier 5 确定性 `classifySectionSubRole`。
+  - 修补 `persistStructureTree` 漏更新 `doc_type` 的缺陷，配合纯 SQLite 后台回填自动修正存量图书与学位论文误标。
+- **长文档导览防损坏、独立缓存表与千页长书渐进式体验**：
+  - 分离推理预算与 `reasoning_effort` 能力判据，提升默认输出上限（普通 `4096/6144`、推理模型 `6144/8192` 并尊重用户更低预设上限），在 `openAiTransport.cjs` 增加 HTTP 400 `reasoning_effort` 自动降级重试；启用 `finish_reason === 'length'` 截断重试、严格 JSON 对象解析与拒写脏 `'ready'`，并移除最终汇总冗余 `chapters[]` 要求。
+  - 落地抗前言劫持四槽预算（前言硬封顶 `<= 12%` / `<= 800 tok`）与按页/Token 均衡 Group-and-Reduce；新增独立缓存表 `rag_node_summary_cache`（支持跨粒度 `rollup_from_cached` 压缩归并、pre-v0.11 只读兼容与 3 条删除清理路径），瘦身 `overview_json` 并统一桌面、MCP 与笔记导出三端水合。
+  - 新建 `useLongDocOverviewStore` 按 `documentKey` 托管进度与暂停（跨侧栏 Tab 与跨文献切换保活），修复冷启动空白、`docType` 静默覆写、`详尽` 横幅、重复重新生成入口与 `longDocOverride` 回显；上线 1-call 全书导览、单章/多选按需生成、损坏摘要防御清洗与一键「仅修复损坏项」、站内搜索筛选、显式「AI 校准目录」与章下内联 `noteAnchorBlock` 防重复导出。
 
-> 验证说明：本次发布已完成 3 轮独立只读 Codex Medium 复审（最终结论 `PASS: 0 P0 / 0 P1 / 0 P2`）、新增 4 组专项回归套件（A01–A20 / B01–B18 / C01–C14 / D01–D27）与既有回归更新、`version:check`、`npm audit --omit=dev`、`git diff --check`、`eslint --max-warnings 0`、`build`（7 套 tsconfig + Vite）、`mcp:bundle`、`mcp-doctor --ci`、`release:preflight` 与全量默认并行 `npm test`。**待用户安装后核验项**：Windows 安装版 `PaperQuay.exe --user-data-dir=<空目录>` 启动、打开论文、导入 PDF、打开笔记、设置页与退出的实机核心回归。
+> 验证说明：本次发布已完成全量 `.\scripts\Run-Checks.ps1`（`npm audit --omit=dev` 0 漏洞、`eslint --max-warnings 0`、`build` 全 7 套 tsconfig + Vite、`mcp:bundle`、`mcp-doctor --ci` 12/12、`version:check`、默认并行全量 `npm test` 3,625 pass / 0 fail、`graphSimilarityScale` 13/13、`PAPERQUAY_AXE=1 axeAudit` 0 violations、`mineruReaderLayout`、`verify:desktop`、Windows 未压缩打包 `afterPack` 全检、`git diff --check`）、`npm run release:preflight` 及本机真实千页教材只读基准实测。**待用户安装后核验项**：Windows 安装版 `PaperQuay.exe --user-data-dir=<空目录>` 启动、打开论文、导入 PDF、打开笔记、设置页与退出的实机核心回归。
 
 ## English
 
 This release applies to Windows x64.
 
-This release delivers a 7-module overhaul of the **Long-Document Overview & Chapter Card Engine**, eliminating legacy missing-outline errors and dirty writes, introducing an adaptive **up-to-32-concurrency DAG scheduler**, and adding a **3-tier chapter card planner** with pre-flight preview and zero-embedding structure refresh:
+This release delivers a comprehensive overhaul across **Agent Integration Sync Governance**, a **Five-Tier Hybrid Cascade Document Outline Engine**, and **Long-Document Overview Reliability & Progressive UX**:
 
-- **Legacy Index Outline Self-Healing & Zero-Dirty-Write Guards**:
-  - Added shared 3-tier anti-shadowing physical source resolution and pure read-only in-memory outline derivation (`structureRecovery.cjs`) so both Desktop and MCP estimate legacy indices without `rag_nodes` accurately with zero DB writes or migrations. Generation materializes structures once via `barrier.writeDerived` + in-transaction CAS, while single-flight generation-guarded background cursor backfill heals existing libraries without blocking startup.
-  - Fixed Phase 2 `finalizeDocumentIndex` downgrading Phase 1 `pdf_outline`/`mineru_headings` trees; added `runningPersisted` gating, non-empty body probes, 5-entry UI empty-node guards, estimate race protection, and IPC error prefix stripping.
-- **Up to 32-Concurrency Adaptive DAG Scheduler & Batched Persistence**:
-  - Expanded `overviewConcurrency` across settings, IPC, MCP, and UI to **1–32** (default 3) alongside `overviewLowReasoning` and capped per-call output budgets. Added slow-start ramp, single-halving-per-epoch 429/503 AIMD with shared cooldown, single-owner bounded retries, LPT scheduling, and commit-gated 5-state DAG unlocking (~9.4× wall-time speedup on 72-node benchmark from concurrency 1 to 32).
-  - Added transactional `saveNodeSummariesBatch` (summaries + FTS + `agent_run_events` with source/structure fingerprint fencing), fixed 64-chunk premature pagination truncation (`stoppedByTokenCap`), capped section-read concurrency at `<= 6` (released prior to HTTP), coalesced zero-TTL per-batch source checks, and enforced strictly serial cross-paper execution for MCP batches.
-- **Chapter Card Planner, Outline Grammar Fixes & Cross-Surface Read Consistency**:
-  - Upgraded zero-dependency `longDocOutline.cjs` for IEEE/AIAA Roman/letter/numeric hierarchies, Chinese multi-level & `(1)` nesting, example/exercise/theorem anti-floating, spaced decorative heading cleanup, and non-empty non-nested leaf subdivision.
-  - Added `overviewPlanner.cjs` with `compact` / `standard` / `detailed` granularities, `rag_nodes.summary_input_fingerprint` caching (including `docType` provenance tracking across retries and refreshes), empty-node skipping, budget-gated micro-leaf merging (`selected_nodes`/`direct_only` reading without leaking excluded descendants), single-child parent passthrough, bounded direct-text reading for synthesis parents, and checkpointed multi-level Group-and-Reduce with zero duplicate billing across cold pause/resume.
-  - Added explicit zero-embedding `rag_refresh_document_structure` (with native `pdf_outline` anti-downgrade, chunk-fingerprint summary inheritance, and `staleOverview` isolation until regeneration commits), pre-flight chapter plan preview, granularity switcher, live scheduler telemetry, expandable subsections, and consistent chapter card reads across Desktop, MCP, and note export.
+- **Agent Integration: Hardlink-Preserving In-Place Sync, External Bounded Backups & Host Discovery**:
+  - Moved Skills and MCP config backups out of target directories into `<dataDir>/backups/{skills-sync,mcp-config-sync}` (CLI default `~/.paperquay/backups/skills-sync`, bounded to 5 snapshots per target) so `.bak` / staging folders never pollute Skills repos or external workspaces.
+  - Replaced directory swaps with full recursive writability pre-checks and write-before-truncate in-place updates (`writeFileInPlacePreservingHardlink`, including in-place rollback), preserving NTFS hardlink `ino`/`nlink` with zero 0-byte or junction `ENOENT` windows. Shared canonical repos default unchecked with topology badges.
+  - Added `contentHash` to `paperquay-skill.json` decoupling content sync from app version bumps; added Trae CN and T3 Code host discovery, collapsible family grouping, semantic path equivalence, ancestor symlink escape protection with IPC `allowedRoots`, and unified `sync-skills.cjs` / `mcp-doctor.cjs` onto shared diagnostics.
+- **Five-Tier Hybrid Cascade Document Outline Engine**:
+  - Added pre-lock streaming `pdfStructureExtractor.cjs` and Tier 2 `printedTocParser.cjs`, plumbing native PDF bookmarks, MinerU normalized `bbox`/wrap-corrected `lineHeight`, `tableBboxes`, and bibliographic `itemType` end to end outside `withPaperRagLock`.
+  - Upgraded zero-dependency `longDocOutline.cjs` with Stage 0 running-header/watermark denoising, Tier 1 junk-bookmark gate (`FULL / SKELETON / IGNORE` blocking `.tif` paths and `hw*` scan codes while preserving `D21`), Tier 2 printed TOC offset calibration & quality-score arbitration, Tier 3 degenerate-level breaker / 1D line-height clustering / full-path denoising / table & TOC exclusion / grammar-role fixes, optional Tier 4 sliding-window AI calibration helpers, Tier 5 deterministic `classifySectionSubRole`, and `persistStructureTree` `doc_type` self-healing.
+- **Long-Document Overview Corruption Prevention, Summary Cache & Progressive UX**:
+  - Split reasoning output budget vs `reasoning_effort` predicates (`4096/6144` normal, `6144/8192` reasoning, clamping to lower user presets), added HTTP 400 `reasoning_effort` auto-downgrade in `openAiTransport.cjs`, enforced `finish_reason === 'length'` retries + strict JSON object parsing (never writing broken `{...` / bare arrays as `'ready'`), and dropped redundant `chapters[]` from document-level synthesis.
+  - Introduced a 4-slot anti-front-matter document synthesis budget (`<= 12%` / `<= 800 tok` preface cap), page/token-weighted Group-and-Reduce, independent `rag_node_summary_cache` table (cross-granularity `rollup_from_cached`, pre-v0.11 RO safety, 3 delete cleanup paths), slim `overview_json` with unified 3-way hydration, and deduplicated inline `noteAnchorBlock` exports.
+  - Lifted overview progress & pause state into `useLongDocOverviewStore` (surviving tab & paper switches while clearing stale revision snapshots), fixed cold-start auto-load, `docType` overwrite (`docTypeTouchedRef`), `detailed` banner, deduplicated confirm-gated regenerate, and added 1-call executive overview, per-chapter/batch synthesis, defensive corruption rendering + one-click surgical repair, search/filter, and opt-in AI TOC calibration.

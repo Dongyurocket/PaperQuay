@@ -1,6 +1,8 @@
 import { canUseOriginal } from '../readerAttachments';
 import { useCallback, useEffect, useMemo } from 'react';
 import { shouldReadOverviewCache } from '../overview/overviewTaskState';
+import { buildReaderRagDocumentKey } from '../readerRag';
+import { useLongDocOverviewStore } from '../../../stores/useLongDocOverviewStore';
 import {
   readLocalTextFileIfExists,
 } from '../../../services/desktop';
@@ -50,7 +52,20 @@ import type { ReaderTabState } from './readerTabContext';
 import type { ReaderDocumentApi } from './useReaderDocument';
 
 export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocumentApi) {
-  const { autoSummarySourceKeyRef, cachedSummaryAttemptKeyRef, cachedSummaryRequestIdRef, currentDocument, flatBlocks, lRef, libraryOperation, libraryPreviewSummary, mineruPath, onLibraryPreviewSync, onOpenPreferences, paperSummary, paperSummaryError, paperSummaryLoading, paperSummarySourceKey, pdfPath, pdfSource, setPaperSummary, setPaperSummaryError, setPaperSummaryLoading, setPaperSummarySourceKey, setStatusMessage, setSummaryCacheLoading, settings, summaryCacheWriter, summaryConfigured, summaryModelPreset, summaryRequestIdRef, updateLibraryOperation, workspaceStage } = state;
+  const { autoSummarySourceKeyRef, cachedSummaryAttemptKeyRef, cachedSummaryRequestIdRef, currentDocument, flatBlocks, lRef, libraryOperation, libraryPreviewSummary, mineruPath, onLibraryPreviewSync, onOpenPreferences, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, paperSummarySourceKey, pdfPath, pdfSource, setPaperSummary, setPaperSummaryError, setPaperSummaryLoading, setPaperSummarySourceKey, setStatusMessage, setSummaryCacheLoading, settings, summaryCacheWriter, summaryConfigured, summaryModelPreset, summaryRequestIdRef, updateLibraryOperation, workspaceStage } = state;
+
+  useEffect(() => {
+    const ragDocKey = buildReaderRagDocumentKey(currentDocument);
+    const meta = {
+      itemType: overviewPaper?.itemType ?? null,
+      summaryModelPresetId: settings.summaryModelPresetId ?? null,
+    };
+    const setDocMeta = useLongDocOverviewStore.getState().setDocMeta;
+    if (ragDocKey) setDocMeta(ragDocKey, meta);
+    if (currentDocument.itemKey && currentDocument.itemKey !== ragDocKey) {
+      setDocMeta(currentDocument.itemKey, meta);
+    }
+  }, [currentDocument, overviewPaper?.itemType, settings.summaryModelPresetId]);
   const { blockReparse, currentJsonName, currentPdfName, getMineruContentSignature, getSummaryBlockInputs, loadCachedPdfDocumentText } = documentApi;
 
   // 概览内容签名与源键仅在进入概览视图、开启自动概览或正在生成/加载概览时惰性计算，阅读态打开 0 开销。

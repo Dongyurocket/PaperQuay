@@ -2053,15 +2053,17 @@ test('D18: cross-granularity switch reuses unchanged leaf via unitFingerprint, r
   assert.equal(treeAfterCompact.nodes.find((n: any) => n.nodeId === ch22Id)?.summaryText, ch22SummaryBefore);
   assert.equal(treeAfterCompact.nodes.find((n: any) => n.nodeId === ch1Id)?.summaryStatus, 'ready');
 
-  // Step 3: Restart again and switch BACK to 'detailed' -> ch1, 2.1, 2.2 ALL reused; only ch2 synthesis + doc overview regenerate!
+  // Step 3: Restart again and switch BACK to 'detailed' -> independent rag_node_summary_cache preserves
+  // ALL 4 detailed entries (ch1, 2.1, 2.2, and ch2 synthesis) without clobbering across granularity switches!
+  // Only the document overview needs regeneration because the active overview_json carries compact's planFingerprint.
   store.close();
   store = createRagStore({ ragDatabasePath: ragDbPath }, { deferVectorBackfill: true, deferStructureBackfill: true });
 
   const detailedEst2 = await estimateDocumentOverview({ ragStore: store, documentKey, modelKey, granularity: 'detailed' });
   assert.equal(detailedEst2.alreadyReady, false, 'persisted compact planFingerprint must not satisfy detailed');
-  assert.equal(detailedEst2.completedNodeCount, 3, 'ch1 + preserved 2.1 + preserved 2.2 are all reused');
-  assert.equal(detailedEst2.pendingNodeCount, 1, 'only ch2 synthesis needs regeneration');
-  assert.equal(detailedEst2.estimatedCalls, 2);
+  assert.equal(detailedEst2.completedNodeCount, 4, 'ch1 + 2.1 + 2.2 + ch2 synthesis are all preserved in rag_node_summary_cache');
+  assert.equal(detailedEst2.pendingNodeCount, 0, 'zero node summaries need regeneration when returning to detailed');
+  assert.equal(detailedEst2.estimatedCalls, 1, 'only final document overview call needed');
 });
 
 // ===========================================================================

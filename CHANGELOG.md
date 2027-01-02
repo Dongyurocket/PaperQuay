@@ -4,6 +4,28 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.18.0] - 2027-01-02
+
+本版本围绕 **Agent 集成同步治理**、**五层混合级联章节切分引擎**与**长文档导览全链路重构**完成全面升级：根治 Skills 同步破坏外部硬链接与 `.bak` 污染，彻底解决千页教材书签丢失/垃圾书签退化与 65.3% 摘要截断损坏，并上线千页长书四阶段渐进式按需导览体验。
+
+### Agent 集成：硬链接无损原地同步、外置有界备份与宿主扩展
+
+- **外置有界备份与硬链接无损原地更新**：`createVerifiedSkillsBackupDir` 与 `createVerifiedFileBackup` 在桌面端将全部备份迁至 `<dataDir>/backups/{skills-sync,mcp-config-sync}`（纯 CLI 缺省 `~/.paperquay/backups/skills-sync`，每目标自动裁剪保留最近 5 份），严禁再向 Skills 目录或外部工作区写入 `.bak`/暂存目录。新增全量可写性预检与「先写后截断」原地更新（`writeFileInPlacePreservingHardlink`），同步与失败回滚均 100% 保留 NTFS 硬链接 `ino`/`nlink`，彻底消除 CLI Junction 瞬态断链与 0-byte 风险，并在结构增删文件时显式回报。
+- **共享主仓保护与内容/元数据解耦**：`inspectSkillsSyncStatus` 自动探测目标硬链接计数及标准 CLI 目录软链引用，将外部共享主仓（如 `~/.agent-skills-canonical`）标记为 `canonical-shared` 并默认不勾选；`paperquay-skill.json` 新增整目录 `contentHash`，`compareSkillsDirs` 解耦 `contentInSync` 与 `metadataOnlyDrift`，纯小版本升级不再触发无意义全量重写与琥珀告警。
+- **宿主发现扩展、安全收口与 CLI 统一**：`discoverExternalClientConfigPaths` 新增 Trae CN（双路径）与 T3 Code Antigravity profile 自动发现，设置页支持同类多实例宿主分组折叠与快捷批量勾选，按已配置客户端自动推断 `env-free` 初始模式，以语义路径比对防斜杠/大小写抖动；修复 `diagnoseMcpClientEntry` 正则校验并移除打包态 GUI 中的 CLI 命令提示；修复 `assertSafeSyncTargetPath` 对既有目录的逐级祖先符号链接校验盲区并在主进程 IPC 强制接入 `allowedRoots` 白名单；统一 `scripts/sync-skills.cjs` 与 `scripts/mcp-doctor.cjs` 复用共享诊断与同步核心。
+
+### 五层混合级联章节切分引擎
+
+- **全链路锁外打通 PDF 书签、MinerU `bbox` 与 `itemType`**：新建 `electron/backend/pdfStructureExtractor.cjs`（基于 `pdfJsAssets.cjs` 动态加载 + `FileHandleRangeTransport` 流式读取 + 逐页 `page.cleanup()`，严格位于 `withPaperRagLock` 之外执行且在 `reuse-if-current` 有效时跳过多余扫描）与 `electron/backend/rag/printedTocParser.cjs`；`indexPipeline.cjs` 在 `mineru-preferred` 模式下同步提取原生书签；`ragChunker.cjs` 与 `mineruSegments.ts` 保留归一化 `bbox`、折行校正单行高 `lineHeight` 与 `tableBboxes`。
+- **Stage 0–Tier 5 混合级联重构**：零依赖 `src/shared/longDocOutline.cjs` 落地奇偶页眉/水印去噪（HP Labs `WIN=8`）、Tier 1 垃圾书签拒收门禁与三级信任分级（`FULL / SKELETON / IGNORE`，拦截 `.tif` 路径、`hw000..hw999` 扫描码、逐页扁平与单根包裹，同时严守 `D21` 原生书签保护）、Tier 2 印刷目录分段众数偏移校准与质量分仲裁、Tier 3 退化 MinerU `level` 熔断 + 1D 单行高聚类 + `k.1` 章首配对 + 全路径高频样板去噪 + 表格/目录区排除 + `Appendixes`/`A144 INDEX`/`2- Title` 语法角色补全、Tier 4 显式触发滑窗 AI 校准协议（跨窗 $\Delta_L$ 同步 + `verify_toc` 回验）与 Tier 5 确定性 `classifySectionSubRole`（零 Schema 迁移）。
+- **`doc_type` 自愈修复**：修补 `persistStructureTree` `ON CONFLICT DO UPDATE` 漏更新 `doc_type` 的缺陷，后台 `structureBackfill.cjs` 保持零 PDF.js 并经 `library.sqlite` 补齐 `item_type`/`isbn`/`publisher`，自动修复存量图书与学位论文误标。
+
+### 长文档导览全链路防损坏、独立缓存表与渐进式体验
+
+- **根治摘要截断裸 JSON 损坏**：拆分 `isReasoningBudgetModel` 与 `supportsReasoningEffortParam`，将默认输出预算提升至普通 `4096/6144`、推理模型 `6144/8192` 并严格尊重用户更低预设上限；`openAiTransport.cjs` 新增 HTTP 400 `reasoning_effort` 自动降级重试；`overview.cjs` 接入 `isChatOutputTruncated` 截断重试与 `parseStrictJsonObject` / `isCorruptedSummaryText` 严格校验，永不将残缺 `{...` 或裸数组写入 `'ready'`；移除最终汇总冗余 `chapters[]` 输出要求。
+- **抗前言劫持四槽预算与独立缓存表 `rag_node_summary_cache`**：全文导览硬排除目录/公式卡/习题/广告/参考文献/索引，采用四槽定额预算（前言硬封顶 `<= 12%` / `<= 800 tok`）与按页/Token 均衡 Group-and-Reduce；新增独立表 `rag_node_summary_cache`（`summaryCache.cjs`，含 pre-v0.11 只读表存在性守卫、3 条删除清理路径与跨粒度 `rollup_from_cached` 低成本归并，不踩踏细粒度缓存），瘦身 `overview_json` 并统一桌面端、MCP `paperBriefs.cjs` 与笔记导出三端水合。
+- **四阶段渐进式导览、Store 托管状态与智能导出**：新建 `src/stores/useLongDocOverviewStore.ts` 按 `documentKey` 托管全局进度监听与按 `documentKey` 暂停（跨侧栏 Tab 与跨文献切换保活，同文献 `sourceRevision` 变化自动清除旧快照）；修复冷启动空白、`docType` 静默覆写（`docTypeTouchedRef`）、`详尽` 横幅文案、3 处重复 `强制重新生成` 收敛为单入口必经确认、`longDocOverride` 回显、`overviewWrite.cjs` 列名拼写错误及异常退出遗留 `'running'` 清理；上线损坏摘要防御清洗与一键「仅修复损坏项」、1-call「快速生成全书导览」、单章与多选批量生成、站内搜索筛选、显式「AI 校准目录」与章下内联 `noteAnchorBlock` 防重复导出。
+
 ## [0.17.0] - 2027-01-02
 
 本版本围绕**长文档导览与章节卡片引擎**完成 7 大模块重构：彻底消除历史旧索引无大纲节点的 `OVERVIEW_NO_OUTLINE_NODES` 报错与前置脏写入，上线最高 **32 并发自适应 DAG 调度引擎**，并推出**章节卡片语义规划器**、大纲编号语法修复、生成前章节清单预览与零 Embedding 结构显式刷新。

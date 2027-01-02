@@ -47,7 +47,22 @@ export interface RagIndexDocumentLexicalChunkInput extends RagChunkInput {
   contentHash?: string | null;
 }
 
-export interface RagIndexDocumentLexicalRequest extends RagSourceVersion {
+export interface RagStructureInputs {
+  pdfOutline?: Array<Record<string, unknown>> | null;
+  mineruHeadings?: Array<Record<string, unknown>> | null;
+  tableBboxes?: Array<Record<string, unknown>> | null;
+  printedToc?: unknown;
+  tocPageRanges?: Array<{ startPage: number; endPage: number }> | null;
+  pageCount?: number | null;
+  itemType?: string | null;
+  docType?: string | null;
+  isbn?: string | null;
+  publisher?: string | null;
+  structurePolicy?: 'reuse-if-current' | 'force-rebuild';
+  structureInputsChanged?: boolean;
+}
+
+export interface RagIndexDocumentLexicalRequest extends RagSourceVersion, RagStructureInputs {
   documentKey: string;
   title?: string;
   sourceType: RagDocumentSourceType | 'note';
@@ -888,7 +903,7 @@ export async function ragAttachChunkVectors(
 }
 
 export async function ragIndexDocument(
-  request: RagIndexDocumentRequest & RagSourceVersion,
+  request: RagIndexDocumentRequest & RagSourceVersion & RagStructureInputs,
 ): Promise<void> {
   try {
     await invoke('rag_index_document', { request: ragSourceRequest(request) });
@@ -941,7 +956,7 @@ export async function ragListIndexedChunkIds(
 }
 
 export async function ragFinalizeDocumentIndex(
-  request: RagFinalizeDocumentIndexRequest & RagSourceVersion,
+  request: RagFinalizeDocumentIndexRequest & RagSourceVersion & RagStructureInputs,
 ): Promise<RagDocumentIndexStatus | null> {
   try {
     return await invoke<RagDocumentIndexStatus | null>('rag_finalize_document_index', { request: ragSourceRequest(request) });
@@ -994,7 +1009,7 @@ export async function ragStageEmbeddedChunks(request: RagSourceVersion & {
 }
 
 export async function ragCommitStagedRebuild(
-  request: RagStagedRebuildRequest & RagSourceVersion,
+  request: RagStagedRebuildRequest & RagSourceVersion & RagStructureInputs,
 ): Promise<RagDocumentIndexStatus | null> {
   try {
     return await invoke<RagDocumentIndexStatus | null>('rag_commit_staged_rebuild', { request: ragSourceRequest(request) });

@@ -38,6 +38,15 @@ import { cn } from '../../utils/cn';
 import { perfMark, perfMeasure } from '../../utils/perfTrace';
 import { ChatPanel, ChatWorkspacePanel, type QaScopePaperOption } from './assistantSidebarChat';
 import type { QaComposerLockedSectionInfo } from './chat/QaComposerBar';
+import {
+  getAppSettingsSnapshot,
+  subscribeAppSettings,
+} from '../../app/settings/appSettingsCache';
+import { useLongDocOverviewStore } from '../../stores/useLongDocOverviewStore';
+import {
+  mapItemTypeToDefaultDocType,
+  resolveDesktopOverviewModelPreset,
+} from './overview/summarySanitizer';
 import { LongDocOverviewPanel } from './LongDocOverviewPanel';
 import { resolveSidebarEffectivePanel, type ReaderResearchModeControls } from './readerDetachedSidebar';
 import {
@@ -109,6 +118,8 @@ export interface AssistantSidebarCoreProps extends ReaderResearchModeControls {
   onRemoveChapterScope?: (nodeId: string) => void;
   onClearChapterScope?: () => void;
   lockedSectionInfo?: QaComposerLockedSectionInfo | null;
+  documentItemType?: string | null;
+  summaryModelPresetId?: string | null;
   overviewSourceRevision?: number;
   onOverviewJumpToPage?: (pageNumber: number, nodeId?: string) => void;
   onOverviewAskAboutChapter?: (chapter: RagOverviewChapterCard) => void;
@@ -236,6 +247,8 @@ function AssistantSidebar({
   onRemoveChapterScope,
   onClearChapterScope,
   lockedSectionInfo,
+  documentItemType,
+  summaryModelPresetId,
   overviewSourceRevision,
   onOverviewJumpToPage,
   onOverviewAskAboutChapter,
@@ -300,9 +313,43 @@ function AssistantSidebar({
 }: AssistantSidebarProps) {
   const l = useLocaleText();
   const effectivePanel = resolveSidebarEffectivePanel(activePanel, chatDetached);
-  const activeOverviewPreset =
-    qaModelPresets.find((preset) => preset.id === selectedQaPresetId) ?? qaModelPresets[0] ?? null;
   const overviewDocumentKey = (currentPaperWorkspaceId ?? '').replace(/^native-library:/, '').trim();
+  const storeDocMeta = useLongDocOverviewStore((state) =>
+    overviewDocumentKey ? state.docMetaByKey[overviewDocumentKey] ?? null : null,
+  );
+  const [cachedSummaryPresetId, setCachedSummaryPresetId] = useState<string>(
+    () => getAppSettingsSnapshot()?.settings.summaryModelPresetId ?? '',
+  );
+
+  useEffect(() => {
+    return subscribeAppSettings(() => {
+      setCachedSummaryPresetId(getAppSettingsSnapshot()?.settings.summaryModelPresetId ?? '');
+    });
+  }, []);
+
+  const resolvedSummaryModelPresetId =
+    summaryModelPresetId ?? storeDocMeta?.summaryModelPresetId ?? cachedSummaryPresetId;
+  const activeOverviewPreset = useMemo(
+    () =>
+      resolveDesktopOverviewModelPreset({
+        summaryModelPresetId: resolvedSummaryModelPresetId,
+        selectedQaPresetId,
+        qaModelPresets,
+      }),
+    [qaModelPresets, resolvedSummaryModelPresetId, selectedQaPresetId],
+  );
+
+  const resolvedDocumentItemType = useMemo(() => {
+    if (documentItemType) return documentItemType;
+    if (storeDocMeta?.itemType) return storeDocMeta.itemType;
+    if (!overviewDocumentKey || !Array.isArray(notePaperCandidates)) return null;
+    const matched = notePaperCandidates.find((paper) => paper.id === overviewDocumentKey);
+    return matched?.itemType ?? null;
+  }, [documentItemType, notePaperCandidates, overviewDocumentKey, storeDocMeta?.itemType]);
+  const overviewDefaultDocType = useMemo(
+    () => mapItemTypeToDefaultDocType(resolvedDocumentItemType),
+    [resolvedDocumentItemType],
+  );
   const overviewLlmConfig = useMemo(() => {
     if (!activeOverviewPreset) return null;
     const resolvedReasoningEffort =
@@ -331,10 +378,12 @@ function AssistantSidebar({
     ? `var(--assistant-committed-width, ${panelWidth}px)`
     : 0;
 
-  // 摘录面板首次打开后常驻挂载：切回问答/翻译时不卸载编辑器，避免草稿与锚点插入丢失。
+  // 信息与摘录面板首次打开后常驻挂载：切回问答/翻译时不卸载，避免长文档进度/状态与笔记草稿丢失。
+  const [infoPanelMounted, setInfoPanelMounted] = useState(effectivePanel === 'info');
   const [notesPanelMounted, setNotesPanelMounted] = useState(effectivePanel === 'notes');
 
   useEffect(() => {
+    if (effectivePanel === 'info') setInfoPanelMounted(true);
     if (effectivePanel === 'notes') setNotesPanelMounted(true);
   }, [effectivePanel]);
 
@@ -487,42 +536,50 @@ function AssistantSidebar({
               />
             ) : null}
 
-            {effectivePanel === 'info' ? (
-              <div className="flex h-full min-h-0 flex-col overflow-y-auto">
-                <div className="shrink-0">
-                  <InfoDrawerContent
-                    documentTitle={documentTitle}
-                    documentMeta={documentMeta}
-                    documentSource={documentSource}
-                    documentPdfName={documentPdfName}
-                    documentJsonName={documentJsonName}
-                    blockCount={blockCount}
-                    translatedCount={translatedCount}
-                    statusMessage={statusMessage}
-                    hasBlocks={hasBlocks}
-                    aiConfigured={aiConfigured}
-                    onCollapse={() => onActivePanelChange(null)}
-                  />
-                </div>
-                {overviewDocumentKey ? (
-                  <div className="px-4 pb-4">
-                    <LongDocOverviewPanel
-                      key={`${overviewDocumentKey}:${overviewSourceRevision ?? 0}`}
-                      documentKey={overviewDocumentKey}
-                      sourceRevision={overviewSourceRevision}
-                      paperId={overviewDocumentKey}
-                      paperTitle={documentTitle}
+            <div
+              data-testid="assistant-info-panel-host"
+              className="flex h-full min-h-0 flex-col overflow-y-auto"
+              hidden={effectivePanel !== 'info'}
+            >
+              {infoPanelMounted ? (
+                <>
+                  <div className="shrink-0">
+                    <InfoDrawerContent
+                      documentTitle={documentTitle}
+                      documentMeta={documentMeta}
+                      documentSource={documentSource}
+                      documentPdfName={documentPdfName}
+                      documentJsonName={documentJsonName}
+                      blockCount={blockCount}
+                      translatedCount={translatedCount}
+                      statusMessage={statusMessage}
+                      hasBlocks={hasBlocks}
                       aiConfigured={aiConfigured}
-                      llmConfig={overviewLlmConfig}
-                      modelKey={activeOverviewPreset?.model}
-                      onJumpToPage={onOverviewJumpToPage}
-                      onAskAboutChapter={onOverviewAskAboutChapter}
-                      onNoteExported={onOverviewNoteExported}
+                      onCollapse={() => onActivePanelChange(null)}
                     />
                   </div>
-                ) : null}
-              </div>
-            ) : null}
+                  {overviewDocumentKey ? (
+                    <div className="px-4 pb-4">
+                      <LongDocOverviewPanel
+                        key={`${overviewDocumentKey}:${overviewSourceRevision ?? 0}`}
+                        documentKey={overviewDocumentKey}
+                        sourceRevision={overviewSourceRevision}
+                        paperId={overviewDocumentKey}
+                        paperTitle={documentTitle}
+                        defaultDocType={overviewDefaultDocType}
+                        loadPersistedOnMount={true}
+                        aiConfigured={aiConfigured}
+                        llmConfig={overviewLlmConfig}
+                        modelKey={activeOverviewPreset?.model}
+                        onJumpToPage={onOverviewJumpToPage}
+                        onAskAboutChapter={onOverviewAskAboutChapter}
+                        onNoteExported={onOverviewNoteExported}
+                      />
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
 
             <div className="h-full min-h-0" hidden={effectivePanel !== 'notes'}>
               {notesPanelMounted ? (

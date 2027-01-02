@@ -7,7 +7,7 @@ const {
 
 const MAX_AGENT_LOG_DEPTH = 6;
 const MAX_AGENT_LOG_ITEMS = 64;
-const AGENT_RUN_STATUSES = new Set(['running', 'done', 'error', 'aborted']);
+const AGENT_RUN_STATUSES = new Set(['running', 'done', 'error', 'aborted', 'paused']);
 const AGENT_RUN_EVENT_KINDS = new Set([
   'turn_start',
   'tool_call',
@@ -325,9 +325,68 @@ function listAgentRunUsageBySession(db, request = {}) {
   }));
 }
 
+function cleanupStaleRunningAgentRuns(db, options = {}) {
+  if (!db || db.isOpen === false) {
+    return { cleanedRuns: 0, cleanedOverviews: 0, statusUsed: 'paused' };
+  }
+  const now = normalizeNonNegativeInteger(options?.now, Date.now());
+  let cleanedRuns = 0;
+  let cleanedOverviews = 0;
+  let statusUsed = 'paused';
+
+  const hasAgentRuns = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_runs'").get(),
+  );
+  if (hasAgentRuns) {
+    try {
+      const res = db.prepare(`
+        UPDATE agent_runs
+        SET status = 'paused',
+            finished_at = COALESCE(finished_at, ?)
+        WHERE status = 'running'
+      `).run(now);
+      cleanedRuns = Number(res?.changes) || 0;
+    } catch (error) {
+      // Legacy DBs created before 'paused' was added to the CHECK constraint fall back to 'aborted'.
+      if (/CHECK constraint/i.test(String(error?.message ?? error))) {
+        statusUsed = 'aborted';
+        const res = db.prepare(`
+          UPDATE agent_runs
+          SET status = 'aborted',
+              finished_at = COALESCE(finished_at, ?)
+          WHERE status = 'running'
+        `).run(now);
+        cleanedRuns = Number(res?.changes) || 0;
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  const hasRagDocuments = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_documents'").get(),
+  );
+  if (hasRagDocuments) {
+    try {
+      const res = db.prepare(`
+        UPDATE rag_documents
+        SET overview_status = 'paused',
+            updated_at = ?
+        WHERE overview_status = 'running'
+      `).run(now);
+      cleanedOverviews = Number(res?.changes) || 0;
+    } catch {
+      // Ignore on read-only or incompatible legacy schemas.
+    }
+  }
+
+  return { cleanedRuns, cleanedOverviews, statusUsed };
+}
+
 module.exports = {
   appendAgentRunEvent,
   appendAgentRunEventInTx,
+  cleanupStaleRunningAgentRuns,
   clearAgentHistory,
   createAgentRun,
   finishAgentRun,

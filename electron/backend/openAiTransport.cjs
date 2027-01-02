@@ -318,6 +318,22 @@ function shouldDowngradeJsonObjectFormat(status, errorText) {
   return true;
 }
 
+/**
+ * Determine whether an HTTP 400 error should trigger a one-shot retry without `reasoningEffort`.
+ * Mirrors `shouldDowngradeJsonObjectFormat` so OpenAI-compatible gateways that reject
+ * `reasoning_effort` / `reasoning.effort` degrade cleanly instead of failing the batch.
+ *
+ * @param {number} status
+ * @param {string} errorText
+ */
+function shouldDowngradeReasoningEffort(status, errorText) {
+  if (status !== 400) return false;
+  if (/context.?length|maximum context|max.?tokens|quota|balance|insufficient|api.?key|unauthorized|invalid.?model|model.?not.?found/i.test(errorText)) {
+    return false;
+  }
+  return true;
+}
+
 /** @returns {Error & { code: string }} */
 function createEmbeddingCancelledError() {
   /** @type {Error & { code: string }} */
@@ -365,9 +381,14 @@ function waitWithSignal(ms, signal, createAbortError) {
 async function openAiChat(options, messages, extra = {}) {
   const apiMode = normalizeApiMode(options?.apiMode);
   const label = apiMode === 'responses' ? 'OpenAI-compatible responses' : 'OpenAI-compatible chat';
+  let currentOptions = options;
   let currentExtra = extra;
   let downgradedJsonFormat = false;
+  let downgradedReasoningEffort = false;
   const hasJsonObjectFormat = extra.responseFormat?.type === 'json_object';
+  const hasReasoningEffort = Boolean(
+    cleanString(options?.reasoningEffort) && cleanString(options?.reasoningEffort).toLowerCase() !== 'auto',
+  );
   const timeoutMs = Number.isFinite(extra.timeoutMs) && extra.timeoutMs > 0
     ? Math.trunc(extra.timeoutMs)
     : extra.stream
@@ -391,8 +412,8 @@ async function openAiChat(options, messages, extra = {}) {
   let attempt = 0;
   while (true) {
     const rawBody = apiMode === 'responses'
-      ? buildResponsesRequestBody(options, messages, currentExtra)
-      : buildChatRequestBody(options, messages, currentExtra);
+      ? buildResponsesRequestBody(currentOptions, messages, currentExtra)
+      : buildChatRequestBody(currentOptions, messages, currentExtra);
     const body = sanitizeDeepStrings(rawBody);
 
     const timeoutController = new AbortController();
@@ -453,6 +474,19 @@ async function openAiChat(options, messages, extra = {}) {
             throw readError;
           }
           errorText = '';
+        }
+        const mentionsReasoningError = /reasoning|effort/i.test(errorText);
+        const mentionsJsonFormatError = /response_format|json_object|text\.format/i.test(errorText);
+        if (
+          hasReasoningEffort
+          && !downgradedReasoningEffort
+          && shouldDowngradeReasoningEffort(response.status, errorText)
+          && (mentionsReasoningError || !hasJsonObjectFormat || downgradedJsonFormat || !mentionsJsonFormatError)
+        ) {
+          downgradedReasoningEffort = true;
+          const { reasoningEffort: _droppedEffort, ...restOptions } = currentOptions || {};
+          currentOptions = restOptions;
+          continue;
         }
         if (hasJsonObjectFormat && !downgradedJsonFormat && shouldDowngradeJsonObjectFormat(response.status, errorText)) {
           downgradedJsonFormat = true;
@@ -673,5 +707,7 @@ module.exports = {
   parseRetryAfterMs,
   readRequestJson,
   responsesEndpoint,
+  shouldDowngradeJsonObjectFormat,
+  shouldDowngradeReasoningEffort,
   toWellFormedText,
 };

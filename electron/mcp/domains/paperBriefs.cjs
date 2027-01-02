@@ -1,8 +1,15 @@
 'use strict';
 
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
-const { normalizeDocType } = require('../../../src/shared/longDocOutline.cjs');
+const { classifySectionSubRole, normalizeDocType } = require('../../../src/shared/longDocOutline.cjs');
 const { computeStructureFingerprint, resolveOverviewSource } = require('../../backend/rag/structureRecovery.cjs');
+const {
+  buildSummaryCacheLookup,
+  computeFirstBodyPage,
+  getCachedNodeSummaries,
+  hydrateOverviewChapterCard,
+} = require('../../backend/rag/summaryCache.cjs');
+const { isCorruptedSummaryText } = require('../../backend/prompts/jsonHelpers.cjs');
 const { computeLocatorState } = require('../../../src/shared/locatorState.cjs');
 const { boundedInt, cleanString, getTableColumns, isRagSourceBlocked, isPdfSourceUnavailable } = require('./shared.cjs');
 
@@ -471,6 +478,21 @@ function getDocumentOverview(service, {
       }
     }
 
+    const cacheRows = getCachedNodeSummaries(ragDb, {
+      documentKey: resolved.documentKey,
+      sourceType: resolved.sourceType,
+      exactPhysicalKey: true,
+    });
+    const cacheLookup = buildSummaryCacheLookup(cacheRows, overviewModelKey || cleanString(parsedOverview?.modelKey));
+    const firstBodyPage = computeFirstBodyPage(
+      allDepthRows.map((row) => ({
+        role: row.role || 'body',
+        pageStart: row.page_start,
+      })),
+      { zeroBased: true },
+    );
+    const plannedOverview = Boolean(parsedOverview?.version >= 2 || parsedOverview?.planFingerprint);
+
     const mapNodeRow = (/** @type {any} */ row) => {
       const rawStart = row.page_start === null || row.page_start === undefined ? null : Number(row.page_start);
       const rawEnd = row.page_end === null || row.page_end === undefined ? null : Number(row.page_end);
@@ -480,10 +502,29 @@ function getDocumentOverview(service, {
       const pageNumber = pageStart;
       const pathParts = parseSectionPathParts(row.section_path_json);
       const sectionPath = pathParts.length > 0 ? pathParts.join(' > ') : cleanString(row.title);
-      const rawSummaryText = typeof row.summary_text === 'string' ? row.summary_text.trim() : '';
+      const cached = cacheLookup.find(cleanString(row.summary_input_fingerprint), row.node_id);
+      const cachedParsed = cached?.parsedSummary && typeof cached.parsedSummary === 'object' ? cached.parsedSummary : null;
+      const rawSummaryText = cleanString(cachedParsed?.summary) || cleanString(cached?.summaryText) || (typeof row.summary_text === 'string' ? row.summary_text.trim() : '');
       const hasSummary = rawSummaryText.length > 0;
+      const corrupted = hasSummary && isCorruptedSummaryText(rawSummaryText);
       const depth = Number(row.depth) || 1;
       const savedCard = overviewChaptersById.get(row.node_id);
+      const subRole = classifySectionSubRole(
+        {
+          title: row.title,
+          sectionPath: pathParts,
+          role: row.role || 'body',
+          pageStart: pageIndex,
+          tokenEstimate: Number(row.token_estimate) || 0,
+        },
+        { firstBodyPage, pageCount },
+      );
+      const resolvedKeyPoints = Array.isArray(cachedParsed?.keyPoints) && cachedParsed.keyPoints.length > 0
+        ? cachedParsed.keyPoints
+        : (Array.isArray(savedCard?.keyPoints) ? savedCard.keyPoints : null);
+      const resolvedEquations = Array.isArray(cachedParsed?.keyEquationsOrTables) && cachedParsed.keyEquationsOrTables.length > 0
+        ? cachedParsed.keyEquationsOrTables
+        : (Array.isArray(savedCard?.keyEquationsOrTables) ? savedCard.keyEquationsOrTables : null);
       return {
         nodeId: row.node_id,
         parentNodeId: row.parent_node_id ?? null,
@@ -492,6 +533,7 @@ function getDocumentOverview(service, {
         ordinal: Number(row.ordinal) || 0,
         title: row.title,
         role: row.role || 'body',
+        subRole,
         sectionPath,
         pageIndex,
         pageStart,
@@ -503,14 +545,14 @@ function getDocumentOverview(service, {
         chunkCount: Number(row.chunk_count) || 0,
         tokenEstimate: Number(row.token_estimate) || 0,
         hasSummary,
-        summaryStatus: cleanString(row.summary_status) || (hasSummary ? 'ready' : 'none'),
-        summaryModelKey: cleanString(row.summary_model_key) || null,
+        corrupted,
+        summaryStatus: corrupted ? 'error' : (cleanString(row.summary_status) || (hasSummary ? 'ready' : 'none')),
+        summaryModelKey: cleanString(cached?.modelKey || row.summary_model_key) || null,
+        summaryInputFingerprint: cleanString(row.summary_input_fingerprint) || null,
         summaryPreview: includeSummaries && hasSummary ? buildSummaryPreview(rawSummaryText, 240) : null,
         summaryText: includeSummaries && hasSummary ? rawSummaryText : null,
-        ...(includeSummaries && Array.isArray(savedCard?.keyPoints) ? { keyPoints: savedCard.keyPoints } : {}),
-        ...(includeSummaries && Array.isArray(savedCard?.keyEquationsOrTables)
-          ? { keyEquationsOrTables: savedCard.keyEquationsOrTables }
-          : {}),
+        ...(includeSummaries && resolvedKeyPoints ? { keyPoints: resolvedKeyPoints } : {}),
+        ...(includeSummaries && resolvedEquations ? { keyEquationsOrTables: resolvedEquations } : {}),
         locatorState: computeLocatorState({
           paperId: id,
           pageIndex,
@@ -623,31 +665,48 @@ function getDocumentOverview(service, {
         .map((/** @type {any} */ sub) => {
           const subNodeId = cleanString(sub.nodeId);
           const subNode = subNodeId ? mappedNodeById.get(subNodeId) : null;
+          const hydratedSub = hydrateOverviewChapterCard(sub, {
+            nodeById: mappedNodeById,
+            cacheLookup,
+            modelKey: overviewModelKey || cleanString(parsedOverview?.modelKey),
+            planned: plannedOverview,
+            fromSavedCards: true,
+            outlineZeroBased: false,
+            firstBodyPage,
+            pageCount,
+            includeSummaries: true,
+          });
           const subStart = toPositivePage(sub.pageStart ?? sub.pageNumber)
             ?? toZeroBasedPagePlusOne(sub.pageStartIndex)
             ?? subNode?.pageStart
+            ?? hydratedSub.pageStart
             ?? null;
           const rawSubEnd = toPositivePage(sub.pageEnd)
             ?? toZeroBasedPagePlusOne(sub.pageEndIndex);
           const subEnd = (rawSubEnd !== null && (subStart === null || rawSubEnd >= subStart) ? rawSubEnd : null)
             ?? subNode?.pageEnd
+            ?? hydratedSub.pageEnd
             ?? subStart;
-          const subSummary = cleanString(sub.summary)
-            || cleanString(sub.summaryText)
+          const subSummary = cleanString(hydratedSub.summary)
             || (subNodeId ? (rawSummaryByNodeId.get(subNodeId) || '') : '');
           const nestedSubSections = mapPersistedSubSections(sub.subSections);
           const nestedAbsorbed = normalizeAbsorbedTitles(sub.absorbedTitles);
           return {
             nodeId: subNodeId,
             title: cleanString(sub.title) || subNode?.title || '',
+            subRole: hydratedSub.subRole,
+            corrupted: hydratedSub.corrupted,
             pageStart: subStart,
             pageEnd: subEnd,
             pageNumber: subStart,
             pageRange: cleanString(sub.pageRange) || formatPageRangeLabel(subStart, subEnd) || subNode?.pageRange || null,
             ...(sub.absorbed === true ? { absorbed: true } : {}),
             ...(includeSummaries && subSummary ? { summary: subSummary } : {}),
-            ...(includeSummaries && Array.isArray(sub.keyPoints) && sub.keyPoints.length > 0
-              ? { keyPoints: sub.keyPoints }
+            ...(includeSummaries && Array.isArray(hydratedSub.keyPoints) && hydratedSub.keyPoints.length > 0
+              ? { keyPoints: hydratedSub.keyPoints }
+              : {}),
+            ...(includeSummaries && Array.isArray(hydratedSub.keyEquationsOrTables) && hydratedSub.keyEquationsOrTables.length > 0
+              ? { keyEquationsOrTables: hydratedSub.keyEquationsOrTables }
               : {}),
             ...(nestedSubSections ? { subSections: nestedSubSections } : {}),
             ...(nestedAbsorbed ? { absorbedTitles: nestedAbsorbed } : {}),
@@ -660,14 +719,27 @@ function getDocumentOverview(service, {
       ? persistedChapterItems.map((ch) => {
           const nid = cleanString(ch.nodeId);
           const node = nid ? mappedNodeById.get(nid) : null;
+          const hydrated = hydrateOverviewChapterCard(ch, {
+            nodeById: mappedNodeById,
+            cacheLookup,
+            modelKey: overviewModelKey || cleanString(parsedOverview?.modelKey),
+            planned: plannedOverview,
+            fromSavedCards: true,
+            outlineZeroBased: false,
+            firstBodyPage,
+            pageCount,
+            includeSummaries: true,
+          });
           const pageStart = toPositivePage(ch.pageStart ?? ch.pageNumber)
             ?? toZeroBasedPagePlusOne(ch.pageStartIndex)
             ?? node?.pageStart
+            ?? hydrated.pageStart
             ?? null;
           const rawPageEnd = toPositivePage(ch.pageEnd)
             ?? toZeroBasedPagePlusOne(ch.pageEndIndex);
           const pageEnd = (rawPageEnd !== null && (pageStart === null || rawPageEnd >= pageStart) ? rawPageEnd : null)
             ?? node?.pageEnd
+            ?? hydrated.pageEnd
             ?? pageStart;
           const pageNumber = pageStart;
           const pageIndex = pageStart !== null ? pageStart - 1 : (node?.pageIndex ?? null);
@@ -676,11 +748,12 @@ function getDocumentOverview(service, {
             || node?.pageRange
             || null;
 
-          const chSummary = cleanString(ch.summary) || cleanString(ch.summaryText);
-          const rawNodeSummary = nid ? (rawSummaryByNodeId.get(nid) || '') : '';
-          const effectiveSummary = chSummary || rawNodeSummary;
+          const effectiveSummary = cleanString(hydrated.summary) || (nid ? (rawSummaryByNodeId.get(nid) || '') : '');
           const hasSummary = effectiveSummary.length > 0 || Boolean(node?.hasSummary);
-          const summaryStatus = cleanString(ch.summaryStatus) || node?.summaryStatus || (hasSummary ? 'ready' : 'none');
+          const corrupted = Boolean(effectiveSummary && isCorruptedSummaryText(effectiveSummary));
+          const summaryStatus = corrupted
+            ? 'error'
+            : (cleanString(ch.summaryStatus) || node?.summaryStatus || (hasSummary ? 'ready' : 'none'));
 
           const mappedSubSections = mapPersistedSubSections(ch.subSections);
           const mappedAbsorbedTitles = normalizeAbsorbedTitles(ch.absorbedTitles);
@@ -697,20 +770,22 @@ function getDocumentOverview(service, {
             nodeId: nid,
             title: cleanString(ch.title) || node?.title || '',
             role: cleanString(ch.role) || node?.role || 'body',
+            subRole: hydrated.subRole,
             pageStart,
             pageEnd,
             pageNumber,
             pageRange,
             hasSummary,
+            corrupted,
             summaryStatus,
             summary: includeSummaries && hasSummary ? effectiveSummary : null,
             summaryPreview: includeSummaries && hasSummary ? buildSummaryPreview(effectiveSummary, 240) : null,
             summaryText: includeSummaries && hasSummary ? effectiveSummary : null,
-            ...(includeSummaries && Array.isArray(ch.keyPoints) && ch.keyPoints.length > 0
-              ? { keyPoints: ch.keyPoints }
+            ...(includeSummaries && Array.isArray(hydrated.keyPoints) && hydrated.keyPoints.length > 0
+              ? { keyPoints: hydrated.keyPoints }
               : {}),
-            ...(includeSummaries && Array.isArray(ch.keyEquationsOrTables) && ch.keyEquationsOrTables.length > 0
-              ? { keyEquationsOrTables: ch.keyEquationsOrTables }
+            ...(includeSummaries && Array.isArray(hydrated.keyEquationsOrTables) && hydrated.keyEquationsOrTables.length > 0
+              ? { keyEquationsOrTables: hydrated.keyEquationsOrTables }
               : {}),
             ...(contentKind ? { contentKind } : {}),
             ...(mappedSubSections ? { subSections: mappedSubSections } : {}),
@@ -730,11 +805,13 @@ function getDocumentOverview(service, {
             nodeId: node.nodeId,
             title: node.title,
             role: node.role,
+            subRole: node.subRole,
             pageStart: node.pageStart,
             pageEnd: node.pageEnd,
             pageNumber: node.pageNumber,
             pageRange: node.pageRange,
             hasSummary: node.hasSummary,
+            corrupted: node.corrupted,
             summaryStatus: node.summaryStatus,
             summaryPreview: node.summaryPreview,
             summaryText: node.summaryText,
@@ -747,6 +824,45 @@ function getDocumentOverview(service, {
     const overviewStatus = isOverviewStale
       ? (['running', 'paused', 'error'].includes(rawStatus) ? rawStatus : 'stale')
       : (rawStatus || (parsedOverview ? 'ready' : (completedNodeCount > 0 ? 'paused' : 'none')));
+    const corruptedNodeIdSet = new Set();
+    const scanCorrupted = (list) => {
+      for (const c of Array.isArray(list) ? list : []) {
+        if (c?.corrupted && c.nodeId) corruptedNodeIdSet.add(c.nodeId);
+        if (Array.isArray(c?.subSections)) scanCorrupted(c.subSections);
+      }
+    };
+    scanCorrupted(chapters);
+    for (const node of allMappedNodes) {
+      if (node.corrupted && node.nodeId) corruptedNodeIdSet.add(node.nodeId);
+    }
+    const corruptedNodeIds = [...corruptedNodeIdSet];
+    const executiveSummaryCorrupted = Boolean(
+      parsedOverview?.executiveSummary && isCorruptedSummaryText(parsedOverview.executiveSummary),
+    );
+    // Align completedNodeCount with current active plan when v2 plan is persisted and ready.
+    let alignedCompletedNodeCount = completedNodeCount;
+    if (plannedOverview && persistedChapterItems.length > 0 && overviewStatus === 'ready') {
+      const plannedIds = new Set();
+      const stack = [...persistedChapterItems];
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        const cid = cleanString(cur?.nodeId);
+        if (cid) plannedIds.add(cid);
+        if (Array.isArray(cur?.subSections)) stack.push(...cur.subSections);
+      }
+      alignedCompletedNodeCount = [...plannedIds].filter((nid) => {
+        const mapped = mappedNodeById.get(nid);
+        return mapped && mapped.hasSummary && !mapped.corrupted && mapped.summaryStatus === 'ready';
+      }).length;
+    }
+    const longDocOverride = docRow && docRow.long_doc_override !== null && docRow.long_doc_override !== undefined
+      ? Boolean(docRow.long_doc_override)
+      : null;
+    const completeness = cleanString(parsedOverview?.completeness)
+      || (parsedOverview ? (overviewStatus === 'ready' ? 'full' : 'partial') : null);
+    const hydratedOverview = parsedOverview
+      ? { ...parsedOverview, chapters }
+      : null;
     const hasPageRanges = pagedNodes.some((node) => node.pageStart !== null && node.pageStart >= 1)
       || chapters.some((chapter) => chapter.pageStart !== null && chapter.pageStart >= 1);
     const locatorState = hasPageRanges ? 'page-grounded' : 'source-limited';
@@ -760,22 +876,27 @@ function getDocumentOverview(service, {
       ragPaused: false,
       excluded: false,
       overviewStatus,
+      completeness,
       overviewModelKey,
       ...(currentStructureFingerprint ? { structureFingerprint: currentStructureFingerprint } : {}),
       ...(overviewGranularity ? { granularity: overviewGranularity } : {}),
       ...(overviewPlanFingerprint ? { planFingerprint: overviewPlanFingerprint } : {}),
-      overview: parsedOverview,
+      overview: hydratedOverview,
       ...(staleOverview ? { staleOverview } : {}),
       docType,
       pageCount,
       isLongDocument,
+      longDocOverride,
       outlinePreferred,
       structureSource,
       structureConfidence,
       chapters,
       nodes: pagedNodes,
       totalNodes,
-      completedNodeCount,
+      completedNodeCount: alignedCompletedNodeCount,
+      corruptedSummaryCount: corruptedNodeIds.length,
+      corruptedNodeIds,
+      executiveSummaryCorrupted,
       offset: safeOffset,
       limit: safeLimit,
       hasMore,

@@ -30,6 +30,7 @@ import type { MineruOutlineIndexItem } from './mineruSegments.ts';
 import type { MineruParseQualitySummary } from './parseQuality';
 import { subscribePdfjsRepairPatchApplied } from './pdfjsBlockRepair';
 import { isMineruCacheManifest } from './documentReaderManifest';
+import { useLongDocOverviewStore } from '../../stores/useLongDocOverviewStore';
 import {
   buildReaderImmersiveCommand,
   getReaderImmersiveVisibility,
@@ -954,6 +955,16 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
   useEffect(() => subscribePdfjsRepairPatchApplied(() => {
     setRepairPatchRevision((current) => current + 1);
   }), []);
+
+  useEffect(() => {
+    const docKey = (props.currentPaperWorkspaceId ?? currentDocument.itemKey ?? '')
+      .replace(/^native-library:/, '')
+      .trim();
+    if (!docKey || props.overviewPaper?.itemType === undefined) return;
+    useLongDocOverviewStore.getState().setDocMeta(docKey, {
+      itemType: props.overviewPaper.itemType ?? null,
+    });
+  }, [currentDocument.itemKey, props.currentPaperWorkspaceId, props.overviewPaper?.itemType]);
 
   useEffect(() => {
     let cancelled = false;

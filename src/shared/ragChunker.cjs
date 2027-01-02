@@ -1601,29 +1601,194 @@ function buildMineruDocumentText(blocks) {
 }
 
 /**
- * Extract MinerU heading descriptors for `upsertDocumentStructure` / `longDocOutline.cjs`.
+ * Normalize a MinerU block bbox `[x0, y0, x1, y1]` onto the canonical 1000x1000
+ * page scale (converting PDF-point coordinates when `bboxCoordinateSystem === 'pdf'`
+ * and `bboxPageSize` is available).
+ *
+ * @param {unknown} rawBbox
+ * @param {unknown} [bboxCoordinateSystem]
+ * @param {unknown} [bboxPageSize]
+ * @returns {[number, number, number, number] | null}
+ */
+function normalizeHeadingBbox(rawBbox, bboxCoordinateSystem, bboxPageSize) {
+  if (!Array.isArray(rawBbox) || rawBbox.length !== 4) return null;
+  const x0 = Number(rawBbox[0]);
+  const y0 = Number(rawBbox[1]);
+  const x1 = Number(rawBbox[2]);
+  const y1 = Number(rawBbox[3]);
+  if (![x0, y0, x1, y1].every(Number.isFinite) || x1 <= x0 || y1 <= y0) return null;
+
+  if (
+    bboxCoordinateSystem === 'pdf' &&
+    Array.isArray(bboxPageSize) &&
+    bboxPageSize.length >= 2 &&
+    Number(bboxPageSize[0]) > 0 &&
+    Number(bboxPageSize[1]) > 0
+  ) {
+    const pw = Number(bboxPageSize[0]);
+    const ph = Number(bboxPageSize[1]);
+    return [
+      Number(((x0 / pw) * 1000).toFixed(2)),
+      Number(((y0 / ph) * 1000).toFixed(2)),
+      Number(((x1 / pw) * 1000).toFixed(2)),
+      Number(((y1 / ph) * 1000).toFixed(2)),
+    ];
+  }
+  return [x0, y0, x1, y1];
+}
+
+/**
+ * Compute wrap-corrected single-line height from a MinerU heading bbox and text.
+ * Multi-line wrapped titles (e.g., 2-line Stewart Calculus chapters with bboxH=86
+ * vs 1-line chapters with bboxH=42) collapse into the same single-line height cluster.
+ *
+ * @param {[number, number, number, number] | null | undefined} bbox
+ * @param {string} title
+ * @returns {{ lineHeight: number | null; bboxHeight: number | null; estimatedLines: number }}
+ */
+function estimateHeadingLineHeight(bbox, title) {
+  if (!Array.isArray(bbox) || bbox.length !== 4) {
+    return { lineHeight: null, bboxHeight: null, estimatedLines: 1 };
+  }
+  const bw = Number(bbox[2]) - Number(bbox[0]);
+  const bh = Number(bbox[3]) - Number(bbox[1]);
+  if (!Number.isFinite(bw) || !Number.isFinite(bh) || bw <= 0 || bh <= 0) {
+    return { lineHeight: null, bboxHeight: null, estimatedLines: 1 };
+  }
+
+  const rawText = typeof title === 'string' ? title : String(title ?? '');
+  const explicitLines = rawText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean).length;
+  const cleaned = rawText.replace(/\s+/g, ' ').trim();
+
+  let cjkCount = 0;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const code = cleaned.charCodeAt(i);
+    if (code >= 0x2e80 && code <= 0x9fff) cjkCount += 1;
+  }
+  const nonCjkCount = cleaned.length - cjkCount;
+  const charUnits = cjkCount + nonCjkCount * 0.55;
+
+  let estimatedLines = Math.max(1, explicitLines);
+  if (estimatedLines === 1 && bh > 26 && charUnits > 6) {
+    // Check whether a single line at height `bh` would overflow `bw`, or if `bh` is abnormally tall (>58).
+    const singleLineNeed = charUnits * bh * 0.52;
+    if (singleLineNeed > bw * 1.35 || bh >= 58) {
+      let bestK = 1;
+      let bestScore = Number.POSITIVE_INFINITY;
+      for (let k = 1; k <= 5; k += 1) {
+        const candidateH = bh / k;
+        if (candidateH < 10) break;
+        const neededPerLine = (charUnits / k) * candidateH * 0.52;
+        const overflowPenalty = neededPerLine > bw * 1.25 ? (neededPerLine / bw) * 40 : 0;
+        const heightPenalty = candidateH > 54 ? (candidateH - 54) * 2.2 : 0;
+        const underfillPenalty = k > 1 && neededPerLine < bw * 0.22 ? 25 : 0;
+        const score = overflowPenalty + heightPenalty + underfillPenalty + (k - 1) * 4;
+        if (score < bestScore) {
+          bestScore = score;
+          bestK = k;
+        }
+      }
+      estimatedLines = bestK;
+    }
+  }
+
+  return {
+    lineHeight: Number((bh / estimatedLines).toFixed(2)),
+    bboxHeight: Number(bh.toFixed(2)),
+    estimatedLines,
+  };
+}
+
+/**
+ * Extract MinerU heading descriptors for `upsertDocumentStructure` / `longDocOutline.cjs`,
+ * preserving normalized `bbox` and wrap-corrected `lineHeight`.
  * @param {MineruBlockLike[]} blocks
- * @returns {Array<{ title: string; level: number; pageIndex: number | null; pageNumber: number | null; blockId: string }>}
+ * @returns {Array<{
+ *   title: string;
+ *   level: number;
+ *   pageIndex: number | null;
+ *   pageNumber: number | null;
+ *   blockId: string;
+ *   bbox?: [number, number, number, number];
+ *   lineHeight?: number;
+ *   bboxHeight?: number;
+ *   estimatedLines?: number;
+ * }>}
  */
 function buildMineruHeadings(blocks) {
-  /** @type {Array<{ title: string; level: number; pageIndex: number | null; pageNumber: number | null; blockId: string }>} */
+  /** @type {Array<{
+   *   title: string;
+   *   level: number;
+   *   pageIndex: number | null;
+   *   pageNumber: number | null;
+   *   blockId: string;
+   *   bbox?: [number, number, number, number];
+   *   lineHeight?: number;
+   *   bboxHeight?: number;
+   *   estimatedLines?: number;
+   * }>} */
   const headings = [];
   for (const block of Array.isArray(blocks) ? blocks : []) {
     if (!block || isPageDecorationBlockType(block.type)) continue;
     const level = block.type === 'title' ? (extractMineruHeadingLevel(block) ?? 1) : null;
     if (level === null) continue;
-    const title = normalizeChunkText(extractMineruHeadingText(block));
+    const rawHeadingText = extractMineruHeadingText(block);
+    const title = normalizeChunkText(rawHeadingText);
     if (!title) continue;
     const pageIndex = Number.isInteger(block.pageIndex) && block.pageIndex >= 0 ? block.pageIndex : null;
+    const rawBbox = /** @type {any} */ (block).bbox ?? /** @type {any} */ (block)?.content?.bbox;
+    const normalizedBbox = normalizeHeadingBbox(
+      rawBbox,
+      /** @type {any} */ (block).bboxCoordinateSystem,
+      /** @type {any} */ (block).bboxPageSize,
+    );
+    const geom = estimateHeadingLineHeight(normalizedBbox, rawHeadingText || title);
     headings.push({
       title,
       level,
       pageIndex,
       pageNumber: pageIndex === null ? null : pageIndex + 1,
       blockId: block.blockId,
+      ...(normalizedBbox ? { bbox: normalizedBbox } : {}),
+      ...(geom.lineHeight !== null ? { lineHeight: geom.lineHeight } : {}),
+      ...(geom.bboxHeight !== null ? { bboxHeight: geom.bboxHeight } : {}),
+      ...(geom.estimatedLines > 1 ? { estimatedLines: geom.estimatedLines } : {}),
     });
   }
   return headings;
+}
+
+/**
+ * Extract normalized MinerU table bounding boxes per page so Tier 3 heading
+ * extraction can exclude false headings inside two-column/dense tables.
+ *
+ * @param {MineruBlockLike[]} blocks
+ * @returns {Array<{ pageIndex: number; bbox: [number, number, number, number]; blockId?: string }>}
+ */
+function buildMineruTableBboxes(blocks) {
+  /** @type {Array<{ pageIndex: number; bbox: [number, number, number, number]; blockId?: string }>} */
+  const tables = [];
+  for (const block of Array.isArray(blocks) ? blocks : []) {
+    if (!block || block.type !== 'table') continue;
+    const pageIndex = Number.isInteger(block.pageIndex) && block.pageIndex >= 0 ? block.pageIndex : null;
+    if (pageIndex === null) continue;
+    const rawBbox = /** @type {any} */ (block).bbox ?? /** @type {any} */ (block)?.content?.bbox;
+    const normalizedBbox = normalizeHeadingBbox(
+      rawBbox,
+      /** @type {any} */ (block).bboxCoordinateSystem,
+      /** @type {any} */ (block).bboxPageSize,
+    );
+    if (!normalizedBbox) continue;
+    tables.push({
+      pageIndex,
+      bbox: normalizedBbox,
+      ...(block.blockId ? { blockId: block.blockId } : {}),
+    });
+  }
+  return tables;
 }
 
 /**
@@ -1746,9 +1911,11 @@ module.exports = {
   buildMineruDocumentText,
   buildMineruHeadings,
   buildMineruRagChunks,
+  buildMineruTableBboxes,
   buildPdfRagChunks,
   computeSha256Hex,
   computeSourceSignature,
+  estimateHeadingLineHeight,
   estimateRagTokens,
   extractMineruHeadingLevel,
   extractMineruHeadingText,
@@ -1760,6 +1927,7 @@ module.exports = {
   formatPdfPagesAsDocumentText,
   htmlTableToMarkdown,
   normalizeChunkText,
+  normalizeHeadingBbox,
   postProcessRagChunks,
   prepareRagDocument,
   splitTableTextIntoChunks,

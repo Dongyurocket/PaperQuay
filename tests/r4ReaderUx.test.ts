@@ -1367,6 +1367,13 @@ test('LongDocOverviewPanel guards empty/unavailable estimates, keeps alreadyRead
       );
     });
 
+    // Zero direct-fire force-regenerate buttons may bypass the cost confirmation card before estimating.
+    assert.equal(
+      container.querySelectorAll('[data-testid="long-doc-overview-force-regenerate-btn"]').length,
+      0,
+      'force regenerate must not bypass pre-flight cost confirmation',
+    );
+
     const startBtn = container.querySelector('[data-testid="long-doc-overview-start-btn"]') as HTMLButtonElement;
     assert.ok(startBtn);
     await act(async () => startBtn.click());
@@ -1380,10 +1387,12 @@ test('LongDocOverviewPanel guards empty/unavailable estimates, keeps alreadyRead
     const forceBtns1 = [...container.querySelectorAll('[data-testid="long-doc-overview-force-regenerate-btn"]')] as HTMLButtonElement[];
     const reestimateBtn1 = container.querySelector('[data-testid="long-doc-overview-reestimate-btn"]') as HTMLButtonElement;
     assert.equal(confirmBtn1.disabled, true, 'Confirm button must be disabled when totalNodes === 0');
-    assert.ok(forceBtns1.length >= 1, 'Force regenerate button(s) must render');
-    for (const btn of forceBtns1) {
-      assert.equal(btn.disabled, true, 'Force regenerate button must be disabled when estimate is unavailable');
-    }
+    assert.equal(
+      forceBtns1.length,
+      1,
+      'Exactly one deduplicated Force regenerate button must render inside confirmation card',
+    );
+    assert.equal(forceBtns1[0].disabled, true, 'Force regenerate button must be disabled when estimate is unavailable');
     assert.ok(reestimateBtn1, 'Unavailable confirm card must offer Re-estimate button');
     await act(async () => confirmBtn1.click());
     assert.equal(generateCalls, 0);
@@ -1416,11 +1425,11 @@ test('LongDocOverviewPanel guards empty/unavailable estimates, keeps alreadyRead
     assert.ok(notice2);
     assert.match(notice2.textContent ?? '', /5 detected outline nodes/i);
     assert.equal((container.querySelector('[data-testid="long-doc-overview-confirm-btn"]') as HTMLButtonElement).disabled, true);
-    for (const btn of [...container.querySelectorAll('[data-testid="long-doc-overview-force-regenerate-btn"]')] as HTMLButtonElement[]) {
-      assert.equal(btn.disabled, true);
-    }
+    const forceBtns2 = [...container.querySelectorAll('[data-testid="long-doc-overview-force-regenerate-btn"]')] as HTMLButtonElement[];
+    assert.equal(forceBtns2.length, 1);
+    assert.equal(forceBtns2[0].disabled, true);
 
-    // 3. alreadyReady: true && estimatedCalls === 0 && totalNodes > 0 stays ENABLED (not treated as unavailable).
+    // 3. alreadyReady: true && estimatedCalls === 0 && totalNodes > 0 stays ENABLED (not treated as unavailable) with neutral close label.
     estimateImpl = async () => ({
       ok: true,
       documentKey: 'doc-guard-1',
@@ -1446,9 +1455,9 @@ test('LongDocOverviewPanel guards empty/unavailable estimates, keeps alreadyRead
     const confirmReadyBtn = container.querySelector('[data-testid="long-doc-overview-confirm-btn"]') as HTMLButtonElement;
     const forceReadyBtns = [...container.querySelectorAll('[data-testid="long-doc-overview-force-regenerate-btn"]')] as HTMLButtonElement[];
     assert.equal(confirmReadyBtn.disabled, false, 'alreadyReady with totalNodes > 0 must remain enabled');
-    for (const btn of forceReadyBtns) {
-      assert.equal(btn.disabled, false, 'Force regenerate must remain enabled when alreadyReady with totalNodes > 0');
-    }
+    assert.match(confirmReadyBtn.textContent ?? '', /Up to date \(Close\)/i);
+    assert.equal(forceReadyBtns.length, 1, 'Exactly one deduplicated Force regenerate button must render');
+    assert.equal(forceReadyBtns[0].disabled, false, 'Force regenerate must remain enabled when alreadyReady with totalNodes > 0');
 
     // 4. Rapid estimate race (out-of-order responses): older response must NOT overwrite newer response, and errors clear stale estimate.
     let resolveSlowOlder!: (value: RagOverviewEstimate) => void;

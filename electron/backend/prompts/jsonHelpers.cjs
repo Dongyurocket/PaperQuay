@@ -231,6 +231,126 @@ function parseJsonObjectTolerant(text) {
   throw new Error(`Model returned non-JSON content${detail ? ` (${detail})` : ''}: ${preview}`);
 }
 
+function extractStrictJsonObjectCandidates(text) {
+  const cleaned = stripUnclosedThinkTags(String(text ?? '')).trim();
+  const candidates = [];
+  if (!cleaned) return candidates;
+
+  candidates.push(cleaned);
+
+  const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced && fenced[1]?.trim()) {
+    candidates.push(fenced[1].trim());
+  }
+
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(cleaned.slice(firstBrace, lastBrace + 1));
+  }
+
+  return [...new Set(candidates)];
+}
+
+/**
+ * Strictly parses a plain JSON object `{ ... }` from model output.
+ * Intentionally NEVER slices or accepts bare `[...]` JSON arrays.
+ */
+function parseStrictJsonObject(text) {
+  const candidates = extractStrictJsonObjectCandidates(text);
+  if (candidates.length === 0) {
+    throw new Error('Model returned empty content');
+  }
+
+  let lastError = null;
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (hasControlCharLatexCorruption(parsed)) {
+          try {
+            const repairedObj = JSON.parse(repairJsonLatexBackslashes(candidate));
+            if (repairedObj && typeof repairedObj === 'object' && !Array.isArray(repairedObj)) {
+              return repairedObj;
+            }
+          } catch {
+            return parsed;
+          }
+        }
+        return parsed;
+      }
+      lastError = new Error('Model returned non-object JSON value');
+    } catch (error) {
+      lastError = error;
+    }
+
+    try {
+      const repaired = repairJsonLatexBackslashes(candidate);
+      if (repaired !== candidate) {
+        const parsed = JSON.parse(repaired);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed;
+        }
+      }
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  const preview = String(text ?? '').trim().slice(0, 240);
+  const detail = lastError instanceof Error ? lastError.message : '';
+  throw new Error(`Model returned non-object JSON content${detail ? ` (${detail})` : ''}: ${preview}`);
+}
+
+/**
+ * Detect corrupted summary text leaked from truncated JSON, bare JSON arrays,
+ * math-interval array slices (`[0,2]`, `[8]`), or empty/unclosed JSON wrappers.
+ *
+ * Returns `false` for empty strings (empty means missing/pending, not corrupted);
+ * callers validating freshly generated text should check `!text || isCorruptedSummaryText(text)`.
+ *
+ * @param {unknown} text
+ * @returns {boolean}
+ */
+function isCorruptedSummaryText(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+
+  // Fenced JSON block leaked verbatim into summary text
+  if (/^```(?:json)?\s*[[{]/i.test(trimmed)) return true;
+
+  // Any summary starting with `{` is a truncated or raw JSON object leak
+  if (trimmed.startsWith('{')) return true;
+
+  // Bare JSON array, truncated JSON array, or math-interval leak (`[0,2]`, `[8]`, `["..."]`, `[]`)
+  if (trimmed.startsWith('[')) {
+    if (trimmed === '[' || trimmed === '[]' || /^\[\s*$/.test(trimmed)) return true;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return true;
+    } catch {
+      // Truncated JSON array such as `["以极限为基础...` or `[{"title":...` or `[0, 2`
+      if (/^\[\s*(?:"|'|`|\{|\[|-?\d)/.test(trimmed)) {
+        const closeIdx = trimmed.indexOf(']');
+        if (closeIdx === -1 || closeIdx === trimmed.length - 1) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Raw structured overview JSON keys leaked into prose
+  if (/^\s*"(?:summary|executiveSummary|keyPoints|coreThemes|readingGuide|keyTakeaways|chapters)"\s*:/.test(trimmed)) {
+    return true;
+  }
+  if (/\{\s*"(?:summary|executiveSummary|keyPoints|coreThemes)"\s*:/.test(trimmed)) {
+    return true;
+  }
+
+  return false;
+}
+
 function appendAdditionalInstructions(basePrompt, additionalInstructions, maxLength = 2000) {
   const extra = typeof additionalInstructions === 'string' ? additionalInstructions.trim() : '';
   if (!extra) return basePrompt;
@@ -246,7 +366,10 @@ function appendAdditionalInstructions(basePrompt, additionalInstructions, maxLen
 module.exports = {
   appendAdditionalInstructions,
   extractJsonCandidates,
+  extractStrictJsonObjectCandidates,
   hasControlCharLatexCorruption,
+  isCorruptedSummaryText,
   parseJsonObjectTolerant,
+  parseStrictJsonObject,
   repairJsonLatexBackslashes,
 };

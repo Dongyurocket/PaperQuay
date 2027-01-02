@@ -102,7 +102,15 @@ const overviewDocument = {
   docType: { type: ['string', 'null'], enum: ['thesis', 'textbook', 'report', 'manual', 'paper', null] },
 };
 const overviewGranularity = { type: ['string', 'null'], enum: ['compact', 'standard', 'detailed', null] };
-const refreshDocumentStructure = { ...overviewDocument, expectedStructureFingerprint: optionalString };
+const overviewSynthesisMode = { type: ['string', 'null'], enum: ['full', 'executive_only', 'selected_chapters', 'repair_corrupted', null] };
+const overviewExportScope = { type: ['string', 'null'], enum: ['executive_and_body', 'all', null] };
+const overviewExportMode = { type: ['string', 'null'], enum: ['create', 'update', null] };
+const refreshDocumentStructure = {
+  ...overviewDocument,
+  expectedStructureFingerprint: optionalString,
+  useAiArbitration: bool,
+  llmConfig: { type: ['object', 'null'] },
+};
 const chunks = { type: 'array', items: record };
 
 const COMMAND_SCHEMAS = {
@@ -612,6 +620,7 @@ const COMMAND_SCHEMAS = {
       ...overviewDocument,
       granularity: overviewGranularity,
       modelKey: optionalString,
+      overviewLowReasoning: bool,
       includeCompleted: bool,
       excludeRoles: stringArraySchema(),
       excludedDocumentKeys: stringArraySchema(),
@@ -621,6 +630,7 @@ const COMMAND_SCHEMAS = {
             ...overviewDocument,
             granularity: overviewGranularity,
             modelKey: optionalString,
+            overviewLowReasoning: bool,
             includeCompleted: bool,
             excludeRoles: stringArraySchema(),
             excludedDocumentKeys: stringArraySchema(),
@@ -689,6 +699,8 @@ const COMMAND_SCHEMAS = {
       ...overviewDocument,
       expectedStructureFingerprint: optionalString,
       granularity: overviewGranularity,
+      synthesisMode: overviewSynthesisMode,
+      targetChapterIds: stringArraySchema(),
       overviewLowReasoning: bool,
       paperTitle: optionalString,
       llmConfig: { type: ['object', 'null'] },
@@ -710,6 +722,8 @@ const COMMAND_SCHEMAS = {
             ...overviewDocument,
             expectedStructureFingerprint: optionalString,
             granularity: overviewGranularity,
+            synthesisMode: overviewSynthesisMode,
+            targetChapterIds: stringArraySchema(),
             overviewLowReasoning: bool,
             paperTitle: optionalString,
             llmConfig: { type: ['object', 'null'] },
@@ -750,18 +764,29 @@ const COMMAND_SCHEMAS = {
     ),
   },
   rag_pause_document_overview: {
-    args: objectSchema(
-      {
-        requestId: string,
+    args: objectSchema({
+      requestId: optionalString,
+      documentKey: optionalString,
+      sourceType: optionalString,
+      request: {
+        ...objectSchema(
+          {
+            requestId: optionalString,
+            documentKey: optionalString,
+            sourceType: optionalString,
+          },
+          { additionalProperties: true },
+        ),
+        type: ['object', 'null'],
       },
-      { required: ['requestId'] },
-    ),
+    }),
     result: objectSchema(
       {
         paused: bool,
         requestId: string,
+        documentKey: optionalString,
       },
-      { required: ['paused', 'requestId'] },
+      { required: ['paused', 'requestId'], additionalProperties: true },
     ),
   },
   rag_get_document_overview: {
@@ -813,6 +838,9 @@ const COMMAND_SCHEMAS = {
       locale: optionalString,
       folderId: optionalString,
       tags: stringArraySchema(),
+      scope: overviewExportScope,
+      existingNoteId: optionalString,
+      mode: overviewExportMode,
       excludedDocumentKeys: stringArraySchema(),
       request: {
         ...objectSchema(
@@ -824,6 +852,9 @@ const COMMAND_SCHEMAS = {
             locale: optionalString,
             folderId: optionalString,
             tags: stringArraySchema(),
+            scope: overviewExportScope,
+            existingNoteId: optionalString,
+            mode: overviewExportMode,
             excludedDocumentKeys: stringArraySchema(),
           },
           { required: ['documentKey'], additionalProperties: true },

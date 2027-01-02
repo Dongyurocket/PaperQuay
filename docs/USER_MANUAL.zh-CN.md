@@ -1,6 +1,6 @@
 # PaperQuay 用户手册
 
-> 适用版本：**v0.17.0**。更新日期：2027-01-02。
+> 适用版本：**v0.18.0**。更新日期：2027-01-02。
 > 配套文档：[README](../README.md)、[笔记宪章](./notes-charter.md)、[MCP 接入指南](./MCP_AGENT_INTEGRATION.md)、[开发手册](./DEVELOPMENT.zh-CN.md)、[更新日志](../CHANGELOG.md)。
 
 本手册介绍导入、阅读、翻译、概览、问答、笔记和备份操作。开发、构建与发布流程见[开发手册](./DEVELOPMENT.zh-CN.md)。
@@ -273,6 +273,7 @@ PaperQuay 本地优先。`<数据目录>` 指 Electron 用户数据目录，Wind
   - **流式思考与消息控制**：支持推理模型思考过程流式折叠与计时；支持单轮重试、编辑重发、删除、代码块一键复制、整段导出 Markdown、以及将 `[S1]` 转为可点击锚点后「存为新笔记」或「追加到当前笔记」。Markdown 流式回答按已完成块稳定渲染，只重算末尾增长段；HTML 视觉回答在接收阶段显示有界源码预览，收流后一次性挂载交互 iframe。已完成消息离屏时跳过排版，侧栏拖动期间暂停重排，释放后校正贴底位置。
   - **输入稳定与多模态**：PDF.js 批注管理器全局键盘/剪贴板/拖放监听已做作用域隔离（焦点在 PDF 外时不拦截问答框或笔记编辑，隐藏标签自动退出批注模式），并加固中文输入法（IME）组合态与草稿同步（仅在发送被接受后清空）。输入框支持 `Ctrl+V` 贴图与拖拽附件（视觉模型 8 MB 上限）；MinerU/PDF 图、表、公式块菜单支持「向 AI 提问此图/表/公式」一键带切片图与文本提问；支持 `@page N` / `@page N-M` / `@refs` / `@notes` / `@annotations` 确定性指令与 `/` 快捷模板（可在设置管理）。
   - **独立浮窗**：可将问答面板脱离为独立浮动窗口，记忆窗口位置与尺寸，且不再卸载右侧其余面板（翻译 / 信息 / 摘录）。拖动标题栏时使用合成层位移预览，不逐帧重排聊天内容；松手后保存位置，拖动中按 `Esc` 取消。
+- **信息（长文档导览与章节卡片）**：打开即自动加载已持久化导览与章节骨架（支持侧栏切换与跨文献切换时后台保活进度与随时暂停）。底层采用**五层混合级联章节切分引擎**（Stage 0 奇偶页眉/水印去噪 → Tier 1 垃圾书签拒收门禁与 `FULL/SKELETON/IGNORE` 分级原生 PDF 书签 → Tier 2 印刷目录偏移校准与质量分仲裁 → Tier 3 MinerU `bbox` 单行高聚类/退化层级熔断/表格与目录页排除 → 可选 Tier 4 显式触发「AI 校准目录」 → Tier 5 前置/正文/附录/习题/索引确定性区段分类）。支持千页长书四阶段渐进式导览：0 Token 即时目录骨架（前置与参考区默认折叠）、1 次调用「快速生成全书导览」（抗前言劫持四槽预算）、单章「生成本章」与多选批量生成、跨粒度缓存复用的独立 `rag_node_summary_cache`、损坏摘要检测与一键「仅修复损坏项」，以及带章下内联 `noteAnchorBlock` 防重复导出的 PaperQuay 笔记保存（支持更新已有导览笔记或另存新笔记）。
 - **摘录**：“定位”列出当前文献的摘录锚点；“笔记”列出关联笔记，可按全部、PDF、AI 或笔记筛选。顶部可“加入当前笔记”或“新建笔记”。
 
 ---
@@ -577,7 +578,7 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
   - **文库与存储治理、非密钥设置与安全备份**：`audit_storage`、`reclaim_storage`、`find_duplicate_papers`、`merge_duplicate_papers`、`extract_paper_references`、`list_missing_cited_papers`、`list_saved_views`、`manage_saved_views`、`list_attachment_history`、`find_pdf_candidates`、`inspect_runtime_diagnostics`、`get_app_settings`、`update_app_settings`、`estimate_backup`、`export_backup`；
   - **笔记治理、批注/书签/QA 写入与 Zotero 笔记**：`get_notes_index_status`、`rebuild_notes_index`、`list_note_trash`、`restore_note`、`list_note_revisions`、`get_note_backlinks`、`list_pdf_bookmarks`、`manage_pdf_bookmarks`、`manage_annotations`（全程走 `noteStore` 保真锚点）、`manage_qa_sessions`（严格 `UPSERT`）、`zotero_list_related_notes`；
   - **检索与引用增强**：`search_knowledge_base` 支持 `rerank: true`、`search_papers` 支持 `ragIndexStatus`/`mineruStatus`/`includeProcessingStatus`、`export_citations` 统一支持 BibTeX / RIS / CSL-JSON / GB/T 7714 / APA 7 / IEEE / LaTeX `\cite{}`。
-- **一键同步 MCP 客户端配置、内置/自定义 Skills 与 `pq` PATH 修复（写前留 `.bak`）**：安装包随附 `resources/paperquay-skills`（6 套自包含 Skill：总控 `paperquay-cli` 及 5 套领域 Skill）。在「设置 → Agent 集成」可自动巡检 Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma 的配置健康状态、本机内置及自定义 Skills 目录（`mcpCustomSkillDirs`，支持手动增删且移除仅解除登记、不删磁盘文件）同步状态与 Windows `pq` PATH 遮蔽状态；已安装但尚未接入的客户端默认不勾选，写入前可预览差异并受代次锁与内容指纹校验保护，仅在用户主动点击同步或修复按钮时原子执行并保留 `.bak` 备份，绝不静默改写外部配置。
+- **一键同步 MCP 客户端配置、内置/自定义 Skills 与 `pq` PATH 修复（外置有界备份 + 保硬链接原地更新）**：安装包随附 `resources/paperquay-skills`（6 套自包含 Skill：总控 `paperquay-cli` 及 5 套领域 Skill）。在「设置 → Agent 集成」可自动巡检 Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma、Trae CN、T3 Code 的配置健康状态（多实例宿主支持分组折叠，语义等价路径不重复重写，纯版本描述滞后以低打扰信息条提示）、本机内置及自定义 Skills 目录（`mcpCustomSkillDirs`，支持手动增删且移除仅解除登记、不删磁盘文件）同步状态与 Windows `pq` PATH 遮蔽状态；未接入客户端及共享硬链接/软链主仓默认不勾选，写入前可预览差异并受祖先符号链接安全校验、代次锁与内容指纹校验保护。仅在用户主动触发后执行先写后截断的原地更新（保留 NTFS 硬链接不断链），并将全部 Skills / MCP 备份外置存放于 `<数据目录>/backups/{skills-sync,mcp-config-sync}`（每目标最多保留 5 份），绝不污染 Skills 目录或静默改写外部配置。
 - **写入护栏、并行写开关与两大硬底线**：
   1. `PAPERQUAY_MCP_WRITE=off` 时全局只读，优先级最高；存在待恢复 `.pqbackup` 时无条件拒绝写入（`BACKUP_RESTORE_PENDING`）。
   2. **默认严格档**：检测到桌面应用运行时默认拒绝写入；确需并行写入时传 `allowWhileAppRunning: true` 并携带读取到的版本令牌，版本冲突返回 `PAPER_CONFLICT` / `CATEGORY_CONFLICT` / `NOTE_CONFLICT`，绝不静默覆盖。

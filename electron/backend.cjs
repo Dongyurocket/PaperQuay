@@ -113,16 +113,22 @@ function createCommandInvoker(commands, context = null) {
     const normalizedArgs = args ?? {};
     validateIpcArgs(command, normalizedArgs);
 
-    const execute = () => entry.handler(normalizedArgs, event);
     const lockRequest = normalizedArgs?.request && typeof normalizedArgs.request === 'object'
       ? normalizedArgs.request
       : normalizedArgs;
     const key = context && entry.ragLock && ragIndexDocumentKey(lockRequest);
+    const effectiveArgs = typeof entry.handler.prepareBeforeLock === 'function'
+      ? await entry.handler.prepareBeforeLock(normalizedArgs, event)
+      : normalizedArgs;
+    const effectiveLockRequest = effectiveArgs?.request && typeof effectiveArgs.request === 'object'
+      ? effectiveArgs.request
+      : effectiveArgs;
+    const execute = () => entry.handler(effectiveArgs, event);
     let result;
     try {
       result = key
         ? await context.withPaperRagLock(key, () => {
-          if (entry.ragLock === 'index') assertPaperAllowsRagIndex(context.store, lockRequest);
+          if (entry.ragLock === 'index') assertPaperAllowsRagIndex(context.store, effectiveLockRequest);
           return execute();
         })
         : await execute();
@@ -154,6 +160,9 @@ function createUnavailableRagStore(error) {
     available: false,
     initializationError: message,
     appendAgentRunEvent: fail,
+    cleanupStaleRunningAgentRuns() {
+      return { cleanedRuns: 0, cleanedOverviews: 0, statusUsed: 'paused' };
+    },
     clearAgentHistory() {
       return { runs: 0, events: 0 };
     },
@@ -177,6 +186,9 @@ function createUnavailableRagStore(error) {
     finishAgentRun: fail,
     getAgentRun: fail,
     getAgentRunEvents: fail,
+    getCachedNodeSummaries() {
+      return [];
+    },
     attachChunkVectors: fail,
     getChunkContext: fail,
     getDocumentIndexStatus: fail,
@@ -326,6 +338,7 @@ function createUnavailableRagStore(error) {
       };
     },
     upsertDocumentStructure: fail,
+    upsertNodeSummaryCacheBatch: fail,
     vectorBackfillStatus() {
       return { done: false, cursor: '' };
     },
@@ -408,6 +421,11 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     }
   } catch (error) {
     console.warn('[paperquay] Retired agent data cleanup failed; it will retry on next launch.', error);
+  }
+  if (ragStore.available && typeof ragStore.cleanupStaleRunningAgentRuns === 'function') {
+    Promise.resolve(ragStore.cleanupStaleRunningAgentRuns()).catch((error) => {
+      console.warn('[paperquay] Stale running agent/overview cleanup skipped.', toErrorMessage(error));
+    });
   }
   const legacyRagIndexes = store.loadLegacyRagIndexes();
 
@@ -691,6 +709,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
         ? args.allowParallelWrite
         : defaultAllowParallel,
       createMissing: args?.createMissing === true,
+      app,
       isPackaged: Boolean(app?.isPackaged),
       execPath: process.execPath,
       resourcesPath: process.resourcesPath,
@@ -698,6 +717,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
       dataDir: appPaths?.dataDir || '',
       env: process.env,
       platform: process.platform,
+      enforceAuthorizedTargets: true,
     });
   };
   commands.mcp_run_health_probe = (args = {}) => {
@@ -723,6 +743,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     const appPath = typeof app?.getAppPath === 'function'
       ? app.getAppPath()
       : path.resolve(__dirname, '..');
+    const dataDir = appPaths?.dataDir || '';
     return syncMcpClientConfigs({
       targets: args?.targets,
       launchMode: args?.launchMode,
@@ -733,47 +754,60 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
       expectedFingerprints: args?.expectedFingerprints && typeof args.expectedFingerprints === 'object'
         ? args.expectedFingerprints
         : undefined,
+      app,
       isPackaged: Boolean(app?.isPackaged),
       execPath: process.execPath,
       resourcesPath: process.resourcesPath,
       appPath,
-      dataDir: appPaths?.dataDir || '',
+      dataDir,
+      backupRootDir: dataDir ? path.join(dataDir, 'backups', 'mcp-config-sync') : undefined,
       env: process.env,
       platform: process.platform,
+      enforceAuthorizedTargets: true,
     });
   };
   commands.mcp_sync_bundled_skills = (args = {}) => {
+    const publicSettings = typeof appSettings?.getPublic === 'function'
+      ? appSettings.getPublic()
+      : null;
     const appPath = typeof app?.getAppPath === 'function'
       ? app.getAppPath()
       : path.resolve(__dirname, '..');
-    const version = typeof app?.getVersion === 'function' ? app.getVersion() : '';
+    const dataDir = appPaths?.dataDir || '';
+    const customSkillDirs = Array.isArray(publicSettings?.settings?.mcpCustomSkillDirs)
+      ? publicSettings.settings.mcpCustomSkillDirs
+      : [];
     return syncBundledSkills({
       targetDirs: args?.targetDirs,
+      customSkillDirs,
       createMissingDir: args?.createMissingDir === true,
+      app,
       isPackaged: Boolean(app?.isPackaged),
       resourcesPath: process.resourcesPath,
       appPath,
-      version: version || undefined,
+      dataDir,
+      backupRootDir: dataDir ? path.join(dataDir, 'backups', 'skills-sync') : undefined,
       env: process.env,
+      platform: process.platform,
+      enforceAuthorizedTargets: true,
     });
   };
   commands.mcp_update_cli_path = (args = {}) => {
     const appPath = typeof app?.getAppPath === 'function'
       ? app.getAppPath()
       : path.resolve(__dirname, '..');
-    const version = typeof app?.getVersion === 'function' ? app.getVersion() : '';
     return updateCliPathRegistration({
       action: args?.action,
       targetDir: typeof args?.targetDir === 'string' && args.targetDir.trim()
         ? args.targetDir.trim()
         : undefined,
       force: args?.force === true,
+      app,
       isPackaged: Boolean(app?.isPackaged),
       execPath: process.execPath,
       resourcesPath: process.resourcesPath,
       appPath,
       dataDir: appPaths?.dataDir || '',
-      expectedVersion: version || undefined,
       env: process.env,
       platform: process.platform,
       updateProcessEnv: true,

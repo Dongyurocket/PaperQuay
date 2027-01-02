@@ -777,6 +777,17 @@ export async function ensurePreparedSourceIndexed(input: {
   priorityPageIndex?: number | null;
   /** 当前阅读章节 ID 优先提示。 */
   prioritySectionId?: string | null;
+  /** 可选结构输入：PDF 书签、MinerU 标题/表格框、印刷目录、页数与文献类型。 */
+  pdfOutline?: Array<Record<string, unknown>> | null;
+  mineruHeadings?: Array<Record<string, unknown>> | null;
+  tableBboxes?: Array<Record<string, unknown>> | null;
+  printedToc?: unknown;
+  tocPageRanges?: Array<{ startPage: number; endPage: number }> | null;
+  pageCount?: number | null;
+  itemType?: string | null;
+  docType?: string | null;
+  isbn?: string | null;
+  publisher?: string | null;
   /** 可选逐批进度回调。 */
   onProgress?: (detail: RagIndexStatusUpdatedDetail) => void;
   /** 手动触发时传 true：绕过失败冷却与内存失败缓存，立即重试。 */
@@ -881,6 +892,16 @@ export async function ensurePreparedSourceIndexed(input: {
         maxTokensPerBatch: input.maxTokensPerBatch,
         priorityPageIndex: input.priorityPageIndex,
         prioritySectionId: input.prioritySectionId,
+        ...(input.pdfOutline !== undefined ? { pdfOutline: input.pdfOutline } : {}),
+        ...(input.mineruHeadings !== undefined ? { mineruHeadings: input.mineruHeadings } : {}),
+        ...(input.tableBboxes !== undefined ? { tableBboxes: input.tableBboxes } : {}),
+        ...(input.printedToc !== undefined ? { printedToc: input.printedToc } : {}),
+        ...(input.tocPageRanges !== undefined ? { tocPageRanges: input.tocPageRanges } : {}),
+        ...(input.pageCount !== undefined ? { pageCount: input.pageCount } : {}),
+        ...(input.itemType !== undefined ? { itemType: input.itemType } : {}),
+        ...(input.docType !== undefined ? { docType: input.docType } : {}),
+        ...(input.isbn !== undefined ? { isbn: input.isbn } : {}),
+        ...(input.publisher !== undefined ? { publisher: input.publisher } : {}),
         signal: effectiveSignal,
         recordFailure: true,
       });
@@ -1006,6 +1027,18 @@ export async function ensurePreparedSourceIndexed(input: {
       } else {
         // Phase 1：先写入 rag_chunks + FTS5 + lexical_ready_at（1-3 秒内立即可执行关键词检索），
         // 同时按 content_hash 复用已有向量，只把真正待嵌入的 pendingChunkIds 送入 Phase 2。
+        const structureInputs = {
+          ...(input.pdfOutline !== undefined ? { pdfOutline: input.pdfOutline } : {}),
+          ...(input.mineruHeadings !== undefined ? { mineruHeadings: input.mineruHeadings } : {}),
+          ...(input.tableBboxes !== undefined ? { tableBboxes: input.tableBboxes } : {}),
+          ...(input.printedToc !== undefined ? { printedToc: input.printedToc } : {}),
+          ...(input.tocPageRanges !== undefined ? { tocPageRanges: input.tocPageRanges } : {}),
+          ...(input.pageCount !== undefined ? { pageCount: input.pageCount } : {}),
+          ...(input.itemType !== undefined ? { itemType: input.itemType } : {}),
+          ...(input.docType !== undefined ? { docType: input.docType } : {}),
+          ...(input.isbn !== undefined ? { isbn: input.isbn } : {}),
+          ...(input.publisher !== undefined ? { publisher: input.publisher } : {}),
+        };
         const lexicalResult = await raceWithAbortSignal(
           ragIndexDocumentLexical({
             documentKey: input.documentKey,
@@ -1016,6 +1049,7 @@ export async function ensurePreparedSourceIndexed(input: {
             totalChunkCount: input.chunks.length,
             extractorVersion,
             generationId: input.sourceSignature,
+            ...structureInputs,
             chunks: input.chunks.map((chunk) => ({
               ...chunk,
               textVersion: input.sourceSignature,
@@ -1053,6 +1087,9 @@ export async function ensurePreparedSourceIndexed(input: {
                 embeddingModelKey,
                 totalChunkCount: input.chunks.length,
                 extractorVersion,
+                structurePolicy: 'reuse-if-current',
+                ...(input.itemType !== undefined ? { itemType: input.itemType } : {}),
+                ...(input.pageCount !== undefined ? { pageCount: input.pageCount } : {}),
                 expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
               }),
               effectiveSignal,
@@ -1089,6 +1126,9 @@ export async function ensurePreparedSourceIndexed(input: {
             embeddingModelKey,
             totalChunkCount: input.chunks.length,
             extractorVersion,
+            structurePolicy: 'reuse-if-current',
+            ...(input.itemType !== undefined ? { itemType: input.itemType } : {}),
+            ...(input.pageCount !== undefined ? { pageCount: input.pageCount } : {}),
             expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
           }),
           effectiveSignal,
@@ -1253,6 +1293,17 @@ export async function ensurePreparedSourceIndexed(input: {
           embeddingModelKey,
           totalChunkCount: input.chunks.length,
           extractorVersion,
+          structurePolicy: 'reuse-if-current',
+          ...(input.pdfOutline !== undefined ? { pdfOutline: input.pdfOutline } : {}),
+          ...(input.mineruHeadings !== undefined ? { mineruHeadings: input.mineruHeadings } : {}),
+          ...(input.tableBboxes !== undefined ? { tableBboxes: input.tableBboxes } : {}),
+          ...(input.printedToc !== undefined ? { printedToc: input.printedToc } : {}),
+          ...(input.tocPageRanges !== undefined ? { tocPageRanges: input.tocPageRanges } : {}),
+          ...(input.pageCount !== undefined ? { pageCount: input.pageCount } : {}),
+          ...(input.itemType !== undefined ? { itemType: input.itemType } : {}),
+          ...(input.docType !== undefined ? { docType: input.docType } : {}),
+          ...(input.isbn !== undefined ? { isbn: input.isbn } : {}),
+          ...(input.publisher !== undefined ? { publisher: input.publisher } : {}),
           expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
         }),
         effectiveSignal,

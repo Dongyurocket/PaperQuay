@@ -1,4 +1,13 @@
+const fs = require('node:fs');
+const path = require('node:path');
 const { runAdaptiveQaLoop } = require('./qaAgenticLoop.cjs');
+const { extractStructureInputsForDocument } = require('./pdfStructureExtractor.cjs');
+const { isInsidePaperRagLock, ragIndexDocumentKey } = require('./ragMembership.cjs');
+const { canonicalPaperId } = require('../../src/shared/paperIdentity.cjs');
+const {
+  buildMineruCachePathCandidates,
+  getMineruJsonPathCandidates,
+} = require('../../src/shared/mineruCachePaths.cjs');
 const { resolveRerankSettings } = require('./appSettings.cjs');
 const { rerankCandidates, testRerankEndpoint } = require('./rag/rerank.cjs');
 const {
@@ -10,6 +19,13 @@ const {
   isDocumentExcluded,
   pauseDocumentOverview,
 } = require('./rag/overview.cjs');
+const {
+  chunkTitlesForTier4Arbitration,
+  formatCompactTitleList,
+  mergeTier4WindowResults,
+  verifyTier4TocEntries,
+} = require('../../src/shared/longDocOutline.cjs');
+const { parseStrictJsonObject } = require('./prompts/jsonHelpers.cjs');
 const { stripUnclosedThinkTags } = require('../../src/shared/blockReparseSanitizer.cjs');
 const { normalizeOverviewConcurrency } = require('../../src/shared/appSettingsContract.cjs');
 const {
@@ -1035,6 +1051,242 @@ function createAiCommands(context) {
       ? store.listRagDisabledPaperIds()
       : [];
     return new Set((Array.isArray(ids) ? ids : []).flatMap((id) => [id, `native-library:${id}`]));
+  }
+
+  function resolvePrimaryPdfPathForPaper(paper) {
+    if (!paper || typeof paper !== 'object') return null;
+    const attachments = Array.isArray(paper.attachments) ? paper.attachments : [];
+    const pdfs = attachments.filter(
+      (att) => att && (!att.kind || att.kind === 'pdf' || String(att.kind).trim() === ''),
+    );
+    if (paper.sourceStatus === 'ambiguous' || pdfs.length > 1) return null;
+    const primaryId = cleanString(paper.primaryAttachmentId);
+    const primary = (primaryId ? pdfs.find((att) => att.id === primaryId) : null)
+      || (pdfs.length === 1 ? pdfs[0] : null);
+    if (!primary) return null;
+
+    const storageDir = cleanString(store?.loadSettings?.()?.storageDir);
+    const candidates = [];
+    if (cleanString(primary.storedPath)) candidates.push(cleanString(primary.storedPath));
+    if (storageDir && cleanString(primary.relativePath)) {
+      candidates.push(path.join(storageDir, cleanString(primary.relativePath)));
+    }
+    for (const candidate of candidates) {
+      try {
+        const stat = fs.statSync(candidate);
+        if (stat.isFile() && stat.size > 0) return candidate;
+      } catch {
+        // try next candidate
+      }
+    }
+    return null;
+  }
+
+  function resolveMineruCacheDirForPaper(paperId, paper) {
+    const settings = store?.loadSettings?.() || {};
+    const mineruCacheDir = cleanString(settings.mineruCacheDir)
+      || cleanString(context?.appPaths?.mineruCacheDir)
+      || (cleanString(context?.appPaths?.dataDir)
+        ? path.join(cleanString(context.appPaths.dataDir), '.mineru-cache')
+        : '');
+    if (!mineruCacheDir) return null;
+    const itemKey = canonicalPaperId(paperId);
+    const title = cleanString(paper?.title);
+    const sourceRevision = Number.isInteger(paper?.sourceRevision) ? Number(paper.sourceRevision) : 0;
+    for (const workspaceId of [`native-library:${itemKey}`, itemKey]) {
+      const candidates = buildMineruCachePathCandidates(mineruCacheDir, {
+        workspaceId,
+        itemKey,
+        title,
+        sourceRevision,
+      });
+      for (const cache of candidates) {
+        for (const jsonPath of getMineruJsonPathCandidates(cache)) {
+          try {
+            if (fs.existsSync(jsonPath) && fs.statSync(jsonPath).isFile()) {
+              return cache.directory;
+            }
+          } catch {
+            // continue
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function shouldSkipFinalizeStructureExtraction(req) {
+    if (req?.structurePolicy !== 'reuse-if-current' || req?.structureInputsChanged === true) {
+      return false;
+    }
+    if (typeof ragStore?.getDocumentOverviewOutlinePreview !== 'function') {
+      return false;
+    }
+    try {
+      const preview = ragStore.getDocumentOverviewOutlinePreview({
+        documentKey: req.documentKey,
+        sourceType: req.sourceType,
+      });
+      if (preview?.origin !== 'persisted' || !Array.isArray(preview?.nodes) || preview.nodes.length === 0) {
+        return false;
+      }
+      if (
+        Number.isInteger(req?.totalChunkCount) &&
+        preview?.document?.totalChunkCount !== req.totalChunkCount
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function stripInternalPreLockFields(req) {
+    if (!req || typeof req !== 'object') return req;
+    const {
+      _structurePreExtracted: _ignoredExtracted,
+      _preLockSourceRevision: _ignoredRev,
+      ...rest
+    } = req;
+    return rest;
+  }
+
+  function verifyPreLockRevisionInLock(paperId, req) {
+    if (
+      !paperId ||
+      !req ||
+      !Number.isInteger(req._preLockSourceRevision) ||
+      typeof store?.getPaper !== 'function'
+    ) {
+      return;
+    }
+    const freshPaper = store.getPaper(paperId);
+    if (!freshPaper) return;
+    const freshRevision = Number.isInteger(freshPaper.sourceRevision)
+      ? Number(freshPaper.sourceRevision)
+      : 0;
+    if (freshRevision !== req._preLockSourceRevision) {
+      throw new Error('rag_source_revision_mismatch');
+    }
+  }
+
+  /**
+   * RT-P0-3: Pre-lock structure extraction executed strictly OUTSIDE `withPaperRagLock`
+   * and SQLite transactions. Captures `sourceRevision` before extraction so the
+   * lock-protected write can verify no source mutation occurred in between.
+   */
+  async function prepareStructureRequestBeforeLock(commandName, payload) {
+    const wrapped = Boolean(payload?.request && typeof payload.request === 'object');
+    const req = wrapped ? payload.request : (payload && typeof payload === 'object' ? payload : {});
+    if (req._structurePreExtracted === true || req.sourceType === 'note') {
+      return payload;
+    }
+    const paperId = ragIndexDocumentKey(req);
+    if (!paperId || typeof store?.getPaper !== 'function') {
+      return payload;
+    }
+    const paper = store.getPaper(paperId);
+    if (!paper || paper.ragEnabled === false) {
+      return payload;
+    }
+
+    const capturedRevision = Number.isInteger(paper.sourceRevision) ? Number(paper.sourceRevision) : 0;
+    const enriched = {
+      ...req,
+      ...(req.itemType == null && cleanString(paper.itemType) ? { itemType: cleanString(paper.itemType) } : {}),
+      ...(req.isbn == null && cleanString(paper.isbn) ? { isbn: cleanString(paper.isbn) } : {}),
+      ...(req.publisher == null && cleanString(paper.publisher) ? { publisher: cleanString(paper.publisher) } : {}),
+      ...(req.institution == null && cleanString(paper.institution) ? { institution: cleanString(paper.institution) } : {}),
+      ...(req.reportNumber == null && cleanString(paper.reportNumber) ? { reportNumber: cleanString(paper.reportNumber) } : {}),
+      ...(req.title == null && cleanString(paper.title) ? { title: cleanString(paper.title) } : {}),
+      _structurePreExtracted: true,
+      _preLockSourceRevision: capturedRevision,
+    };
+
+    const wrapResult = (nextReq) => (wrapped ? { ...payload, request: nextReq } : nextReq);
+
+    // Phase 2 `rag_finalize_document_index` with `structurePolicy: 'reuse-if-current'`
+    // skips PDF.js I/O completely when persisted `rag_nodes` are already current.
+    if (commandName === 'rag_finalize_document_index' && shouldSkipFinalizeStructureExtraction(enriched)) {
+      return wrapResult(enriched);
+    }
+
+    const callerSuppliedOutline = Array.isArray(req.pdfOutline);
+    const pdfPath = resolvePrimaryPdfPathForPaper(paper);
+    const mineruDir = !Array.isArray(req.mineruHeadings)
+      ? resolveMineruCacheDirForPaper(paperId, paper)
+      : null;
+
+    const extractFn = typeof context?.extractStructureInputsFn === 'function'
+      ? context.extractStructureInputsFn
+      : extractStructureInputsForDocument;
+
+    if ((!callerSuppliedOutline && pdfPath) || mineruDir) {
+      try {
+        const extracted = await extractFn({
+          pdfPath: !callerSuppliedOutline ? pdfPath : null,
+          mineruDir,
+          mineruHeadings: Array.isArray(req.mineruHeadings) ? req.mineruHeadings : undefined,
+          tableBboxes: Array.isArray(req.tableBboxes) ? req.tableBboxes : undefined,
+          pageCount: req.pageCount ?? null,
+          appPaths: context?.appPaths ?? null,
+        });
+        if (extracted && typeof extracted === 'object') {
+          // D21 contract: pass raw extracted `pdfOutline` when non-empty (including garbage
+          // bookmarks so Tier 1 IGNORE upgrades safely); leave undefined when PDF has no outline.
+          if (!callerSuppliedOutline && Array.isArray(extracted.pdfOutline) && extracted.pdfOutline.length > 0) {
+            enriched.pdfOutline = extracted.pdfOutline;
+          }
+          if (!enriched.mineruHeadings && Array.isArray(extracted.mineruHeadings) && extracted.mineruHeadings.length > 0) {
+            enriched.mineruHeadings = extracted.mineruHeadings;
+          }
+          if (!enriched.tableBboxes && Array.isArray(extracted.tableBboxes) && extracted.tableBboxes.length > 0) {
+            enriched.tableBboxes = extracted.tableBboxes;
+          }
+          if (!enriched.printedToc && extracted.printedToc) {
+            enriched.printedToc = extracted.printedToc;
+          }
+          if (!enriched.tocPageRanges && Array.isArray(extracted.tocPageRanges) && extracted.tocPageRanges.length > 0) {
+            enriched.tocPageRanges = extracted.tocPageRanges;
+          }
+          if (enriched.pageCount == null && Number.isInteger(extracted.pageCount) && extracted.pageCount > 0) {
+            enriched.pageCount = extracted.pageCount;
+          }
+        }
+      } catch {
+        // Non-fatal: continue with available chunks/metadata if PDF/MinerU structure probe fails.
+      }
+    }
+
+    return wrapResult(enriched);
+  }
+
+  async function runStructureWriteCommand(commandName, payload, executeInLock) {
+    const wrapped = Boolean(payload?.request && typeof payload.request === 'object');
+    const rawReq = wrapped ? payload.request : (payload && typeof payload === 'object' ? payload : {});
+    const paperId = ragIndexDocumentKey(rawReq);
+
+    if (
+      rawReq._structurePreExtracted !== true &&
+      paperId &&
+      typeof context?.withPaperRagLock === 'function' &&
+      !isInsidePaperRagLock(paperId)
+    ) {
+      const preparedPayload = await prepareStructureRequestBeforeLock(commandName, payload);
+      const preparedReq = wrapped ? preparedPayload.request : preparedPayload;
+      return context.withPaperRagLock(paperId, async () => {
+        verifyPreLockRevisionInLock(paperId, preparedReq);
+        return executeInLock(stripInternalPreLockFields(preparedReq));
+      });
+    }
+
+    const effectivePayload = rawReq._structurePreExtracted === true
+      ? payload
+      : await prepareStructureRequestBeforeLock(commandName, payload);
+    const effectiveReq = wrapped ? effectivePayload.request : effectivePayload;
+    verifyPreLockRevisionInLock(paperId, effectiveReq);
+    return executeInLock(stripInternalPreLockFields(effectiveReq));
   }
 
   function isExcludedRagChunk(chunk, excluded) {
@@ -2255,8 +2507,10 @@ function buildQwenMtRequest(options, text) {
       await Promise.resolve(ragStore.indexDocument(request));
     },
 
-    async rag_index_document_lexical({ request }) {
-      return Promise.resolve(ragStore.indexDocumentLexical(request));
+    async rag_index_document_lexical(payload) {
+      return runStructureWriteCommand('rag_index_document_lexical', payload, (request) =>
+        Promise.resolve(ragStore.indexDocumentLexical(request)),
+      );
     },
 
     async rag_attach_chunk_vectors({ request }) {
@@ -2275,8 +2529,10 @@ function buildQwenMtRequest(options, text) {
       return Promise.resolve(ragStore.listIndexedChunkIds(request));
     },
 
-    async rag_finalize_document_index({ request }) {
-      return Promise.resolve(ragStore.finalizeDocumentIndex(request));
+    async rag_finalize_document_index(payload) {
+      return runStructureWriteCommand('rag_finalize_document_index', payload, (request) =>
+        Promise.resolve(ragStore.finalizeDocumentIndex(request)),
+      );
     },
 
     async rag_list_index_statuses() {
@@ -2295,8 +2551,10 @@ function buildQwenMtRequest(options, text) {
       return Promise.resolve(ragStore.stageEmbeddedChunks(request));
     },
 
-    async rag_commit_staged_rebuild({ request }) {
-      return Promise.resolve(ragStore.commitStagedRebuild(request));
+    async rag_commit_staged_rebuild(payload) {
+      return runStructureWriteCommand('rag_commit_staged_rebuild', payload, (request) =>
+        Promise.resolve(ragStore.commitStagedRebuild(request)),
+      );
     },
 
     async rag_fail_staged_rebuild({ request }) {
@@ -2336,6 +2594,9 @@ function buildQwenMtRequest(options, text) {
       for (const key of Array.isArray(req?.excludedDocumentKeys) ? req.excludedDocumentKeys : []) {
         excluded.add(key);
       }
+      const resolvedLowReasoning = typeof req.overviewLowReasoning === 'boolean'
+        ? req.overviewLowReasoning
+        : appSettings?.getPublic?.()?.settings?.overviewLowReasoning === true;
       const estimateRequest = {
         ragStore,
         documentKey: req.documentKey,
@@ -2345,6 +2606,7 @@ function buildQwenMtRequest(options, text) {
         granularity: req.granularity,
         docType: req.docType,
         modelKey: req.modelKey,
+        overviewLowReasoning: resolvedLowReasoning,
         includeCompleted: req.includeCompleted === true,
         excludeRoles: req.excludeRoles,
         excludedDocumentKeys: [...excluded],
@@ -2354,21 +2616,149 @@ function buildQwenMtRequest(options, text) {
 
     /** @param {Record<string, any>} [payload] */
     async rag_refresh_document_structure(payload) {
-      const req = payload?.request && typeof payload.request === 'object' ? payload.request : (payload ?? {});
-      if (isDocumentExcluded(req.documentKey, excludedRagKeys())) {
+      const wrapped = Boolean(payload?.request && typeof payload.request === 'object');
+      const rawReq = wrapped ? payload.request : (payload ?? {});
+      if (isDocumentExcluded(rawReq.documentKey, excludedRagKeys())) {
         throw createCodedAiError(
           'RAG_DOCUMENT_EXCLUDED',
-          `Document "${cleanString(req.documentKey)}" is excluded from RAG (rag_enabled = 0).`,
+          `Document "${cleanString(rawReq.documentKey)}" is excluded from RAG (rag_enabled = 0).`,
         );
       }
-      return Promise.resolve(ragStore.refreshDocumentStructure({
-        documentKey: req.documentKey,
-        sourceType: req.sourceType,
-        ...(req.sourceRevision !== undefined && req.sourceRevision !== null ? { sourceRevision: req.sourceRevision } : {}),
-        ...(req.expectedSourceSignature ? { expectedSourceSignature: req.expectedSourceSignature } : {}),
-        ...(req.expectedStructureFingerprint ? { expectedStructureFingerprint: req.expectedStructureFingerprint } : {}),
-        ...(req.docType ? { docType: req.docType } : {}),
-      }));
+
+      // Optional Tier 4 low-cost LLM TOC arbitration: ONLY when explicitly requested (`useAiArbitration: true`),
+      // executed strictly outside `withPaperRagLock`.
+      let effectivePayload = payload;
+      let aiArbitrationMeta = null;
+      if (rawReq.useAiArbitration === true) {
+        const prepared = rawReq._structurePreExtracted === true
+          ? payload
+          : await prepareStructureRequestBeforeLock('rag_refresh_document_structure', payload);
+        const preparedReq = wrapped ? prepared.request : prepared;
+        const rawLlm = preparedReq?.llmConfig && typeof preparedReq.llmConfig === 'object'
+          ? preparedReq.llmConfig
+          : null;
+        const resolvedLlm = resolveLlmFallbackConfig(rawLlm) ?? rawLlm;
+        const chatFn = context?.overviewChatRequestImpl ?? context?.chatRequestImpl ?? openAiChat;
+        const hasLlm = Boolean(
+          (resolvedLlm && cleanString(resolvedLlm.baseUrl) && cleanString(resolvedLlm.model))
+          || typeof context?.overviewChatRequestImpl === 'function'
+          || typeof context?.chatRequestImpl === 'function',
+        );
+        if (hasLlm) {
+          let candidates = Array.isArray(preparedReq.mineruHeadings) && preparedReq.mineruHeadings.length > 0
+            ? preparedReq.mineruHeadings
+            : [];
+          if (candidates.length === 0 && typeof ragStore?.getDocumentOutlineTree === 'function') {
+            try {
+              const existingTree = await Promise.resolve(ragStore.getDocumentOutlineTree({
+                documentKey: preparedReq.documentKey,
+                ...(preparedReq.sourceType ? { sourceType: preparedReq.sourceType } : {}),
+                limit: 500,
+              }));
+              if (Array.isArray(existingTree?.nodes) && existingTree.nodes.length > 0) {
+                candidates = existingTree.nodes.map((n) => ({
+                  title: n.title,
+                  pageIndex: n.pageStart,
+                  level: n.depth,
+                }));
+              }
+            } catch {}
+          }
+          if (candidates.length >= 2) {
+            const { windows } = chunkTitlesForTier4Arbitration(candidates);
+            const windowOutputs = [];
+            for (const win of windows) {
+              const compactList = win.compactText || formatCompactTitleList(win.items, win.startIdx);
+              const messages = [
+                {
+                  role: 'system',
+                  content: [
+                    'You are a document TOC structure arbiter. Given numbered heading candidates formatted as `idx|page|lineHeight|fontSize|title`, classify which candidates are real structural headings and assign their hierarchy depth `level` (1=Part/Chapter, 2=Section, 3=Subsection, up to 6).',
+                    'Return compact JSON ONLY: {"entries":[{"idx":0,"level":1,"keep":true}, ...]}. Preserve exact `idx` values; do NOT invent new indices or rewrite titles.',
+                  ].join('\n'),
+                },
+                { role: 'user', content: compactList },
+              ];
+              try {
+                const resp = await chatFn(resolvedLlm || {}, messages, {
+                  responseFormat: { type: 'json_object' },
+                  timeoutMs: 60_000,
+                  maxRetries: 0,
+                });
+                const rawText = pickChatText(resp);
+                const parsedObj = parseStrictJsonObject(rawText);
+                const arr = Array.isArray(parsedObj?.entries) ? parsedObj.entries : [];
+                windowOutputs.push(arr);
+              } catch {
+                windowOutputs.push([]);
+              }
+            }
+            const merged = mergeTier4WindowResults(windowOutputs, candidates);
+            const verified = verifyTier4TocEntries(merged.entries, candidates, preparedReq.pageCount ?? null);
+            aiArbitrationMeta = {
+              aiArbitrationUsed: true,
+              aiArbitrationAccepted: verified.ok,
+              aiArbitrationVerifiedCount: verified.entries.length,
+              aiArbitrationVerificationRate: verified.verificationRate,
+              aiArbitrationReason: verified.reason,
+            };
+            if (verified.ok && verified.entries.length >= 2) {
+              const arbitratedHeadings = verified.entries.map((entry) => ({
+                ...(candidates[entry.idx] && typeof candidates[entry.idx] === 'object' ? candidates[entry.idx] : {}),
+                title: entry.title,
+                level: entry.depth,
+                pageIndex: entry.pageStart,
+              }));
+              const nextReq = {
+                ...preparedReq,
+                mineruHeadings: arbitratedHeadings,
+                printedToc: {
+                  entries: verified.entries.map((entry) => ({
+                    title: entry.title,
+                    depth: entry.depth,
+                    pageStart: entry.pageStart,
+                    pageNumber: entry.pageStart + 1,
+                    verified: true,
+                  })),
+                  verificationRate: verified.verificationRate,
+                  source: 'tier4_ai_arbitration',
+                },
+              };
+              effectivePayload = wrapped ? { ...prepared, request: nextReq } : nextReq;
+            } else {
+              effectivePayload = prepared;
+            }
+          } else {
+            effectivePayload = prepared;
+          }
+        }
+      }
+
+      const refreshed = await runStructureWriteCommand('rag_refresh_document_structure', effectivePayload, (req) =>
+        Promise.resolve(ragStore.refreshDocumentStructure({
+          documentKey: req.documentKey,
+          sourceType: req.sourceType,
+          ...(req.sourceRevision !== undefined && req.sourceRevision !== null ? { sourceRevision: req.sourceRevision } : {}),
+          ...(req.expectedSourceSignature ? { expectedSourceSignature: req.expectedSourceSignature } : {}),
+          ...(req.expectedStructureFingerprint ? { expectedStructureFingerprint: req.expectedStructureFingerprint } : {}),
+          ...(req.docType ? { docType: req.docType } : {}),
+          ...(req.pdfOutline !== undefined ? { pdfOutline: req.pdfOutline } : {}),
+          ...(req.mineruHeadings !== undefined ? { mineruHeadings: req.mineruHeadings } : {}),
+          ...(req.tableBboxes !== undefined ? { tableBboxes: req.tableBboxes } : {}),
+          ...(req.printedToc !== undefined ? { printedToc: req.printedToc } : {}),
+          ...(req.tocPageRanges !== undefined ? { tocPageRanges: req.tocPageRanges } : {}),
+          ...(req.pageCount !== undefined && req.pageCount !== null ? { pageCount: req.pageCount } : {}),
+          ...(req.itemType ? { itemType: req.itemType } : {}),
+          ...(req.isbn ? { isbn: req.isbn } : {}),
+          ...(req.publisher ? { publisher: req.publisher } : {}),
+          ...(req.institution ? { institution: req.institution } : {}),
+          ...(req.reportNumber ? { reportNumber: req.reportNumber } : {}),
+          ...(req.title ? { title: req.title } : {}),
+        })),
+      );
+      return aiArbitrationMeta && refreshed && typeof refreshed === 'object'
+        ? { ...refreshed, ...aiArbitrationMeta }
+        : refreshed;
     },
 
     /** @param {Record<string, any>} [payload] @param {any} [event] */
@@ -2426,6 +2816,8 @@ function buildQwenMtRequest(options, text) {
           expectedStructureFingerprint: req.expectedStructureFingerprint,
           granularity: req.granularity,
           docType: req.docType,
+          synthesisMode: req.synthesisMode,
+          targetChapterIds: Array.isArray(req.targetChapterIds) ? req.targetChapterIds : undefined,
           paperTitle: req.paperTitle,
           llmConfig,
           modelKey: req.modelKey ?? llmConfig?.model,
@@ -2453,8 +2845,15 @@ function buildQwenMtRequest(options, text) {
 
     /** @param {Record<string, any>} [payload] */
     async rag_pause_document_overview(payload) {
-      const requestId = cleanString(payload?.requestId) || cleanString(payload?.request?.requestId);
-      return pauseDocumentOverview(requestId);
+      const req = payload?.request && typeof payload.request === 'object' ? payload.request : (payload ?? {});
+      const requestId = cleanString(payload?.requestId) || cleanString(req?.requestId);
+      const documentKey = cleanString(payload?.documentKey) || cleanString(req?.documentKey);
+      const sourceType = cleanString(payload?.sourceType) || cleanString(req?.sourceType);
+      return pauseDocumentOverview({
+        ...(requestId ? { requestId } : {}),
+        ...(documentKey ? { documentKey } : {}),
+        ...(sourceType ? { sourceType } : {}),
+      });
     },
 
     /** @param {Record<string, any>} [payload] */
@@ -2491,6 +2890,9 @@ function buildQwenMtRequest(options, text) {
         locale: req.locale,
         folderId: req.folderId,
         tags: req.tags,
+        scope: req.scope,
+        existingNoteId: req.existingNoteId,
+        mode: req.mode,
         excludedDocumentKeys: [...excluded],
       });
     },
@@ -2558,6 +2960,18 @@ function buildQwenMtRequest(options, text) {
     },
 
   };
+
+  for (const structureCmd of [
+    'rag_index_document_lexical',
+    'rag_finalize_document_index',
+    'rag_commit_staged_rebuild',
+    'rag_refresh_document_structure',
+  ]) {
+    if (typeof commands[structureCmd] === 'function') {
+      commands[structureCmd].prepareBeforeLock = (payload) =>
+        prepareStructureRequestBeforeLock(structureCmd, payload);
+    }
+  }
 
   return commands;
 }

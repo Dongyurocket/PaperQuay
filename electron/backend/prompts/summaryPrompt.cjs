@@ -1,7 +1,12 @@
 'use strict';
 
 const { PROMPT_VERSIONS, SUMMARY_PROMPT_VERSION } = require('../../../src/shared/promptVersions.cjs');
-const { appendAdditionalInstructions, parseJsonObjectTolerant } = require('./jsonHelpers.cjs');
+const {
+  appendAdditionalInstructions,
+  isCorruptedSummaryText,
+  parseJsonObjectTolerant,
+  parseStrictJsonObject,
+} = require('./jsonHelpers.cjs');
 const { estimateTextTokens } = require('./tokenBudget.cjs');
 
 const DEFAULT_SUMMARY_CONTEXT_WINDOW = 32_000;
@@ -646,6 +651,9 @@ function buildLongDocNodeSummaryPrompt(options = {}) {
  *   docType?: string;
  *   paperTitle?: string;
  *   pageCount?: number;
+ *   structureInventory?: string;
+ *   prefaceContext?: Array<Record<string, any>>;
+ *   chapterSkeleton?: Array<Record<string, any>>;
  *   chapterSummaries?: Array<Record<string, any>>;
  *   responseLanguage?: string;
  *   additionalInstructions?: string;
@@ -675,16 +683,25 @@ function buildLongDocDocumentOverviewPrompt(options = {}) {
     'Document synthesis focus for this doc_type:',
     ...guidance.documentFocus.map((item) => `- ${item}`),
     'Return compact JSON ONLY (no Markdown fences, no commentary, no <think> blocks) with this exact object shape:',
-    '{"title":"document title","executiveSummary":"concise whole-document synthesis grounded in chapter summaries","coreThemes":["theme 1","theme 2"],"readingGuide":"how to navigate chapters and dependencies using only supplied page ranges or chapter titles","keyTakeaways":["takeaway 1","takeaway 2"],"limitationsOrCaveats":"explicit limitations/caveats reported across chapters","chapters":[{"nodeId":"...","title":"...","pageRange":"pp. X-Y or empty string if unavailable","summary":"1-2 sentence grounded summary"}]}',
-    'Preserve each chapter nodeId verbatim from the input. Escape LaTeX backslashes inside JSON strings.',
+    '{"title":"document title","executiveSummary":"concise whole-document synthesis grounded in chapter summaries","coreThemes":["theme 1","theme 2"],"readingGuide":"how to navigate chapters and dependencies using only supplied page ranges or chapter titles","keyTakeaways":["takeaway 1","takeaway 2"],"limitationsOrCaveats":"explicit limitations/caveats reported across chapters"}',
+    'Focus the entire response budget on these top-level synthesis fields — do NOT repeat individual chapter summaries in a "chapters" array. Escape LaTeX backslashes inside JSON strings.',
   ].join('\n');
 
   const systemPrompt = appendAdditionalInstructions(systemCore, options.additionalInstructions);
 
-  const userPrompt = JSON.stringify({
+  const userPayload = {
     docType,
     paperTitle: typeof options.paperTitle === 'string' ? options.paperTitle.trim() : '',
     pageCount,
+    ...(typeof options.structureInventory === 'string' && options.structureInventory.trim()
+      ? { structureInventory: options.structureInventory.trim() }
+      : {}),
+    ...(Array.isArray(options.prefaceContext) && options.prefaceContext.length > 0
+      ? { prefaceContext: options.prefaceContext }
+      : {}),
+    ...(Array.isArray(options.chapterSkeleton) && options.chapterSkeleton.length > 0
+      ? { chapterSkeleton: options.chapterSkeleton }
+      : {}),
     chapterSummaries: chapterSummaries.map((chapter) => ({
       nodeId: typeof chapter?.nodeId === 'string' ? chapter.nodeId : '',
       title: typeof chapter?.title === 'string' ? chapter.title : '',
@@ -699,7 +716,9 @@ function buildLongDocDocumentOverviewPrompt(options = {}) {
         ? { keyEquationsOrTables: chapter.keyEquationsOrTables }
         : {}),
     })),
-  });
+  };
+
+  const userPrompt = JSON.stringify(userPayload);
 
   return {
     docType,
@@ -837,7 +856,7 @@ function formatNodeSummaryCard(card) {
  * Tolerates JSON objects or plain Markdown fallback.
  *
  * @param {unknown} rawText
- * @param {{ node?: Record<string, any>; docType?: string }} [options]
+ * @param {{ node?: Record<string, any>; docType?: string; requireJsonObject?: boolean }} [options]
  */
 function parseAndNormalizeNodeSummaryResponse(rawText, options = {}) {
   const docType = normalizeOverviewDocType(options.docType);
@@ -845,31 +864,35 @@ function parseAndNormalizeNodeSummaryResponse(rawText, options = {}) {
   const raw = typeof rawText === 'string' ? rawText.trim() : '';
 
   try {
-    const parsed = parseJsonObjectTolerant(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const summary = normalizeSummaryStringField(parsed.summary ?? parsed.overview ?? parsed.text);
-      const keyPoints = normalizeSummaryArrayField(parsed.keyPoints ?? parsed.key_points ?? parsed.highlights);
-      const keyEquationsOrTables = normalizeSummaryArrayField(
-        parsed.keyEquationsOrTables ?? parsed.key_equations_or_tables ?? parsed.equations ?? parsed.tables,
-      );
-      const pageRange = normalizeSummaryStringField(parsed.pageRange ?? parsed.page_range) || fallbackPageRange;
-      const card = {
-        docType,
-        summary: summary || (keyPoints[0] ?? ''),
-        keyPoints,
-        keyEquationsOrTables,
-        pageRange,
-      };
-      return {
-        ...card,
-        formattedText: formatNodeSummaryCard(card),
-      };
-    }
+    const parsed = parseStrictJsonObject(raw);
+    const summary = normalizeSummaryStringField(parsed.summary ?? parsed.overview ?? parsed.text);
+    const keyPoints = normalizeSummaryArrayField(parsed.keyPoints ?? parsed.key_points ?? parsed.highlights);
+    const keyEquationsOrTables = normalizeSummaryArrayField(
+      parsed.keyEquationsOrTables ?? parsed.key_equations_or_tables ?? parsed.equations ?? parsed.tables,
+    );
+    const pageRange = normalizeSummaryStringField(parsed.pageRange ?? parsed.page_range) || fallbackPageRange;
+    const effectiveSummary = summary || (keyPoints[0] ?? '');
+    const corrupted = !effectiveSummary || isCorruptedSummaryText(effectiveSummary);
+    const card = {
+      docType,
+      summary: effectiveSummary,
+      keyPoints,
+      keyEquationsOrTables,
+      pageRange,
+    };
+    return {
+      ...card,
+      formattedText: formatNodeSummaryCard(card),
+      parseValid: !corrupted,
+      corrupted,
+      parsedFromJson: true,
+    };
   } catch {
     // Plain Markdown/text fallback when a gateway ignores json_object mode.
   }
 
   const cleaned = raw.replace(/^```(?:markdown|md|json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const corrupted = !cleaned || isCorruptedSummaryText(cleaned);
   const card = {
     docType,
     summary: cleaned,
@@ -880,6 +903,9 @@ function parseAndNormalizeNodeSummaryResponse(rawText, options = {}) {
   return {
     ...card,
     formattedText: formatNodeSummaryCard(card),
+    parseValid: !corrupted && options.requireJsonObject !== true,
+    corrupted,
+    parsedFromJson: false,
   };
 }
 
@@ -892,6 +918,7 @@ function parseAndNormalizeNodeSummaryResponse(rawText, options = {}) {
  *   paperTitle?: string;
  *   pageCount?: number;
  *   chapterSummaries?: Array<Record<string, any>>;
+ *   requireJsonObject?: boolean;
  * }} [options]
  */
 function parseAndNormalizeDocumentOverviewResponse(rawText, options = {}) {
@@ -905,10 +932,7 @@ function parseAndNormalizeDocumentOverviewResponse(rawText, options = {}) {
 
   let parsed = null;
   try {
-    const candidate = parseJsonObjectTolerant(raw);
-    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-      parsed = candidate;
-    }
+    parsed = parseStrictJsonObject(raw);
   } catch {
     parsed = null;
   }
@@ -955,29 +979,41 @@ function parseAndNormalizeDocumentOverviewResponse(rawText, options = {}) {
   });
 
   if (parsed) {
+    const executiveSummary = normalizeSummaryStringField(
+      parsed.executiveSummary ?? parsed.overview ?? parsed.summary,
+    );
+    const corrupted = !executiveSummary || isCorruptedSummaryText(executiveSummary);
     return {
       docType,
       title: normalizeSummaryStringField(parsed.title) || fallbackTitle,
       pageCount,
-      executiveSummary: normalizeSummaryStringField(parsed.executiveSummary ?? parsed.overview ?? parsed.summary),
+      executiveSummary,
       coreThemes: normalizeSummaryArrayField(parsed.coreThemes ?? parsed.themes),
       readingGuide: normalizeSummaryStringField(parsed.readingGuide ?? parsed.reading_guide),
       keyTakeaways: normalizeSummaryArrayField(parsed.keyTakeaways ?? parsed.takeaways),
       limitationsOrCaveats: normalizeSummaryStringField(parsed.limitationsOrCaveats ?? parsed.limitations ?? parsed.caveats),
       chapters,
+      parseValid: !corrupted,
+      corrupted,
+      parsedFromJson: true,
     };
   }
 
+  const cleaned = raw.replace(/^```(?:markdown|md|json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const corrupted = !cleaned || isCorruptedSummaryText(cleaned);
   return {
     docType,
     title: fallbackTitle,
     pageCount,
-    executiveSummary: raw.replace(/^```(?:markdown|md|json)?\s*/i, '').replace(/\s*```$/i, '').trim(),
+    executiveSummary: cleaned,
     coreThemes: [],
     readingGuide: '',
     keyTakeaways: [],
     limitationsOrCaveats: '',
     chapters,
+    parseValid: !corrupted && options.requireJsonObject !== true,
+    corrupted,
+    parsedFromJson: false,
   };
 }
 

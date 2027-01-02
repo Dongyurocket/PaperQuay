@@ -74,6 +74,7 @@ export function McpSettingsSection({
 
   const [client, setClient] = useState<McpSnippetClient>('proma');
   const [launchMode, setLaunchMode] = useState<McpLaunchMode>('standard');
+  const launchModeInitRef = useRef(false);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState('');
 
@@ -122,6 +123,14 @@ export function McpSettingsSection({
       setConfig(next);
 
       const detected = next.detectedClients ?? [];
+      const configured = detected.filter(isClientConfigured);
+      if (!launchModeInitRef.current && configured.length > 0) {
+        launchModeInitRef.current = true;
+        if (next.envFreeLauncher?.supported !== false && configured.every((item) => item.envFree === true)) {
+          setLaunchMode('env-free');
+        }
+      }
+
       setSelectedClientPaths((prev) => {
         if (detected.length === 0) return [];
         const available = new Set(detected.map((item) => item.configPath));
@@ -130,7 +139,6 @@ export function McpSettingsSection({
         }
         clientSelectionInitRef.current = true;
         // Installed-but-unconfigured clients MUST default to UNCHECKED.
-        const configured = detected.filter(isClientConfigured);
         const needingSync = configured.filter((item) => item.needsSync).map((item) => item.configPath);
         if (needingSync.length > 0) return needingSync;
         return configured.map((item) => item.configPath);
@@ -144,7 +152,15 @@ export function McpSettingsSection({
           return prev.filter((item) => available.has(item));
         }
         skillSelectionInitRef.current = true;
-        return skillTargets.map((item) => item.targetDir);
+        // Default-select ONLY standalone targets whose skill content is not in sync;
+        // canonical-shared targets ALWAYS default to UNCHECKED.
+        return skillTargets
+          .filter((item) => {
+            const isContentSynced = Boolean(item.contentInSync ?? item.inSync ?? item.strictInSync);
+            const managementKind = item.managementKind ?? 'standalone';
+            return managementKind === 'standalone' && !isContentSynced;
+          })
+          .map((item) => item.targetDir);
       });
     } catch (invokeError: unknown) {
       setError(invokeError instanceof Error ? invokeError.message : String(invokeError));
@@ -260,6 +276,11 @@ export function McpSettingsSection({
         ? prev.filter((item) => item !== configPath)
         : [...prev, configPath],
     );
+  }
+
+  function handleSelectClientPaths(paths: string[]) {
+    invalidatePreview();
+    setSelectedClientPaths([...new Set(paths)]);
   }
 
   async function handlePreviewSelectedClients() {
@@ -656,6 +677,7 @@ export function McpSettingsSection({
         detectedClients={detectedClients}
         selectedClientPaths={selectedClientPaths}
         onToggleClient={toggleClientSelection}
+        onSelectClientPaths={handleSelectClientPaths}
         previewing={previewingClients}
         previewReport={previewReport}
         previewError={previewError}

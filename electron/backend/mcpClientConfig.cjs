@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const { execFile, execFileSync, spawn } = require('node:child_process');
 const {
@@ -7,9 +8,11 @@ const {
   computeToolNamesHash,
   detectExternalMcpClients,
   detectLocalSkillTargets,
+  discoverExternalClientConfigPaths,
   inspectCliEnvironment,
   inspectMcpBundleManifest,
   inspectSkillsSyncStatus,
+  normalizeComparablePath,
   previewMcpClientSyncAtomic,
   resolveBundledSkillsSourceDir,
   syncMcpClientConfigsAtomic,
@@ -34,6 +37,51 @@ function readAppPackageVersion() {
   } catch {
     return '';
   }
+}
+
+/**
+ * Single source of truth for resolving the current PaperQuay app version across
+ * `mcp_get_client_config`, `resolveMcpClientSyncPlan`, `syncBundledSkills`, and
+ * `updateCliPathRegistration`.
+ * Priority: explicit `version` > `app.getVersion()` > `bundle-manifest.json` > `package.json`.
+ *
+ * @param {{
+ *   version?: string;
+ *   app?: { getVersion?: () => string };
+ *   bundleManifestPath?: string;
+ *   packageJsonPath?: string;
+ * }} [options]
+ * @returns {string}
+ */
+function resolveCurrentAppVersion(options = {}) {
+  if (typeof options?.version === 'string' && options.version.trim()) {
+    return options.version.trim();
+  }
+  if (typeof options?.app?.getVersion === 'function') {
+    const fromApp = String(options.app.getVersion() || '').trim();
+    if (fromApp) return fromApp;
+  }
+  if (typeof options?.bundleManifestPath === 'string' && options.bundleManifestPath.trim()) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(options.bundleManifestPath.trim(), 'utf8'));
+      if (typeof manifest?.version === 'string' && manifest.version.trim()) {
+        return manifest.version.trim();
+      }
+    } catch {
+      // Fall through to package.json.
+    }
+  }
+  if (typeof options?.packageJsonPath === 'string' && options.packageJsonPath.trim()) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(options.packageJsonPath.trim(), 'utf8'));
+      if (typeof pkg?.version === 'string' && pkg.version.trim()) {
+        return pkg.version.trim();
+      }
+    } catch {
+      // Fall through to bundled package.json.
+    }
+  }
+  return readAppPackageVersion();
 }
 
 /** @returns {string[]} */
@@ -608,6 +656,11 @@ function buildMcpClientConfig({
  *   homeDir?: string;
  *   installedEntry?: string;
  *   allowedRoots?: readonly string[];
+ *   enforceAuthorizedTargets?: boolean;
+ *   backupRootDir?: string;
+ *   maxBackupsPerTarget?: number;
+ *   app?: { getVersion?: () => string };
+ *   version?: string;
  *   createMissing?: boolean;
  *   expectedFingerprints?: Record<string, string>;
  *   now?: Date | number | string;
@@ -620,6 +673,7 @@ function resolveMcpClientSyncPlan(options = {}) {
   const dataDir = options.dataDir || '';
   const env = options.env || process.env;
   const platform = options.platform || process.platform;
+  const homeDir = options.homeDir || os.homedir();
   const allowParallelWrite = options.allowParallelWrite === true;
 
   if (Array.isArray(options.targets) && options.targets.length === 0) {
@@ -630,6 +684,9 @@ function resolveMcpClientSyncPlan(options = {}) {
       description: '',
       allowParallelWrite,
       useEnvFree: false,
+      effectiveAllowedRoots: options.allowedRoots,
+      unauthorizedTargetPaths: new Set(),
+      platform,
     };
   }
 
@@ -671,7 +728,17 @@ function resolveMcpClientSyncPlan(options = {}) {
       env: { ...clientConfig.env },
     };
 
-  const version = readAppPackageVersion();
+  const bundleDir = installedEntry
+    ? path.dirname(installedEntry)
+    : (isPackaged
+      ? path.join(resourcesPath || '', 'paperquay-mcp')
+      : path.join(appPath, 'packaging', 'mcp'));
+  const version = resolveCurrentAppVersion({
+    version: options.version,
+    app: options.app,
+    bundleManifestPath: bundleDir ? path.join(bundleDir, 'bundle-manifest.json') : '',
+    packageJsonPath: appPath ? path.join(appPath, 'package.json') : '',
+  });
   const toolNames = readRegisteredToolNames();
   const description = buildPromaDescription({ version, toolCount: toolNames.length });
 
@@ -688,7 +755,7 @@ function resolveMcpClientSyncPlan(options = {}) {
         ...(item?.supportsEnv === false ? { supportsEnv: false } : {}),
       }))
     : detectExternalMcpClients({
-      homeDir: options.homeDir,
+      homeDir,
       env,
       platform,
       repoRoot: isPackaged ? '' : appPath,
@@ -708,6 +775,37 @@ function resolveMcpClientSyncPlan(options = {}) {
       format: client.format,
     }));
 
+  /** @type {Set<string>} */
+  const unauthorizedTargetPaths = new Set();
+  /** @type {readonly string[] | undefined} */
+  let effectiveAllowedRoots = options.allowedRoots;
+
+  if (options.enforceAuthorizedTargets === true) {
+    const discovered = discoverExternalClientConfigPaths({
+      homeDir,
+      env,
+      platform,
+      repoRoot: isPackaged ? '' : appPath,
+      includeWorkspaceMcp: !isPackaged,
+    });
+    const discoveredKeys = new Set(
+      discovered.map((candidate) => normalizeComparablePath(candidate.filePath, platform)),
+    );
+    for (const target of resolvedTargets) {
+      if (!target.configPath || !discoveredKeys.has(normalizeComparablePath(target.configPath, platform))) {
+        unauthorizedTargetPaths.add(target.configPath);
+      }
+    }
+    const baseRoots = [
+      homeDir,
+      typeof env?.APPDATA === 'string' && env.APPDATA.trim() ? env.APPDATA.trim() : '',
+      dataDir,
+      ...(isPackaged ? [] : [path.dirname(appPath)]),
+      ...(Array.isArray(options.allowedRoots) ? options.allowedRoots : []),
+    ].filter(Boolean);
+    effectiveAllowedRoots = [...new Set(baseRoots)];
+  }
+
   return {
     emptyExplicit: false,
     resolvedTargets,
@@ -715,6 +813,9 @@ function resolveMcpClientSyncPlan(options = {}) {
     description,
     allowParallelWrite,
     useEnvFree,
+    effectiveAllowedRoots,
+    unauthorizedTargetPaths,
+    platform,
   };
 }
 
@@ -733,16 +834,44 @@ function previewMcpClientSync(options = {}) {
       items: [],
     };
   }
-  return previewMcpClientSyncAtomic({
-    targets: plan.resolvedTargets,
+  const authorizedTargets = plan.resolvedTargets.filter(
+    (target) => !plan.unauthorizedTargetPaths.has(target.configPath),
+  );
+  const authorizedPreview = previewMcpClientSyncAtomic({
+    targets: authorizedTargets,
     desiredConfig: plan.desiredConfig,
     description: plan.description,
     allowParallelWrite: plan.allowParallelWrite,
     envFree: plan.useEnvFree,
     dropEnvBlock: options.dropEnvBlock === true,
-    allowedRoots: options.allowedRoots,
+    allowedRoots: plan.effectiveAllowedRoots,
     createMissing: options.createMissing === true,
+    platform: plan.platform,
   });
+  if (plan.unauthorizedTargetPaths.size === 0) {
+    return authorizedPreview;
+  }
+  let authIdx = 0;
+  const items = plan.resolvedTargets.map((target) => {
+    if (plan.unauthorizedTargetPaths.has(target.configPath)) {
+      return {
+        id: target.id || target.configPath,
+        label: target.label || target.configPath,
+        configPath: target.configPath,
+        format: target.format || (target.configPath.toLowerCase().endsWith('.toml') ? 'codex-toml' : 'mcpServers-json'),
+        action: /** @type {'error'} */ ('error'),
+        beforeSnippet: '',
+        afterSnippet: '',
+        fingerprint: '',
+        error: `PATH_OUTSIDE_ALLOWED_ROOT: ${target.configPath} is not in the discovered MCP client set`,
+      };
+    }
+    return authorizedPreview.items[authIdx++];
+  });
+  return {
+    ok: false,
+    items,
+  };
 }
 
 /**
@@ -764,8 +893,15 @@ function syncMcpClientConfigs(options = {}) {
     };
   }
 
-  return syncMcpClientConfigsAtomic({
-    targets: plan.resolvedTargets,
+  const backupRootDir = typeof options.backupRootDir === 'string' && options.backupRootDir.trim()
+    ? options.backupRootDir.trim()
+    : (options.dataDir ? path.join(options.dataDir, 'backups', 'mcp-config-sync') : undefined);
+
+  const authorizedTargets = plan.resolvedTargets.filter(
+    (target) => !plan.unauthorizedTargetPaths.has(target.configPath),
+  );
+  const authorizedReport = syncMcpClientConfigsAtomic({
+    targets: authorizedTargets,
     desiredConfig: plan.desiredConfig,
     description: plan.description,
     allowParallelWrite: plan.allowParallelWrite,
@@ -773,27 +909,65 @@ function syncMcpClientConfigs(options = {}) {
     dropEnvBlock: options.dropEnvBlock === true,
     expectedFingerprints: options.expectedFingerprints,
     now: options.now,
-    allowedRoots: options.allowedRoots,
+    allowedRoots: plan.effectiveAllowedRoots,
     createMissing: options.createMissing === true,
+    backupRootDir,
+    maxBackupsPerTarget: options.maxBackupsPerTarget,
+    platform: plan.platform,
   });
+
+  if (plan.unauthorizedTargetPaths.size === 0) {
+    return authorizedReport;
+  }
+
+  let authIdx = 0;
+  let failedCount = authorizedReport.failedCount;
+  const results = plan.resolvedTargets.map((target) => {
+    if (plan.unauthorizedTargetPaths.has(target.configPath)) {
+      failedCount += 1;
+      return {
+        target: target.configPath,
+        label: target.label || target.configPath,
+        status: /** @type {'failed'} */ ('failed'),
+        backupPath: null,
+        error: `PATH_OUTSIDE_ALLOWED_ROOT: ${target.configPath} is not in the discovered MCP client set`,
+      };
+    }
+    return authorizedReport.results[authIdx++];
+  });
+
+  return {
+    ok: failedCount === 0,
+    updatedCount: authorizedReport.updatedCount,
+    skippedCount: authorizedReport.skippedCount,
+    failedCount,
+    results,
+  };
 }
 
 /**
  * 同步内置 `paperquay-skills` 到本机目标目录（供 Merge 1c 注册 IPC `mcp_sync_bundled_skills`）。
- * 逐目标校验路径与符号链接、写前留唯一已验证 `.bak`、原子替换，单目标失败不污损其他目标；
+ * 逐目标校验路径与符号链接、写前留唯一已验证 `.bak`（外置目录）、硬链接安全原地更新，单目标失败不污损其他目标；
  * 显式空数组 `targetDirs: []` 严格执行零写入。
  *
  * @param {{
  *   targetDirs?: string[];
+ *   customSkillDirs?: readonly string[];
  *   sourceDir?: string;
  *   isPackaged?: boolean;
  *   resourcesPath?: string;
  *   appPath?: string;
  *   repoRoot?: string;
+ *   dataDir?: string;
+ *   app?: { getVersion?: () => string };
  *   version?: string;
  *   homeDir?: string;
  *   env?: Record<string, string | undefined>;
+ *   platform?: NodeJS.Platform;
  *   allowedRoots?: readonly string[];
+ *   enforceAuthorizedTargets?: boolean;
+ *   backupRootDir?: string;
+ *   maxBackupsPerTarget?: number;
  *   createMissingDir?: boolean;
  *   now?: Date | number | string;
  * }} [options]
@@ -813,29 +987,104 @@ function syncBundledSkills(options = {}) {
   const resourcesPath = options.resourcesPath ?? process.resourcesPath ?? '';
   const appPath = options.appPath || path.resolve(__dirname, '../..');
   const repoRoot = options.repoRoot || (isPackaged ? '' : appPath);
-  const version = options.version || readAppPackageVersion();
+  const dataDir = options.dataDir || '';
+  const homeDir = options.homeDir || os.homedir();
+  const env = options.env || process.env;
+  const platform = options.platform || process.platform;
+  const bundleDir = isPackaged
+    ? path.join(resourcesPath || '', 'paperquay-mcp')
+    : path.join(appPath, 'packaging', 'mcp');
+  const version = resolveCurrentAppVersion({
+    version: options.version,
+    app: options.app,
+    bundleManifestPath: bundleDir ? path.join(bundleDir, 'bundle-manifest.json') : '',
+    packageJsonPath: appPath ? path.join(appPath, 'package.json') : '',
+  });
   const sourceDir = options.sourceDir || resolveBundledSkillsSourceDir({
     isPackaged,
     resourcesPath,
     appPath,
     repoRoot,
   });
+  const detectedTargets = detectLocalSkillTargets({
+    homeDir,
+    env,
+    repoRoot,
+  });
   const targetDirs = Array.isArray(options.targetDirs)
     ? options.targetDirs
-    : detectLocalSkillTargets({
-      homeDir: options.homeDir,
-      env: options.env,
-      repoRoot,
-    });
+    : detectedTargets;
 
-  return syncSkillsTargetsAtomic({
+  const backupRootDir = typeof options.backupRootDir === 'string' && options.backupRootDir.trim()
+    ? options.backupRootDir.trim()
+    : (dataDir ? path.join(dataDir, 'backups', 'skills-sync') : undefined);
+
+  /** @type {readonly string[] | undefined} */
+  let effectiveAllowedRoots = options.allowedRoots;
+  /** @type {Set<string>} */
+  const unauthorizedDirs = new Set();
+
+  if (options.enforceAuthorizedTargets === true) {
+    const customDirs = Array.isArray(options.customSkillDirs)
+      ? options.customSkillDirs.filter((dir) => typeof dir === 'string' && dir.trim().length > 0).map((dir) => dir.trim())
+      : [];
+    const authorizedCandidates = [...detectedTargets, ...customDirs];
+    const authorizedKeys = new Set(
+      authorizedCandidates.map((dir) => normalizeComparablePath(dir, platform)),
+    );
+    for (const rawDir of targetDirs) {
+      if (typeof rawDir !== 'string' || !rawDir.trim() || !authorizedKeys.has(normalizeComparablePath(rawDir, platform))) {
+        unauthorizedDirs.add(String(rawDir));
+      }
+    }
+    const baseRoots = [
+      ...authorizedCandidates,
+      ...(Array.isArray(options.allowedRoots) ? options.allowedRoots : []),
+    ].filter(Boolean);
+    effectiveAllowedRoots = [...new Set(baseRoots)];
+  }
+
+  const authorizedTargets = targetDirs.filter((dir) => !unauthorizedDirs.has(String(dir)));
+  const authorizedReport = syncSkillsTargetsAtomic({
     sourceDir,
-    targetDirs,
+    targetDirs: authorizedTargets,
     version,
     now: options.now,
-    allowedRoots: options.allowedRoots,
+    allowedRoots: effectiveAllowedRoots,
     createMissingDir: options.createMissingDir === true,
+    backupRootDir,
+    maxBackupsPerTarget: options.maxBackupsPerTarget,
+    homeDir,
+    platform,
   });
+
+  if (unauthorizedDirs.size === 0) {
+    return authorizedReport;
+  }
+
+  let authIdx = 0;
+  let failedCount = authorizedReport.failedCount;
+  const results = targetDirs.map((rawDir) => {
+    if (unauthorizedDirs.has(String(rawDir))) {
+      failedCount += 1;
+      return {
+        target: rawDir,
+        status: /** @type {'failed'} */ ('failed'),
+        backupPath: null,
+        error: `PATH_OUTSIDE_ALLOWED_ROOT: ${rawDir} is not in detected or custom skills target directories`,
+        syncedSkills: [],
+      };
+    }
+    return authorizedReport.results[authIdx++];
+  });
+
+  return {
+    ok: failedCount === 0,
+    updatedCount: authorizedReport.updatedCount,
+    skippedCount: authorizedReport.skippedCount,
+    failedCount,
+    results,
+  };
 }
 
 /**
@@ -1548,6 +1797,7 @@ function buildEnrichedCliStatus(options = {}) {
  *   action: 'add' | 'remove' | 'fix-shims' | 'status';
  *   targetDir?: string;
  *   force?: boolean;
+ *   app?: { getVersion?: () => string };
  *   isPackaged?: boolean;
  *   execPath?: string;
  *   resourcesPath?: string;
@@ -1572,11 +1822,16 @@ function updateCliPathRegistration(options) {
   const dataDir = options?.dataDir || '';
   const env = options?.env || process.env;
   const platform = options?.platform || process.platform;
-  const expectedVersion = options?.expectedVersion || readAppPackageVersion();
   const bundleDir = options?.bundleDir
     || (isPackaged
       ? path.join(resourcesPath || '', 'paperquay-mcp')
       : path.join(appPath, 'packaging', 'mcp'));
+  const expectedVersion = resolveCurrentAppVersion({
+    version: options?.expectedVersion,
+    app: options?.app,
+    bundleManifestPath: bundleDir ? path.join(bundleDir, 'bundle-manifest.json') : '',
+    packageJsonPath: appPath ? path.join(appPath, 'package.json') : '',
+  });
   const updateProcessEnv = options?.updateProcessEnv === true;
 
   const statusOpts = {
@@ -1829,14 +2084,18 @@ function createMcpClientConfigCommands({ app, appPaths, appSettings, probeSystem
         mcpAllowParallelWrite,
       });
 
-      const currentVersion = (typeof app?.getVersion === 'function' ? app.getVersion() : '') || readAppPackageVersion();
-      const expectedToolNames = readRegisteredToolNames();
-      const expectedToolNamesHash = computeToolNamesHash(expectedToolNames);
       const bundleDir = installedEntry
         ? path.dirname(installedEntry)
         : (isPackaged
           ? path.join(process.resourcesPath || '', 'paperquay-mcp')
           : path.join(appPath, 'packaging', 'mcp'));
+      const currentVersion = resolveCurrentAppVersion({
+        app,
+        bundleManifestPath: bundleDir ? path.join(bundleDir, 'bundle-manifest.json') : '',
+        packageJsonPath: appPath ? path.join(appPath, 'package.json') : '',
+      });
+      const expectedToolNames = readRegisteredToolNames();
+      const expectedToolNamesHash = computeToolNamesHash(expectedToolNames);
 
       const hasBundleDir = Boolean(bundleDir && fs.existsSync(bundleDir));
       const bundleInspection = hasBundleDir
@@ -1923,6 +2182,7 @@ module.exports = {
   probeSystemNodePath,
   probeSystemNodePathAsync,
   prepareMcpRuntimeDirectory,
+  resolveCurrentAppVersion,
   resolveInstalledCommand,
   resolveMcpRuntimeMount,
   runMcpHealthProbe,

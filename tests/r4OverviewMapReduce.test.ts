@@ -1555,13 +1555,14 @@ test('IPC manifest validates all 7 new Release 4 overview & outline commands and
   assert.equal(validateIpcArgs('rag_generate_document_overview', { request: { documentKey: 'doc-1', concurrency: 16 } }), true);
   assert.equal(validateIpcArgs('rag_generate_document_overview', { request: { documentKey: 'doc-1', concurrency: 32 } }), true);
   assert.equal(validateIpcArgs('rag_pause_document_overview', { requestId: 'r1' }), true);
+  assert.equal(validateIpcArgs('rag_pause_document_overview', { documentKey: 'doc-1' }), true);
   assert.equal(validateIpcArgs('rag_get_document_overview', { documentKey: 'doc-1' }), true);
   assert.equal(validateIpcArgs('rag_export_overview_to_note', { documentKey: 'doc-1', paperId: 'doc-1', locale: 'en-US' }), true);
   assert.equal(validateIpcArgs('rag_get_document_outline_tree', { documentKey: 'doc-1', maxDepth: 2, limit: 40 }), true);
   assert.equal(validateIpcArgs('rag_set_long_doc_override', { documentKey: 'doc-1', override: true }), true);
 
   // Invalid args rejected with IPC_INVALID_ARGS (including concurrency > 32 in both top-level and nested request).
-  assert.throws(() => validateIpcArgs('rag_pause_document_overview', {}), /IPC_INVALID_ARGS/);
+  assert.throws(() => validateIpcArgs('rag_pause_document_overview', { requestId: 123 as any }), /IPC_INVALID_ARGS/);
   assert.throws(() => validateIpcArgs('rag_generate_document_overview', { documentKey: 'doc-1', concurrency: 33 }), /IPC_INVALID_ARGS/);
   assert.throws(() => validateIpcArgs('rag_generate_document_overview', { request: { documentKey: 'doc-1', concurrency: 33 } }), /IPC_INVALID_ARGS/);
   assert.throws(() => validateIpcArgs('rag_generate_document_overview', { documentKey: 'doc-1', concurrency: 0 }), /IPC_INVALID_ARGS/);

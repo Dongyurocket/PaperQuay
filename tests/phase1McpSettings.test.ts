@@ -1114,6 +1114,7 @@ test('custom skills settings normalize and persist, merge inspection, sync safel
     sourceDir: options.sourceDir,
     version: pkg.version,
     allowedRoots: [dir],
+    backupRootDir: path.join(dir, 'skills-backups'),
   });
   assert.equal(report.ok, true);
   assert.equal(report.updatedCount, 1);

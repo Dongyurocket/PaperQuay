@@ -23,6 +23,7 @@ const READ_PRIORITY_METHODS = new Set([
   'finalizeRerankRetrieval',
   'getAgentRun',
   'getAgentRunEvents',
+  'getCachedNodeSummaries',
   'getChunkContext',
   'getDocumentIndexStatus',
   'getDocumentOutlineTree',

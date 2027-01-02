@@ -2676,23 +2676,30 @@ test('C11: overviewLowReasoning defaults false, gates reasoningEffort=low strict
 });
 
 // ===========================================================================
-// C12: maxOutputTokens immutable clone, caps (1600 / 2800) & truncated JSON tolerance
+// C12: Reasoning-aware maxOutputTokens budget, preset ceiling respect,
+//      finish_reason='length' retry, HTTP 400 reasoning_effort downgrade,
+//      and never-write-corrupted-'ready'
 // ===========================================================================
 
-test('C12: maxOutputTokens uses immutable clone, enforces min(preset,1600) for nodes and min(preset,2800) for doc overview, and handles truncated JSON gracefully', async () => {
-  // 1. Frozen shared llmConfig proves zero mutation even with overviewLowReasoning=true
-  const cases: Array<{ presetMax: number | undefined; expectedNode: number; expectedDoc: number }> = [
-    { presetMax: 4096, expectedNode: 1600, expectedDoc: 2800 },
-    { presetMax: 2000, expectedNode: 1600, expectedDoc: 2000 },
-    { presetMax: 900, expectedNode: 900, expectedDoc: 900 },
-    { presetMax: undefined, expectedNode: 1600, expectedDoc: 2800 },
+test('C12: reasoning-aware output budget respects user preset ceiling, retries finish_reason=length, downgrades HTTP 400 reasoning_effort, and never writes corrupted ready', async () => {
+  // 1. Frozen shared llmConfig proves zero mutation + reasoning-aware caps (o3: 6144/8192, gpt-4o-mini: 4096/6144)
+  //    while ALWAYS respecting a lower explicit user preset maxOutputTokens.
+  const cases: Array<{ model: string; presetMax: number | undefined; expectedNode: number; expectedDoc: number }> = [
+    { model: 'o3', presetMax: 16384, expectedNode: 6144, expectedDoc: 8192 },
+    { model: 'o3', presetMax: 4096, expectedNode: 4096, expectedDoc: 4096 },
+    { model: 'o3', presetMax: 900, expectedNode: 900, expectedDoc: 900 },
+    { model: 'o3', presetMax: undefined, expectedNode: 6144, expectedDoc: 8192 },
+    { model: 'deepseek-v4.1-flash', presetMax: undefined, expectedNode: 6144, expectedDoc: 8192 },
+    { model: 'gpt-4o-mini', presetMax: 16384, expectedNode: 4096, expectedDoc: 6144 },
+    { model: 'gpt-4o-mini', presetMax: 2000, expectedNode: 2000, expectedDoc: 2000 },
+    { model: 'gpt-4o-mini', presetMax: undefined, expectedNode: 4096, expectedDoc: 6144 },
   ];
 
-  for (const { presetMax, expectedNode, expectedDoc } of cases) {
+  for (const { model, presetMax, expectedNode, expectedDoc } of cases) {
     const sharedLlmConfig = Object.freeze({
       baseUrl: 'https://example.invalid/v1',
       apiKey: 'sk-shared',
-      model: 'o3',
+      model,
       ...(presetMax !== undefined ? { maxOutputTokens: presetMax } : {}),
     });
     const beforeSnapshot = { ...sharedLlmConfig };
@@ -2720,7 +2727,11 @@ test('C12: maxOutputTokens uses immutable clone, enforces min(preset,1600) for n
         nodeMaxes.push(cfg.maxOutputTokens);
         assert.notEqual(cfg, sharedLlmConfig, 'must pass cloned llmConfig, never shared reference');
         const chatBody = buildChatRequestBody(cfg, messages);
-        assert.equal(chatBody.max_completion_tokens, expectedNode);
+        if (model === 'o3') {
+          assert.equal(chatBody.max_completion_tokens, expectedNode);
+        } else {
+          assert.equal(chatBody.max_tokens, expectedNode);
+        }
         return makeNodeLlmResponse(user.node.nodeId);
       },
     });
@@ -2730,49 +2741,120 @@ test('C12: maxOutputTokens uses immutable clone, enforces min(preset,1600) for n
     assert.deepEqual(docMaxes, [expectedDoc]);
   }
 
-  // 2. Truncated JSON fallback (direct parser + end-to-end inside generateDocumentOverview)
+  // 2. Truncated / bare-array JSON is flagged corrupted and NEVER written as summary_status='ready'
   const truncatedNodeJson = '{"summary":"Blade-vortex interaction induces impulsive loading near tip","keyPoints":["Peak SPL at Mach 0.7';
   const parsedTruncNode = parseAndNormalizeNodeSummaryResponse(truncatedNodeJson, {
     node: { pageStart: 1, pageEnd: 4 },
     docType: 'paper',
   });
-  assert.ok(parsedTruncNode.summary.includes('Blade-vortex interaction'));
-  assert.ok(parsedTruncNode.formattedText.length > 0);
+  assert.equal(parsedTruncNode.corrupted, true);
+  assert.equal(parsedTruncNode.parseValid, false);
 
-  const truncatedDocJson = '{"title":"Rotor Noise","executiveSummary":"Synthesis cut off at token cap","coreThemes":["Acoustics';
-  const parsedTruncDoc = parseAndNormalizeDocumentOverviewResponse(truncatedDocJson, {
+  const bareArrayDocJson = '["Item one", "Item two"]';
+  const parsedArrayDoc = parseAndNormalizeDocumentOverviewResponse(bareArrayDocJson, {
     paperTitle: 'Rotor Noise',
     pageCount: 20,
     chapterSummaries: [{ nodeId: 'leaf-1', title: 'Ch 1', summary: 'Ch 1 summary', pageRange: 'p. 1' }],
   });
-  assert.equal(parsedTruncDoc.title, 'Rotor Noise');
-  assert.ok(parsedTruncDoc.executiveSummary.includes('Synthesis cut off at token cap'));
-  assert.equal(parsedTruncDoc.chapters.length, 1);
+  assert.equal(parsedArrayDoc.corrupted, true);
+  assert.equal(parsedArrayDoc.parseValid, false);
 
-  // End-to-end generation succeeds cleanly even when model output is truncated mid-JSON
-  const ragStoreTrunc = createMockDagRagStore({ nodes: makeLeafNodes(1, 1000) });
-  const resTrunc = await generateDocumentOverview({
-    ragStore: ragStoreTrunc,
-    documentKey: 'paper_dag_1',
-    llmConfig: { model: 'gpt-4o-mini', maxOutputTokens: 1600 },
-    granularity: 'detailed',
-    launchStaggerMs: 0,
-    chatRequestImpl: async (_cfg: any, messages: any[]) => {
-      const user = parsePromptUser(messages);
-      return {
-        choices: [
-          {
-            message: {
-              content: user.chapterSummaries ? truncatedDocJson : truncatedNodeJson,
-            },
+  // 3. finish_reason='length' on attempt 0 triggers retry (raising budget within preset ceiling) and succeeds cleanly
+  {
+    const ragStoreRetry = createMockDagRagStore({ nodes: makeLeafNodes(1, 1000) });
+    let leafAttempts = 0;
+    const seenCaps: number[] = [];
+    const resRetry = await generateDocumentOverview({
+      ragStore: ragStoreRetry,
+      documentKey: 'paper_dag_1',
+      llmConfig: { model: 'gpt-4o-mini', maxOutputTokens: 8192 },
+      granularity: 'detailed',
+      launchStaggerMs: 0,
+      chatRequestImpl: async (cfg: any, messages: any[]) => {
+        const user = parsePromptUser(messages);
+        if (user.chapterSummaries) {
+          return makeDocLlmResponse('Recovered Doc', user.chapterSummaries);
+        }
+        leafAttempts += 1;
+        seenCaps.push(cfg.maxOutputTokens);
+        if (leafAttempts === 1) {
+          return {
+            choices: [
+              {
+                finish_reason: 'length',
+                message: { content: truncatedNodeJson },
+              },
+            ],
+          };
+        }
+        return makeNodeLlmResponse(user.node.nodeId);
+      },
+    });
+    assert.equal(resRetry.status, 'ready');
+    assert.equal(leafAttempts, 2, 'must retry once when finish_reason === length');
+    assert.ok(seenCaps[1] > seenCaps[0], 'retry 1 must raise output budget within preset ceiling');
+  }
+
+  // 4. Persistent corrupted output across all 3 attempts MUST mark summary_status='error' and NEVER write 'ready'
+  {
+    const ragStoreBad = createMockDagRagStore({ nodes: makeLeafNodes(1, 1000) });
+    let attempts = 0;
+    await assert.rejects(
+      () =>
+        generateDocumentOverview({
+          ragStore: ragStoreBad,
+          documentKey: 'paper_dag_1',
+          llmConfig: { model: 'gpt-4o-mini', maxOutputTokens: 4096 },
+          granularity: 'detailed',
+          launchStaggerMs: 0,
+          chatRequestImpl: async (_cfg: any, _messages: any[]) => {
+            attempts += 1;
+            return {
+              choices: [{ finish_reason: 'stop', message: { content: '[0, 2]' } }],
+            };
           },
-        ],
-      };
-    },
-  });
-  assert.equal(resTrunc.status, 'ready');
-  assert.ok(resTrunc.overview.executiveSummary.includes('Synthesis cut off at token cap'));
-  assert.equal(resTrunc.chapters.length, 1);
+        }),
+      (err: any) => err?.code === 'OVERVIEW_OUTPUT_CORRUPTED',
+    );
+    assert.equal(attempts, 3, 'initial attempt + 2 corruption retries');
+    const savedNode = ragStoreBad.getDocumentOutlineTree({ documentKey: 'paper_dag_1' }).nodes.find((n: any) => n.nodeId === 'leaf-1');
+    assert.equal(savedNode?.summaryStatus, 'error', 'corrupted node must be marked error, never ready');
+    assert.notEqual(savedNode?.summaryText, '[0, 2]');
+  }
+
+  // 5. openAiTransport HTTP 400 reasoning_effort automatic downgrade retries once without reasoning_effort
+  {
+    const { openAiChat } = require('../electron/backend/openAiTransport.cjs');
+    const origFetch = globalThis.fetch;
+    const sentBodies: Array<Record<string, any>> = [];
+    globalThis.fetch = (async (_url: any, init: any) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      sentBodies.push(body);
+      if (body.reasoning_effort !== undefined) {
+        return new Response(JSON.stringify({ error: 'Unknown field: reasoning_effort' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{"summary":"clean"}' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as any;
+    try {
+      const data = await openAiChat(
+        { baseUrl: 'https://example.invalid/v1', apiKey: 'sk-test', model: 'deepseek-r1', reasoningEffort: 'low' },
+        [{ role: 'user', content: 'Summarize' }],
+        { responseFormat: { type: 'json_object' }, maxRetries: 0 },
+      );
+      assert.equal(sentBodies.length, 2);
+      assert.equal(sentBodies[0].reasoning_effort, 'low');
+      assert.equal(sentBodies[1].reasoning_effort, undefined);
+      assert.equal(data.choices[0].message.content, '{"summary":"clean"}');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
 });
 
 // ===========================================================================

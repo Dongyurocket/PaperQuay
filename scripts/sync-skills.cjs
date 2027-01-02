@@ -14,6 +14,7 @@
  *   node scripts/sync-skills.cjs --check               # 只检查，不一致时退出码 1
  *   node scripts/sync-skills.cjs --check --strict-version # 遇版本元数据过期/缺失亦返回非 0 退出码
  *   node scripts/sync-skills.cjs --target=DIR          # 指定目标目录（可多次传参）
+ *   node scripts/sync-skills.cjs --backup-dir=DIR      # 指定外置备份目录（默认 ~/.paperquay/backups/skills-sync）
  *   node scripts/sync-skills.cjs --dry-run             # 打印将发生的变更
  */
 
@@ -23,9 +24,24 @@ const os = require('node:os');
 const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
+const {
+  SKILL_META_FILE,
+  SKILL_PREFIX,
+  assertFileNotSymlinkAndWritable,
+  assertSkillTreeWritable,
+  compareCodepoint,
+  compareSkillsDirs,
+  detectLocalSkillTargets,
+  hashSkillDirectory,
+  listSkillNames,
+  resolveDefaultSkillsBackupRootDir,
+  syncSkillsTargetsAtomic,
+  writeFileInPlacePreservingHardlink,
+} = require(path.join(REPO_ROOT, 'electron/shared/mcpClientDiagnostics.cjs'));
+
 const SOURCE_DIR = path.join(REPO_ROOT, 'skills');
-const META_FILE = 'paperquay-skill.json';
-const PREFIX = 'paperquay-';
+const META_FILE = SKILL_META_FILE;
+const PREFIX = SKILL_PREFIX;
 
 function getCurrentVersion() {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
@@ -42,6 +58,7 @@ function parseArgs(argv) {
     dryRun: false,
     all: false,
     init: false,
+    backupDir: '',
     targets: [],
   };
   for (let index = 0; index < argv.length; index += 1) {
@@ -57,6 +74,11 @@ function parseArgs(argv) {
       index += 1;
     } else if (arg.startsWith('--target=')) {
       options.targets.push(arg.slice('--target='.length));
+    } else if (arg === '--backup-dir' && argv[index + 1]) {
+      options.backupDir = argv[index + 1];
+      index += 1;
+    } else if (arg.startsWith('--backup-dir=')) {
+      options.backupDir = arg.slice('--backup-dir='.length);
     }
   }
   return options;
@@ -73,14 +95,6 @@ function defaultTarget() {
   return sibling;
 }
 
-function safeRealpath(dirPath) {
-  try {
-    return fs.realpathSync(dirPath);
-  } catch {
-    return path.resolve(dirPath);
-  }
-}
-
 function hasAnyPaperQuaySkill(dirPath) {
   if (!fs.existsSync(dirPath)) return false;
   try {
@@ -94,183 +108,116 @@ function hasAnyPaperQuaySkill(dirPath) {
 
 /**
  * 探测本机实际承载 paperquay-* skills 的非软链目录（按真实路径去重）。
- * 当 `includeEmpty: true`（由 `--init` 启用）时，也会纳入已存在但尚无 paperquay-* 目录的标准目标目录以便初始化。
+ * 复用 `electron/shared/mcpClientDiagnostics.cjs::detectLocalSkillTargets`。
  */
 function detectSkillTargets({ homeDir = os.homedir(), repoRoot = REPO_ROOT, includeEmpty = false } = {}) {
-  const fromEnv = process.env.PAPERQUAY_SKILLS_DIR;
-  const candidates = [
-    ...(fromEnv ? [path.resolve(fromEnv)] : []),
-    path.resolve(repoRoot, '..', 'skills'),
-    path.join(homeDir, '.agent-skills-canonical'),
-    path.join(homeDir, '.claude', 'skills'),
-    path.join(homeDir, '.codex', 'skills'),
-    path.join(homeDir, '.agents', 'skills'),
-  ];
-
-  const seen = new Set();
-  const resolved = [];
-  for (const candidate of candidates) {
-    if (!fs.existsSync(candidate)) continue;
-    // 只收集同级默认目录、env 指定目录，或已经包含 paperquay-* 真实目录（非指向其他目录的软链）的目标
-    const isExplicit = Boolean(fromEnv && path.resolve(candidate) === path.resolve(fromEnv))
-      || path.resolve(candidate) === path.resolve(repoRoot, '..', 'skills');
-    const entries = (() => {
-      try {
-        return fs.readdirSync(candidate, { withFileTypes: true }).filter((e) => e.name.startsWith(PREFIX));
-      } catch {
-        return [];
-      }
-    })();
-
-    if (!isExplicit && !includeEmpty && entries.length === 0) continue;
-    // 若该目录下全部 paperquay-* 都是软链（例如 ~/.claude/skills -> ~/.agent-skills-canonical），跳过避免破坏软链
-    if (!isExplicit && entries.length > 0 && entries.every((entry) => entry.isSymbolicLink())) continue;
-
-    const real = safeRealpath(candidate);
-    if (seen.has(real)) continue;
-    seen.add(real);
-    resolved.push(candidate);
-  }
-
+  const resolved = detectLocalSkillTargets({
+    homeDir,
+    env: process.env,
+    repoRoot,
+    includeEmpty,
+  });
   return resolved.length > 0 ? resolved : [defaultTarget()];
 }
 
-function listSkillNames(rootDir) {
-  if (!fs.existsSync(rootDir)) return [];
-  return fs.readdirSync(rootDir, { withFileTypes: true })
-    .filter((entry) => (entry.isDirectory() || entry.isSymbolicLink()) && entry.name.startsWith(PREFIX))
-    .filter((entry) => fs.existsSync(path.join(rootDir, entry.name, 'SKILL.md')))
-    .map((entry) => entry.name)
-    .sort();
+function compareSkills({ sourceDir = SOURCE_DIR, targetDir = defaultTarget(), version = getCurrentVersion() } = {}) {
+  return compareSkillsDirs({ sourceDir, targetDir, version });
 }
 
-function readJsonSafe(filePath) {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-const crypto = require('node:crypto');
-
-function hashSkillDirectory(rootDir, entrypoint = null) {
-  const hash = crypto.createHash('sha256');
+function collectFiles(rootDir, { excludeRootMeta = true } = {}) {
+  /** @type {Array<{ rel: string; full: string }>} */
   const files = [];
+  if (!fs.existsSync(rootDir)) return files;
   const walk = (dir, prefix = '') => {
-    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    const entries = fs.readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => compareCodepoint(a.name, b.name));
     for (const entry of entries) {
-      if (prefix === '' && entry.name === META_FILE) continue;
+      if (excludeRootMeta && prefix === '' && entry.name === META_FILE) continue;
+      if (entry.isSymbolicLink()) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full, rel);
       } else if (entry.isFile()) {
         files.push({ rel, full });
-      } else if (entry.isSymbolicLink()) {
-        files.push({ rel, full, link: true });
       }
     }
   };
   walk(rootDir);
-  for (const { rel, full, link } of files) {
-    hash.update(rel);
-    hash.update('\0');
-    if (link) hash.update(`symlink:${fs.readlinkSync(full)}`);
-    else if (rel === 'SKILL.md' && entrypoint) hash.update(entrypoint);
-    else hash.update(fs.readFileSync(full));
-    hash.update('\0');
-  }
-  return hash.digest('hex');
+  return files;
 }
 
-function readSkillDir(dir) {
-  const skillPath = path.join(dir, 'SKILL.md');
-  if (!fs.existsSync(skillPath)) return null;
-  const metaPath = path.join(dir, META_FILE);
-  return {
-    content: fs.readFileSync(skillPath),
-    dirHash: hashSkillDirectory(dir),
-    metaPath,
-    meta: fs.existsSync(metaPath) ? readJsonSafe(metaPath) : null,
-  };
-}
-
-function compareSkills({ sourceDir = SOURCE_DIR, targetDir = defaultTarget(), version = getCurrentVersion() } = {}) {
-  const sourceNames = listSkillNames(sourceDir);
-  const targetNames = listSkillNames(targetDir);
-  const missing = sourceNames.filter((name) => !targetNames.includes(name));
-  const missingMeta = [];
-  const staleMeta = [];
-  const changed = [];
-
-  for (const name of sourceNames) {
-    const source = readSkillDir(path.join(sourceDir, name));
-    const target = readSkillDir(path.join(targetDir, name));
-    if (!source || !target) continue;
-    if (source.dirHash !== target.dirHash) {
-      changed.push(name);
-      continue;
-    }
-    if (!target.meta) {
-      missingMeta.push(name);
-    } else if (target.meta.version !== version) {
-      staleMeta.push(name);
-    }
-  }
-
-  const orphaned = targetNames.filter((name) => !sourceNames.includes(name));
-  return { sourceNames, targetNames, missing, changed, missingMeta, staleMeta, orphaned };
-}
-
-function copySkill(name, { sourceDir, targetDir, dryRun = false, version = getCurrentVersion() }) {
+/**
+ * Hardlink-preserving in-place copy of a single skill directory.
+ * Rejects symlink skill targets (consistent with SYMLINK_TARGET_FORBIDDEN) and
+ * never deletes & recreates `paperquay-skill.json`.
+ */
+function copySkill(name, {
+  sourceDir = SOURCE_DIR,
+  targetDir = defaultTarget(),
+  dryRun = false,
+  version = getCurrentVersion(),
+  syncedAt = new Date().toISOString(),
+} = {}) {
   const from = path.join(sourceDir, name);
-  const rawTo = path.join(targetDir, name);
-  // 若目标本身是符号链接，写到其真实目录以免破坏跨客户端软链
-  let to = rawTo;
-  if (fs.existsSync(rawTo)) {
-    try {
-      if (fs.lstatSync(rawTo).isSymbolicLink()) {
-        to = fs.realpathSync(rawTo);
-      }
-    } catch {}
+  const to = path.join(targetDir, name);
+
+  if (fs.existsSync(to)) {
+    const stat = fs.lstatSync(to);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`SYMLINK_TARGET_FORBIDDEN: refusing to overwrite symbolic link skill ${to}`);
+    }
   }
 
   if (dryRun) {
     console.log(`[dry-run] ${name} -> ${to}`);
-    return;
+    return { newFilesCreated: [], removedFiles: [] };
   }
-  fs.mkdirSync(to, { recursive: true });
-  const syncDirectory = (sourcePath, targetPath) => {
-    const sourceEntries = fs.readdirSync(sourcePath, { withFileTypes: true });
-    const sourceNames = new Set(sourceEntries.map((entry) => entry.name));
-    for (const existing of fs.readdirSync(targetPath, { withFileTypes: true })) {
-      if (sourceNames.has(existing.name) || existing.isSymbolicLink()) continue;
-      const stalePath = path.join(targetPath, existing.name);
-      fs.rmSync(stalePath, { recursive: true, force: true });
-    }
-    for (const entry of sourceEntries) {
-      const sourceChild = path.join(sourcePath, entry.name);
-      const targetChild = path.join(targetPath, entry.name);
-      let targetStat;
-      try { targetStat = fs.lstatSync(targetChild); } catch {}
-      if (targetStat?.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (targetStat && !targetStat.isDirectory()) fs.rmSync(targetChild, { force: true });
-        fs.mkdirSync(targetChild, { recursive: true });
-        syncDirectory(sourceChild, targetChild);
-      } else if (entry.isFile()) {
-        fs.copyFileSync(sourceChild, targetChild);
-      }
-    }
-  };
-  syncDirectory(from, to);
-  fs.writeFileSync(path.join(to, META_FILE), JSON.stringify({
+
+  if (fs.existsSync(to)) {
+    assertSkillTreeWritable(to);
+  } else {
+    fs.mkdirSync(to, { recursive: true });
+  }
+
+  const srcFiles = collectFiles(from, { excludeRootMeta: true });
+  const dstFilesBefore = collectFiles(to, { excludeRootMeta: true });
+  const srcRelSet = new Set(srcFiles.map((item) => item.rel));
+  /** @type {string[]} */
+  const newFilesCreated = [];
+  /** @type {string[]} */
+  const removedFiles = [];
+
+  for (const { rel, full: srcChild } of srcFiles) {
+    const dstChild = path.join(to, ...rel.split('/'));
+    const res = writeFileInPlacePreservingHardlink(dstChild, fs.readFileSync(srcChild));
+    if (res.created) newFilesCreated.push(`${name}/${rel}`);
+  }
+
+  // Remove stale non-symlink files (NEVER paperquay-skill.json).
+  for (const { rel, full: staleChild } of dstFilesBefore) {
+    if (srcRelSet.has(rel)) continue;
+    fs.rmSync(staleChild, { force: true });
+    removedFiles.push(`${name}/${rel}`);
+  }
+
+  // Update paperquay-skill.json IN PLACE (never rmSync + recreate).
+  const metaPath = path.join(to, META_FILE);
+  if (fs.existsSync(metaPath)) {
+    assertFileNotSymlinkAndWritable(metaPath);
+  }
+  const contentHash = hashSkillDirectory(from);
+  const metaPayload = `${JSON.stringify({
     name,
     version,
+    contentHash,
     source: path.relative(REPO_ROOT, from).replace(/\\/g, '/'),
-    syncedAt: new Date().toISOString(),
-  }, null, 2) + '\n');
+    syncedAt,
+  }, null, 2)}\n`;
+  const metaWrite = writeFileInPlacePreservingHardlink(metaPath, Buffer.from(metaPayload, 'utf8'));
+  if (metaWrite.created) newFilesCreated.push(`${name}/${META_FILE}`);
+
+  return { newFilesCreated, removedFiles };
 }
 
 function resolveTargets(args) {
@@ -347,28 +294,49 @@ function main() {
     return;
   }
 
-  for (const targetDir of targetDirs) {
-    if (args.init && !args.dryRun && !fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
-    const diff = compareSkills({ targetDir, version });
-    for (const name of diff.sourceNames) {
-      copySkill(name, { sourceDir: SOURCE_DIR, targetDir, dryRun: args.dryRun, version });
-    }
-    for (const name of diff.orphaned) {
-      const target = path.join(targetDir, name);
-      if (args.dryRun) {
-        console.log(`[dry-run] remove orphaned ${target}`);
-      } else {
-        if (fs.lstatSync(target).isSymbolicLink()) {
-          console.log(`preserved orphaned symlink ${name} in ${targetDir}`);
-        } else {
-          fs.rmSync(target, { recursive: true, force: true });
-          console.log(`removed orphaned ${name} from ${targetDir}`);
-        }
+  if (args.dryRun) {
+    for (const targetDir of targetDirs) {
+      const diff = compareSkills({ targetDir, version });
+      for (const name of diff.sourceNames) {
+        copySkill(name, { sourceDir: SOURCE_DIR, targetDir, dryRun: true, version });
       }
+      for (const name of diff.orphaned) {
+        console.log(`[dry-run] remove orphaned ${path.join(targetDir, name)}`);
+      }
+      console.log(`Would sync ${diff.sourceNames.length} PaperQuay skills (v${version}) -> ${targetDir}`);
     }
-    console.log(`${args.dryRun ? 'Would sync' : 'Synced'} ${diff.sourceNames.length} PaperQuay skills (v${version}) -> ${targetDir}`);
+    return;
+  }
+
+  const backupRootDir = args.backupDir
+    ? path.resolve(args.backupDir)
+    : resolveDefaultSkillsBackupRootDir();
+
+  const report = syncSkillsTargetsAtomic({
+    sourceDir: SOURCE_DIR,
+    targetDirs,
+    version,
+    backupRootDir,
+    createMissingDir: Boolean(args.init),
+  });
+
+  for (const item of report.results) {
+    if (item.status === 'failed') {
+      console.error(`Failed to sync PaperQuay skills -> ${item.target}: ${item.error}`);
+      continue;
+    }
+    const count = item.syncedSkills?.length ?? listSkillNames(SOURCE_DIR).length;
+    console.log(`Synced ${count} PaperQuay skills (v${version}) -> ${item.target}`);
+    if (item.newFilesCreatedInHardlinkedTarget && item.newFilesCreatedInHardlinkedTarget.length > 0) {
+      console.log(`  Notice (hardlinked target): created new file(s) not yet linked in external workspaces: ${item.newFilesCreatedInHardlinkedTarget.join(', ')}`);
+    }
+    if (item.removedFilesInHardlinkedTarget && item.removedFilesInHardlinkedTarget.length > 0) {
+      console.log(`  Notice (hardlinked target): removed file(s) from canonical dir only: ${item.removedFilesInHardlinkedTarget.join(', ')}`);
+    }
+  }
+
+  if (!report.ok) {
+    process.exit(1);
   }
 }
 
@@ -380,6 +348,7 @@ module.exports = {
   defaultTarget,
   detectSkillTargets,
   hasAnyPaperQuaySkill,
+  hashSkillDirectory,
   listSkillNames,
   parseArgs,
   SOURCE_DIR,

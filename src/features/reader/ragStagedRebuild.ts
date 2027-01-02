@@ -43,6 +43,16 @@ export interface StagedRebuildInput {
   maxTokensPerBatch?: number;
   priorityPageIndex?: number | null;
   prioritySectionId?: string | null;
+  pdfOutline?: Array<Record<string, unknown>> | null;
+  mineruHeadings?: Array<Record<string, unknown>> | null;
+  tableBboxes?: Array<Record<string, unknown>> | null;
+  printedToc?: unknown;
+  tocPageRanges?: Array<{ startPage: number; endPage: number }> | null;
+  pageCount?: number | null;
+  itemType?: string | null;
+  docType?: string | null;
+  isbn?: string | null;
+  publisher?: string | null;
   signal?: AbortSignal;
   /** 失败时把错误写入索引元数据（后台懒重建使用）。 */
   recordFailure?: boolean;
@@ -242,6 +252,16 @@ async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuil
       embeddingModelKey,
       extractorVersion: input.extractorVersion,
       totalChunkCount,
+      ...(input.pdfOutline !== undefined ? { pdfOutline: input.pdfOutline } : {}),
+      ...(input.mineruHeadings !== undefined ? { mineruHeadings: input.mineruHeadings } : {}),
+      ...(input.tableBboxes !== undefined ? { tableBboxes: input.tableBboxes } : {}),
+      ...(input.printedToc !== undefined ? { printedToc: input.printedToc } : {}),
+      ...(input.tocPageRanges !== undefined ? { tocPageRanges: input.tocPageRanges } : {}),
+      ...(input.pageCount !== undefined ? { pageCount: input.pageCount } : {}),
+      ...(input.itemType !== undefined ? { itemType: input.itemType } : {}),
+      ...(input.docType !== undefined ? { docType: input.docType } : {}),
+      ...(input.isbn !== undefined ? { isbn: input.isbn } : {}),
+      ...(input.publisher !== undefined ? { publisher: input.publisher } : {}),
       expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
     });
 

@@ -11,6 +11,7 @@
  */
 
 const crypto = require('node:crypto');
+const { classifySectionSubRole } = require('../../../src/shared/longDocOutline.cjs');
 const {
   formatNodePageRange,
   normalizeOverviewDocType,
@@ -18,6 +19,13 @@ const {
 } = require('../prompts/summaryPrompt.cjs');
 
 const OVERVIEW_PLANNER_VERSION = 'v1';
+const DOC_OVERVIEW_EXCLUDED_SUBROLES = new Set([
+  'toc_echo',
+  'formula_sheet',
+  'exercises',
+  'cover_copyright',
+  'marketing_front',
+]);
 const OVERVIEW_GRANULARITIES = Object.freeze(['compact', 'standard', 'detailed']);
 const DEFAULT_OVERVIEW_GRANULARITY = 'standard';
 const SUBTREE_COLLAPSE_TOKEN_BUDGET = 4500;
@@ -363,6 +371,7 @@ function areLeafSiblingsMergeCompatible(left, right) {
  *   excludeRoles?: string[];
  *   sourceSignature?: string;
  *   structureFingerprint?: string;
+ *   pageCount?: number;
  *   zeroBasedPages?: boolean;
  *   subtreeCollapseBudget?: number;
  *   microLeafThreshold?: number;
@@ -497,6 +506,40 @@ function buildOverviewSynthesisPlan(options = {}) {
   }
 
   const rawNodeCount = rawNodes.length;
+
+  // Determine 0-based firstBodyPage and maxPageCount for deterministic Tier 5 subRole classification.
+  /** @type {number | null} */
+  let firstBodyPage = null;
+  let inferredPageCount = 0;
+  for (const node of rawNodes) {
+    if (node.pageEnd !== null && node.pageEnd > inferredPageCount) {
+      inferredPageCount = node.pageEnd;
+    }
+    if (node.role === 'body' && node.pageStartIndex !== null) {
+      if (firstBodyPage === null || node.pageStartIndex < firstBodyPage) {
+        firstBodyPage = node.pageStartIndex;
+      }
+    }
+  }
+  const effectivePageCount = Math.max(
+    inferredPageCount,
+    toNonNegativeInt(options?.pageCount) ?? 0,
+  );
+  for (const node of rawNodes) {
+    node.subRole = classifySectionSubRole(
+      {
+        title: node.title,
+        sectionPath: node.sectionPath,
+        role: node.role,
+        pageStart: node.pageStartIndex,
+        tokenEstimate: node.rawTokenEstimate,
+      },
+      {
+        firstBodyPage,
+        pageCount: effectivePageCount > 0 ? effectivePageCount : null,
+      },
+    );
+  }
 
   // ---- Step D (Part 1): Compute directTokens & directChunkCount from original raw tree ----
   // `longDocOutline.cjs` rolls up child `tokenEstimate` & `chunkCount` into parent nodes.
@@ -1189,6 +1232,19 @@ function buildOverviewSynthesisPlan(options = {}) {
       ordinal: unit.ordinal,
       title: unit.title,
       role: unit.role,
+      subRole: classifySectionSubRole(
+        {
+          title: unit.title,
+          sectionPath: unit.sectionPath,
+          role: unit.role,
+          pageStart: unit.pageStartIndex ?? (unit.pageStart != null ? unit.pageStart - 1 : null),
+          tokenEstimate: unit.tokenEstimate,
+        },
+        {
+          firstBodyPage,
+          pageCount: effectivePageCount > 0 ? effectivePageCount : null,
+        },
+      ),
       contentKind: unit.contentKind,
       sectionPath: unit.sectionPath,
       pageStart: unit.pageStart,
@@ -1248,11 +1304,71 @@ function buildOverviewSynthesisPlan(options = {}) {
     }
   }
 
-  // ---- Step G: Document-level overview synthesis Group-and-Reduce (D23) ----
+  // ---- Step G: Anti-Front-Matter 4-Slot Partitioning & Token/Page-Weighted Group-and-Reduce (P0-2 / D23) ----
+  /** @type {Array<Record<string, any>>} */
+  const excludedNarrativeUnits = [];
+  /** @type {Array<Record<string, any>>} */
+  const prefaceUnits = [];
+  /** @type {Array<Record<string, any>>} */
+  const bodyCandidateUnits = [];
+
+  for (const chapter of finalizedTopLevelUnits) {
+    if (
+      chapter.role === 'references'
+      || chapter.role === 'index'
+      || DOC_OVERVIEW_EXCLUDED_SUBROLES.has(chapter.subRole)
+    ) {
+      excludedNarrativeUnits.push(chapter);
+    } else if (chapter.subRole === 'preface_abstract') {
+      prefaceUnits.push(chapter);
+    } else {
+      bodyCandidateUnits.push(chapter);
+    }
+  }
+
+  // Fallback for tiny edge-case documents containing only preface or non-body top-level chapters.
+  const narrativeBodyUnits = bodyCandidateUnits.length > 0
+    ? bodyCandidateUnits
+    : (prefaceUnits.length > 0 ? prefaceUnits : finalizedTopLevelUnits);
+
+  const excludedNarrativeSummaryParts = [];
+  if (excludedNarrativeUnits.length > 0) {
+    /** @type {Record<string, number>} */
+    const subRoleCounts = {};
+    for (const u of excludedNarrativeUnits) {
+      const key = u.role === 'references' || u.role === 'index' ? u.role : (u.subRole || 'front_matter');
+      subRoleCounts[key] = (subRoleCounts[key] || 0) + 1;
+    }
+    const breakdown = Object.entries(subRoleCounts)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([kind, count]) => `${kind}:${count}`)
+      .join(', ');
+    excludedNarrativeSummaryParts.push(`excluded non-narrative sections (${excludedNarrativeUnits.length}: ${breakdown})`);
+  }
+  if (excludedNoiseNodeCount > 0) {
+    excludedNarrativeSummaryParts.push(`excluded references/index nodes (${excludedNoiseNodeCount})`);
+  }
+  const structureInventory = [
+    `Body chapters: ${narrativeBodyUnits.length}`,
+    prefaceUnits.length > 0 ? `Preface/Abstract anchors: ${prefaceUnits.length}` : '',
+    effectivePageCount > 0 ? `Pages: ${effectivePageCount}` : '',
+    ...excludedNarrativeSummaryParts,
+  ].filter(Boolean).join(' | ');
+
+  /** @param {Record<string, any>} unit */
+  const computeNarrativeWeight = (unit) => {
+    const pageSpan = (unit.pageStart != null && unit.pageEnd != null)
+      ? Math.max(1, unit.pageEnd - unit.pageStart + 1)
+      : 1;
+    const tokWeight = Number(unit.tokenEstimate) || 0;
+    const chunkWeight = (Number(unit.chunkCount) || 0) * FALLBACK_TOKENS_PER_CHUNK;
+    return Math.max(1, tokWeight || chunkWeight || pageSpan * 400);
+  };
+
   /** @type {Array<Record<string, any>>} */
   const documentGroupUnits = [];
 
-  if (finalizedTopLevelUnits.length > 2) {
+  if (narrativeBodyUnits.length > 2) {
     const groupTargetBudget = Math.floor(maxDocumentOverviewInputTokens * 0.6);
     const maxItemsPerGroup = Math.max(
       2,
@@ -1266,15 +1382,17 @@ function buildOverviewSynthesisPlan(options = {}) {
      *   chapterUnitIds: string[];
      *   pageStart: number | null;
      *   pageEnd: number | null;
+     *   weight: number;
      *   fingerprint: string;
      * }>}
      */
-    let currentLayer = finalizedTopLevelUnits.map((chapter) => ({
+    let currentLayer = narrativeBodyUnits.map((chapter) => ({
       id: chapter.unitId,
       title: chapter.title || chapter.unitId,
       chapterUnitIds: [chapter.unitId],
       pageStart: chapter.pageStart,
       pageEnd: chapter.pageEnd,
+      weight: computeNarrativeWeight(chapter),
       fingerprint: chapter.unitFingerprint,
     }));
 
@@ -1288,15 +1406,51 @@ function buildOverviewSynthesisPlan(options = {}) {
       const groupCount = Math.ceil(currentLayer.length / maxItemsPerGroup);
       if (groupCount >= currentLayer.length) break;
 
+      const totalWeight = currentLayer.reduce((sum, item) => sum + item.weight, 0);
+      const targetGroupWeight = totalWeight / groupCount;
+
       const nextLayer = [];
       let cursor = 0;
 
       for (let idx = 0; idx < groupCount; idx += 1) {
-        const remainingItems = currentLayer.length - cursor;
         const remainingGroups = groupCount - idx;
-        const size = Math.ceil(remainingItems / remainingGroups);
-        const slice = currentLayer.slice(cursor, cursor + size);
-        cursor += size;
+        /** @type {typeof currentLayer} */
+        const slice = [];
+        let sliceWeight = 0;
+
+        if (remainingGroups === 1) {
+          while (cursor < currentLayer.length) {
+            const nextItem = currentLayer[cursor];
+            slice.push(nextItem);
+            sliceWeight += nextItem.weight;
+            cursor += 1;
+          }
+        } else {
+          const minNeededForRest = remainingGroups - 1;
+          const remainingItemsAtStart = currentLayer.length - cursor;
+          const maxForThisGroup = Math.min(
+            maxItemsPerGroup,
+            remainingItemsAtStart - minNeededForRest,
+          );
+          const minForThisGroup = Math.max(
+            1,
+            remainingItemsAtStart - minNeededForRest * maxItemsPerGroup,
+          );
+
+          while (cursor < currentLayer.length && slice.length < maxForThisGroup) {
+            const nextItem = currentLayer[cursor];
+            if (slice.length >= minForThisGroup && sliceWeight > 0) {
+              const distBefore = Math.abs(targetGroupWeight - sliceWeight);
+              const distAfter = Math.abs(targetGroupWeight - (sliceWeight + nextItem.weight));
+              if (sliceWeight >= targetGroupWeight || distAfter > distBefore) {
+                break;
+              }
+            }
+            slice.push(nextItem);
+            sliceWeight += nextItem.weight;
+            cursor += 1;
+          }
+        }
 
         groupOrdinal += 1;
         const groupId = level === 1
@@ -1334,6 +1488,7 @@ function buildOverviewSynthesisPlan(options = {}) {
           pageStart: pageBounds.pageStart,
           pageEnd: pageBounds.pageEnd,
           pageRange: pageBounds.pageRange,
+          weight: sliceWeight,
           estimatedInputTokens,
           unitFingerprint,
         };
@@ -1345,6 +1500,7 @@ function buildOverviewSynthesisPlan(options = {}) {
           chapterUnitIds,
           pageStart: pageBounds.pageStart,
           pageEnd: pageBounds.pageEnd,
+          weight: sliceWeight,
           fingerprint: unitFingerprint,
         });
       }
@@ -1388,6 +1544,7 @@ function buildOverviewSynthesisPlan(options = {}) {
       inputKind: chapter.inputKind,
       readMode: chapter.readMode,
       role: chapter.role,
+      subRole: chapter.subRole,
       contentKind: chapter.contentKind,
       unitFingerprint: chapter.unitFingerprint,
       includedNodeIds: chapter.includedNodeIds,
@@ -1418,6 +1575,10 @@ function buildOverviewSynthesisPlan(options = {}) {
     leaves,
     parents,
     topLevelUnits: finalizedTopLevelUnits,
+    narrativeBodyUnits,
+    prefaceUnits,
+    excludedNarrativeUnits,
+    structureInventory,
     documentGroupUnits,
     plannedChapters,
     estimatedDocumentSynthesisCalls,
@@ -1429,10 +1590,119 @@ function buildOverviewSynthesisPlan(options = {}) {
   };
 }
 
+/**
+ * Determine whether a non-exact-hit coarser unit (e.g. `compact` merged unit) has 100% of its
+ * substantive `includedNodeIds` covered by cached finer-grained summaries in `rag_node_summary_cache`.
+ *
+ * Returns:
+ * - `{ reuseKind: 'rollup_from_cached', zeroLlmProjection: true, sourceCacheEntries: [entry] }`
+ *   when a single cached finer-grained summary covers the entire unit (0-LLM direct projection)
+ * - `{ reuseKind: 'rollup_from_cached', zeroLlmProjection: false, sourceCacheEntries: entries }`
+ *   when 2+ cached finer-grained summaries cover 100% of the unit (~300-500 tok lightweight compression)
+ * - `{ reuseKind: 'none', zeroLlmProjection: false, sourceCacheEntries: [] }` otherwise.
+ *
+ * @param {Record<string, any>} unit
+ * @param {Array<Record<string, any>>} healthyCacheEntries
+ * @param {Map<string, Record<string, any>>} rawNodeById
+ */
+function resolveCrossGranularityRollup(unit, healthyCacheEntries, rawNodeById) {
+  const none = { reuseKind: 'none', zeroLlmProjection: false, sourceCacheEntries: [] };
+  if (!unit || unit.readMode === 'children_synthesis') return none;
+  const included = Array.isArray(unit.includedNodeIds) ? unit.includedNodeIds : [];
+  if (included.length === 0 || !Array.isArray(healthyCacheEntries) || healthyCacheEntries.length === 0) {
+    return none;
+  }
+
+  // Determine target nodeIds that actually hold content within this unit.
+  // When a parent container has absorbed children (subtree collapse) and zero direct chunks/tokens,
+  // covering all absorbed children covers 100% of the unit's content.
+  const absorbed = Array.isArray(unit.absorbedNodeIds) ? unit.absorbedNodeIds : [];
+  const primaryNode = rawNodeById?.get(unit.primaryNodeId);
+  const childSumChunks = absorbed.reduce(
+    (sum, id) => sum + (Number(rawNodeById?.get(id)?.chunkCount) || 0),
+    0,
+  );
+  const primaryDirectChunks = primaryNode && absorbed.length > 0
+    ? Math.max(0, (Number(primaryNode.chunkCount) || 0) - childSumChunks)
+    : (Number(primaryNode?.chunkCount) || 0);
+  const targetIds = absorbed.length > 0 && primaryDirectChunks === 0
+    ? absorbed.filter((id) => {
+        const n = rawNodeById?.get(id);
+        return !n || (Number(n.chunkCount) || 0) > 0 || (Number(n.tokenEstimate) || 0) > 0;
+      })
+    : included;
+
+  if (targetIds.length === 0) return none;
+  const targetSet = new Set(targetIds);
+  const includedSet = new Set(included);
+
+  // Collect candidate cache entries that strictly belong to this unit's included nodes
+  // (exclude entries with broader coverage outside this unit or identical primary-only synthesis
+  // so multi-child collapsed units roll up from their finer-grained children).
+  /** @type {Array<{ entry: Record<string, any>; covers: string[] }>} */
+  const candidates = [];
+  for (const entry of healthyCacheEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const parsed = entry.parsedSummary && typeof entry.parsedSummary === 'object'
+      ? entry.parsedSummary
+      : null;
+    const entryIncluded = Array.isArray(parsed?.includedNodeIds) && parsed.includedNodeIds.length > 0
+      ? parsed.includedNodeIds.map(cleanString).filter(Boolean)
+      : (cleanString(entry.nodeId) ? [cleanString(entry.nodeId)] : []);
+    if (entryIncluded.length === 0) continue;
+    // Skip any cache entry that includes nodes outside this unit
+    if (!entryIncluded.every((id) => includedSet.has(id))) continue;
+    // For a multi-child collapsed unit, skip a stale parent-synthesis entry for primaryNodeId alone
+    // when absorbed children exist, so finer-grained child entries are used.
+    if (absorbed.length > 0 && entryIncluded.length === 1 && entryIncluded[0] === unit.primaryNodeId && !targetSet.has(unit.primaryNodeId)) {
+      continue;
+    }
+    const covers = entryIncluded.filter((id) => targetSet.has(id));
+    if (covers.length > 0) {
+      candidates.push({ entry, covers });
+    }
+  }
+
+  if (candidates.length === 0) return none;
+
+  // Greedy exact-cover selection preferring entries that cover the most uncovered targets without overlap.
+  /** @type {Set<string>} */
+  const covered = new Set();
+  /** @type {Array<Record<string, any>>} */
+  const selected = [];
+  candidates.sort((a, b) => b.covers.length - a.covers.length || (b.entry.updatedAt || 0) - (a.entry.updatedAt || 0));
+
+  for (const cand of candidates) {
+    if (cand.covers.some((id) => covered.has(id))) continue;
+    selected.push(cand.entry);
+    for (const id of cand.covers) covered.add(id);
+    if (covered.size === targetSet.size) break;
+  }
+
+  if (covered.size !== targetSet.size || selected.length === 0) {
+    return none;
+  }
+
+  // Order selected summaries by their first covered node's position in `included`.
+  const posById = new Map(included.map((id, idx) => [id, idx]));
+  selected.sort((a, b) => {
+    const aPos = posById.get(cleanString(a.nodeId)) ?? 999999;
+    const bPos = posById.get(cleanString(b.nodeId)) ?? 999999;
+    return aPos - bPos;
+  });
+
+  return {
+    reuseKind: 'rollup_from_cached',
+    zeroLlmProjection: selected.length === 1,
+    sourceCacheEntries: selected,
+  };
+}
+
 module.exports = {
   OVERVIEW_PLANNER_VERSION,
   OVERVIEW_GRANULARITIES,
   DEFAULT_OVERVIEW_GRANULARITY,
+  DOC_OVERVIEW_EXCLUDED_SUBROLES,
   SUBTREE_COLLAPSE_TOKEN_BUDGET,
   MICRO_LEAF_TOKEN_THRESHOLD,
   SINGLE_CHILD_DIRECT_TOKEN_THRESHOLD,
@@ -1440,4 +1710,5 @@ module.exports = {
   normalizeOverviewGranularity,
   classifyOverviewContentKind,
   buildOverviewSynthesisPlan,
+  resolveCrossGranularityRollup,
 };

@@ -72,8 +72,9 @@ export interface DetectedMcpClientInfo {
   hasRunAsNode: boolean;
   hasParallelWrite: boolean;
   descriptionStale: boolean;
+  metadataOnlyDrift?: boolean;
   stalePath: boolean;
-  health: 'healthy' | 'warning' | 'error' | 'not-configured';
+  health: 'healthy' | 'info' | 'warning' | 'error' | 'not-configured';
   needsSync: boolean;
   issues: string[];
   warnings: string[];
@@ -82,8 +83,11 @@ export interface DetectedMcpClientInfo {
 
 export interface SkillsTargetStatus {
   targetDir: string;
+  source?: 'auto' | 'custom';
   exists: boolean;
   inSync: boolean;
+  contentInSync?: boolean;
+  metadataOnlyDrift?: boolean;
   strictInSync: boolean;
   missing: string[];
   changed: string[];
@@ -91,6 +95,10 @@ export interface SkillsTargetStatus {
   staleMeta: string[];
   orphaned: string[];
   needsSync: boolean;
+  maxHardlinkCount?: number;
+  hasHardlinks?: boolean;
+  referencedByLinks?: string[];
+  managementKind?: 'canonical-shared' | 'standalone';
 }
 
 export interface McpSkillsStatus {
@@ -110,6 +118,8 @@ export interface AtomicSyncResultItem {
   backupPath: string | null;
   error: string | null;
   syncedSkills?: string[];
+  newFilesCreatedInHardlinkedTarget?: string[];
+  removedFilesInHardlinkedTarget?: string[];
 }
 
 export interface AtomicSyncReport {

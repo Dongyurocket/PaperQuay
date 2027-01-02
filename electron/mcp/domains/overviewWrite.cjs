@@ -33,6 +33,7 @@ const {
 } = require('../../backend/rag/overview.cjs');
 const { blockedSince } = require('../../backend/rag/sourceBarrier.cjs');
 const { buildDerivedOverviewOutline } = require('../../backend/rag/structureRecovery.cjs');
+const { getCachedNodeSummaries } = require('../../backend/rag/summaryCache.cjs');
 const { createRagStore } = require('../../backend/ragStore.cjs');
 const { createNoteStore } = require('../../backend/noteStore.cjs');
 const { recordExternalWrite } = require('../../backend/externalWriteMarker.cjs');
@@ -117,6 +118,9 @@ function createReadOnlyOverviewRagAdapter(ragDb) {
       getDocumentStructureMeta() {
         return null;
       },
+      getCachedNodeSummaries() {
+        return [];
+      },
     };
   }
 
@@ -194,6 +198,9 @@ function createReadOnlyOverviewRagAdapter(ragDb) {
       const resolved = resolveDocRecord(documentKey, sourceType);
       return resolved ? mapDocRow(resolved.docRow) : null;
     },
+    getCachedNodeSummaries(request) {
+      return getCachedNodeSummaries(ragDb, request);
+    },
     getDocumentOutlineTree({ documentKey, sourceType, offset = 0, limit = 500 }) {
       const resolved = resolveDocRecord(documentKey, sourceType);
       if (!resolved || !hasNodes) {
@@ -224,6 +231,19 @@ function createReadOnlyOverviewRagAdapter(ragDb) {
         LIMIT ? OFFSET ?
       `).all(resolved.documentKey, resolved.sourceType, limit, offset);
 
+      const parseSectionPathJson = (raw) => {
+        if (typeof raw !== 'string') return [];
+        const trimmed = raw.trim();
+        if (!trimmed) return [];
+        if (trimmed.startsWith('[')) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) return parsed;
+          } catch {}
+        }
+        return [trimmed];
+      };
+
       const nodes = nodeRows.map((/** @type {any} */ row) => ({
         nodeId: row.node_id,
         parentNodeId: row.parent_node_id ?? null,
@@ -231,7 +251,7 @@ function createReadOnlyOverviewRagAdapter(ragDb) {
         depth: Number(row.depth) || 1,
         ordinal: Number(row.ordinal) || 0,
         role: row.role ?? 'body',
-        sectionPath: row.section_path ?? '',
+        sectionPath: parseSectionPathJson(row.section_path_json),
         pageStart: row.page_start ?? null,
         pageEnd: row.page_end ?? null,
         pageStartIndex: row.page_start ?? null,
@@ -816,6 +836,8 @@ async function executeSinglePaperOverviewGeneration({
       sourceType: cleanString(options.sourceType) || undefined,
       docType: cleanString(options.docType) || undefined,
       granularity: cleanString(options.granularity) || undefined,
+      synthesisMode: cleanString(options.synthesisMode) || undefined,
+      ...(Array.isArray(options.targetChapterIds) ? { targetChapterIds: options.targetChapterIds } : {}),
       paperTitle: paper.title || '',
       llmConfig,
       modelKey: cleanString(options.modelKey) || modelKey,
@@ -857,6 +879,8 @@ async function executeSinglePaperOverviewGeneration({
       docType: res.docType,
       ...(res.granularity ? { granularity: res.granularity } : {}),
       ...(res.planFingerprint ? { planFingerprint: res.planFingerprint } : {}),
+      ...(res.completeness ? { completeness: res.completeness } : {}),
+      ...(res.synthesisMode ? { synthesisMode: res.synthesisMode } : {}),
       totalNodes: res.totalNodes,
       completedNodeCount: res.completedNodeCount,
       skippedNodeCount: res.skippedNodeCount,
@@ -1169,6 +1193,11 @@ async function exportOverviewToNoteTool(service, options = {}, ctx = {}) {
     const ragAdapter = createReadOnlyOverviewRagAdapter(ragDb);
     const paperTitle = cleanString(options.paperTitle) || readPaperTitleReadOnly(service, paperId);
 
+    const rawScope = cleanString(options.scope).toLowerCase();
+    const scope = rawScope === 'executive_and_body' || rawScope === 'all' ? rawScope : undefined;
+    const rawMode = cleanString(options.mode).toLowerCase();
+    const mode = rawMode === 'create' || rawMode === 'update' ? rawMode : undefined;
+
     noteStore = createNoteStore(service.appPaths);
     const exported = await exportOverviewToNoteCore({
       ragStore: ragAdapter,
@@ -1180,6 +1209,9 @@ async function exportOverviewToNoteTool(service, options = {}, ctx = {}) {
       locale: cleanString(options.locale) || undefined,
       folderId: cleanString(options.folderId) || undefined,
       tags: Array.isArray(options.tags) ? options.tags : undefined,
+      scope,
+      existingNoteId: cleanString(options.existingNoteId) || undefined,
+      mode,
       excludedDocumentKeys: excludedIds,
     });
 
@@ -1197,6 +1229,8 @@ async function exportOverviewToNoteTool(service, options = {}, ctx = {}) {
       title: exported.title,
       anchorCount: exported.anchorCount,
       chapterCount: exported.chapterCount,
+      ...(Array.isArray(exported.existingNoteIds) ? { existingNoteIds: exported.existingNoteIds } : {}),
+      ...(typeof exported.updatedExisting === 'boolean' ? { updatedExisting: exported.updatedExisting } : {}),
       note: slimNote(exported.note),
     };
   } finally {

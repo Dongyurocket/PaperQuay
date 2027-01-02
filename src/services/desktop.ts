@@ -6,10 +6,12 @@ import type {
   RagDocumentOutlineTreeResponse,
   RagDocumentOverviewPayload,
   RagLongDocType,
+  RagOverviewChapterCard,
   RagOverviewEstimate,
   RagOverviewExportNoteResult,
   RagOverviewGranularity,
   RagOverviewProgressEvent,
+  RagOverviewSubSectionSummary,
   RagRefreshDocumentStructureResult,
   RagSetLongDocOverrideResult,
   RerankProvider,
@@ -802,6 +804,82 @@ export interface SetRagLongDocOverrideOptions {
   override: boolean | string | null;
 }
 
+export type RagOverviewSynthesisMode =
+  | 'full'
+  | 'executive_only'
+  | 'selected_chapters'
+  | 'repair_corrupted';
+
+export type RagOverviewCompleteness = 'full' | 'executive_only' | 'partial' | 'none';
+
+export type RagOutlineSectionSubRole =
+  | 'cover_copyright'
+  | 'marketing_front'
+  | 'formula_sheet'
+  | 'preface_abstract'
+  | 'toc_echo'
+  | 'exercises'
+  | 'standard_body';
+
+export interface RagOverviewEstimateV2 extends RagOverviewEstimate {
+  topLevelChapterCount?: number;
+  totalSynthesisTasks?: number;
+  leafUnitCount?: number;
+  chapterRollupCount?: number;
+  rollupFromCachedCount?: number;
+  filteredContentCount?: number;
+  filteredNoiseCount?: number;
+  estimatedOutputTokensLow?: number;
+  estimatedOutputTokensHigh?: number;
+}
+
+export interface RagOverviewSubSectionSummaryV2 extends RagOverviewSubSectionSummary {
+  subRole?: RagOutlineSectionSubRole | string;
+  keyEquationsOrTables?: string[];
+  corrupted?: boolean;
+  summaryStatus?: string;
+}
+
+export interface RagOverviewChapterCardV2 extends Omit<RagOverviewChapterCard, 'subSections'> {
+  subRole?: RagOutlineSectionSubRole | string;
+  corrupted?: boolean;
+  subSections?: RagOverviewSubSectionSummaryV2[];
+}
+
+export interface RagDocumentOverviewPayloadV2
+  extends Omit<RagDocumentOverviewPayload, 'structureSource' | 'chapters'> {
+  longDocOverride?: boolean | null;
+  structureSource?: string;
+  activeRequestId?: string | null;
+  completeness?: RagOverviewCompleteness;
+  granularity?: RagOverviewGranularity;
+  corruptedSummaryCount?: number;
+  corruptedNodeIds?: string[];
+  executiveSummaryCorrupted?: boolean;
+  existingOverviewNoteIds?: string[];
+  chapters: RagOverviewChapterCardV2[];
+}
+
+export interface RagOverviewExportNoteResultV2 extends RagOverviewExportNoteResult {
+  existingNoteIds?: string[];
+  corruptedSkippedCount?: number;
+}
+
+export interface RagRefreshDocumentStructureResultV2 extends RagRefreshDocumentStructureResult {
+  previousChapterCount?: number;
+  nextChapterCount?: number;
+  previousStructureSource?: string;
+  nextStructureSource?: string;
+}
+
+export type PauseRagDocumentOverviewOptions =
+  | string
+  | {
+      requestId?: string | null;
+      documentKey?: string | null;
+      sourceType?: string | null;
+    };
+
 export interface EstimateRagDocumentOverviewOptions {
   documentKey: string;
   sourceType?: string | null;
@@ -827,6 +905,8 @@ export interface GenerateRagDocumentOverviewOptions {
   concurrency?: number;
   overviewLowReasoning?: boolean;
   forceRegenerate?: boolean;
+  synthesisMode?: RagOverviewSynthesisMode;
+  targetChapterIds?: string[];
   excludeRoles?: string[];
   excludedDocumentKeys?: string[];
   timeoutMs?: number;
@@ -843,6 +923,8 @@ export interface RefreshRagDocumentStructureOptions {
   expectedSourceSignature?: string;
   expectedStructureFingerprint?: string;
   docType?: RagLongDocType;
+  useAiArbitration?: boolean;
+  llmConfig?: Record<string, unknown> | null;
 }
 
 export interface GetRagDocumentOverviewOptions {
@@ -861,6 +943,10 @@ export interface ExportRagOverviewToNoteOptions {
   folderId?: string | null;
   tags?: string[];
   excludedDocumentKeys?: string[];
+  scope?: 'executive_and_body' | 'all';
+  existingNoteId?: string | null;
+  mode?: 'create' | 'update';
+  skipCorrupted?: boolean;
 }
 
 function stripUndefinedFields<T extends object>(input: T): Record<string, unknown> {
@@ -901,9 +987,9 @@ export async function setRagLongDocOverride(
 
 export async function estimateRagDocumentOverview(
   options: EstimateRagDocumentOverviewOptions,
-): Promise<RagOverviewEstimate> {
+): Promise<RagOverviewEstimateV2> {
   try {
-    return await invoke<RagOverviewEstimate>(
+    return await invoke<RagOverviewEstimateV2>(
       'rag_estimate_document_overview',
       stripUndefinedFields(options),
     );
@@ -914,9 +1000,9 @@ export async function estimateRagDocumentOverview(
 
 export async function generateRagDocumentOverview(
   options: GenerateRagDocumentOverviewOptions,
-): Promise<RagDocumentOverviewPayload> {
+): Promise<RagDocumentOverviewPayloadV2> {
   try {
-    return await invoke<RagDocumentOverviewPayload>(
+    return await invoke<RagDocumentOverviewPayloadV2>(
       'rag_generate_document_overview',
       stripUndefinedFields(options),
     );
@@ -927,9 +1013,9 @@ export async function generateRagDocumentOverview(
 
 export async function refreshRagDocumentStructure(
   options: RefreshRagDocumentStructureOptions,
-): Promise<RagRefreshDocumentStructureResult> {
+): Promise<RagRefreshDocumentStructureResultV2> {
   try {
-    return await invoke<RagRefreshDocumentStructureResult>(
+    return await invoke<RagRefreshDocumentStructureResultV2>(
       'rag_refresh_document_structure',
       stripUndefinedFields(options),
     );
@@ -939,12 +1025,17 @@ export async function refreshRagDocumentStructure(
 }
 
 export async function pauseRagDocumentOverview(
-  requestId: string,
-): Promise<{ paused: boolean; requestId: string }> {
+  request: PauseRagDocumentOverviewOptions,
+): Promise<{ paused: boolean; requestId?: string; documentKey?: string }> {
   try {
-    return await invoke<{ paused: boolean; requestId: string }>('rag_pause_document_overview', {
-      requestId,
-    });
+    const payload =
+      typeof request === 'string'
+        ? { requestId: request }
+        : stripUndefinedFields(request ?? {});
+    return await invoke<{ paused: boolean; requestId?: string; documentKey?: string }>(
+      'rag_pause_document_overview',
+      payload,
+    );
   } catch (error) {
     throw new Error(toErrorMessage(error, '暂停长文档导览生成失败'));
   }
@@ -952,9 +1043,9 @@ export async function pauseRagDocumentOverview(
 
 export async function getRagDocumentOverview(
   options: GetRagDocumentOverviewOptions,
-): Promise<RagDocumentOverviewPayload> {
+): Promise<RagDocumentOverviewPayloadV2> {
   try {
-    return await invoke<RagDocumentOverviewPayload>(
+    return await invoke<RagDocumentOverviewPayloadV2>(
       'rag_get_document_overview',
       stripUndefinedFields(options),
     );
@@ -965,9 +1056,9 @@ export async function getRagDocumentOverview(
 
 export async function exportRagOverviewToNote(
   options: ExportRagOverviewToNoteOptions,
-): Promise<RagOverviewExportNoteResult> {
+): Promise<RagOverviewExportNoteResultV2> {
   try {
-    return await invoke<RagOverviewExportNoteResult>(
+    return await invoke<RagOverviewExportNoteResultV2>(
       'rag_export_overview_to_note',
       stripUndefinedFields(options),
     );

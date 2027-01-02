@@ -7,6 +7,7 @@ const retrieval = require('./rag/retrieval.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 const { createSourceBarrier, blockedSince } = require('./rag/sourceBarrier.cjs');
 const runs = require('./rag/runs.cjs');
+const summaryCache = require('./rag/summaryCache.cjs');
 const { replaceRagDatabaseWithSnapshot } = require('./rag/snapshotReplace.cjs');
 const { createStructureBackfillController, saveNodeSummariesBatchWithBarrier } = require('./rag/structureBackfill.cjs');
 
@@ -134,6 +135,7 @@ function createRagStore(appPaths, options = {}) {
 
   const storeApi = {
     appendAgentRunEvent: (request) => runs.appendAgentRunEvent(db, request),
+    cleanupStaleRunningAgentRuns: (request) => runs.cleanupStaleRunningAgentRuns(db, request),
     clearAgentHistory: () => runs.clearAgentHistory(db),
     close() {
       vectorBackfillClosed = true;
@@ -162,6 +164,8 @@ function createRagStore(appPaths, options = {}) {
     setDocumentLongDocOverride: writeGuarded('setDocumentLongDocOverride'),
     saveNodeSummary: writeGuarded('saveNodeSummary'),
     saveNodeSummariesBatch: (request) => saveNodeSummariesBatchWithBarrier(db, barrier, indexing, request),
+    getCachedNodeSummaries: (request) => barrier.read(request, (scoped) => summaryCache.getCachedNodeSummaries(db, scoped)),
+    upsertNodeSummaryCacheBatch: (request) => barrier.writeDerived(db, request, () => summaryCache.upsertNodeSummaryCacheBatch(db, request)),
     saveDocumentOverview: writeGuarded('saveDocumentOverview'),
     getDocumentStructureMeta: readGuarded('getDocumentStructureMeta'),
     getDocumentOutlineTree: readWithRevision('getDocumentOutlineTree'),

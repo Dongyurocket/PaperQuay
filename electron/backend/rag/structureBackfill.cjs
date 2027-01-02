@@ -1,8 +1,103 @@
 'use strict';
 
-const { toError } = require('../textUtils.cjs');
+const { existsSync } = require('node:fs');
+const path = require('node:path');
+const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
+const { openSqliteWithTimeout } = require('../nodeSqlite.cjs');
+const { cleanString, toError } = require('../textUtils.cjs');
 
 const STRUCTURE_BACKFILL_MAX_RETRIES = 5;
+
+/**
+ * Resolve sibling `library.sqlite` path from an open `rag.sqlite` connection
+ * (or explicit `libraryDatabasePath` option) for ZERO-PDF.js metadata reads.
+ * @param {any} db
+ * @param {string | null | undefined} explicitPath
+ * @returns {string | null}
+ */
+function resolveLibraryDbPathForBackfill(db, explicitPath) {
+  if (typeof explicitPath === 'string' && explicitPath.trim() && explicitPath.trim() !== ':memory:') {
+    return existsSync(explicitPath.trim()) ? explicitPath.trim() : null;
+  }
+  try {
+    const dbList = db?.prepare?.('PRAGMA database_list').all() ?? [];
+    const mainEntry = dbList.find((row) => row?.name === 'main' && typeof row?.file === 'string' && row.file);
+    if (!mainEntry || !mainEntry.file || mainEntry.file === ':memory:') return null;
+    const dir = path.dirname(mainEntry.file);
+    const base = path.basename(mainEntry.file).toLowerCase();
+    const candidates = base === 'rag.db'
+      ? [path.join(dir, 'library.db'), path.join(dir, 'paperquay-library.sqlite')]
+      : [path.join(dir, 'paperquay-library.sqlite'), path.join(dir, 'library.db')];
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) return candidate;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Read bibliographic metadata (`item_type`, `isbn`, `publisher`, `institution`,
+ * `report_number`, `title`) from `library.sqlite` read-only with ZERO PDF.js I/O.
+ * Tolerates minimal test schemas missing optional columns.
+ *
+ * @param {any} db
+ * @param {string} documentKey
+ * @param {string | null | undefined} [libraryDatabasePath]
+ * @returns {{
+ *   itemType?: string;
+ *   isbn?: string;
+ *   publisher?: string;
+ *   institution?: string;
+ *   reportNumber?: string;
+ *   title?: string;
+ * } | null}
+ */
+function readPaperMetadataForBackfill(db, documentKey, libraryDatabasePath = null) {
+  const paperId = canonicalPaperId(documentKey);
+  if (!paperId) return null;
+  const libPath = resolveLibraryDbPathForBackfill(db, libraryDatabasePath);
+  if (!libPath) return null;
+
+  let library = null;
+  try {
+    library = openSqliteWithTimeout(libPath, { readOnly: true });
+    const hasPapers = Boolean(
+      library.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='papers'").get(),
+    );
+    if (!hasPapers) return null;
+    const cols = new Set(
+      library.prepare('PRAGMA table_info(papers)').all().map((row) => String(row.name)),
+    );
+    const selectCols = [];
+    if (cols.has('item_type')) selectCols.push('item_type AS itemType');
+    if (cols.has('isbn')) selectCols.push('isbn');
+    if (cols.has('publisher')) selectCols.push('publisher');
+    if (cols.has('institution')) selectCols.push('institution');
+    if (cols.has('report_number')) selectCols.push('report_number AS reportNumber');
+    if (cols.has('title')) selectCols.push('title');
+    if (selectCols.length === 0) return null;
+
+    const row = library.prepare(`SELECT ${selectCols.join(', ')} FROM papers WHERE id = ?`).get(paperId);
+    if (!row) return null;
+    /** @type {Record<string, string>} */
+    const meta = {};
+    for (const key of ['itemType', 'isbn', 'publisher', 'institution', 'reportNumber', 'title']) {
+      const val = cleanString(row[key]);
+      if (val) meta[key] = val;
+    }
+    return Object.keys(meta).length > 0 ? meta : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      library?.close?.();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
 
 /**
  * Throw a coded PaperQuay source barrier error for blocked/stale `writeDerived` outcomes.
@@ -131,6 +226,7 @@ function createStructureBackfillController({
         cursor: null,
       };
     }
+    /** @type {Record<string, any>} */
     const normalizedOptions = stepOptions && typeof stepOptions === 'object' ? stepOptions : {};
     try {
       const outcome = indexing.stepDocumentStructureBackfill(
@@ -138,6 +234,8 @@ function createStructureBackfillController({
         {
           ...normalizedOptions,
           deferredQueue: state.deferredQueue,
+          readPaperMeta: normalizedOptions.readPaperMeta
+            ?? ((docKey) => readPaperMetadataForBackfill(db, docKey, normalizedOptions.libraryDatabasePath)),
         },
         barrier,
       );
@@ -240,6 +338,8 @@ function saveNodeSummariesBatchWithBarrier(db, barrier, indexing, request) {
 
 module.exports = {
   createStructureBackfillController,
+  readPaperMetadataForBackfill,
+  resolveLibraryDbPathForBackfill,
   saveNodeSummariesBatchWithBarrier,
   throwDerivedBarrierError,
 };

@@ -5,6 +5,7 @@ const retrieval = require('./rag/retrieval.cjs');
 const RAG_WORKER_METHODS = [
   'appendAgentRunEvent',
   'attachChunkVectors',
+  'cleanupStaleRunningAgentRuns',
   'clearAgentHistory',
   'createAgentRun',
   'drainBackgroundFtsRebuild',
@@ -15,6 +16,7 @@ const RAG_WORKER_METHODS = [
   'finishAgentRun',
   'getAgentRun',
   'getAgentRunEvents',
+  'getCachedNodeSummaries',
   'getChunkContext',
   'getDocumentIndexStatus',
   'getDocumentOutlineTree',
@@ -65,6 +67,7 @@ const RAG_WORKER_METHODS = [
   'stepVectorBackfill',
   'structureBackfillStatus',
   'upsertDocumentStructure',
+  'upsertNodeSummaryCacheBatch',
   'vectorBackfillStatus',
 ];
 
@@ -92,6 +95,7 @@ const LONG_RUNNING_METHODS = new Set([
   'snapshotTo',
   'stepStructureBackfill',
   'stepVectorBackfill',
+  'upsertNodeSummaryCacheBatch',
 ]);
 
 const READ_ONLY_METHODS = new Set([
@@ -99,6 +103,7 @@ const READ_ONLY_METHODS = new Set([
   'finalizeRerankRetrieval',
   'getAgentRun',
   'getAgentRunEvents',
+  'getCachedNodeSummaries',
   'getChunkContext',
   'getDocumentIndexStatus',
   'getDocumentOutlineTree',

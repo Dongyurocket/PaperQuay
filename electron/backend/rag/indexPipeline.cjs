@@ -24,6 +24,7 @@ const {
   MINERU_RAG_EXTRACTOR_VERSION,
   buildMineruDocumentText,
   buildMineruHeadings,
+  buildMineruTableBboxes,
   flattenRawMineruJsonToBlocks,
   formatPdfPagesAsDocumentText,
   prepareRagDocument,
@@ -69,6 +70,7 @@ const {
 } = require('../../shared/crossProcessLease.cjs');
 const { createPathPolicy } = require('../pathPolicy.cjs');
 const { createPdfReader } = require('../pdfMetadataCommands.cjs');
+const { extractStructureInputsForDocument } = require('../pdfStructureExtractor.cjs');
 const { createRagStore } = require('../ragStore.cjs');
 const { recordExternalWrite } = require('../externalWriteMarker.cjs');
 const { embedTexts } = require('../openAiTransport.cjs');
@@ -571,6 +573,7 @@ function loadMineruCacheForPaper({ cacheRoot, dataDir, paperId, title, sourceRev
         blocks,
         markdownText,
         mineruHeadings: buildMineruHeadings(blocks),
+        tableBboxes: buildMineruTableBboxes(blocks),
         pageCount: maxPageIndex >= 0 ? maxPageIndex + 1 : null,
         cacheDir: cachePaths.directory,
         sourceFile: path.basename(jsonPath),
@@ -1205,6 +1208,25 @@ async function indexPapersBatch(options) {
           });
         }
 
+        // Decouple lightweight PDF outline & conditional Tier 2 printed TOC extraction from full-text
+        // PDF extraction: even in `mineru-preferred` mode, extract bookmarks/TOC strictly OUTSIDE transactions.
+        let extractedStructure = null;
+        if (!signal?.aborted && (primaryInfo.exists || mineruData)) {
+          try {
+            extractedStructure = await extractStructureInputsForDocument({
+              pdfPath: primaryInfo.exists && primaryInfo.filePath ? primaryInfo.filePath : null,
+              mineruBlocks: mineruData?.blocks ?? null,
+              mineruHeadings: mineruData?.mineruHeadings ?? null,
+              tableBboxes: mineruData?.tableBboxes ?? null,
+              pageCount: mineruData?.pageCount ?? pdfData?.pageCount ?? null,
+              appPaths,
+              signal,
+            });
+          } catch {
+            extractedStructure = null;
+          }
+        }
+
         if (signal?.aborted) {
           closeIntent('cancelled', 'ABORTED', 'Cancelled during content extraction');
           cancelled += 1;
@@ -1303,13 +1325,33 @@ async function indexPapersBatch(options) {
         let paperVectorizedCount = 0;
         /** @type {string[]} */
         const indexedSourceTypes = [];
-        const docPageCount = mineruData?.pageCount ?? pdfData?.pageCount ?? null;
-        const docType = normalizeDocType(paper.itemType);
+        const docPageCount = extractedStructure?.pageCount ?? mineruData?.pageCount ?? pdfData?.pageCount ?? null;
+        const effectivePdfOutline =
+          Array.isArray(pdfData?.pdfOutline) && pdfData.pdfOutline.length > 0
+            ? pdfData.pdfOutline
+            : (Array.isArray(extractedStructure?.pdfOutline) && extractedStructure.pdfOutline.length > 0
+              ? extractedStructure.pdfOutline
+              : undefined);
+        const docType = normalizeDocType(paper.itemType, undefined, {
+          title: paperTitle,
+          isbn: paper.isbn,
+          publisher: paper.publisher,
+          institution: paper.institution,
+          reportNumber: paper.reportNumber,
+          pageCount: docPageCount,
+        });
         const structureInputs = {
-          pdfOutline: pdfData?.pdfOutline,
-          mineruHeadings: mineruData?.mineruHeadings,
+          pdfOutline: effectivePdfOutline,
+          printedToc: extractedStructure?.printedToc ?? undefined,
+          tocPageRanges: extractedStructure?.tocPageRanges?.length ? extractedStructure.tocPageRanges : undefined,
+          mineruHeadings: extractedStructure?.mineruHeadings ?? mineruData?.mineruHeadings,
+          tableBboxes: extractedStructure?.tableBboxes ?? mineruData?.tableBboxes,
           pageCount: docPageCount,
           itemType: paper.itemType,
+          isbn: paper.isbn,
+          publisher: paper.publisher,
+          institution: paper.institution,
+          reportNumber: paper.reportNumber,
           docType,
         };
 

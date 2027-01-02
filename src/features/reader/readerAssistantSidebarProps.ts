@@ -71,6 +71,8 @@ export interface BuildReaderAssistantSidebarInput extends ReaderResearchModeCont
   onRemoveChapterScope?: AssistantSidebarCoreProps['onRemoveChapterScope'];
   onClearChapterScope?: AssistantSidebarCoreProps['onClearChapterScope'];
   lockedSectionInfo?: AssistantSidebarCoreProps['lockedSectionInfo'];
+  documentItemType?: AssistantSidebarCoreProps['documentItemType'];
+  summaryModelPresetId?: AssistantSidebarCoreProps['summaryModelPresetId'];
   overviewSourceRevision?: AssistantSidebarCoreProps['overviewSourceRevision'];
   onOverviewJumpToPage?: AssistantSidebarCoreProps['onOverviewJumpToPage'];
   onOverviewAskAboutChapter?: AssistantSidebarCoreProps['onOverviewAskAboutChapter'];
@@ -127,6 +129,15 @@ export interface BuildReaderAssistantSidebarInput extends ReaderResearchModeCont
 export function buildReaderAssistantSidebarProps(
   input: BuildReaderAssistantSidebarInput,
 ): AssistantSidebarCoreProps {
+  const normalizedDocKey = (input.currentPaperWorkspaceId ?? '')
+    .replace(/^native-library:/, '')
+    .trim();
+  const derivedItemType =
+    input.documentItemType ??
+    (normalizedDocKey
+      ? input.notePaperCandidates?.find((paper) => paper.id === normalizedDocKey)?.itemType ?? null
+      : null);
+
   return {
     activePanel: input.activePanel,
     onActivePanelChange: input.onActivePanelChange,
@@ -188,6 +199,8 @@ export function buildReaderAssistantSidebarProps(
     onRemoveChapterScope: input.onRemoveChapterScope,
     onClearChapterScope: input.onClearChapterScope,
     lockedSectionInfo: input.lockedSectionInfo,
+    documentItemType: derivedItemType,
+    summaryModelPresetId: input.summaryModelPresetId,
     overviewSourceRevision: input.overviewSourceRevision,
     onOverviewJumpToPage: input.onOverviewJumpToPage,
     onOverviewAskAboutChapter: input.onOverviewAskAboutChapter,

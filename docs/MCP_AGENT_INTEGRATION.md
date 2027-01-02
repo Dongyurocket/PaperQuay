@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.17.0。更新日期：2027-01-02。
+> 适用版本：v0.18.0。更新日期：2027-01-02。
 
 PaperQuay 基于**单核心 Operation Catalog**（`electron/core/operations/*` 纯静态 105 项定义 + `electron/core/schemaValidator.cjs` + `electron/core/operationCatalog.cjs` + `electron/core/buildUnifiedCatalog.cjs`）同时提供两套全量外部接口：
 
@@ -344,11 +344,11 @@ get_paper_details({ "paperId": "p1" })
 - [`paperquay-zotero-sync`](../skills/paperquay-zotero-sync/SKILL.md)：预检 Zotero 分类/条目/关联笔记、选择性导入并衔接全文索引
 - [`paperquay-research-workflow`](../skills/paperquay-research-workflow/SKILL.md)：科研路由器（通过 `manifest.yaml` 按阶段路由至 7 份 `references/*.md` 方法包，并覆盖长文档导览生成/导出与对比矩阵工作流）
 
-**桌面端一键同步（写前留 `.bak`）**：在 PaperQuay 桌面端「设置 → Agent 集成」（内部路由键 `'mcp'`）中，可先执行顶部**分层实时健康自检**（`mcp_run_health_probe`：环境/Node、MCP 握手、SQLite/`sqlite-vec` 可达性），并自动巡检已配置的外部 MCP 客户端（Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma）的路径/版本/并行写环境变量漂移，以及本机内置与自定义 Skills 目录（`mcpCustomSkillDirs`，支持手动增删，移除仅解除登记、不删磁盘文件）同步状态。已安装但尚未接入的客户端默认不勾选，写入前支持差异预览并受代次锁与内容指纹强校验保护（`CONFIG_CONFLICT`）；仅在用户主动触发后逐目标原子写入并保留 `.bak` 备份，单目标失败不污损其他客户端，应用绝不静默改写外部配置。
+**桌面端一键同步（外置有界备份 + 硬链接无损原地写入）**：在 PaperQuay 桌面端「设置 → Agent 集成」（内部路由键 `'mcp'`）中，可先执行顶部**分层实时健康自检**（`mcp_run_health_probe`：环境/Node、MCP 握手、SQLite/`sqlite-vec` 可达性），并自动巡检已配置的外部 MCP 客户端（Antigravity、Claude Code、Claude Desktop、Codex、Cursor、Proma、Trae CN、T3 Code）的路径/版本/并行写环境变量漂移（同类多实例宿主支持分组折叠与快捷批量勾选，语义等价路径不触发无意义重写；仅描述版本号滞后归为 `info` 信息级提示），以及本机内置与自定义 Skills 目录（`mcpCustomSkillDirs`，支持手动增删，移除仅解除登记、不删磁盘文件）同步状态。已安装但尚未接入的客户端，以及检出 NTFS 硬链接或 CLI 符号链接/Junction 引用的外部共享主仓（如 `~/.agent-skills-canonical`），均默认**不勾选**并展示拓扑徽标。写入前支持差异预览、全量可写性预检、IPC 白名单与逐级祖先符号链接校验、代次锁与内容指纹强校验保护（`CONFIG_CONFLICT`）；仅在用户主动触发后执行**先写后截断的硬链接无损原地更新**（不打断 NTFS 硬链接 `nlink`，原地回滚同样保硬链接），并将全部 Skills / MCP 备份外置存放于 `<数据目录>/backups/{skills-sync,mcp-config-sync}`（纯 CLI 缺省为 `~/.paperquay/backups/skills-sync`，每目标自动保留最近 5 份），绝不向 Skills 目录或外部工作区撒落 `.bak`/暂存目录，也绝不静默改写外部配置。
 
 ![Agent 集成设置页](./assets/agent-settings.png)
 
-`skills/` 是唯一事实源。命令行同步可运行 `npm run skills:sync`（`scripts/sync-skills.cjs` 递归同步 `SKILL.md`、`manifest.yaml` 与 `references/` 子目录并按整目录 SHA-256 校验，遇软链自动写向真实目录；可用 `--target=<DIR>` 精确指定或加 `--init` 向空标准目录初始化种子 skills），运行 `npm run mcp:doctor` 校验版本、工具数、文档计数、数据目录、Skills 同步状态以及外部客户端 MCP 配置。仓库还通过 `tests/paperquaySkills.test.ts` 与 `tests/skillsContract.test.mjs` 强制校验：所有 Skill 及 `references/*.md`、`manifest.yaml` 中引用的工具、参数、读写分类、Resource URI、Prompt、`cliCommands` 以及全部 `pq` 命令示例均已注册且与 `TOOL_ANNOTATIONS` 和 `OperationCatalog` 严格一致，不泄露仓库相对路径（`docs/*.md`），入口 `SKILL.md` 保持在行数上限内（`<= 120` 行），且递归同步能检测子文件单字节漂移。需要批量更新 Proma 工作区 `description` 时可运行 `node scripts/sync-mcp-config.cjs --proma-all`。
+`skills/` 是唯一事实源。`compareSkillsDirs` 将技能内容一致性（`contentInSync`）与元数据版本号滞后（`metadataOnlyDrift`）解耦：`paperquay-skill.json` 记录整目录 `contentHash`，纯版本号刷新走元数据原地快路径且不触碰 `SKILL.md` / `references/*`。命令行同步可运行 `npm run skills:sync`（`scripts/sync-skills.cjs` 直接复用 `electron/shared/mcpClientDiagnostics.cjs` 引擎，原地保硬链接同步 `SKILL.md`、`manifest.yaml`、`references/` 与 `paperquay-skill.json`，支持 `--target=<DIR>`、`--backup-dir=<DIR>`、`--init` 与 `--check --strict-version`），运行 `npm run mcp:doctor` 校验版本、工具数、文档计数、数据目录、Skills 同步状态以及包括 Proma、Trae CN、T3 Code 在内的外部客户端 MCP 配置。仓库还通过 `tests/paperquaySkills.test.ts` 与 `tests/skillsContract.test.mjs` 强制校验：所有 Skill 及 `references/*.md`、`manifest.yaml` 中引用的工具、参数、读写分类、Resource URI、Prompt、`cliCommands` 以及全部 `pq` 命令示例均已注册且与 `TOOL_ANNOTATIONS` 和 `OperationCatalog` 严格一致，不泄露仓库相对路径（`docs/*.md`），入口 `SKILL.md` 保持在行数上限内（`<= 120` 行），且递归同步能检测子文件单字节漂移。需要批量更新 Proma 工作区 `description` 时可运行 `node scripts/sync-mcp-config.cjs --proma-all`。
 
 Skills 只规定操作顺序和安全边界，参数以 `tools/list` 和本文为准。
 

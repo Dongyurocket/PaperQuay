@@ -81,7 +81,7 @@ function assertUserPolicyEnvPreserved(existingEnv, nextEnv, targetLabel, options
  */
 
 /**
- * @typedef {'antigravity' | 'claude-code' | 'claude-desktop' | 'codex' | 'cursor' | 'proma' | 'workspace' | 'custom'} McpClientType
+ * @typedef {'antigravity' | 'claude-code' | 'claude-desktop' | 'codex' | 'cursor' | 'proma' | 'trae-cn' | 't3-antigravity' | 'workspace' | 'custom'} McpClientType
  */
 
 /**
@@ -117,8 +117,9 @@ function assertUserPolicyEnvPreserved(existingEnv, nextEnv, targetLabel, options
  *   hasRunAsNode: boolean;
  *   hasParallelWrite: boolean;
  *   descriptionStale: boolean;
+ *   metadataOnlyDrift: boolean;
  *   stalePath: boolean;
- *   health: 'healthy' | 'warning' | 'error' | 'not-configured';
+ *   health: 'healthy' | 'info' | 'warning' | 'error' | 'not-configured';
  *   needsSync: boolean;
  *   issues: string[];
  *   warnings: string[];
@@ -148,6 +149,8 @@ function assertUserPolicyEnvPreserved(existingEnv, nextEnv, targetLabel, options
  *   backupPath: string | null;
  *   error: string | null;
  *   syncedSkills?: string[];
+ *   newFilesCreatedInHardlinkedTarget?: string[];
+ *   removedFilesInHardlinkedTarget?: string[];
  * }} AtomicSyncItemResult
  */
 
@@ -917,6 +920,31 @@ function discoverExternalClientConfigPaths({
     },
   );
 
+  const traeUserConfig = platform === 'win32'
+    ? path.join(appDataDir, 'Trae CN', 'User', 'mcp.json')
+    : platform === 'darwin'
+      ? path.join(homeDir, 'Library', 'Application Support', 'Trae CN', 'User', 'mcp.json')
+      : path.join(homeDir, '.config', 'Trae CN', 'User', 'mcp.json');
+
+  candidates.push(
+    {
+      id: 'trae-cn:user',
+      clientType: 'trae-cn',
+      label: 'Trae CN (User)',
+      filePath: traeUserConfig,
+      format: 'mcpServers-json',
+      detectDirs: [path.dirname(traeUserConfig)],
+    },
+    {
+      id: 'trae-cn:home',
+      clientType: 'trae-cn',
+      label: 'Trae CN (CLI)',
+      filePath: path.join(homeDir, '.trae-cn', 'mcp.json'),
+      format: 'mcpServers-json',
+      detectDirs: [path.join(homeDir, '.trae-cn')],
+    },
+  );
+
   // Discover Proma agent workspaces (~/.proma/agent-workspaces/*/mcp.json)
   const promaRoot = path.join(homeDir, '.proma', 'agent-workspaces');
   if (isExistingDir(promaRoot)) {
@@ -938,6 +966,31 @@ function discoverExternalClientConfigPaths({
       }
     } catch {
       // Ignore unreadable Proma workspace directory.
+    }
+  }
+
+  // Discover T3 Code Antigravity provider profiles (~/.t3/userdata/providers/antigravity/*/config/mcp_config.json)
+  const t3AntigravityRoot = path.join(homeDir, '.t3', 'userdata', 'providers', 'antigravity');
+  if (isExistingDir(t3AntigravityRoot)) {
+    try {
+      const entries = fs.readdirSync(t3AntigravityRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .sort((a, b) => compareCodepoint(a.name, b.name));
+      for (const entry of entries) {
+        const profileConfigDir = path.join(t3AntigravityRoot, entry.name, 'config');
+        const profileConfigPath = path.join(profileConfigDir, 'mcp_config.json');
+        const shortHash = entry.name.length > 10 ? entry.name.slice(0, 8) : entry.name;
+        candidates.push({
+          id: `t3-antigravity:${entry.name}`,
+          clientType: 't3-antigravity',
+          label: `T3 Code (${shortHash})`,
+          filePath: profileConfigPath,
+          format: 'mcpServers-json',
+          detectDirs: [profileConfigDir],
+        });
+      }
+    } catch {
+      // Ignore unreadable T3 Code provider directory.
     }
   }
 
@@ -1182,6 +1235,19 @@ function diagnoseMcpClientEntry({
       } else if (expectedToolNamesHash && installedToolNamesHash && installedToolNamesHash !== expectedToolNamesHash) {
         warnings.push('installed bundle toolNamesHash drift');
       }
+      if (manifest.profiles && typeof manifest.profiles === 'object' && !Array.isArray(manifest.profiles)) {
+        const profileInspection = inspectMcpBundleManifest({
+          bundleDir: bundleDir || path.dirname(entryScript),
+          expectedVersion,
+          expectedToolNames,
+          verifyFiles: false,
+        });
+        for (const item of profileInspection.problems) {
+          if (item.includes('profile') && !warnings.includes(item)) {
+            warnings.push(item);
+          }
+        }
+      }
       if (schemaVersion === 2 && bundleDir) {
         const integrityProblems = verifyInstalledMcpBundle({ bundleDir });
         if (integrityProblems.length > 0) {
@@ -1195,14 +1261,25 @@ function diagnoseMcpClientEntry({
   }
 
   let descriptionStale = false;
+  let descriptionVersionOnlyDrift = false;
   if (typeof entry.description === 'string') {
-    const hasVersion = !expectedVersion || entry.description.includes(expectedVersion);
-    const hasToolCount = typeof expectedToolCount !== 'number' || entry.description.includes(String(expectedToolCount));
+    const versionMatch = entry.description.match(/\bPaperQuay\s+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
+    const toolCountMatch = entry.description.match(/(?:（|\()(\d+)\s*(?:工具|tools)(?:）|\))/i);
+    const hasVersion = !expectedVersion || (versionMatch !== null && versionMatch[1] === expectedVersion);
+    const hasToolCount = typeof expectedToolCount !== 'number'
+      || (toolCountMatch !== null && Number(toolCountMatch[1]) === expectedToolCount);
     if (!hasVersion || !hasToolCount) {
       descriptionStale = true;
-      warnings.push(
-        `description stale (expected ${expectedVersion} / ${expectedToolCount} tools; run npm run mcp:sync-config)`,
-      );
+      if (!hasToolCount) {
+        warnings.push(
+          `description tool count stale (expected ${expectedVersion || '?'} / ${expectedToolCount} tools; sync client config to refresh)`,
+        );
+      } else {
+        descriptionVersionOnlyDrift = true;
+        notes.push(
+          `description version lags behind v${expectedVersion} (sync client config when convenient to refresh)`,
+        );
+      }
     }
   }
 
@@ -1216,11 +1293,20 @@ function diagnoseMcpClientEntry({
     }
   }
 
+  const metadataOnlyDrift = Boolean(
+    descriptionVersionOnlyDrift
+    && !hasHardFailure
+    && issues.length === 0
+    && warnings.length === 0,
+  );
+  /** @type {'healthy' | 'info' | 'warning' | 'error'} */
   const health = hasHardFailure || issues.length > 0
     ? 'error'
     : warnings.length > 0
       ? 'warning'
-      : 'healthy';
+      : metadataOnlyDrift
+        ? 'info'
+        : 'healthy';
   /** @type {'healthy' | 'needs-sync' | 'error'} */
   const status = health === 'error' ? 'error' : health === 'warning' ? 'needs-sync' : 'healthy';
 
@@ -1246,9 +1332,10 @@ function diagnoseMcpClientEntry({
     hasRunAsNode,
     hasParallelWrite,
     descriptionStale,
+    metadataOnlyDrift,
     stalePath,
     health,
-    needsSync: health !== 'healthy',
+    needsSync: health === 'error' || health === 'warning',
     issues,
     warnings,
     notes,
@@ -1322,6 +1409,7 @@ function detectExternalMcpClients(options = {}) {
           hasRunAsNode: false,
           hasParallelWrite: false,
           descriptionStale: false,
+          metadataOnlyDrift: false,
           stalePath: false,
           health: 'not-configured',
           needsSync: false,
@@ -2132,8 +2220,10 @@ function compareSkillsDirs({ sourceDir, targetDir, version }) {
   }
 
   const orphaned = targetNames.filter((name) => !sourceNames.includes(name));
-  const inSync = missing.length === 0 && changed.length === 0 && orphaned.length === 0;
-  const strictInSync = inSync && missingMeta.length === 0 && staleMeta.length === 0;
+  const contentInSync = missing.length === 0 && changed.length === 0 && orphaned.length === 0;
+  const inSync = contentInSync;
+  const metadataOnlyDrift = contentInSync && (staleMeta.length > 0 || missingMeta.length > 0);
+  const strictInSync = contentInSync && missingMeta.length === 0 && staleMeta.length === 0;
   return {
     sourceNames,
     targetNames,
@@ -2143,6 +2233,8 @@ function compareSkillsDirs({ sourceDir, targetDir, version }) {
     staleMeta,
     orphaned,
     inSync,
+    contentInSync,
+    metadataOnlyDrift,
     strictInSync,
   };
 }
@@ -2182,13 +2274,19 @@ function safeRealpath(dirPath) {
 
 /**
  * Detect local non-symlink directories that host or can host `paperquay-*` skills.
- * @param {{ homeDir?: string; env?: Record<string, string | undefined>; repoRoot?: string }} [options]
+ * @param {{
+ *   homeDir?: string;
+ *   env?: Record<string, string | undefined>;
+ *   repoRoot?: string;
+ *   includeEmpty?: boolean;
+ * }} [options]
  * @returns {string[]}
  */
 function detectLocalSkillTargets({
   homeDir = os.homedir(),
   env = process.env,
   repoRoot = '',
+  includeEmpty = false,
 } = {}) {
   const fromEnv = typeof env?.PAPERQUAY_SKILLS_DIR === 'string' && env.PAPERQUAY_SKILLS_DIR.trim()
     ? path.resolve(env.PAPERQUAY_SKILLS_DIR.trim())
@@ -2217,8 +2315,8 @@ function detectLocalSkillTargets({
       entries = [];
     }
 
-    if (!isExplicit && entries.length === 0) continue;
-    if (!isExplicit && entries.every((entry) => entry.isSymbolicLink())) continue;
+    if (!isExplicit && !includeEmpty && entries.length === 0) continue;
+    if (!isExplicit && entries.length > 0 && entries.every((entry) => entry.isSymbolicLink())) continue;
 
     const real = safeRealpath(candidate);
     if (seen.has(real)) continue;
@@ -2227,6 +2325,158 @@ function detectLocalSkillTargets({
   }
 
   return resolved;
+}
+
+/**
+ * Inspect hardlink counts inside `targetDir`'s `paperquay-*` skills and detect
+ * standard CLI skills directories holding symlinks/junctions pointing into `targetDir`.
+ * @param {string} targetDir
+ * @param {{
+ *   homeDir?: string;
+ *   cliSkillRoots?: readonly string[];
+ *   platform?: NodeJS.Platform;
+ * }} [options]
+ * @returns {{
+ *   maxHardlinkCount: number;
+ *   hasHardlinks: boolean;
+ *   referencedByLinks: string[];
+ *   managementKind: 'canonical-shared' | 'standalone';
+ * }}
+ */
+function inspectSkillsTargetTopology(targetDir, options = {}) {
+  const platform = options.platform || process.platform;
+  const homeDir = options.homeDir || os.homedir();
+  const resolvedTarget = path.resolve(targetDir);
+  const canonicalTarget = safeRealpath(resolvedTarget);
+  const comparableTarget = normalizeComparablePath(canonicalTarget, platform);
+
+  let maxHardlinkCount = 0;
+
+  const inspectFileNlink = (/** @type {string} */ filePath) => {
+    try {
+      const stat = fs.lstatSync(filePath);
+      if (stat.isFile()) {
+        const nlink = typeof stat.nlink === 'number' && Number.isFinite(stat.nlink) ? stat.nlink : 1;
+        if (nlink > maxHardlinkCount) maxHardlinkCount = nlink;
+      }
+    } catch {
+      // Ignore unreadable files during read-only topology inspection.
+    }
+  };
+
+  const walkSkillFiles = (/** @type {string} */ dir) => {
+    let entries = /** @type {fs.Dirent[]} */ ([]);
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkSkillFiles(full);
+      } else if (entry.isFile()) {
+        inspectFileNlink(full);
+      }
+    }
+  };
+
+  if (isExistingDir(resolvedTarget)) {
+    let topEntries = /** @type {fs.Dirent[]} */ ([]);
+    try {
+      topEntries = fs.readdirSync(resolvedTarget, { withFileTypes: true });
+    } catch {
+      topEntries = [];
+    }
+    for (const entry of topEntries) {
+      if (!entry.name.startsWith(SKILL_PREFIX) || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      walkSkillFiles(path.join(resolvedTarget, entry.name));
+    }
+  }
+
+  const cliRoots = Array.isArray(options.cliSkillRoots)
+    ? options.cliSkillRoots
+    : [
+      path.join(homeDir, '.codex', 'skills'),
+      path.join(homeDir, '.trae-cn', 'skills'),
+      path.join(homeDir, '.dsh', 'skills'),
+      path.join(homeDir, '.claude', 'skills'),
+      path.join(homeDir, '.agents', 'skills'),
+    ];
+
+  const isInsideTarget = (/** @type {string} */ candidateRealPath) => {
+    const comparable = normalizeComparablePath(candidateRealPath, platform);
+    if (comparable === comparableTarget) return true;
+    const rel = path.relative(comparableTarget, comparable);
+    return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+
+  /** @type {string[]} */
+  const referencedByLinks = [];
+  const seenLinkRoots = new Set();
+
+  for (const cliRoot of cliRoots) {
+    if (!cliRoot) continue;
+    const resolvedCliRoot = path.resolve(cliRoot);
+    if (normalizeComparablePath(resolvedCliRoot, platform) === comparableTarget) continue;
+    try {
+      const rootLstat = fs.lstatSync(resolvedCliRoot);
+      if (rootLstat.isSymbolicLink()) {
+        const realCliRoot = safeRealpath(resolvedCliRoot);
+        if (isInsideTarget(realCliRoot)) {
+          const key = normalizeComparablePath(resolvedCliRoot, platform);
+          if (!seenLinkRoots.has(key)) {
+            seenLinkRoots.add(key);
+            referencedByLinks.push(resolvedCliRoot);
+          }
+        }
+        continue;
+      }
+      if (!rootLstat.isDirectory()) continue;
+      const entries = fs.readdirSync(resolvedCliRoot, { withFileTypes: true });
+      let pointsIntoTarget = false;
+      for (const entry of entries) {
+        if (!entry.name.startsWith(SKILL_PREFIX)) continue;
+        const entryPath = path.join(resolvedCliRoot, entry.name);
+        try {
+          if (!fs.lstatSync(entryPath).isSymbolicLink()) continue;
+          const realEntry = safeRealpath(entryPath);
+          if (isInsideTarget(realEntry)) {
+            pointsIntoTarget = true;
+            break;
+          }
+        } catch {
+          // Ignore broken links.
+        }
+      }
+      if (pointsIntoTarget) {
+        const key = normalizeComparablePath(resolvedCliRoot, platform);
+        if (!seenLinkRoots.has(key)) {
+          seenLinkRoots.add(key);
+          referencedByLinks.push(resolvedCliRoot);
+        }
+      }
+    } catch {
+      // Ignore missing or unreadable CLI roots.
+    }
+  }
+
+  referencedByLinks.sort(compareCodepoint);
+  const hasHardlinks = maxHardlinkCount > 1;
+  const baseName = path.basename(resolvedTarget).toLowerCase();
+  const isCanonicalNamed = baseName === '.agent-skills-canonical' || baseName.includes('agent-skills-canonical');
+  /** @type {'canonical-shared' | 'standalone'} */
+  const managementKind = (isCanonicalNamed || hasHardlinks || referencedByLinks.length > 0)
+    ? 'canonical-shared'
+    : 'standalone';
+
+  return {
+    maxHardlinkCount,
+    hasHardlinks,
+    referencedByLinks,
+    managementKind,
+  };
 }
 
 /**
@@ -2239,6 +2489,8 @@ function detectLocalSkillTargets({
  *   env?: Record<string, string | undefined>;
  *   repoRoot?: string;
  *   version: string;
+ *   cliSkillRoots?: readonly string[];
+ *   platform?: NodeJS.Platform;
  * }} options
  */
 function inspectSkillsSyncStatus({
@@ -2249,6 +2501,8 @@ function inspectSkillsSyncStatus({
   env = process.env,
   repoRoot = '',
   version,
+  cliSkillRoots = undefined,
+  platform = process.platform,
 }) {
   const sourceExists = Boolean(sourceDir && isExistingDir(sourceDir));
   const sourceSkillNames = sourceExists ? listSkillNames(sourceDir) : [];
@@ -2257,7 +2511,7 @@ function inspectSkillsSyncStatus({
       .filter((dir) => typeof dir === 'string' && dir.trim().length > 0)
       .map((dir) => dir.trim())
     : [];
-  const pathKey = (/** @type {string} */ dir) => process.platform === 'win32'
+  const pathKey = (/** @type {string} */ dir) => platform === 'win32'
     ? path.resolve(dir).toLowerCase() : path.resolve(dir);
   const customKeys = new Set(normalizedExtraTargetDirs.map(pathKey));
   const mergedTargets = [...(Array.isArray(targetDirs)
@@ -2266,12 +2520,15 @@ function inspectSkillsSyncStatus({
 
   const inspectedTargets = targets.map((targetDir) => {
     const exists = isExistingDir(targetDir);
+    const topology = inspectSkillsTargetTopology(targetDir, { homeDir, cliSkillRoots, platform });
     if (!exists || !sourceExists) {
       return {
         targetDir,
         source: customKeys.has(pathKey(targetDir)) ? 'custom' : 'auto',
         exists,
         inSync: false,
+        contentInSync: false,
+        metadataOnlyDrift: false,
         strictInSync: false,
         missing: sourceSkillNames,
         changed: /** @type {string[]} */ ([]),
@@ -2279,6 +2536,7 @@ function inspectSkillsSyncStatus({
         staleMeta: /** @type {string[]} */ ([]),
         orphaned: /** @type {string[]} */ ([]),
         needsSync: sourceExists && sourceSkillNames.length > 0,
+        ...topology,
       };
     }
     const diff = compareSkillsDirs({ sourceDir, targetDir, version });
@@ -2287,13 +2545,16 @@ function inspectSkillsSyncStatus({
       source: customKeys.has(pathKey(targetDir)) ? 'custom' : 'auto',
       exists: true,
       inSync: diff.inSync,
+      contentInSync: diff.contentInSync,
+      metadataOnlyDrift: diff.metadataOnlyDrift,
       strictInSync: diff.strictInSync,
       missing: diff.missing,
       changed: diff.changed,
       missingMeta: diff.missingMeta,
       staleMeta: diff.staleMeta,
       orphaned: diff.orphaned,
-      needsSync: !diff.strictInSync,
+      needsSync: !diff.contentInSync,
+      ...topology,
     };
   });
 
@@ -2366,7 +2627,9 @@ function assertSafeSyncTargetPath(rawTargetPath, options = {}) {
   }
 
   // Validate parent directory exists and is not a symlink.
-  const parentDir = expectKind === 'dir' && targetLstat ? resolvedPath : path.dirname(resolvedPath);
+  // Always inspect `path.dirname(resolvedPath)` even when `resolvedPath` is an existing directory
+  // so symlinked parent directories cannot escape validation.
+  const parentDir = path.dirname(resolvedPath);
   /** @type {fs.Stats | null} */
   let parentLstat = null;
   try {
@@ -2390,6 +2653,29 @@ function assertSafeSyncTargetPath(rawTargetPath, options = {}) {
     }
   }
 
+  // Walk ALL existing ancestors from filesystem/drive root down to resolvedPath
+  // so intermediate symlink escapes are blocked even for existing dirs or custom-drive allowedRoots.
+  const fsRoot = path.parse(resolvedPath).root;
+  const relFromFsRoot = path.relative(fsRoot, resolvedPath);
+  if (relFromFsRoot && !relFromFsRoot.startsWith('..')) {
+    const segments = relFromFsRoot.split(path.sep).filter(Boolean);
+    let cursor = fsRoot;
+    for (const segment of segments) {
+      cursor = path.join(cursor, segment);
+      if (process.platform === 'darwin' && (cursor === '/var' || cursor === '/tmp' || cursor === '/etc')) {
+        continue;
+      }
+      try {
+        if (fs.lstatSync(cursor).isSymbolicLink()) {
+          throw new Error(`SYMLINK_TARGET_FORBIDDEN: symbolic link segment detected at ${cursor}`);
+        }
+      } catch (error) {
+        if (/** @type {NodeJS.ErrnoException} */ (error)?.code === 'ENOENT') break;
+        throw error;
+      }
+    }
+  }
+
   // Check allowedRoots containment using realpath (prevents .. traversal and symlink escapes).
   if (Array.isArray(options.allowedRoots) && options.allowedRoots.length > 0) {
     let existingAncestor = resolvedPath;
@@ -2398,39 +2684,19 @@ function assertSafeSyncTargetPath(rawTargetPath, options = {}) {
       if (next === existingAncestor) break;
       existingAncestor = next;
     }
-    // Check intermediate segments from root to existingAncestor inside allowed roots for symlinks.
     const realAncestor = safeRealpathSync(existingAncestor);
     const relativeTail = path.relative(existingAncestor, resolvedPath);
-    const canonicalTarget = path.resolve(realAncestor, relativeTail);
+    const canonicalTarget = normalizeComparablePath(path.resolve(realAncestor, relativeTail));
 
     const matchedRoot = options.allowedRoots.find((allowedRoot) => {
       if (!allowedRoot || !fs.existsSync(allowedRoot)) return false;
-      const realRoot = safeRealpathSync(allowedRoot);
+      const realRoot = normalizeComparablePath(safeRealpathSync(allowedRoot));
       const rel = path.relative(realRoot, canonicalTarget);
       return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
     });
 
     if (!matchedRoot) {
       throw new Error(`PATH_OUTSIDE_ALLOWED_ROOT: ${resolvedPath} escapes allowed sync roots`);
-    }
-
-    // Also inspect every path segment between matchedRoot and existingAncestor for symlinks.
-    const realRoot = safeRealpathSync(matchedRoot);
-    const relFromRoot = path.relative(realRoot, resolvedPath);
-    if (relFromRoot && !relFromRoot.startsWith('..')) {
-      const segments = relFromRoot.split(path.sep).filter(Boolean);
-      let cursor = realRoot;
-      for (const segment of segments) {
-        cursor = path.join(cursor, segment);
-        try {
-          if (fs.lstatSync(cursor).isSymbolicLink()) {
-            throw new Error(`SYMLINK_TARGET_FORBIDDEN: symbolic link segment detected at ${cursor}`);
-          }
-        } catch (error) {
-          if (/** @type {NodeJS.ErrnoException} */ (error)?.code === 'ENOENT') break;
-          throw error;
-        }
-      }
     }
   }
 
@@ -2467,18 +2733,161 @@ function formatBackupStamp(now = new Date()) {
     .replace(/[:.]/g, '-');
 }
 
+const DEFAULT_MAX_BACKUPS_PER_TARGET = 5;
+const WINDOWS_INPLACE_RETRY_DELAYS_MS = Object.freeze([40, 100, 250, 500]);
+const RETRYABLE_WIN_INPLACE_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
+/**
+ * Bounded synchronous backoff without busy-spinning CPU, matching
+ * `electron/cli/setupShim.cjs` for transient Windows file locks.
+ * @param {number} ms
+ */
+function sleepSync(ms) {
+  const safeMs = Math.max(0, Math.trunc(Number(ms) || 0));
+  if (safeMs <= 0) return;
+  try {
+    const view = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(view, 0, 0, safeMs);
+  } catch {
+    const end = Date.now() + safeMs;
+    while (Date.now() < end) {
+      // Fallback only if SharedArrayBuffer is unavailable.
+    }
+  }
+}
+
+/**
+ * Default external backup root for CLI skills sync (`~/.paperquay/backups/skills-sync`).
+ * @param {{ homeDir?: string }} [options]
+ * @returns {string}
+ */
+function resolveDefaultSkillsBackupRootDir({ homeDir = os.homedir() } = {}) {
+  return path.join(homeDir, '.paperquay', 'backups', 'skills-sync');
+}
+
+/**
+ * Build deterministic `<targetSlug>-<sha256(targetPath).slice(0,8)>` bucket name.
+ * @param {string} targetPath
+ * @returns {string}
+ */
+function buildBackupTargetBucketName(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const rawBase = path.basename(resolved) || 'target';
+  const slug = rawBase
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32) || 'target';
+  const hash = crypto
+    .createHash('sha256')
+    .update(normalizeComparablePath(resolved), 'utf8')
+    .digest('hex')
+    .slice(0, 8);
+  return `${slug}-${hash}`;
+}
+
+/**
+ * Parse a backup stamp & optional collision counter suffix for deterministic ordering.
+ * @param {string} name
+ * @param {string} [prefix]
+ * @returns {{ stamp: string; attempt: number }}
+ */
+function parseBackupOrderKey(name, prefix = '') {
+  const tail = prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name;
+  const match = tail.match(/^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)(?:-(\d+))?$/);
+  if (match) {
+    return {
+      stamp: match[1],
+      attempt: match[2] ? Number.parseInt(match[2], 10) : 0,
+    };
+  }
+  return { stamp: tail, attempt: 0 };
+}
+
+/**
+ * Prune oldest backup entries in `containerDir` matching `matcher`, keeping at most `maxBackupsPerTarget`.
+ * @param {string} containerDir
+ * @param {{
+ *   prefix?: string;
+ *   kind: 'file' | 'dir';
+ *   maxBackupsPerTarget?: number;
+ * }} options
+ * @returns {string[]}
+ */
+function pruneBoundedBackups(containerDir, { prefix = '', kind, maxBackupsPerTarget = DEFAULT_MAX_BACKUPS_PER_TARGET }) {
+  const limit = Number.isFinite(maxBackupsPerTarget) ? Math.trunc(Number(maxBackupsPerTarget)) : DEFAULT_MAX_BACKUPS_PER_TARGET;
+  if (limit <= 0 || !isExistingDir(containerDir)) return [];
+  let entries = /** @type {fs.Dirent[]} */ ([]);
+  try {
+    entries = fs.readdirSync(containerDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const matching = entries
+    .filter((entry) => {
+      if (entry.isSymbolicLink()) return false;
+      if (kind === 'file' && !entry.isFile()) return false;
+      if (kind === 'dir' && !entry.isDirectory()) return false;
+      return prefix ? entry.name.startsWith(prefix) : true;
+    })
+    .map((entry) => {
+      const fullPath = path.join(containerDir, entry.name);
+      const order = parseBackupOrderKey(entry.name, prefix);
+      let mtimeMs = 0;
+      try { mtimeMs = fs.lstatSync(fullPath).mtimeMs; } catch {}
+      return { name: entry.name, fullPath, order, mtimeMs };
+    })
+    .sort((a, b) => {
+      if (a.order.stamp !== b.order.stamp) return compareCodepoint(b.order.stamp, a.order.stamp);
+      if (a.order.attempt !== b.order.attempt) return b.order.attempt - a.order.attempt;
+      if (a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
+      return compareCodepoint(b.name, a.name);
+    });
+
+  /** @type {string[]} */
+  const pruned = [];
+  for (const stale of matching.slice(limit)) {
+    try {
+      fs.rmSync(stale.fullPath, { recursive: kind === 'dir', force: true });
+      pruned.push(stale.fullPath);
+    } catch {
+      // Best-effort retention cleanup.
+    }
+  }
+  return pruned;
+}
+
 /**
  * Create a unique timestamped `.bak` copy of an existing file and verify that
  * the backup is readable and byte-identical before returning.
+ * When `backupRootDir` is provided, stores backups externally under
+ * `<backupRootDir>/<targetSlug>-<hash8>/`. When omitted, preserves same-directory
+ * backup behavior while enforcing bounded `maxBackupsPerTarget` retention.
  *
  * @param {string} targetPath
- * @param {{ now?: Date | number | string }} [options]
+ * @param {{
+ *   now?: Date | number | string;
+ *   backupRootDir?: string;
+ *   maxBackupsPerTarget?: number;
+ * }} [options]
  * @returns {{ backupPath: string; originalBytes: Buffer }}
  */
 function createVerifiedFileBackup(targetPath, options = {}) {
   const originalBytes = fs.readFileSync(targetPath);
   const stamp = formatBackupStamp(options.now);
-  const baseBackup = `${targetPath}.bak-${stamp}`;
+  const maxBackupsPerTarget = options.maxBackupsPerTarget ?? DEFAULT_MAX_BACKUPS_PER_TARGET;
+  const externalRoot = typeof options.backupRootDir === 'string' && options.backupRootDir.trim()
+    ? path.resolve(options.backupRootDir.trim())
+    : '';
+  const targetBaseName = path.basename(targetPath);
+  const backupPrefix = `${targetBaseName}.bak-`;
+  const backupDir = externalRoot
+    ? path.join(externalRoot, buildBackupTargetBucketName(targetPath))
+    : path.dirname(targetPath);
+
+  if (externalRoot) {
+    fs.mkdirSync(backupDir, { recursive: true });
+  }
+  const baseBackup = path.join(backupDir, `${backupPrefix}${stamp}`);
 
   let backupPath = '';
   for (let attempt = 0; attempt < 1000; attempt += 1) {
@@ -2514,6 +2923,12 @@ function createVerifiedFileBackup(targetPath, options = {}) {
     try { fs.rmSync(backupPath, { force: true }); } catch {}
     throw new Error(`BACKUP_VERIFICATION_FAILED: backup for ${targetPath} could not be verified: ${error instanceof Error ? error.message : String(error)}`);
   }
+
+  pruneBoundedBackups(backupDir, {
+    prefix: backupPrefix,
+    kind: 'file',
+    maxBackupsPerTarget,
+  });
 
   return { backupPath, originalBytes };
 }
@@ -2703,6 +3118,99 @@ function resolveTargetEnv(baseEnv, allowParallelWrite, existingEnv = {}, options
 }
 
 /**
+ * Normalize an MCP command/arg string for semantic path comparison so `/` vs `\`
+ * or Windows drive/directory case differences do not trigger spurious rewrites.
+ * @param {string} value
+ * @param {{ platform?: NodeJS.Platform; isCommand?: boolean }} [options]
+ * @returns {string}
+ */
+function normalizeSemanticMcpToken(value, { platform = process.platform, isCommand = false } = {}) {
+  const str = String(value ?? '');
+  if (!str) return '';
+  const isSwitch = /^\/[A-Za-z0-9?]$/.test(str) || str.startsWith('-');
+  const looksLikePath = !isSwitch && (
+    path.isAbsolute(str)
+    || /^[A-Za-z]:[\\/]/.test(str)
+    || str.includes('\\')
+    || str.includes('/')
+  );
+  if (looksLikePath) {
+    if (platform === 'win32' && /^[A-Za-z]:[\\/]/.test(str)) {
+      return path.win32.normalize(str).replace(/[\\/]+$/, '').toLowerCase();
+    }
+    return normalizeComparablePath(str, platform);
+  }
+  if (isCommand && platform === 'win32') {
+    return str.toLowerCase();
+  }
+  return str;
+}
+
+/**
+ * Compare two MCP client entries semantically (command, args, env, optional
+ * Proma metadata fields) using normalized path comparison.
+ * @param {{
+ *   command: string;
+ *   args: string[];
+ *   env: Record<string, string>;
+ *   description?: string | null;
+ *   type?: string;
+ *   enabled?: boolean;
+ * }} prev
+ * @param {{
+ *   command: string;
+ *   args: string[];
+ *   env: Record<string, string>;
+ *   description?: string | null;
+ *   type?: string;
+ *   enabled?: boolean;
+ * }} next
+ * @param {{ platform?: NodeJS.Platform; checkPromaFields?: boolean; checkDescription?: boolean }} [options]
+ * @returns {boolean}
+ */
+function areMcpConfigEntriesSemanticallyEqual(prev, next, {
+  platform = process.platform,
+  checkPromaFields = false,
+  checkDescription = false,
+} = {}) {
+  if (
+    normalizeSemanticMcpToken(prev.command, { platform, isCommand: true })
+    !== normalizeSemanticMcpToken(next.command, { platform, isCommand: true })
+  ) {
+    return false;
+  }
+  if (prev.args.length !== next.args.length) return false;
+  for (let i = 0; i < prev.args.length; i += 1) {
+    if (
+      normalizeSemanticMcpToken(prev.args[i], { platform })
+      !== normalizeSemanticMcpToken(next.args[i], { platform })
+    ) {
+      return false;
+    }
+  }
+  const prevEnvKeys = Object.keys(prev.env || {}).sort(compareCodepoint);
+  const nextEnvKeys = Object.keys(next.env || {}).sort(compareCodepoint);
+  if (prevEnvKeys.length !== nextEnvKeys.length) return false;
+  for (let i = 0; i < prevEnvKeys.length; i += 1) {
+    const key = prevEnvKeys[i];
+    if (key !== nextEnvKeys[i]) return false;
+    if (
+      normalizeSemanticMcpToken(prev.env[key], { platform })
+      !== normalizeSemanticMcpToken(next.env[key], { platform })
+    ) {
+      return false;
+    }
+  }
+  if (checkPromaFields) {
+    if (prev.type !== next.type || prev.enabled !== next.enabled) return false;
+  }
+  if (checkDescription && (prev.description ?? null) !== (next.description ?? null)) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Shared pure calculation engine used by both `previewMcpClientSyncAtomic` and
  * `syncMcpClientConfigsAtomic`. Validates the target path, reads existing file
  * state, computes exact before/after snippets, full next file content, action,
@@ -2726,6 +3234,7 @@ function resolveTargetEnv(baseEnv, allowParallelWrite, existingEnv = {}, options
  *   allowedRoots?: readonly string[];
  *   createMissing?: boolean;
  *   descriptionOnly?: boolean;
+ *   platform?: NodeJS.Platform;
  * }} options
  */
 function computeMcpClientConfigMutation({
@@ -2738,6 +3247,7 @@ function computeMcpClientConfigMutation({
   allowedRoots = undefined,
   createMissing = false,
   descriptionOnly = false,
+  platform = process.platform,
 }) {
   const rawPath = targetItem?.configPath || '';
   const label = targetItem?.label || rawPath;
@@ -2762,6 +3272,7 @@ function computeMcpClientConfigMutation({
   let beforeSnippet = '';
   let afterSnippet = '';
   let hadPaperQuayEntry = false;
+  let semanticallyEquivalent = false;
   /** @type {McpConfigFormat} */
   let resolvedFormat = isToml ? 'codex-toml' : (targetItem?.format || 'mcpServers-json');
 
@@ -2790,8 +3301,21 @@ function computeMcpClientConfigMutation({
       args: [...desiredConfig.args],
       env: nextEnv,
     };
-    nextContent = updateCodexTomlPaperQuaySection(existingRaw, nextEntry, parsed);
-    afterSnippet = inspectCodexToml(nextContent).snippet;
+    if (parsedExisting) {
+      semanticallyEquivalent = areMcpConfigEntriesSemanticallyEqual(
+        {
+          command: parsedExisting.command,
+          args: parsedExisting.args,
+          env: existingEnv,
+        },
+        nextEntry,
+        { platform },
+      );
+    }
+    nextContent = semanticallyEquivalent
+      ? existingRaw
+      : updateCodexTomlPaperQuaySection(existingRaw, nextEntry, parsed);
+    afterSnippet = semanticallyEquivalent ? beforeSnippet : inspectCodexToml(nextContent).snippet;
   } else {
     /** @type {Record<string, any>} */
     let doc = {};
@@ -2824,6 +3348,7 @@ function computeMcpClientConfigMutation({
           ...prev,
           ...(description ? { description } : {}),
         };
+        semanticallyEquivalent = (prev.description ?? null) === (doc.servers.paperquay.description ?? null);
       } else {
         const existingEnv = normalizeEnvRecord(prev.env);
         const nextEnv = resolveTargetEnv(
@@ -2851,9 +3376,32 @@ function computeMcpClientConfigMutation({
         if (description) {
           updatedEntry.description = description;
         }
+        if (hasPrev) {
+          semanticallyEquivalent = areMcpConfigEntriesSemanticallyEqual(
+            {
+              command: typeof prev.command === 'string' ? prev.command : '',
+              args: Array.isArray(prev.args) ? prev.args.map(String) : [],
+              env: existingEnv,
+              description: typeof prev.description === 'string' ? prev.description : null,
+              type: typeof prev.type === 'string' ? prev.type : undefined,
+              enabled: typeof prev.enabled === 'boolean' ? prev.enabled : undefined,
+            },
+            {
+              command: updatedEntry.command,
+              args: updatedEntry.args,
+              env: nextEnv,
+              description: typeof updatedEntry.description === 'string' ? updatedEntry.description : null,
+              type: updatedEntry.type,
+              enabled: updatedEntry.enabled,
+            },
+            { platform, checkPromaFields: true, checkDescription: Boolean(description || typeof prev.description === 'string') },
+          );
+        }
         doc.servers.paperquay = updatedEntry;
       }
-      afterSnippet = JSON.stringify({ servers: { paperquay: doc.servers.paperquay } }, null, 2);
+      afterSnippet = semanticallyEquivalent
+        ? beforeSnippet
+        : JSON.stringify({ servers: { paperquay: doc.servers.paperquay } }, null, 2);
     } else {
       if (!doc.mcpServers || typeof doc.mcpServers !== 'object' || Array.isArray(doc.mcpServers)) {
         doc.mcpServers = {};
@@ -2887,17 +3435,36 @@ function computeMcpClientConfigMutation({
       if (typeof prev.description === 'string' && description) {
         updatedEntry.description = description;
       }
+      if (hasPrev) {
+        semanticallyEquivalent = areMcpConfigEntriesSemanticallyEqual(
+          {
+            command: typeof prev.command === 'string' ? prev.command : '',
+            args: Array.isArray(prev.args) ? prev.args.map(String) : [],
+            env: existingEnv,
+            description: typeof prev.description === 'string' ? prev.description : null,
+          },
+          {
+            command: updatedEntry.command,
+            args: updatedEntry.args,
+            env: nextEnv,
+            description: typeof updatedEntry.description === 'string' ? updatedEntry.description : null,
+          },
+          { platform, checkDescription: typeof prev.description === 'string' },
+        );
+      }
       doc.mcpServers.paperquay = updatedEntry;
-      afterSnippet = JSON.stringify({ mcpServers: { paperquay: doc.mcpServers.paperquay } }, null, 2);
+      afterSnippet = semanticallyEquivalent
+        ? beforeSnippet
+        : JSON.stringify({ mcpServers: { paperquay: doc.mcpServers.paperquay } }, null, 2);
     }
 
-    nextContent = `${JSON.stringify(doc, null, 2)}\n`;
+    nextContent = semanticallyEquivalent ? existingRaw : `${JSON.stringify(doc, null, 2)}\n`;
   }
 
   /** @type {'create' | 'insert' | 'update' | 'up-to-date'} */
   const action = !exists
     ? 'create'
-    : existingRaw === nextContent
+    : (existingRaw === nextContent || semanticallyEquivalent)
       ? 'up-to-date'
       : hadPaperQuayEntry
         ? 'update'
@@ -2940,6 +3507,7 @@ function computeMcpClientConfigMutation({
  *   allowedRoots?: readonly string[];
  *   createMissing?: boolean;
  *   descriptionOnly?: boolean;
+ *   platform?: NodeJS.Platform;
  * }} options
  * @returns {{ ok: boolean; items: McpClientSyncPreviewItem[] }}
  */
@@ -2953,6 +3521,7 @@ function previewMcpClientSyncAtomic({
   allowedRoots = undefined,
   createMissing = false,
   descriptionOnly = false,
+  platform = process.platform,
 }) {
   if (!Array.isArray(targets) || targets.length === 0) {
     return { ok: true, items: [] };
@@ -2976,6 +3545,7 @@ function previewMcpClientSyncAtomic({
         allowedRoots,
         createMissing,
         descriptionOnly,
+        platform,
       });
       items.push({
         id: mutation.id,
@@ -3033,6 +3603,9 @@ function previewMcpClientSyncAtomic({
  *   allowedRoots?: readonly string[];
  *   createMissing?: boolean;
  *   descriptionOnly?: boolean;
+ *   backupRootDir?: string;
+ *   maxBackupsPerTarget?: number;
+ *   platform?: NodeJS.Platform;
  * }} options
  * @returns {{
  *   ok: boolean;
@@ -3054,6 +3627,9 @@ function syncMcpClientConfigsAtomic({
   allowedRoots = undefined,
   createMissing = false,
   descriptionOnly = false,
+  backupRootDir = undefined,
+  maxBackupsPerTarget = DEFAULT_MAX_BACKUPS_PER_TARGET,
+  platform = process.platform,
 }) {
   if (!Array.isArray(targets) || targets.length === 0) {
     return {
@@ -3085,6 +3661,7 @@ function syncMcpClientConfigsAtomic({
         allowedRoots,
         createMissing,
         descriptionOnly,
+        platform,
       });
 
       if (expectedFingerprints != null) {
@@ -3120,7 +3697,11 @@ function syncMcpClientConfigsAtomic({
       /** @type {string | null} */
       let backupPath = null;
       if (mutation.exists) {
-        const backup = createVerifiedFileBackup(mutation.configPath, { now });
+        const backup = createVerifiedFileBackup(mutation.configPath, {
+          now,
+          backupRootDir,
+          maxBackupsPerTarget,
+        });
         backupPath = backup.backupPath;
       }
 
@@ -3180,18 +3761,45 @@ function copyDirectoryVerified(srcDir, dstDir) {
 }
 
 /**
- * Allocate a unique timestamped backup directory under `targetDir` for existing
- * `paperquay-*` skills and copy/verify every existing skill into it.
+ * Allocate a unique timestamped external backup directory under
+ * `<backupRootDir>/<targetSlug>-<sha256(targetDir).slice(0,8)>/<stamp>/`
+ * for existing `paperquay-*` skills, copy/verify every existing skill into it,
+ * and write `backup-manifest.json`. NEVER writes `.bak` or `.stage` inside `targetDir`.
  *
  * @param {string} targetDir
  * @param {string[]} existingSkillNames
- * @param {{ now?: Date | number | string }} [options]
+ * @param {{
+ *   now?: Date | number | string;
+ *   backupRootDir?: string;
+ *   maxBackupsPerTarget?: number;
+ *   version?: string;
+ *   writeStrategy?: string;
+ *   homeDir?: string;
+ *   pruneAfterCreate?: boolean;
+ * }} [options]
  * @returns {string | null}
  */
 function createVerifiedSkillsBackupDir(targetDir, existingSkillNames, options = {}) {
   if (!existingSkillNames || existingSkillNames.length === 0) return null;
+  const resolvedTarget = path.resolve(targetDir);
+  const effectiveBackupRoot = (typeof options.backupRootDir === 'string' && options.backupRootDir.trim())
+    ? path.resolve(options.backupRootDir.trim())
+    : resolveDefaultSkillsBackupRootDir({ homeDir: options.homeDir });
+
+  // Hard invariant: backup root must NEVER reside inside targetDir.
+  const relBackupToTarget = path.relative(
+    normalizeComparablePath(resolvedTarget),
+    normalizeComparablePath(effectiveBackupRoot),
+  );
+  if (relBackupToTarget === '' || (!relBackupToTarget.startsWith('..') && !path.isAbsolute(relBackupToTarget))) {
+    throw new Error(`INVALID_BACKUP_ROOT: backupRootDir (${effectiveBackupRoot}) must be outside targetDir (${resolvedTarget})`);
+  }
+
+  const bucketDir = path.join(effectiveBackupRoot, buildBackupTargetBucketName(resolvedTarget));
+  fs.mkdirSync(bucketDir, { recursive: true });
+
   const stamp = formatBackupStamp(options.now);
-  const baseBackup = path.join(targetDir, `.paperquay-skills.bak-${stamp}`);
+  const baseBackup = path.join(bucketDir, stamp);
   let backupDir = '';
   for (let attempt = 0; attempt < 1000; attempt += 1) {
     const candidate = attempt === 0 ? baseBackup : `${baseBackup}-${attempt}`;
@@ -3205,28 +3813,279 @@ function createVerifiedSkillsBackupDir(targetDir, existingSkillNames, options = 
     }
   }
   if (!backupDir) {
-    throw new Error(`BACKUP_COLLISION_EXHAUSTED: could not allocate skills backup directory in ${targetDir}`);
+    throw new Error(`BACKUP_COLLISION_EXHAUSTED: could not allocate skills backup directory in ${bucketDir}`);
   }
   try {
+    const backedUpSkills = [];
     for (const skillName of existingSkillNames) {
-      const src = path.join(targetDir, skillName);
+      const src = path.join(resolvedTarget, skillName);
       if (!fs.existsSync(src)) continue;
       const stat = fs.lstatSync(src);
       if (stat.isSymbolicLink()) continue;
       copyDirectoryVerified(src, path.join(backupDir, skillName));
+      backedUpSkills.push(skillName);
     }
+    const manifestPayload = `${JSON.stringify({
+      targetDir: resolvedTarget,
+      createdAt: (options.now instanceof Date ? options.now : new Date(options.now || Date.now())).toISOString(),
+      version: options.version || '',
+      skills: backedUpSkills,
+      writeStrategy: options.writeStrategy || 'in-place-hardlink-safe',
+    }, null, 2)}\n`;
+    fs.writeFileSync(path.join(backupDir, 'backup-manifest.json'), manifestPayload, 'utf8');
   } catch (error) {
     try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
     throw error;
   }
+
+  if (options.pruneAfterCreate === true) {
+    pruneBoundedBackups(bucketDir, {
+      kind: 'dir',
+      maxBackupsPerTarget: options.maxBackupsPerTarget ?? DEFAULT_MAX_BACKUPS_PER_TARGET,
+    });
+  }
+
   return backupDir;
 }
 
 /**
- * Atomically sync bundled `paperquay-*` skills to one or more target directories.
- * Validates realpath & rejects symlinks, creates a unique verified `.bak` snapshot
- * before modifying each target, and stages writes in a sibling temp folder before
- * swapping. One target failing never corrupts other targets.
+ * Verify a target file is not a symlink and is writable before opening it for
+ * in-place hardlink-preserving write.
+ * @param {string} filePath
+ * @returns {fs.Stats}
+ */
+function assertFileNotSymlinkAndWritable(filePath) {
+  const stat = fs.lstatSync(filePath);
+  if (stat.isSymbolicLink()) {
+    throw new Error(`SYMLINK_TARGET_FORBIDDEN: refusing to write through symbolic link ${filePath}`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`INVALID_SYNC_TARGET: expected file at ${filePath}`);
+  }
+  if ((stat.mode & 0o200) === 0) {
+    throw new Error(`TARGET_READONLY: target file is read-only: ${filePath}`);
+  }
+  try {
+    fs.accessSync(filePath, fs.constants.W_OK);
+  } catch {
+    throw new Error(`TARGET_READONLY: target file is not writable: ${filePath}`);
+  }
+  return stat;
+}
+
+/**
+ * Recursively verify every existing file and subdirectory inside a skill folder
+ * is non-symlink and writable BEFORE writing any byte.
+ * @param {string} skillDir
+ */
+function assertSkillTreeWritable(skillDir) {
+  if (!fs.existsSync(skillDir)) return;
+  const rootStat = fs.lstatSync(skillDir);
+  if (rootStat.isSymbolicLink()) {
+    throw new Error(`SYMLINK_TARGET_FORBIDDEN: refusing to overwrite symbolic link skill ${skillDir}`);
+  }
+  if (!rootStat.isDirectory()) {
+    throw new Error(`INVALID_SYNC_TARGET: expected directory at ${skillDir}`);
+  }
+  /** @param {string} currentDir */
+  const walk = (currentDir) => {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true })
+      .sort((a, b) => compareCodepoint(a.name, b.name));
+    for (const entry of entries) {
+      const full = path.join(currentDir, entry.name);
+      const stat = fs.lstatSync(full);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`SYMLINK_TARGET_FORBIDDEN: refusing to mutate symbolic link inside skill ${full}`);
+      }
+      if (stat.isDirectory()) {
+        walk(full);
+      } else if (stat.isFile()) {
+        assertFileNotSymlinkAndWritable(full);
+      }
+    }
+  };
+  walk(skillDir);
+}
+
+/**
+ * Write `nextBuffer` to `dstPath` IN PLACE while preserving NTFS/POSIX hardlinks
+ * (`ino` and `nlink`) and maintaining ZERO 0-byte truncation window:
+ * 1. Skip byte-identical files (zero write, preserves `mtime`, `ino`, `nlink`).
+ * 2. For existing files, confirm non-symlink & writable (`stat.mode` + `W_OK`) so
+ *    read-only files fail fast without entering retry loops.
+ * 3. Open with `'r+'` (retrying transient Windows `EBUSY/EPERM/EACCES` with bounded
+ *    backoff), write full buffer from offset 0 in a loop, call `ftruncateSync(fd, len)`
+ *    ONLY if `oldSize > buf.length`, then `fsyncSync(fd)` and close.
+ * 4. For brand-new files, create with `'wx'`, write, `fsyncSync`, close.
+ *
+ * @param {string} dstPath
+ * @param {Buffer | string} nextContent
+ * @param {{
+ *   platform?: NodeJS.Platform;
+ *   retryDelaysMs?: readonly number[];
+ *   sleepSync?: (ms: number) => void;
+ *   openSync?: typeof fs.openSync;
+ *   writeSync?: typeof fs.writeSync;
+ *   ftruncateSync?: typeof fs.ftruncateSync;
+ *   fsyncSync?: typeof fs.fsyncSync;
+ *   closeSync?: typeof fs.closeSync;
+ * }} [options]
+ * @returns {{ created: boolean; changed: boolean }}
+ */
+function writeFileInPlacePreservingHardlink(dstPath, nextContent, options = {}) {
+  const buf = Buffer.isBuffer(nextContent) ? nextContent : Buffer.from(String(nextContent), 'utf8');
+  const platform = options.platform || process.platform;
+  const retryDelaysMs = Array.isArray(options.retryDelaysMs)
+    ? options.retryDelaysMs
+    : WINDOWS_INPLACE_RETRY_DELAYS_MS;
+  const sleepFn = typeof options.sleepSync === 'function' ? options.sleepSync : sleepSync;
+  const openFn = typeof options.openSync === 'function' ? options.openSync : fs.openSync;
+  const writeFn = typeof options.writeSync === 'function' ? options.writeSync : fs.writeSync;
+  const ftruncateFn = typeof options.ftruncateSync === 'function' ? options.ftruncateSync : fs.ftruncateSync;
+  const fsyncFn = typeof options.fsyncSync === 'function' ? options.fsyncSync : fs.fsyncSync;
+  const closeFn = typeof options.closeSync === 'function' ? options.closeSync : fs.closeSync;
+
+  /** @type {fs.Stats | null} */
+  let existingStat = null;
+  try {
+    existingStat = fs.lstatSync(dstPath);
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error)?.code !== 'ENOENT') {
+      throw error;
+    }
+  }
+
+  if (!existingStat) {
+    fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+    let fd = null;
+    try {
+      fd = openFn(dstPath, 'wx', 0o644);
+      let offset = 0;
+      while (offset < buf.length) {
+        const written = writeFn(fd, buf, offset, buf.length - offset, offset);
+        if (written <= 0) throw new Error(`SHORT_WRITE: wrote 0 bytes to ${dstPath}`);
+        offset += written;
+      }
+      fsyncFn(fd);
+    } finally {
+      if (fd !== null) {
+        try { closeFn(fd); } catch {}
+      }
+    }
+    return { created: true, changed: true };
+  }
+
+  const verifiedStat = assertFileNotSymlinkAndWritable(dstPath);
+  const existingBytes = fs.readFileSync(dstPath);
+  if (Buffer.compare(existingBytes, buf) === 0) {
+    return { created: false, changed: false };
+  }
+
+  // Only retry transient Windows locks AFTER verifiedStat confirmed the file is writable.
+  const maxRetries = platform === 'win32' ? retryDelaysMs.length : 0;
+  let fd = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      fd = openFn(dstPath, 'r+');
+      break;
+    } catch (openError) {
+      const code = String(/** @type {NodeJS.ErrnoException} */ (openError)?.code || '');
+      if (attempt >= maxRetries || !RETRYABLE_WIN_INPLACE_CODES.has(code)) {
+        throw openError;
+      }
+      sleepFn(retryDelaysMs[attempt]);
+    }
+  }
+
+  if (fd === null) {
+    throw new Error(`INPLACE_OPEN_FAILED: unable to open ${dstPath} for in-place write`);
+  }
+
+  try {
+    let offset = 0;
+    while (offset < buf.length) {
+      const written = writeFn(fd, buf, offset, buf.length - offset, offset);
+      if (written <= 0) throw new Error(`SHORT_WRITE: wrote 0 bytes to ${dstPath}`);
+      offset += written;
+    }
+    if (verifiedStat.size > buf.length) {
+      ftruncateFn(fd, buf.length);
+    }
+    fsyncFn(fd);
+  } finally {
+    try { closeFn(fd); } catch {}
+  }
+
+  return { created: false, changed: true };
+}
+
+/**
+ * Collect regular relative file paths inside a directory (excluding optional root filename).
+ * @param {string} rootDir
+ * @param {{ excludeRootFile?: string }} [options]
+ * @returns {Array<{ rel: string; full: string }>}
+ */
+function collectRelativeFiles(rootDir, { excludeRootFile = '' } = {}) {
+  /** @type {Array<{ rel: string; full: string }>} */
+  const files = [];
+  if (!isExistingDir(rootDir)) return files;
+  /**
+   * @param {string} dir
+   * @param {string} prefix
+   */
+  const walk = (dir, prefix = '') => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => compareCodepoint(a.name, b.name));
+    for (const entry of entries) {
+      if (prefix === '' && excludeRootFile && entry.name === excludeRootFile) continue;
+      if (entry.isSymbolicLink()) continue;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        files.push({ rel, full });
+      }
+    }
+  };
+  walk(rootDir);
+  return files;
+}
+
+/**
+ * Remove empty subdirectories bottom-up without removing `rootDir` itself.
+ * @param {string} rootDir
+ */
+function pruneEmptySubdirectories(rootDir) {
+  if (!isExistingDir(rootDir)) return;
+  const entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const childDir = path.join(rootDir, entry.name);
+    pruneEmptySubdirectories(childDir);
+    try {
+      if (fs.readdirSync(childDir).length === 0) {
+        fs.rmdirSync(childDir);
+      }
+    } catch {
+      // Ignore non-empty or concurrent directory changes.
+    }
+  }
+}
+
+/**
+ * Atomically sync bundled `paperquay-*` skills to one or more target directories
+ * using hardlink-preserving in-place writes and external bounded backups.
+ *
+ * - Never writes `.bak` or `.stage` directories inside `targetDir`.
+ * - Pre-checks ALL affected target files are non-symlink and writable before writing.
+ * - Per-skill diff update (zero I/O on unchanged skills); fast path when only
+ *   metadata drifted (`contentInSync && metadataOnlyDrift`) only updates
+ *   `paperquay-skill.json` in place without touching `SKILL.md` / `references/*`.
+ * - Rolls back mid-sync failures in place via `writeFileInPlacePreservingHardlink`
+ *   from the external backup so hardlinks are never severed even on error.
+ * - Reports `newFilesCreatedInHardlinkedTarget` and `removedFilesInHardlinkedTarget`
+ *   when structural file additions/removals occur inside a hardlinked target.
  *
  * @param {{
  *   sourceDir: string;
@@ -3235,6 +4094,11 @@ function createVerifiedSkillsBackupDir(targetDir, existingSkillNames, options = 
  *   now?: Date | number | string;
  *   allowedRoots?: readonly string[];
  *   createMissingDir?: boolean;
+ *   backupRootDir?: string;
+ *   maxBackupsPerTarget?: number;
+ *   homeDir?: string;
+ *   platform?: NodeJS.Platform;
+ *   writeFileFn?: typeof writeFileInPlacePreservingHardlink;
  * }} options
  * @returns {{
  *   ok: boolean;
@@ -3251,6 +4115,11 @@ function syncSkillsTargetsAtomic({
   now = new Date(),
   allowedRoots = undefined,
   createMissingDir = false,
+  backupRootDir = undefined,
+  maxBackupsPerTarget = DEFAULT_MAX_BACKUPS_PER_TARGET,
+  homeDir = os.homedir(),
+  platform = process.platform,
+  writeFileFn = undefined,
 }) {
   if (!Array.isArray(targetDirs) || targetDirs.length === 0) {
     return {
@@ -3297,6 +4166,8 @@ function syncSkillsTargetsAtomic({
     return { ok: false, updatedCount, skippedCount, failedCount, results };
   }
 
+  const doWriteFile = typeof writeFileFn === 'function' ? writeFileFn : writeFileInPlacePreservingHardlink;
+
   for (const rawTargetDir of targetDirs || []) {
     try {
       const { resolvedPath: targetDir, exists } = assertSafeSyncTargetPath(rawTargetDir, {
@@ -3313,19 +4184,13 @@ function syncSkillsTargetsAtomic({
         fs.mkdirSync(targetDir, { recursive: true });
       }
 
-      // Reject if any target paperquay-* skill entry is a symlink (prevents symlink escape).
       const existingSkillNames = listSkillNames(targetDir);
+      // Reject top-level symlink paperquay-* entries upfront.
       for (const name of [...new Set([...sourceNames, ...existingSkillNames])]) {
         const destPath = path.join(targetDir, name);
         try {
-          const stat = fs.lstatSync(destPath);
-          if (stat.isSymbolicLink()) {
+          if (fs.lstatSync(destPath).isSymbolicLink()) {
             throw new Error(`SYMLINK_TARGET_FORBIDDEN: refusing to overwrite symbolic link skill ${destPath}`);
-          }
-          // Check read-only SKILL.md inside existing skill dir.
-          const destSkillMd = path.join(destPath, 'SKILL.md');
-          if (fs.existsSync(destSkillMd)) {
-            assertFileWritable(destSkillMd);
           }
         } catch (error) {
           if (/** @type {NodeJS.ErrnoException} */ (error)?.code === 'ENOENT') continue;
@@ -3333,7 +4198,9 @@ function syncSkillsTargetsAtomic({
         }
       }
 
+      const topology = inspectSkillsTargetTopology(targetDir, { homeDir, platform });
       const diff = compareSkillsDirs({ sourceDir, targetDir, version });
+
       if (diff.strictInSync) {
         skippedCount += 1;
         results.push({
@@ -3342,67 +4209,175 @@ function syncSkillsTargetsAtomic({
           backupPath: null,
           error: null,
           syncedSkills: sourceNames,
+          newFilesCreatedInHardlinkedTarget: [],
+          removedFilesInHardlinkedTarget: [],
         });
         continue;
       }
 
-      const backupPath = createVerifiedSkillsBackupDir(targetDir, existingSkillNames, { now });
+      const metadataOnlyFastPath = diff.contentInSync && diff.metadataOnlyDrift;
+      const affectedSkills = metadataOnlyFastPath
+        ? [...new Set([...diff.staleMeta, ...diff.missingMeta])].sort(compareCodepoint)
+        : [...new Set([...diff.missing, ...diff.changed, ...diff.staleMeta, ...diff.missingMeta])].sort(compareCodepoint);
 
-      const stageDir = path.join(
-        targetDir,
-        `.paperquay-skills-stage-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
-      );
-      fs.mkdirSync(stageDir, { recursive: true });
-      const syncedAt = new Date(now).toISOString();
+      // Step (a): Pre-check ALL affected target files are non-symlink and writable BEFORE writing any byte.
+      for (const name of affectedSkills) {
+        const dstSkillDir = path.join(targetDir, name);
+        if (!fs.existsSync(dstSkillDir)) continue;
+        if (metadataOnlyFastPath) {
+          const metaPath = path.join(dstSkillDir, SKILL_META_FILE);
+          if (fs.existsSync(metaPath)) {
+            assertFileNotSymlinkAndWritable(metaPath);
+          }
+        } else {
+          assertSkillTreeWritable(dstSkillDir);
+        }
+      }
+
+      // Step (c-1): Create full verified external backup first (NEVER inside targetDir).
+      const backupPath = createVerifiedSkillsBackupDir(targetDir, existingSkillNames, {
+        now,
+        backupRootDir,
+        maxBackupsPerTarget,
+        version,
+        writeStrategy: metadataOnlyFastPath ? 'in-place-metadata-only' : 'in-place-hardlink-safe',
+        homeDir,
+        pruneAfterCreate: false,
+      });
+
+      const syncedAt = (now instanceof Date ? now : new Date(now)).toISOString();
+      /** @type {string[]} */
+      const newFilesCreatedInHardlinkedTarget = [];
+      /** @type {string[]} */
+      const removedFilesInHardlinkedTarget = [];
+      /** @type {string[]} */
+      const createdFilesForRollback = [];
+      /** @type {string[]} */
+      const createdSkillDirsForRollback = [];
+      /** @type {string[]} */
+      const touchedSkills = [];
+      /** @type {string[]} */
+      const removedOrphanSkills = [];
 
       try {
-        // Stage all skills completely before touching live skill folders.
-        for (const name of sourceNames) {
-          const stagedSkillDir = path.join(stageDir, name);
-          copyDirectoryVerified(path.join(sourceDir, name), stagedSkillDir);
+        for (const name of affectedSkills) {
+          const srcSkillDir = path.join(sourceDir, name);
+          const dstSkillDir = path.join(targetDir, name);
+          const contentHash = hashSkillDirectory(srcSkillDir);
           const metaPayload = `${JSON.stringify({
             name,
             version,
+            contentHash,
             source: `skills/${name}`,
             syncedAt,
           }, null, 2)}\n`;
-          fs.writeFileSync(path.join(stagedSkillDir, SKILL_META_FILE), metaPayload, 'utf8');
+          touchedSkills.push(name);
+
+          if (metadataOnlyFastPath) {
+            const metaPath = path.join(dstSkillDir, SKILL_META_FILE);
+            const metaWrite = doWriteFile(metaPath, Buffer.from(metaPayload, 'utf8'), { platform });
+            if (metaWrite.created) {
+              createdFilesForRollback.push(metaPath);
+              if (topology.hasHardlinks) {
+                newFilesCreatedInHardlinkedTarget.push(`${name}/${SKILL_META_FILE}`);
+              }
+            }
+            continue;
+          }
+
+          const skillExistedBefore = fs.existsSync(dstSkillDir);
+          if (!skillExistedBefore) {
+            fs.mkdirSync(dstSkillDir, { recursive: true });
+            createdSkillDirsForRollback.push(dstSkillDir);
+          }
+
+          const srcFiles = collectRelativeFiles(srcSkillDir, { excludeRootFile: SKILL_META_FILE });
+          const dstFilesBefore = collectRelativeFiles(dstSkillDir, { excludeRootFile: SKILL_META_FILE });
+          const srcRelSet = new Set(srcFiles.map((item) => item.rel));
+
+          for (const { rel, full: srcFilePath } of srcFiles) {
+            const dstFilePath = path.join(dstSkillDir, ...rel.split('/'));
+            const srcBytes = fs.readFileSync(srcFilePath);
+            const writeRes = doWriteFile(dstFilePath, srcBytes, { platform });
+            if (writeRes.created) {
+              createdFilesForRollback.push(dstFilePath);
+              if (topology.hasHardlinks) {
+                newFilesCreatedInHardlinkedTarget.push(`${name}/${rel}`);
+              }
+            }
+          }
+
+          // Remove stale sub-files (NEVER SKILL_META_FILE).
+          for (const { rel, full: staleFilePath } of dstFilesBefore) {
+            if (srcRelSet.has(rel)) continue;
+            fs.rmSync(staleFilePath, { force: true });
+            if (topology.hasHardlinks) {
+              removedFilesInHardlinkedTarget.push(`${name}/${rel}`);
+            }
+          }
+          pruneEmptySubdirectories(dstSkillDir);
+
+          // Update paperquay-skill.json IN PLACE (never delete & recreate).
+          const metaPath = path.join(dstSkillDir, SKILL_META_FILE);
+          const metaWrite = doWriteFile(metaPath, Buffer.from(metaPayload, 'utf8'), { platform });
+          if (metaWrite.created) {
+            createdFilesForRollback.push(metaPath);
+            if (topology.hasHardlinks) {
+              newFilesCreatedInHardlinkedTarget.push(`${name}/${SKILL_META_FILE}`);
+            }
+          }
         }
 
-        // Swap each skill directory atomically with rollback if a rename fails midway.
-        /** @type {Array<{ livePath: string; displacedPath: string | null }>} */
-        const swapped = [];
-        try {
-          for (const name of sourceNames) {
-            const livePath = path.join(targetDir, name);
-            const stagedPath = path.join(stageDir, name);
-            let displacedPath = null;
-            if (fs.existsSync(livePath)) {
-              displacedPath = path.join(stageDir, `.__old_${name}`);
-              fs.renameSync(livePath, displacedPath);
-            }
-            fs.renameSync(stagedPath, livePath);
-            swapped.push({ livePath, displacedPath });
-          }
-          for (const orphan of diff.orphaned) {
-            const orphanPath = path.join(targetDir, orphan);
-            if (fs.existsSync(orphanPath) && !fs.lstatSync(orphanPath).isSymbolicLink()) {
-              fs.rmSync(orphanPath, { recursive: true, force: true });
-            }
-          }
-        } catch (swapError) {
-          for (const item of swapped.reverse()) {
-            try {
-              if (fs.existsSync(item.livePath)) fs.rmSync(item.livePath, { recursive: true, force: true });
-              if (item.displacedPath && fs.existsSync(item.displacedPath)) {
-                fs.renameSync(item.displacedPath, item.livePath);
+        // Remove non-symlink orphaned skill directories.
+        for (const orphan of diff.orphaned) {
+          const orphanPath = path.join(targetDir, orphan);
+          if (fs.existsSync(orphanPath) && !fs.lstatSync(orphanPath).isSymbolicLink()) {
+            if (topology.hasHardlinks) {
+              const orphanFiles = collectRelativeFiles(orphanPath);
+              for (const { rel } of orphanFiles) {
+                removedFilesInHardlinkedTarget.push(`${orphan}/${rel}`);
               }
-            } catch {}
+            }
+            fs.rmSync(orphanPath, { recursive: true, force: true });
+            removedOrphanSkills.push(orphan);
           }
-          throw swapError;
         }
-      } finally {
-        try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+      } catch (syncError) {
+        // Step (d): Roll back IN PLACE from external verified backup so rollback NEVER breaks hardlinks.
+        for (const createdFile of createdFilesForRollback.reverse()) {
+          try {
+            if (fs.existsSync(createdFile)) fs.rmSync(createdFile, { force: true });
+          } catch {}
+        }
+        if (backupPath) {
+          for (const name of [...new Set([...touchedSkills, ...removedOrphanSkills])]) {
+            const backupSkillDir = path.join(backupPath, name);
+            if (!isExistingDir(backupSkillDir)) continue;
+            const dstSkillDir = path.join(targetDir, name);
+            fs.mkdirSync(dstSkillDir, { recursive: true });
+            const backupFiles = collectRelativeFiles(backupSkillDir);
+            for (const { rel, full: backupFilePath } of backupFiles) {
+              const dstFilePath = path.join(dstSkillDir, ...rel.split('/'));
+              try {
+                writeFileInPlacePreservingHardlink(dstFilePath, fs.readFileSync(backupFilePath), { platform });
+              } catch {}
+            }
+          }
+        }
+        for (const createdDir of createdSkillDirsForRollback.reverse()) {
+          try {
+            if (fs.existsSync(createdDir)) fs.rmSync(createdDir, { recursive: true, force: true });
+          } catch {}
+        }
+        throw syncError;
+      }
+
+      // Prune oldest external backups for this target ONLY after successful sync.
+      if (backupPath) {
+        pruneBoundedBackups(path.dirname(backupPath), {
+          kind: 'dir',
+          maxBackupsPerTarget,
+        });
       }
 
       updatedCount += 1;
@@ -3412,6 +4387,8 @@ function syncSkillsTargetsAtomic({
         backupPath,
         error: null,
         syncedSkills: sourceNames,
+        newFilesCreatedInHardlinkedTarget,
+        removedFilesInHardlinkedTarget,
       });
     } catch (error) {
       failedCount += 1;
@@ -3435,13 +4412,18 @@ function syncSkillsTargetsAtomic({
 }
 
 module.exports = {
+  DEFAULT_MAX_BACKUPS_PER_TARGET,
   PAPERQUAY_MANAGED_ENV_KEYS,
   PAPERQUAY_USER_POLICY_ENV_KEYS,
   SKILL_META_FILE,
   SKILL_PREFIX,
+  areMcpConfigEntriesSemanticallyEqual,
+  assertFileNotSymlinkAndWritable,
   assertFileWritable,
   assertSafeSyncTargetPath,
+  assertSkillTreeWritable,
   assertUserPolicyEnvPreserved,
+  buildBackupTargetBucketName,
   buildPromaDescription,
   compareCodepoint,
   compareSkillsDirs,
@@ -3463,20 +4445,25 @@ module.exports = {
   inspectCliStatus,
   inspectMcpBundleManifest,
   inspectSkillsSyncStatus,
+  inspectSkillsTargetTopology,
   isExternalClientInstalledOnDisk,
   listSkillNames,
+  normalizeComparablePath,
   parseCodexPaperQuayEntry,
   parseTomlStringArray,
   parseTomlStringToken,
   previewMcpClientSyncAtomic,
+  pruneBoundedBackups,
   quoteToml,
   readPaperQuayConfigEntry,
   renderCodexPaperQuaySection,
   resolveBundledSkillsSourceDir,
+  resolveDefaultSkillsBackupRootDir,
   resolveTargetEnv,
   stripTomlComment,
   syncMcpClientConfigsAtomic,
   syncSkillsTargetsAtomic,
   updateCodexTomlPaperQuaySection,
   writeFileAtomically,
+  writeFileInPlacePreservingHardlink,
 };

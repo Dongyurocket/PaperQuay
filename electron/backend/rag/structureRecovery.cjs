@@ -316,6 +316,14 @@ function buildDerivedOverviewOutline(db, request) {
   const tree = buildDocumentOutlineTree({
     chunks: inputs.chunks,
     title: inputs.title,
+    itemType: request?.itemType,
+    isbn: request?.isbn,
+    publisher: request?.publisher,
+    institution: request?.institution,
+    reportNumber: request?.reportNumber,
+    printedToc: request?.printedToc,
+    tocPageRanges: request?.tocPageRanges,
+    tableBboxes: request?.tableBboxes,
     docType: request?.docType || inputs.docType,
     longDocOverride: inputs.longDocOverride,
   });

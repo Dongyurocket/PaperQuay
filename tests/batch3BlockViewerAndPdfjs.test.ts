@@ -935,6 +935,9 @@ test('ReaderWorkspace refreshes pdfjsRecoveredSlots in-session when background P
               contents: `
                 export const readLocalTextFileIfExists = async () => null;
                 export const readMineruRepairPatch = async () => globalThis.__pqWorkspaceTest.getRepairState();
+                export const generateRagDocumentOverview = async () => null;
+                export const listenRagOverviewProgress = async () => () => {};
+                export const pauseRagDocumentOverview = async () => ({ paused: false });
               `,
               loader: 'js',
             };

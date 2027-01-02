@@ -23,6 +23,14 @@ export interface MineruOutlineIndexItem {
   pageIndex: number;
   level: number | null;
   title: string;
+  bbox?: [number, number, number, number];
+  lineHeight?: number;
+}
+
+export interface MineruTableBboxItem {
+  pageIndex: number;
+  bbox: [number, number, number, number];
+  blockId?: string;
 }
 
 export interface MineruPageSegment {
@@ -104,8 +112,86 @@ export function extractMineruBlockText(block: MineruBlockBase): string {
   return extractMineruHeadingText(block);
 }
 
+function readNormalizedBlockBbox(block: MineruBlockBase): [number, number, number, number] | undefined {
+  const rawRecord = block as unknown as Record<string, unknown>;
+  const contentRecord =
+    block.content && typeof block.content === 'object' && !Array.isArray(block.content)
+      ? (block.content as Record<string, unknown>)
+      : null;
+  const candidate = rawRecord.bbox ?? contentRecord?.bbox;
+  if (!Array.isArray(candidate) || candidate.length !== 4) return undefined;
+  const x0 = Number(candidate[0]);
+  const y0 = Number(candidate[1]);
+  const x1 = Number(candidate[2]);
+  const y1 = Number(candidate[3]);
+  if (![x0, y0, x1, y1].every(Number.isFinite) || x1 <= x0 || y1 <= y0) return undefined;
+  const coordSystem = rawRecord.bboxCoordinateSystem;
+  const pageSize = rawRecord.bboxPageSize;
+  if (
+    coordSystem === 'pdf' &&
+    Array.isArray(pageSize) &&
+    pageSize.length >= 2 &&
+    Number(pageSize[0]) > 0 &&
+    Number(pageSize[1]) > 0
+  ) {
+    const pw = Number(pageSize[0]);
+    const ph = Number(pageSize[1]);
+    return [
+      Number(((x0 / pw) * 1000).toFixed(2)),
+      Number(((y0 / ph) * 1000).toFixed(2)),
+      Number(((x1 / pw) * 1000).toFixed(2)),
+      Number(((y1 / ph) * 1000).toFixed(2)),
+    ];
+  }
+  return [x0, y0, x1, y1];
+}
+
+function estimateSegmentHeadingLineHeight(
+  bbox: [number, number, number, number] | undefined,
+  title: string,
+): number | undefined {
+  if (!bbox) return undefined;
+  const bw = bbox[2] - bbox[0];
+  const bh = bbox[3] - bbox[1];
+  if (!Number.isFinite(bw) || !Number.isFinite(bh) || bw <= 0 || bh <= 0) return undefined;
+  const explicitLines = title
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean).length;
+  const cleaned = title.replace(/\s+/g, ' ').trim();
+  let cjkCount = 0;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const code = cleaned.charCodeAt(i);
+    if (code >= 0x2e80 && code <= 0x9fff) cjkCount += 1;
+  }
+  const charUnits = cjkCount + (cleaned.length - cjkCount) * 0.55;
+  let estimatedLines = Math.max(1, explicitLines);
+  if (estimatedLines === 1 && bh > 26 && charUnits > 6) {
+    const singleLineNeed = charUnits * bh * 0.52;
+    if (singleLineNeed > bw * 1.35 || bh >= 58) {
+      let bestK = 1;
+      let bestScore = Number.POSITIVE_INFINITY;
+      for (let k = 1; k <= 5; k += 1) {
+        const candidateH = bh / k;
+        if (candidateH < 10) break;
+        const neededPerLine = (charUnits / k) * candidateH * 0.52;
+        const overflowPenalty = neededPerLine > bw * 1.25 ? (neededPerLine / bw) * 40 : 0;
+        const heightPenalty = candidateH > 54 ? (candidateH - 54) * 2.2 : 0;
+        const underfillPenalty = k > 1 && neededPerLine < bw * 0.22 ? 25 : 0;
+        const score = overflowPenalty + heightPenalty + underfillPenalty + (k - 1) * 4;
+        if (score < bestScore) {
+          bestScore = score;
+          bestK = k;
+        }
+      }
+      estimatedLines = bestK;
+    }
+  }
+  return Number((bh / estimatedLines).toFixed(2));
+}
+
 /**
- * 从解析页面提取轻量章节索引（仅包含标题块的 blockId、pageIndex、层级和标题文字）。
+ * 从解析页面提取轻量章节索引（仅包含标题块的 blockId、pageIndex、层级、标题文字及可选 bbox/单行高）。
  * 体积极小，主线程可优先获取并在正文渲染前构建完整目录。
  */
 export function extractMineruOutlineIndex(pages: readonly MineruPage[]): MineruOutlineIndexItem[] {
@@ -119,15 +205,39 @@ export function extractMineruOutlineIndex(pages: readonly MineruPage[]): MineruO
       const text = extractMineruHeadingText(block);
       if (!text) continue;
       const level = extractMineruHeadingLevel(block);
+      const bbox = readNormalizedBlockBbox(block);
+      const lineHeight = estimateSegmentHeadingLineHeight(bbox, text);
       items.push({
         blockId: `page-${pageIndex + 1}-block-${blockIndex + 1}`,
         pageIndex,
         level,
         title: text,
+        ...(bbox ? { bbox } : {}),
+        ...(lineHeight !== undefined ? { lineHeight } : {}),
       });
     }
   }
   return items;
+}
+
+export function extractMineruTableBboxes(pages: readonly MineruPage[]): MineruTableBboxItem[] {
+  const tables: MineruTableBboxItem[] = [];
+  for (let pageIndex = 0; pageIndex < pages.length; pageIndex++) {
+    const page = pages[pageIndex];
+    if (!Array.isArray(page)) continue;
+    for (let blockIndex = 0; blockIndex < page.length; blockIndex++) {
+      const block = page[blockIndex];
+      if (!block || block.type !== 'table') continue;
+      const bbox = readNormalizedBlockBbox(block);
+      if (!bbox) continue;
+      tables.push({
+        pageIndex,
+        bbox,
+        blockId: `page-${pageIndex + 1}-block-${blockIndex + 1}`,
+      });
+    }
+  }
+  return tables;
 }
 
 /**

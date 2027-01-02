@@ -44,8 +44,8 @@ export function BundledSkillsCard({
       description={
         skillsStatus?.sourceExists
           ? l(
-            `内置 ${sourceSkills.length} 套 PaperQuay 科研 Skills（v${skillsStatus.version}），按勾选目录原子同步（写前留 .bak）。`,
-            `${sourceSkills.length} bundled PaperQuay research skills (v${skillsStatus.version}) ready for atomic per-directory sync (creates .bak).`,
+            `内置 ${sourceSkills.length} 套 PaperQuay 科研 Skills（v${skillsStatus.version}），采用硬链接安全原地同步，备份统一保存在 PaperQuay 数据目录。`,
+            `${sourceSkills.length} bundled PaperQuay research skills (v${skillsStatus.version}) ready for hardlink-safe in-place sync (backups stored in PaperQuay data dir).`,
           )
           : l(
             '当前构建未附带内置 Skills 源目录。',
@@ -70,6 +70,35 @@ export function BundledSkillsCard({
           <div className="space-y-2">
             {targets.map((target) => {
               const checked = selectedSkillDirs.includes(target.targetDir);
+              const isContentSynced = Boolean(target.contentInSync ?? target.inSync ?? target.strictInSync);
+              const metaDriftCount = target.staleMeta.length + target.missingMeta.length;
+              const isMetadataOnlyDrift = Boolean(
+                target.metadataOnlyDrift ?? (isContentSynced && !target.strictInSync && metaDriftCount > 0),
+              );
+              const isSharedCanonical = target.managementKind === 'canonical-shared';
+              const hardlinkCount = target.hasHardlinks && (target.maxHardlinkCount ?? 0) > 1
+                ? target.maxHardlinkCount ?? 0
+                : 0;
+              const cliRefCount = target.referencedByLinks?.length ?? 0;
+              const sharedBadgePartsZh = ['外部共享主仓'];
+              const sharedBadgePartsEn = ['Shared canonical'];
+              if (hardlinkCount > 1) {
+                sharedBadgePartsZh.push(`${hardlinkCount} 处硬链接`);
+                sharedBadgePartsEn.push(`${hardlinkCount} hardlinks`);
+              }
+              if (cliRefCount > 0) {
+                sharedBadgePartsZh.push(`${cliRefCount} 个 CLI 软链引用`);
+                sharedBadgePartsEn.push(`${cliRefCount} CLI symlinks`);
+              }
+              const statusTone = isContentSynced
+                ? (isMetadataOnlyDrift ? 'info' : 'healthy')
+                : 'warning';
+              const statusLabel = isContentSynced
+                ? (isMetadataOnlyDrift
+                  ? l('内容已同步 · 元数据可刷新', 'Content synced · Version info')
+                  : l('已同步', 'In sync'))
+                : l('待同步', 'Needs sync');
+
               return (
                 <div
                   key={target.targetDir}
@@ -84,25 +113,47 @@ export function BundledSkillsCard({
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--pq-accent)]"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="break-all font-mono text-[11px] text-[var(--pq-text)]">{target.targetDir}</div>
-                      {target.needsSync ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="break-all font-mono text-[11px] text-[var(--pq-text)]">{target.targetDir}</span>
+                        {isSharedCanonical ? (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusPillClass('info')}`}
+                          >
+                            {l(sharedBadgePartsZh.join(' · '), sharedBadgePartsEn.join(' · '))}
+                          </span>
+                        ) : null}
+                      </div>
+                      {isSharedCanonical ? (
+                        <div className="mt-0.5 text-[11px] text-[var(--pq-text-faint)]">
+                          {l(
+                            '默认不勾选；同步采用硬链接原地更新，备份存至 PaperQuay 数据目录，绝不写入 Skills 目录。',
+                            'Unchecked by default; sync updates files in place preserving hardlinks and stores backups in PaperQuay data dir.',
+                          )}
+                        </div>
+                      ) : null}
+                      {!isContentSynced ? (
                         <div className="mt-0.5 text-[11px] text-[var(--pq-text-muted)]">
                           {l(
-                            `缺失 ${target.missing.length} · 内容差异 ${target.changed.length} · 版本过期 ${target.staleMeta.length + target.missingMeta.length} · 多余 ${target.orphaned.length}`,
-                            `Missing ${target.missing.length} · Changed ${target.changed.length} · Version drift ${target.staleMeta.length + target.missingMeta.length} · Orphaned ${target.orphaned.length}`,
+                            `缺失 ${target.missing.length} · 内容差异 ${target.changed.length} · 版本过期 ${metaDriftCount} · 多余 ${target.orphaned.length}`,
+                            `Missing ${target.missing.length} · Changed ${target.changed.length} · Version drift ${metaDriftCount} · Orphaned ${target.orphaned.length}`,
+                          )}
+                        </div>
+                      ) : isMetadataOnlyDrift ? (
+                        <div className="mt-0.5 text-[11px] text-[var(--pq-text-muted)]">
+                          {l(
+                            `内容已是最新（${metaDriftCount} 项元数据版本待刷新，可按需勾选刷新）。`,
+                            `Content is up to date (${metaDriftCount} metadata version marker(s) can be refreshed on demand).`,
                           )}
                         </div>
                       ) : null}
                     </div>
                   </label>
                   <span
-                    className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusPillClass(
-                      target.strictInSync ? 'healthy' : 'warning',
-                    )}`}
+                    className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusPillClass(statusTone)}`}
                   >
-                    {target.strictInSync ? l('已同步', 'In sync') : l('待同步', 'Needs sync')}
+                    {statusLabel}
                   </span>
-                  {'source' in target && target.source === 'custom' ? (
+                  {target.source === 'custom' ? (
                     <Button size="sm" disabled={syncingSkills} onClick={() => onRemoveCustomDir(target.targetDir)}
                       aria-label={l('移除自定义目录 ' + target.targetDir, 'Remove custom directory ' + target.targetDir)}>
                       {l('移除', 'Remove')}
@@ -156,25 +207,35 @@ export function BundledSkillsCard({
             </div>
             <div className="space-y-1">
               {skillsSyncReport.results.map((result) => (
-                <div key={result.target} className="flex flex-wrap items-start justify-between gap-2 text-[11px]">
-                  <div className="min-w-0 flex-1 break-all font-mono text-[var(--pq-text-muted)]">
-                    {result.target}
-                    {result.backupPath ? (
-                      <span className="ml-1.5 text-[var(--pq-text-faint)]">
-                        ({l('备份', 'backup')}: {result.backupPath})
-                      </span>
-                    ) : null}
-                    {result.error ? (
-                      <span className="ml-1.5 text-[var(--pq-danger)]">· {result.error}</span>
-                    ) : null}
+                <div key={result.target} className="space-y-0.5 text-[11px]">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1 break-all font-mono text-[var(--pq-text-muted)]">
+                      {result.target}
+                      {result.backupPath ? (
+                        <span className="ml-1.5 text-[var(--pq-text-faint)]">
+                          ({l('备份', 'backup')}: {result.backupPath})
+                        </span>
+                      ) : null}
+                      {result.error ? (
+                        <span className="ml-1.5 text-[var(--pq-danger)]">· {result.error}</span>
+                      ) : null}
+                    </div>
+                    <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${syncItemBadgeClass(result.status)}`}>
+                      {result.status === 'updated'
+                        ? l('已同步', 'Synced')
+                        : result.status === 'failed'
+                          ? l('失败', 'Failed')
+                          : l('已是最新', 'Up to date')}
+                    </span>
                   </div>
-                  <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${syncItemBadgeClass(result.status)}`}>
-                    {result.status === 'updated'
-                      ? l('已同步', 'Synced')
-                      : result.status === 'failed'
-                        ? l('失败', 'Failed')
-                        : l('已是最新', 'Up to date')}
-                  </span>
+                  {(result.newFilesCreatedInHardlinkedTarget?.length || result.removedFilesInHardlinkedTarget?.length) ? (
+                    <div className="text-[11px] text-[var(--pq-text-muted)]">
+                      {l(
+                        `硬链接主仓存在文件结构变化（新增 ${result.newFilesCreatedInHardlinkedTarget?.length ?? 0}，移除 ${result.removedFilesInHardlinkedTarget?.length ?? 0}），请运行外部工作区分发工具对齐文件集合。`,
+                        `Structural file changes occurred in this hardlinked canonical target (${result.newFilesCreatedInHardlinkedTarget?.length ?? 0} added, ${result.removedFilesInHardlinkedTarget?.length ?? 0} removed). Run your workspace linker to align file entries.`,
+                      )}
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </div>

@@ -4,7 +4,9 @@
  * 移出知识库只改 rag_enabled 标记、保留已有索引，重新加入后立即恢复可用。
  */
 
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { assertSource } = require('./rag/sourceBarrier.cjs');
+const paperRagLockContext = new AsyncLocalStorage();
 const RAG_INDEX_EXCLUDED_MESSAGE = 'rag_index_excluded';
 const RAG_INDEX_MISSING_PAPER_MESSAGE = 'rag_index_excluded: paper_missing';
 const RAG_INDEX_WRITE_COMMANDS = [
@@ -35,8 +37,13 @@ function createPaperRagLock() {
 
   function withPaperRagLock(paperId, task) {
     const key = cleanId(paperId) || String(paperId ?? '');
+    const runWithContext = () => {
+      const held = new Set(paperRagLockContext.getStore() ?? []);
+      held.add(key);
+      return paperRagLockContext.run(held, task);
+    };
     const previous = tails.get(key) ?? Promise.resolve();
-    const run = previous.then(() => task(), () => task());
+    const run = previous.then(runWithContext, runWithContext);
     const tail = run.then(() => undefined, () => undefined);
     tails.set(key, tail);
     tail.finally(() => {
@@ -46,6 +53,20 @@ function createPaperRagLock() {
   }
 
   return { withPaperRagLock };
+}
+
+/**
+ * Returns true if the current async execution context is already holding
+ * `withPaperRagLock` for `paperId` (or any paper when `paperId` is omitted).
+ * @param {string} [paperId]
+ * @returns {boolean}
+ */
+function isInsidePaperRagLock(paperId) {
+  const held = paperRagLockContext.getStore();
+  if (!held || held.size === 0) return false;
+  if (!paperId) return true;
+  const key = cleanId(paperId) || String(paperId ?? '');
+  return held.has(key);
 }
 
 function ragIndexDocumentKey(request) {
@@ -90,12 +111,36 @@ function guardRagIndexCommands(commands, { store, withPaperRagLock }) {
     commands[name] = async function guardedRagIndexWrite(args, event) {
       const request = args?.request && typeof args.request === 'object' ? args.request : args;
       const documentKey = ragIndexDocumentKey(request);
-      const write = () => original(args, event);
-      if (!documentKey) return write();
+      if (!documentKey) return original(args, event);
+
+      // RT-P0-3: Run any heavy pre-lock I/O (e.g., PDF.js outline/TOC extraction) strictly
+      // OUTSIDE `withPaperRagLock`, then re-verify `sourceRevision` once inside the lock.
+      let effectiveArgs = args;
+      if (typeof original.prepareBeforeLock === 'function') {
+        effectiveArgs = await original.prepareBeforeLock(args, event);
+      }
+
+      const effectiveRequest =
+        effectiveArgs?.request && typeof effectiveArgs.request === 'object'
+          ? effectiveArgs.request
+          : effectiveArgs;
 
       return withPaperRagLock(documentKey, async () => {
-        assertPaperAllowsRagIndex(store, request);
-        return write();
+        assertPaperAllowsRagIndex(store, effectiveRequest);
+        if (
+          effectiveRequest &&
+          Number.isInteger(effectiveRequest._preLockSourceRevision) &&
+          typeof store?.getPaper === 'function'
+        ) {
+          const freshPaper = store.getPaper(documentKey);
+          const freshRevision = Number.isInteger(freshPaper?.sourceRevision)
+            ? Number(freshPaper.sourceRevision)
+            : 0;
+          if (freshPaper && freshRevision !== effectiveRequest._preLockSourceRevision) {
+            throw new Error('rag_source_revision_mismatch');
+          }
+        }
+        return original(effectiveArgs, event);
       });
     };
   }
@@ -297,6 +342,7 @@ module.exports = {
   clearPaperRagIndex,
   createPaperRagLock,
   guardRagIndexCommands,
+  isInsidePaperRagLock,
   isLibraryPaperDocumentKey,
   ragAttachChunkVectors,
   ragIndexDocumentKey,
