@@ -1063,3 +1063,95 @@ test('T3-4f: createBackend startup invokes stale running cleanup and exposes pre
   const pauseRes = await backend.invoke('rag_pause_document_overview', { documentKey: 'nonexistent-doc' });
   assert.equal(pauseRes.paused, false);
 });
+
+test('T3-4g: executive_only samples parent chapters using readMode=subtree so child subsection body text is included', async () => {
+  const tmpDir = makeTempDir('t3-4g');
+  const store = createRagStore({
+    dataDir: tmpDir,
+    ragDatabasePath: path.join(tmpDir, 'rag.sqlite'),
+  }, { deferStructureBackfill: true, deferVectorBackfill: true });
+  try {
+    const docKey = 'paper-exec-subtree';
+    const chunks = [
+      {
+        chunkId: 'c1', chunkIndex: 0, pageIndex: 0, sectionId: 's-intro',
+        sectionPath: 'I. Introduction',
+        text: 'Introduction motivating tilt-rotor eVTOL propulsion optimization across hover and cruise missions.',
+      },
+      {
+        chunkId: 'c2', chunkIndex: 1, pageIndex: 2, sectionId: 's-methods-sub1',
+        sectionPath: 'II. Methods > A. Blade Element Momentum Theory',
+        text: 'BEMT aerodynamic solver coupled with forward-mode algorithmic differentiation and MH-114 B-spline polars.',
+      },
+      {
+        chunkId: 'c3', chunkIndex: 2, pageIndex: 4, sectionId: 's-methods-sub2',
+        sectionPath: 'II. Methods > B. Acoustics and Structural Model',
+        text: 'Tonal and broadband rotor noise constraints evaluated with geometrically exact beam structural analysis.',
+      },
+      {
+        chunkId: 'c4', chunkIndex: 3, pageIndex: 7, sectionId: 's-results-sub1',
+        sectionPath: 'III. Results and Discussion > A. Range-Noise Pareto Front',
+        text: 'Acoustic-constrained optimization increases mission range by 3.1% compared to tip-Mach proxy at equal A-OASPL.',
+      },
+      {
+        chunkId: 'c5', chunkIndex: 4, pageIndex: 13, sectionId: 's-concl',
+        sectionPath: 'IV. Conclusions',
+        text: 'Gradient-based mission-focused MDO captures coupled hover-cruise acoustic trade-offs effectively.',
+      },
+    ];
+    store.indexDocumentLexical({
+      documentKey: docKey,
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-exec-subtree-1',
+      embeddingModelKey: 'lexical-only',
+      chunks,
+      pageCount: 14,
+      docType: 'paper',
+      mineruHeadings: [
+        { title: 'I. Introduction', level: 1, pageIndex: 0, chunkIndex: 0 },
+        { title: 'II. Methods', level: 1, pageIndex: 2, chunkIndex: 1 },
+        { title: 'A. Blade Element Momentum Theory', level: 2, pageIndex: 2, chunkIndex: 1 },
+        { title: 'B. Acoustics and Structural Model', level: 2, pageIndex: 4, chunkIndex: 2 },
+        { title: 'III. Results and Discussion', level: 1, pageIndex: 7, chunkIndex: 3 },
+        { title: 'A. Range-Noise Pareto Front', level: 2, pageIndex: 7, chunkIndex: 3 },
+        { title: 'IV. Conclusions', level: 1, pageIndex: 13, chunkIndex: 4 },
+      ],
+    });
+
+    let capturedPromptText = '';
+    const res = await generateDocumentOverview({
+      ragStore: store,
+      documentKey: docKey,
+      sourceType: 'mineru-markdown',
+      paperTitle: 'Tilt-Rotor eVTOL Propulsion MDO',
+      synthesisMode: 'executive_only',
+      llmConfig: { model: 'gpt-4o-mini', baseUrl: 'http://localhost', apiKey: 'k' },
+      chatRequestImpl: async (_cfg, messages) => {
+        capturedPromptText = messages.map((m) => String(m.content || '')).join('\n');
+        return {
+          choices: [{
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                title: 'Tilt-Rotor eVTOL Propulsion MDO',
+                executiveSummary: 'Full mission-focused MDO using BEMT, AD, and acoustic Pareto analysis achieving +3.1% range.',
+                coreThemes: ['BEMT + AD', 'Acoustic Pareto'],
+                readingGuide: 'Read Methods then Results.',
+                keyTakeaways: ['+3.1% range at equal A-OASPL'],
+              }),
+            },
+          }],
+          usage: { prompt_tokens: 800, completion_tokens: 180, total_tokens: 980 },
+        };
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.completeness, 'executive_only');
+    assert.match(capturedPromptText, /BEMT aerodynamic solver/, 'II. Methods subsection text must be sampled via subtree readMode');
+    assert.match(capturedPromptText, /increases mission range by 3\.1%/, 'III. Results subsection text must be sampled via subtree readMode');
+  } finally {
+    try { await store.close(); } catch {}
+    cleanupTempDir(tmpDir);
+  }
+});

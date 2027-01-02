@@ -881,3 +881,115 @@ test('desktop.ts pauseRagDocumentOverview accepts both string and object payload
     assert.equal(tinyFontPattern.test(src), false, `${rel} must enforce >=11px minimum font size`);
   }
 });
+
+test('late IPC progress event arriving after startGeneration settles never resurrects running spinner or blocks subsequent runs', async () => {
+  const { useLongDocOverviewStore, resetLongDocOverviewStore } = await loadUiBundle();
+  resetLongDocOverviewStore();
+
+  try {
+    const result = await useLongDocOverviewStore.getState().startGeneration({
+      documentKey: 'paper-late-event',
+      requestId: 'req-exec-1',
+      sourceType: 'mineru-markdown',
+      synthesisMode: 'executive_only',
+      request: {
+        requestId: 'req-exec-1',
+        documentKey: 'paper-late-event',
+        sourceType: 'mineru-markdown',
+        synthesisMode: 'executive_only',
+      },
+      generateFn: async () => ({
+        ok: true,
+        paused: false,
+        status: 'paused',
+        overviewStatus: 'paused',
+        completeness: 'executive_only',
+        documentKey: 'paper-late-event',
+        sourceType: 'mineru-markdown',
+        docType: 'paper',
+        pageCount: 14,
+        overview: {
+          executiveSummary: 'Executive summary completed.',
+          coreThemes: ['Theme A'],
+          readingGuide: 'Read Section I first.',
+        },
+        chapters: [],
+        nodes: [],
+        totalNodes: 20,
+        completedNodeCount: 0,
+      }),
+    });
+    assert.ok(result, 'startGeneration must return resolved overview payload');
+
+    const afterSettle = useLongDocOverviewStore.getState().docs['paper-late-event'];
+    assert.equal(afterSettle.running, false);
+    assert.equal(afterSettle.requestId, null);
+    assert.equal(afterSettle.progress, null);
+
+    // Simulate the exact Electron IPC race: trailing `1/1` document progress arrives AFTER invoke resolves.
+    useLongDocOverviewStore.getState().applyProgressEvent({
+      requestId: 'req-exec-1',
+      documentKey: 'paper-late-event',
+      phase: 'document',
+      completed: 1,
+      total: 1,
+      currentNodeTitle: 'Mission-Focused MDO',
+      tokensUsed: { promptTokens: 4500, completionTokens: 1000, totalTokens: 5500 },
+    });
+
+    const afterLateEvent = useLongDocOverviewStore.getState().docs['paper-late-event'];
+    assert.equal(afterLateEvent.running, false, 'late trailing progress event must NEVER flip running back to true');
+    assert.equal(afterLateEvent.requestId, null);
+    assert.equal(afterLateEvent.progress, null);
+
+    // Also verify a stray event on an idle doc with an unknown requestId cannot resurrect running.
+    useLongDocOverviewStore.getState().applyProgressEvent({
+      requestId: 'req-stray-999',
+      documentKey: 'paper-late-event',
+      phase: 'document',
+      completed: 1,
+      total: 1,
+    });
+    assert.equal(useLongDocOverviewStore.getState().docs['paper-late-event'].running, false);
+
+    // Subsequent on-demand chapter generation must NOT be blocked by a stuck running flag.
+    let secondCallCount = 0;
+    const secondResult = await useLongDocOverviewStore.getState().startGeneration({
+      documentKey: 'paper-late-event',
+      requestId: 'req-ch-2',
+      sourceType: 'mineru-markdown',
+      synthesisMode: 'selected_chapters',
+      targetChapterIds: ['n-ch1'],
+      request: {
+        requestId: 'req-ch-2',
+        documentKey: 'paper-late-event',
+        sourceType: 'mineru-markdown',
+        synthesisMode: 'selected_chapters',
+        targetChapterIds: ['n-ch1'],
+      },
+      generateFn: async () => {
+        secondCallCount += 1;
+        return {
+          ok: true,
+          paused: false,
+          status: 'paused',
+          overviewStatus: 'paused',
+          completeness: 'partial',
+          documentKey: 'paper-late-event',
+          sourceType: 'mineru-markdown',
+          docType: 'paper',
+          pageCount: 14,
+          overview: { executiveSummary: 'Executive summary completed.', coreThemes: [], readingGuide: '' },
+          chapters: [],
+          nodes: [],
+          totalNodes: 20,
+          completedNodeCount: 1,
+        };
+      },
+    });
+    assert.equal(secondCallCount, 1, 'subsequent generation must run unblocked');
+    assert.ok(secondResult);
+  } finally {
+    resetLongDocOverviewStore();
+  }
+});

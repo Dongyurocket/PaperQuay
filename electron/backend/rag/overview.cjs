@@ -1942,7 +1942,7 @@ async function generateDocumentOverview(params) {
         const sampleText = existingSummary
           ? trimTextToTokenBudget(existingSummary, perSampleTokens)
           : (typeof ragStore?.readDocumentSection === 'function'
-            ? await readNodeSectionText(ragStore, lock, unit, excludedDocumentKeys, signal, perSampleTokens)
+            ? await readNodeSectionText(ragStore, lock, { ...unit, readMode: 'subtree' }, excludedDocumentKeys, signal, perSampleTokens)
             : cleanString(unit.title));
         sampleCards.push({
           nodeId: unit.primaryNodeId,
@@ -1958,7 +1958,7 @@ async function generateDocumentOverview(params) {
         const prefaceUnit = plan.prefaceUnits[0];
         const prefaceRaw = nodeSummaryMap.get(prefaceUnit.unitId)?.summary
           || (typeof ragStore?.readDocumentSection === 'function'
-            ? await readNodeSectionText(ragStore, lock, prefaceUnit, excludedDocumentKeys, signal, SLOT_B_PREFACE_MAX_TOKENS)
+            ? await readNodeSectionText(ragStore, lock, { ...prefaceUnit, readMode: 'subtree' }, excludedDocumentKeys, signal, SLOT_B_PREFACE_MAX_TOKENS)
             : '');
         if (prefaceRaw) {
           prefaceContext.push({

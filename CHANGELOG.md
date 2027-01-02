@@ -4,6 +4,13 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.18.3] - 2027-01-02
+
+本版本修复两项在 `v0.18.2` 实机使用长文档 1-call 快速全书导览时发现的缺陷：
+
+- **修复长文档导览完成后进度条永久转圈与阻塞后续生成**：`src/stores/useLongDocOverviewStore.ts` 新增有界 `settledRequestIds`（上限 200）并在 `startGeneration` / `pauseGeneration` / `reconcilePersistedOverview` 结算时清空 `progress`；`applyProgressEvent` 忽略已结算 `requestId` 及闲置文档上非活跃本地 Promise 的迟到 IPC 尾帧进度事件，彻底消除 `invoke` 返回先于 `1/1` 进度推送抵达时把 `running` 复活为 `true` 并卡死「生成本章」按钮的竞态。
+- **修复 1-call 快速全书导览漏读带子节父章正文**：`electron/backend/rag/overview.cjs` 在 `synthesisMode: 'executive_only'` 抽样正文与前言时显式以 `readMode: 'subtree'` 读取整章子树分块，避免 `II. Methods` / `III. Results and Discussion` 等带二级小节的父章按 `direct_only` 读到空分块并退化为裸标题。
+
 ## [0.18.2] - 2027-01-02
 
 本版是 0.18 系列首个 Windows x64 正式版（完整 0.18 功能更新见下方 0.18.0 与 0.18.1 条目）。额外放宽 Windows 高负载下的附件属性探测超时：
